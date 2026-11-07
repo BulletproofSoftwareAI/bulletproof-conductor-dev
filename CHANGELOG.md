@@ -1,0 +1,558 @@
+# Changelog
+
+All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 1.2.8 — 2026-11-06
+
+Seventh patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.7. This
+plugin's own marketplace now pins conductor-kernel `0.2.8`. The shared emitter, hook and tests are
+byte-identical with conductor-kernel 0.2.8 (the hook modulo its `SCHEMA_FILE` line). The aggregate
+marketplace pin moves to `conductor-dev--v1.2.8`.
+
+### Known limitations
+
+- Write order is kept in a counter inside `.conductor-cache/audit-outbox.lock`. If that file is
+  deleted, torn, replaced by an older copy or cannot be opened (including a `.conductor-cache`
+  directory at mode 000) while the cache outbox, `prior_state.json` or the fallback outbox cannot be
+  read, gate transitions written in that period can be lost with no `audit_events_lost` record, and
+  `last_error` is then cleared. The audit-sink docs now say so; no fix ships in this release.
+- A record already sent can be sent again, with the same `event_id`, while the cache outbox (which
+  holds the delivered list) cannot be read and a copy of that record remains in a fallback or spill
+  file that could not be removed. It is now listed with the other duplicate cases.
+
+### Fixed
+
+- **A clock step could still lose an event, and so could the two outbox homes blocked in turn.** The
+  homes were ordered by `covers`/`awaits` flags and a `seq` taken from the clock, so a clock stepped
+  back an hour, or the cache and the fallback made unreadable one after the other, lost a
+  `gate_block`. Order now comes from a counter kept in the lock file: each emitter that holds the lock
+  takes the next value before it reads the state file, every snapshot is saved with the counter of the
+  write it came from (in the same file), and the lock file names the home holding the newest one. A
+  run derives events only when it can read that snapshot and has every state write taken since;
+  otherwise it holds the current one with its counter, and the held writes are diffed in counter order
+  once everything needed can be read. The clock is not used for ordering at all.
+- **A sent event came back after 2,000 more.** `delivered` kept the last 2,000 ids, so a record still
+  in a spill file that could not be read or removed, or in a fallback that could not be removed, was
+  sent again once enough events followed. An older delivered id is now kept while a queue file still
+  present held it when it was last read (up to 20,000 more; past that `last_error` says some may be
+  sent twice). The ids of held states already diffed, and the `audit_events_lost` record of a file
+  left unreadable, are kept the same way.
+- **Dropped held states never reached the sink, and `last_error` cut the note.** Past 100 held states
+  the oldest were dropped with a note only. Now the emitter stops waiting, diffs from the newest
+  snapshot it can read through every held state, and queues an `audit_events_lost` record (`reason`,
+  `count`, `first_seq`, `last_seq`); held states whose file is deleted before it is read are reported
+  the same way. `audit_sink.last_error` keeps 2,000 characters instead of 200.
+- **A writer that drops `emit_count`/`last_error` got one of three repeated `gate_block`s.** The event
+  id came from the snapshot alone, so a state that recurred byte for byte reused the ids of its first
+  occurrence. The id basis now includes the snapshot's counter (or held-state id).
+- **With neither home writable a record could be sent twice.** The events were sent from memory and
+  derived again, with nothing to say they had been sent. The queue and the state writes it came from
+  now go to a spill file, which is sent from and read like an outbox.
+
+### Changed
+
+- An emitter that times out on the lock keeps the state it read in a spill file (marked with the
+  counter it saw plus one half) for the lock holder to diff, rather than records derived from the
+  snapshot on disk.
+- `SECURITY.md` and `docs/AUDIT-SINK-CONFIG.md` state the tested guarantees and list the cases that can send an event twice
+  or lose one.
+- `scripts/copies-manifest.json`: the emitter note no longer carries a date.
+
+### Tests
+
+- `tests/test-audit-emitter-retry.py` 95 -> 125 (22 fail at 1.2.7): the lock
+  header and held-state bookkeeping, the pin bound, the snapshot choice (header, no header, stale
+  header, unreadable snapshot, a missing counter); homes blocked in turn with 1 and 8 emitters per
+  write; the clock stepped an hour back and forward; a delivered `gate_block` past more than 2,000
+  events with its spill unreadable, its spill unremovable, the fallback unremovable, and the
+  fallback unremovable then unreadable; a busy emitter's state read late; a lock lost between
+  load and save; an unreadable newest snapshot not written over; the held-state cap and removed held states reported to the sink;
+  `last_error` past 200 characters; a recurring state, held and not; the lock header torn and
+  deleted; `prior_state.json` deleted; a spill file as the home. The home-order and held-bound
+  checks of 0.2.7 are replaced by these.
+
+## 1.2.7 — 2026-11-06
+
+Sixth patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.6. This
+plugin's own marketplace now pins conductor-kernel `0.2.7`. The shared emitter, hook and tests are
+byte-identical with conductor-kernel 0.2.7 (the hook modulo its `SCHEMA_FILE` line). The aggregate
+marketplace pin moves to `conductor-dev--v1.2.7`.
+
+### Fixed
+
+- **The dirty-tree ratchet let a rename onto an excluded name through.** A staged `git mv` of tracked
+  code onto `.conductor-audit-outbox.lock`, the fallback outbox, a spill name, `workflow-state.json`
+  or `.conductor-cache/` hid the deletion of its source, so uncommitted removal of code passed a
+  phase transition. A rename or copy is now judged by its source path as well as its destination.
+- **An event could still be lost when an unreadable outbox became readable again.** 0.2.6 chose the
+  newer queue by the unreadable file's identity (inode, size, mtime), so a `touch`, a restore with
+  `cp -p`, or a hard-link swap while it was unreadable made the older snapshot win and the second
+  `gate_block` was never derived. No file identity is used now: records from both homes and spill
+  files are merged by `event_id`, each save records which other home's snapshot it already includes
+  (`covers`), and `seq` is max(previous + 1, the clock in ns).
+- **A transition was lost while the fallback outbox was unreadable.** The cache's `prior_state.json`
+  was stale (the newer snapshot was in the unreadable fallback), so a fail->pass `gate_pass` and its
+  `gate_decision` were never derived. While the fallback is unreadable and the cache outbox does not
+  cover it, nothing is derived from the stale snapshot: each state write is held (at most 100, the
+  oldest dropped with an `AUDIT EVENTS LOST` note), including those of an emitter that could not get
+  the lock, and diffed in order from the fallback's snapshot once it can be read.
+- **A sink's text still reached `last_error` through errors that are not `HTTPError`.** A malformed
+  status line (`BadStatusLine`), a dropped connection or a refused redirect reported the exception's
+  message. Any HTTP-layer failure now reports the status code, or the exception's class name only.
+
+### Tests
+
+- `tests/test-audit-emitter-retry.py` 67 -> 95 (15 fail at 0.2.6): an unreadable outbox readable again
+  after a touch, an mtime +1 ns, a `copy2` restore and a hard-link swap; the fallback unreadable (chmod
+  only and touched; exact order pass, pass->fail, fail->pass, pass->fail); a busy emitter while the
+  fallback is unreadable; a fallback created before any cache outbox, and an older fallback the
+  cache outbox covers, each made unreadable; a raw-socket sink with a malformed status line, status code and version
+  and a refused redirect; in-process checks that the temp file is fsynced before the rename and the
+  directory after it, that a torn outbox that cannot be moved aside is not written over, of the home
+  order rules, the held-state merge and bound, the clock-based `seq`, the snapshot used when the cache
+  outbox is unreadable, and the `printable` caps. Runs on Python 3.9 (an f-string needed 3.12).
+- `tests/test-audit-outbox-hook.py` 35 -> 49 (6 fail at 0.2.6): six `git mv` cases onto excluded names
+  (one with the state directory a subdirectory), spill and temp names one character too short or
+  long, the emitter's files in a subdirectory state directory, and the 300-character cut of an alert
+  line.
+
+### Changed
+
+- Dated rulings, review names and dates, and review-round notes removed from shipped comments,
+  docs, schema descriptions and tests (`agents/research.md`, `agents/retrospective.md`,
+  `scripts/copies-manifest.json`, `tests/test-audit-emitter-parity.py`, `scripts/change-log-query.sh`,
+  `hooks/scripts/post-state-write.sh` and others).
+- `docs/adversarial-review-2026-08-13.md` removed: an internal review record of an earlier
+  branch, not documentation of this plugin; nothing referred to it. Review and date notes also
+  removed from `scripts/verify-agent-tools.sh`, `hooks/scripts/change-tracker.sh`,
+  `hooks/scripts/lib/change-tracker-helpers.sh`, `tests/test-hermes-hooks.sh`,
+  `workflows/hardening-loop.js`, `agents/conductor.md` and `schemas/conductor-state.schema.json`.
+
+## 1.2.6 — 2026-11-06
+
+Fifth patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.5. This
+plugin's own marketplace now pins conductor-kernel `0.2.6`. The shared emitter, hook and tests are
+byte-identical with conductor-kernel 0.2.6 (the hook modulo its `SCHEMA_FILE` line). The aggregate
+marketplace pin moves to `conductor-dev--v1.2.6`.
+
+### Fixed
+
+- **An event was lost when an unreadable outbox became readable again.** While the cache outbox
+  could not be read, the fallback counted its `seq` from the files it could read and restarted low;
+  once the old outbox was readable again its higher `seq` won and its old snapshot was used, so the
+  fallback's newer snapshot was discarded and an event derived after it (a second `gate_block`) was
+  never sent. A queue saved while the other home is unreadable now records that file's identity
+  (inode, size, mtime); while the other file is still that file, the newer queue and its snapshot
+  win whatever the `seq` numbers say. Events queued in the formerly unreadable file are sent after
+  the events sent meanwhile.
+- **The dirty-tree ratchet still let some paths through.** `:!workflow-state.json` and
+  `:!.conductor/change-log.jsonl` matched directories of those names (`workflow-state.json/evil.py`),
+  and names built to fit the outbox patterns (`.conductor-audit-outbox.json.corrupt-evil.py`,
+  `.conductor-audit-outbox.spill-evil.json`, a file literally named `.conductor-audit-outbox.jso[n]`)
+  passed. The ratchet now lists every changed file (`git status -z --untracked-files=all`) and
+  excludes only exact names: the two state files, the change log, `.conductor-cache/`, and the
+  emitter's files in the forms it writes (`spill-<32 hex>.json`, `<name>.<8 chars>.tmp`,
+  `<name>.corrupt-<time>-<pid>`).
+- **A hostile HTTP sink's reason phrase reached `last_error` and the operator's systemMessage.**
+  HTTP errors are now reported as the status code only; every alert line and `last_error` are
+  reduced to printable ASCII, and the hook drops anything else before the systemMessage.
+
+### Tests
+
+- `tests/test-audit-emitter-retry.py` 58 -> 67: the outbox readable again (both `gate_block`s and
+  all four `gate_decision`s delivered), an unreadable fallback with a read-only cache not written
+  over, a lock file swapped while an emitter waits in `flock` (the post-flock inode check), and a
+  hostile HTTP sink; an unreadable spill counted as lost once. `tests/test-audit-outbox-hook.py`
+  19 -> 35: `/` inside a wildcard part, built-to-match names, directories named like the state
+  files, the ad-hoc (`_emit_adhoc_audit`) alert path, and a control character in a file name, in the
+  emitter's text and in the hook's own filter.
+
+### Changed
+
+- Dated ruling and round notes removed from `scripts/agy-print.sh`, `tests/test-agy-print.sh`,
+  `scripts/copies-manifest.json`, `hooks/scripts/lib/audit_emitter.py` and
+  `hooks/scripts/post-state-write.sh`.
+- `tests/fixtures/agent-tools/bad-shape-hash-item/agent-hash-item.md` no longer refers to a review
+  round.
+
+## 1.2.5 — 2026-11-05
+
+Fourth patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.4. This
+plugin's own marketplace now pins conductor-kernel `0.2.5`. `hooks/scripts/lib/audit_emitter.py`,
+`hooks/scripts/post-state-write.sh` (modulo its `SCHEMA_FILE` line),
+`tests/test-audit-emitter-retry.py` and the new `tests/test-audit-outbox-hook.py` are
+byte-identical with conductor-kernel 0.2.5. The aggregate marketplace pin moves to
+`conductor-dev--v1.2.5`.
+
+### Fixed
+
+- **An outbox, fallback or spill file that could not be read was written over or deleted.** A queue
+  file the emitter could not open (mode 000, or owned by another user after a `sudo` run) was
+  reported as unreadable and then replaced by a new, empty outbox, or, for a spill file, deleted
+  unread: its queued events were gone and the next clean write cleared the only report. Such a file
+  is now left in place, never written over or deleted, and read again on every write, so its events
+  are sent once it becomes readable; until then `last_error` says its events are `UNRECOVERED`, and
+  the queue is kept in the other home. Each loss (an unreadable file, or a torn file whose records
+  could not all be recovered) also queues one `audit_events_lost` record (severity `error`), sent
+  whether or not it is listed in `events_to_emit`, so it reaches the sink and is not hidden when a
+  later write clears `last_error`.
+- **A deleted or replaced lock file let two emitters own the outbox.** `flock` holds an inode, not a
+  path: once the lock file was removed or replaced, a second emitter locked the new file while the
+  first still believed it held the lock, and the first then wrote its stale queue over the second's
+  (a `gate_block` was lost). After `flock` the emitter now checks that the locked inode is still the
+  file at the lock path, retrying if not, and checks again before every outbox write; a holder whose
+  lock file changed writes its queue to a spill file instead and stops sending.
+- **A busy emitter with nowhere to write dropped its events even with the sink up.** When the lock
+  was held past the 3 s wait and no spill file could be written, the events were only reported on
+  stderr. They are now sent directly (possibly ahead of older queued events).
+- **Loss and not-saved reports reached nobody when the state file could not be rewritten.** The hook
+  ran the emitter with `2>/dev/null`, and `last_error` lives in the state file, so with a read-only
+  state directory nothing recorded the problem. The emitter now prints `audit_emitter: ALERT: ...`
+  lines for lost or unsaved events, and `post-state-write.sh` shows them to the operator in its
+  `systemMessage` (`AUDIT EVENTS AT RISK: ...`, at most 3 lines).
+- **The dirty-tree ratchet excluded any path starting with `.conductor-audit-outbox`.** The pathspec
+  `':!.conductor-audit-outbox*'` let uncommitted source files, whole directories and modified tracked
+  files with that prefix through a phase transition. The hook now excludes exactly the fallback
+  outbox, its lock, its spill files, their temp files and torn copies moved aside, with `glob`
+  pathspecs that cannot match `/` or a leading directory. `tests/test-audit-outbox-hook.py` covers
+  17 ratchet cases (8 that must pass, 9 that must still block) and the systemMessage alert.
+
+### Changed
+
+- Docs no longer say the fallback outbox helps on a full disk: it is on the same filesystem as the
+  cache. They now say exactly what happens when the state directory is read-only (`last_error` is
+  not written; the hook's `systemMessage` is the only record).
+- Dated round and session narrative removed from shipped code, hooks and tests.
+- `docs/AUDIT-SINK-CONFIG.md`: deleting `.conductor-cache/prior_state.json` does not force a full
+  re-emit (it said it did): events whose `event_id` was already delivered are not sent again. The
+  doc now says what happens. `last_error` "clears when the next emit succeeds" now says it clears on
+  a write with nothing queued and nothing to report.
+- `docs/agent-tool-declarations.md` no longer cites maintainers' files that are not shipped.
+
+## 1.2.4 — 2026-11-05 (fix round 3)
+
+Third patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.3. This
+plugin's own marketplace now pins conductor-kernel `0.2.4`. `hooks/scripts/lib/audit_emitter.py`,
+`hooks/scripts/post-state-write.sh` (modulo its `SCHEMA_FILE` line) and
+`tests/test-audit-emitter-retry.py` are byte-identical with conductor-kernel 0.2.4. The aggregate
+marketplace pin moves to `conductor-dev--v1.2.4`.
+
+### Fixed
+
+- **An audit outbox that could not be saved lost the failed events once the state moved on.** When
+  `.conductor-cache/audit-outbox.json` could not be written (read-only cache, a non-file in the way),
+  the emitter kept only the old snapshot, so the next write diffed it against a state that had moved
+  on: a gate that failed and then passed never sent its `gate_block`, and the repair cleared
+  `last_error`. The queue and its snapshot are now saved together, in the cache or, when the cache
+  cannot be written, in `.conductor-audit-outbox.json` beside the state file (a separate file, not a
+  field in the state file, because the next writer of the state file need not keep unknown fields).
+  When neither can be written, the snapshot does not advance and `last_error` starts with
+  `AUDIT OUTBOX NOT SAVED`. `last_error` is no longer cleared while events are queued. The hook's
+  dirty-tree check ignores `.conductor-audit-outbox*`.
+- **Parallel emitters lost and duplicated events.** Parallel PostToolUse hooks ran emitters on one
+  state file with no lock and one shared temp-file name (8 parallel emits: events lost in 5 of 6
+  runs with a broken-then-repaired sink, 1 to 9 duplicates with a healthy sink). Every emitter now
+  takes an exclusive `flock` on `.conductor-cache/audit-outbox.lock` around load, diff, save, send
+  and the state-file writeback, waiting at most 3 s; one that times out spills its records to a
+  uniquely named file that the next emitter merges and sends. Every temp file has a unique name.
+  Delivered event_ids are remembered (last 2,000), so an event derived again is not re-sent.
+- **An unreadable outbox's events were never re-sent.** It is still moved aside; now every complete
+  record in it is queued again, and `last_error` and stderr say how many were recovered and how many
+  were lost (`count` is written before the records so the header survives a torn tail).
+- **Durability.** Outbox, fallback, spill, snapshot and state-file writes go through a uniquely
+  named temp file that is fsynced before the atomic rename, and the directory is fsynced after it.
+- Correction to the previous entry: delivery is **at least once**, not duplicate-free. A crash
+  between a send and the outbox rewrite re-sends that record with the same `event_id`.
+
+### Tests
+
+- `tests/test-audit-emitter-retry.py`: 18 -> 40 cases (shared with conductor-kernel). At 1.2.3: 27
+  passed, 12 failed.
+
+### Docs
+
+- SECURITY.md and docs/AUDIT-SINK-CONFIG.md describe the outbox as built: both locations,
+  at-least-once delivery with a stable `event_id`, the lock, what durable means and the limit when
+  nothing can be saved. `audit_events_dropped` is listed in the out-of-band event table.
+- `intent.hard_limits` "auto-escalates tier" (schema description, README, OVERVIEW, HOW-TO-USE,
+  media/system-overview.md) now says it is guidance to the conductor agent; no hook reads the field.
+- docs/agent-tool-declarations.md states its open verification item as product facts, without the
+  build-session narrative.
+- `commands/conduct.md` and `workflows/hardening-loop.js` no longer cite sections of a maintainer's
+  private instruction file. `agents/conductor.md` says the compliance overview runs the
+  operator-supplied doc-sync hook when one is set, instead of naming a notes tool.
+
+## 1.2.3 — 2026-11-04 (fix round 2)
+
+Second patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.2. This
+plugin's own marketplace now pins conductor-kernel `0.2.3`. `hooks/scripts/lib/audit_emitter.py`,
+`tests/test-audit-emitter-retry.py` and `tests/test-script-injection.py` are byte-identical with
+conductor-kernel 0.2.3. The aggregate marketplace pin moves to `conductor-dev--v1.2.3`.
+
+### Fixed
+
+- **Failed audit sends were lost once the state moved on.** 1.2.2 kept the old prior-state snapshot
+  after a failed send, but the next write diffed it against the *current* state, so an event whose
+  condition changed again in between was never sent: a gate that failed and then passed lost its
+  `gate_block`, a spawned-then-killed agent lost `kill_switch` and `nhi_terminate`, phase 1→2→3 lost
+  the 1→2 transition, a budget flag that flipped back lost `cost_threshold`. Every computed event now
+  goes into a durable outbox (`.conductor-cache/audit-outbox.json`) before the snapshot advances; the
+  outbox is sent oldest first and stops at the first failure, so queued events go out in order and
+  before newer ones, and nothing already delivered is re-sent (1.2.4 corrects this: delivery is at least once, and
+  parallel emitters could still lose or duplicate events). Records carry an `event_id`; ad-hoc
+  events use the same outbox. The outbox holds at most 1,000 records: past that the oldest are
+  dropped and replaced by one `audit_events_dropped` record, and the drop is written to
+  `audit_sink.last_error` and logged on stderr. Test: `tests/test-audit-emitter-retry.py` (7/18
+  before, 18/18 after).
+
+### Docs
+
+- `schemas/conductor-state.schema.json`: `intent.prohibited_behaviors` no longer says it is "Checked
+  by PostToolUse hook" (no code reads it; SECURITY.md), and `secrets_policy` no longer says it
+  "enforces" anything (no code reads it either).
+- `SECURITY.md` and `docs/AUDIT-SINK-CONFIG.md` describe the outbox, its bound and the drop record.
+
+## 1.2.2 — 2026-11-04
+
+Security and correctness patch from the 2026-11-04 release audit. Requires conductor-kernel
+`^0.2.0`; this plugin's own marketplace now pins conductor-kernel `0.2.2`, which carries the same
+hook fixes. `hooks/scripts/post-state-write.sh`, `hooks/scripts/lib/state-utils.sh`,
+`hooks/scripts/lib/audit_emitter.py` and `tests/test-gate-contract.py` are byte-identical with
+conductor-kernel 0.2.2 (the hook differs only in its `SCHEMA_FILE=` line).
+
+### Security
+
+- **Command injection in the state-write hook.** `post-state-write.sh` spliced the written file's path
+  and the schema path into `python3 -c` source between single quotes, and `state-utils.sh` did the
+  same with the state path and the field name. A directory name containing a quote ran arbitrary
+  Python inside a hook that fires on every Write/Edit with no permission prompt (present since
+  2026-07-24). Values now reach Python only through argv to a quoted heredoc. The old
+  `validate-plugin.sh` "injection" check could never fail (its payload's basename was not a state
+  file, so the hook exited first); it now runs `tests/test-hook-injection.sh` (0/7 before, 7/7 after).
+- `scripts/ingest-process-knowledge.sh` and the harness's own `python3 -c` calls follow the same
+  argv rule. `tests/test-script-injection.py` scans every `*.sh` for the pattern.
+
+### Fixed
+
+- **Gate blocks now reach Claude Code on every harness version.** The hook printed
+  `{"decision":"block"}` and exited 1, a non-blocking error code that older Claude Code versions
+  neither parse nor show. It now exits 2 with the reason on stderr and keeps the JSON on stdout.
+- **Failed audit sends were dropped for good.** `audit_emitter.py` saved its prior-state snapshot even
+  when a send failed, so those events were never re-detected. The snapshot now advances only when
+  every event of the write was sent; the next write re-sends the rest (at-least-once).
+  Test: `tests/test-audit-emitter-retry.py`.
+- **Schema vs emitter (`schemas/conductor-state.schema.json` `audit_sink`).** The transport default
+  said `file` while the emitter uses `syslog-udp` when transport is omitted; it now says `syslog-udp`.
+  `substrate` was missing from the transport enum and `gate_cold_start`, `gate_shed`,
+  `domain_initiator_mismatch`, `phase_unparseable`, `tier_reclassified` and `phase_rollback` from
+  `events_to_emit`, so documented configurations raised a schema warning on every write. The
+  `syslog_target` default (which the emitter never applied) is removed. Test: `tests/test-schema-sink.py`.
+- **`/conduct` dispatch ids** named agents that do not exist (`conductor-dev:architect` …); they now
+  use the frontmatter names (`conductor-dev:conductor-architect` …). The four skill subcommands
+  reached the kernel through `${CLAUDE_PLUGIN_ROOT}/../conductor-kernel`, which exists only in a
+  sibling checkout; they now use `CONDUCTOR_KERNEL_ROOT`. Test: `tests/test-command-refs.py`.
+- **F5** `phase_unparseable` now carries the real tier; the **git ratchet** also excludes
+  `workflow-state.json`.
+- **CI:** removed the `yaml-lint`, `agent-consistency` and `skill-references` jobs, which scanned
+  kernel-owned `skills/` paths that do not exist here and always passed; `validate-plugin.sh` now
+  SKIPs the skill-reference section visibly instead of passing over nothing.
+
+### Documentation
+
+- Docs now match the hook and emitter: the write lands and the hook reports the block (exit 2,
+  stderr + JSON) and keeps re-blocking; Bash writes of the state file are never gated; schema
+  failures are warnings; failed audit sends are retried; the record `source` is `conductor-kernel`
+  (the Wazuh rules and dashboard filter said `conductor-plugin` and matched nothing); `syslog-udp`
+  is the default transport and `file` the recommendation.
+- Kill-switch and budget enforcement, hookify rules, the `writing-skills-agentskills-extension`
+  skill and unreachable commit hashes are cut or listed as not implemented. Counts corrected (17
+  specialists, 15 gates, 10 s / 30 s hook timeouts, kernel `^0.2.0`), the
+  change-tracker's behaviour outside workflows is documented, and 58 stale kernel agent names in the
+  agent prompts now use `conductor-kernel:<name>`. Agent cards carry the qualified ids.
+- Canonical block re-synced from conductor-kernel 0.2.2. Sanitized: private-plugin name-drops,
+  estate-specific SIEM notes, the maintainer's checkout layout in `scripts/copies-manifest.json`.
+- The `/conduct` argument-hint lists the `workflow`, `promote-skill` and `promote-skill-patch`
+  subcommands; the 1.x history below drops commit hashes that are not in this repository.
+- `docs/conductor-dev.cyclonedx.json` now reports 1.2.2.
+
+## 1.2.1 — 2026-10-29
+
+Security patch. Requires conductor-kernel `^0.2.0` (unchanged).
+
+### Changed
+
+- Agent-card `allowed_callers` now use the gateway's caller types (`agents/conductor-agent-gateway.md`): `conductor` (was `local`), `remote_instance` (was the old remote caller type), `telegram-bridge` (was `telegram_bot`), `n8n` (was `n8n_workflows`). Schema enum and the 10 cards are updated; custom cards using the old names fail schema validation until renamed.
+- This plugin's own marketplace now pins conductor-kernel `0.2.1`.
+- Removed the `tags` frontmatter key from `agents/conductor-api-docs.md` and `agents/conductor-refactor.md`. Claude Code does not recognise it and logged a WARN for each file at load; nothing in the plugin read it.
+
+### Security
+
+- **The Gemini (agy) leg of the adversarial review is now OPT-IN and never auto-approves
+  tools.** Before, whenever `agy` was installed, `commands/conduct.md`,
+  `workflows/adversarial-review.js`, `agents/conductor-qa.md` and
+  `agents/conductor-code-reviewer.md` ran it with `--dangerously-skip-permissions`, with the
+  diff under review (untrusted repository content) as the prompt: a prompt-injected diff could
+  make agy run tools with auto-approval on the operator's machine. Now:
+  - the leg runs only when `CONDUCTOR_AGY_REVIEW=1`; it is off by default;
+  - every call goes through the new `scripts/gemini-review.sh`, which runs agy in plain
+    headless print mode (agy auto-denies any tool that needs a permission), leads the prompt
+    with a no-tools instruction, passes `--disable-slash-commands`, resolves the binary with
+    `type -P` (never a shell alias) and strips `GEMINI_API_KEY`/`GOOGLE_API_KEY`;
+  - its first output line is `GEMINI-STATUS: RAN | SKIPPED | UNAVAILABLE | ERROR`. Only `RAN`
+    is a Gemini review. The workflow returns `geminiStatus` and `reviewers`, and `geminiRisk`
+    is `null` unless Gemini ran. It used to return `"risk": "PASS"` when agy was unavailable.
+  - Without Gemini, a second, independent Claude reviewer challenges each finding.
+- New `tests/test-gemini-review.sh` (wrapper behaviour with a stub agy, the workflow run with
+  stubbed Workflow primitives via `tests/lib/run-adversarial-workflow.mjs`, and a repo-wide grep
+  that fails on any agy command line carrying `--dangerously-skip-permissions`).
+
+### Fixed
+
+- The Gemini review prompt in `commands/conduct.md` never contained the diff: the nested
+  quoted heredoc wrote the literal text `${DIFF_PAYLOAD}`. The prompt file is now built with
+  `printf`, so the diff goes in verbatim and nothing in it is expanded.
+- `tests/test-session-start-preflight.sh` covers a failing status summary: the Code Hardener
+  preflight warning must still appear (guards `|| STATUS=""` against a return to `|| exit 0`).
+- `scripts/check-gate-contract.sh` (shared byte-for-byte with conductor-kernel 0.2.1): repos are
+  identified by `plugin.json` name instead of directory name, and absent optional roots no
+  longer fail `STRICT=1`. The `gate-contract` CI job sets `CONDUCTOR_REQUIRED_ROOTS: "kernel dev"`.
+
+### Privacy
+
+- `agents/conductor.md`: the audit-sink example no longer names a private host.
+- `agents/conductor-agent-gateway.md`, `schemas/conductor-state.schema.json`: the remote Claude
+  Code caller is `remote_instance` (the kernel's `auth-config.yaml` name) instead of a private
+  host alias, and its IP allowlist variable is `REMOTE_ALLOWED_IP`.
+
+### Upgrading
+
+- To keep the dual-AI review, set `CONDUCTOR_AGY_REVIEW=1` (shell, or the `env` block of
+  `.claude/settings.json`). Without it the adversarial review runs with Claude alone and
+  records `geminiStatus: "SKIPPED"`.
+- If a gateway registry or agent card used the old remote-caller name, rename it to
+  `remote_instance`; the remote caller's IP allowlist variable is now `REMOTE_ALLOWED_IP`.
+
+## 1.2.0 — 2026-10-29 dogfood port
+
+First release built from the maintainers' running copy (1.1.2) merged with the
+repository's own fixes. Requires **conductor-kernel 0.2.x**.
+
+### Added
+- **Least-privilege `tools:` on every agent (REQ-AIA-083)** — all 18 agents declare an explicit `tools:` list; `Task` is held only by `conductor.md`. New `scripts/verify-agent-tools.sh` plus `tests/test-verify-agent-tools.sh` (57 executed cases) and an `agent-tools` CI job reject a missing `tools:`, any `allowed-tools:`, and `skills:` / `memory:` keys.
+- **Hardening loop pinned to the target repo** — `workflows/hardening-loop.js` now requires `{projectName, projectPath, hostPath}` and drops (and reports in `droppedOutOfRoot`) any finding whose file does not resolve under `hostPath`, so fix agents can no longer edit a different repository.
+- **Plugin dependency** — `.claude-plugin/plugin.json` declares `conductor-kernel` (`^0.2.0`) with no `marketplace` field, so it resolves in the marketplace conductor-dev was installed from. This repository's `.claude-plugin/marketplace.json` lists `conductor-kernel` too (github source, ref `conductor-kernel--v0.2.0`), so both the umbrella `bulletproof` marketplace and the per-repo marketplace install the kernel automatically.
+- `docs/CONFIGURATION.md` and `config.example` — every environment variable, its default, and what happens when it is unset.
+- Tests: `tests/test-sanitize.py` (multi-word quoted secrets are redacted in full) and `tests/test-session-start-preflight.sh` (Code Hardener preflight matrix); both run from `tests/validate-plugin.sh`, which now also checks that the manifest and marketplace versions agree and runs `claude plugin validate`.
+
+### Changed
+- **Code Hardener preflight degrades to a warning when not configured.** With `CODEHARDENER_URL` unset and nothing answering at `http://localhost:7002`, the SessionStart preflight prints a `WARNING` naming the variable instead of a failure notice. A configured but unreachable URL still produces the `PREFLIGHT` notice. The gate itself is unchanged. The notice JSON is now built with `jq`, so a URL containing quotes cannot corrupt it.
+- Code Hardener location is configurable everywhere it is used (`CODEHARDENER_URL`, `CODEHARDENER_USER`, new `CODEHARDENER_CODE_DIR`); the hardening workflow receives them as `args.codehardenerUrl` / `args.codehardenerUser`. Project creation uses the `repositoryUrl` field and reuses an existing project by name.
+- Adversarial review calls `agy` (the CLI formerly published as `gemini`) with `--output-format text` and an explicit `--print-timeout`, so a long validation no longer times out into a silent pass.
+- Git ratchet ignores only the change tracker's own `.conductor/change-log.jsonl` (M1b) and is scoped to the project directory.
+- Gate-contract (Track A) instruments: copies manifest, cross-root checker and propagator; order-independent concurrent hook evaluation; loud gate shedding.
+- `hooks/scripts/lib/audit_emitter.py` is now the conductor-kernel 0.2.0 file byte-for-byte (declared `identical_everywhere` in `scripts/copies-manifest.json`): a `substrate` audit sink in a dev workflow now records events instead of returning early, the substrate interpreter/cwd come only from an operator-owned config (`CONDUCTOR_AUDIT_SUBSTRATE_CONFIG`, default `~/.config/conductor-kernel/audit-substrate.json`), and emitted events carry `"source": "conductor-kernel"`.
+- Hook `timeout` values are now in **seconds** (SessionStart 10, gate hook 30, change tracker 5), the unit Claude Code documents (https://code.claude.com/docs/en/hooks); the previous `5000` / `10000` were millisecond-style values that Claude Code reads as roughly 83 and 166 minutes. Hook commands quote `${CLAUDE_PLUGIN_ROOT}`.
+- `.claude-plugin/plugin.json` is the single version source. It no longer carries `hooks`, `commands`, `agents`, `skills`, `requires` or `services` (the loader rejected those forms); the optional-service descriptor lives in the loader-ignored root `plugin.json`, which no longer carries a version.
+- `SECURITY.md`: report vulnerabilities through GitHub Security Advisories.
+- README: install ids (`conductor-dev@bulletproof` recommended, `conductor-dev@conductor-dev` per-repo), an Updates section, and reworded claims about schema validation, cost ceilings and Gemini validation to match what the code enforces.
+
+### Fixed
+- Quoted secrets in dotenv-style assignments are redacted in full by `scripts/lib/sanitize.py` (a value like `"my secret value"` previously leaked everything after the first space).
+- A failure building the session status no longer skips the preflight checks that follow it.
+- Dependency resolution from the umbrella `bulletproof` marketplace: the dependency previously named `marketplace: "conductor-kernel"`, so a user who installed from `bulletproof` got conductor-dev disabled with `Dependency conductor-kernel@conductor-kernel is not installed` even after installing `conductor-kernel@bulletproof`. The `marketplace` field is gone and `allowCrossMarketplaceDependenciesOn` was dropped from this repo's marketplace (no cross-marketplace dependency remains).
+
+### Migration
+- Install or upgrade `conductor-kernel` to 0.2.x **before or together with** this release; with an older kernel, Claude Code keeps conductor-dev disabled and `claude plugin list` names the unmet requirement.
+- If you run Code Hardener somewhere other than `http://localhost:7002`, or want the preflight to treat it as configured, set `CODEHARDENER_URL` (see `docs/CONFIGURATION.md`). If you never run it, set `CONDUCTOR_SKIP_HARDENING=1` to silence the warning.
+- If your Code Hardener mounts a directory other than `~/Code` at `/host-code`, set `CODEHARDENER_CODE_DIR`.
+- Hardening workflow callers must now pass `hostPath` (absolute host path of the target repo); the script refuses to run without it.
+
+## [1.1.0] — 2026-05-12
+
+### Changed (BREAKING for downstream callers — see Migration)
+- **Renamed plugin** `conductor` → `conductor-dev`. Plugin directory renamed from `conductor-plugin` to `conductor-dev`. Git history preserved via `mv`.
+- **Split off conductor-kernel**: 19 domain-agnostic agents and all 14 skills migrated to the new sibling plugin `conductor-kernel` (v0.1.0). conductor-dev now declares `"requires": { "conductor-kernel": ">= 0.1.0" }` in `plugin.json`.
+- **/conduct command**: the orchestration prose (tier classification, dispatch, validation, gates, state, context, outcomes, workflow templates, critical rules) is now a `BEGIN_CANONICAL`/`END_CANONICAL` block duplicating `conductor-kernel/lib/dispatcher-core.md` verbatim. Domain-specific argument routing, Code Hardener QA Phase, and Adversarial Code Review Phase remain in conductor-dev. Edit canonical source first, then re-run `scripts/ci-dispatcher-diff.sh` (REQ-CDV-004).
+- **Kernel agent references**: all `conductor-critic`, `conductor-gemini-validator`, `conductor-completeness-validator`, etc. references in conduct.md now use the qualified form `conductor-kernel:<name>`. Dev agents remain available as `conductor-dev:<name>`.
+- **Agent cards**: 4 kernel-bound cards (ciso, compliance, pentest-coordinator, research) removed from `agent-cards/`. The 11 remaining dev cards have their `agent_id` field rewritten from `conductor-<name>` to `conductor-dev:<name>`. Card hashes will be recomputed in a follow-up commit.
+- **`.claude-plugin/marketplace.json`** updated to reflect new plugin name and `requires` declaration.
+
+### Removed (moved to conductor-kernel)
+- **Agents (19)**: `conductor-analyze-codebase`, `conductor-bug-find`, `conductor-checkpoint`, `conductor-ciso`, `conductor-completeness-validator`, `conductor-compliance-overview`, `conductor-compliance`, `conductor-critic`, `conductor-event-router`, `conductor-gemini-validator`, `conductor-llm-security`, `conductor-outcome-collector`, `conductor-pentest-coordinator`, `conductor-prediction-engine`, `conductor-recovery-engine`, `conductor-research`, `conductor-retrospective`, `conductor-secrets-lifecycle`, `conductor-supply-chain-security`. Dispatch as `conductor-kernel:<short-name>`.
+- **Skills (14)**: `context-management`, `retry-policy`, `self-healing`, `state-management`, `event-automation`, `outcome-measurement`, `predictive-scaling`, `process-knowledge`, `sbr`, `dashboard-integration`, `brd-tracking`, `workflow-reference`, `agent-capabilities`, `agent-interop`. All now live in `conductor-kernel/skills/`. conductor-dev no longer exports any skills.
+
+### Added
+- `domains/dev/tracker.yaml` — dev-domain BRD tracker location (REQ-CDV-003).
+
+### Compatibility
+- Existing `conductor-state.json` files (schema_version "1.0" or "1.0.0") load against `conductor-kernel/schemas/workflow-state.schema.json` without modification (REQ-CDV-002, G-1).
+- A live in-flight workflow's `conductor-state.json` validates against the kernel schema (verified at v1.1.0 release).
+- Plugin cache at `~/.claude/plugins/cache/conductor/conductor/1.0.0/` may need refresh to pick up the rename; flagged for operator follow-up.
+
+### Migration Notes
+- Hooks (`hooks/hooks.json` + `hooks/scripts/`) retained verbatim. They reference paths inside this plugin (`${CLAUDE_PLUGIN_ROOT}/...`); no kernel-aware rewrite needed for v1.1.0. Future Phase 3+ may move hook scripts to kernel.
+- Agent quality registry (`data/agent-quality-registry.json`) retained verbatim; its agent name keys are dev-domain only (kernel agents track their own quality in `conductor-kernel`).
+- Schema file `schemas/conductor-state.schema.json` retained at v2.0 for legacy validation. New workflows should target `conductor-kernel/schemas/workflow-state.schema.json` v3.0.
+
+## Pre-1.2.0 work (previously listed as Unreleased; first published in 1.2.0)
+
+### Added
+- **Least-privilege agent tool declarations (REQ-AIA-083)** — all 18 `agents/*.md` files now declare an explicit, least-privilege `tools:` frontmatter list derived from each agent's own documented behavior, closing the privilege-escalation path where every agent ran with the harness default of every tool available. `conductor-api-docs.md`'s decorative `allowed-tools: Bash(find:*)` (never honored by the harness for agent frontmatter) is replaced, not duplicated. `Task` — the tool that lets an agent dispatch another agent — is now held by exactly one agent, `conductor.md`; every other agent, including `conductor-agent-gateway`, lost it. New `scripts/verify-agent-tools.sh` (reusable against any agents directory) and a `.github/workflows/validate.yml` `agent-tools` CI job fail the build if any agent omits `tools:`, carries `allowed-tools:`, or carries `skills:`/`memory:` (a measured tool-grant-widening risk on this harness). Adversarial validation found and fixed five ways the gate could be walked past (symlinked agents, `null`/`~`/whitespace-only YAML forms, inline comments after an empty value); the fix decides emptiness by shape rather than by a literal list, and 33 executed fixture cases lock in the regression. Runtime enforcement of the declared restriction is a post-merge verification obligation, not yet observed (REQ-AIA-083-6). See `docs/agent-tool-declarations.md`.
+- **Deterministic Workflow scripts** (`workflows/`): the Code Hardener hardening loop (`hardening-loop.js`) and dual-AI adversarial review (`adversarial-review.js`) run as `Workflow`-tool scripts, making their mandatory steps unskippable code. Invoked opt-in via `/conduct workflow <hardening|adversarial>`. Structural validation via `tests/test-workflow-scripts.sh`. The conductor remains the spine (state, gates, human approvals); scripts are phase-scoped muscle. Verified structurally and at the Code Hardener `/api/v1` contract level; a full live scan was deferred pending Code Hardener scan quota.
+- **Hermes-inspired enhancements (E1–E6, REQ-CDV-HERMES-001–015)** — six enhancements, delivered as a single MAJOR-tier workflow (`hermes-inspired-enhancements`):
+  - **E6 Change Tracker** (REQ-CDV-HERMES-001/002) — PostToolUse hook writes an append-only JSONL audit log of every Write/Edit/MultiEdit call to `.conductor/change-log.jsonl` with file path, SHA-256 before/after, lines changed, trigger classification, and BRD-ref attribution. CISO-001 denylist redacts secrets (`*.env`, credentials).
+  - **E4 Bounded Memory with capacity awareness** (REQ-CDV-HERMES-003/004) — region-marker-aware Live Notes edits in `~/.claude/memory/MEMORY.md` via `memory-note.sh` (add/replace/remove). 2200-char hard cap. SessionStart hook recomputes capacity header. mkdir-atomic locking + index-block contamination check.
+  - **E2 Progressive Disclosure of skills** (REQ-CDV-HERMES-005/006) — `build-skill-index.sh` aggregates 124 skills across user + kernel + domain-plugin + marketplace into `~/.claude/skill-index.json` (50KB cap with category-only fallback). New subcommand `/conduct refresh-skill-index`. Reference launchd plist for nightly rebuild.
+  - **E3 Programmatic Tool Calling (code-mode)** + **E5 agentskills.io alignment** (REQ-CDV-HERMES-007/008/012-015) — code-mode dispatch via `mcp__MCP_DOCKER__code-mode` with envelope template + audit MCP; `agentskills-validator.sh` + new subcommand `/conduct skill publish` for portable agentskills.io-compliant skill bundles; companion `writing-skills-agentskills-extension` skill.
+  - **E1 Agent-Authored Skills promotion pipeline** (REQ-CDV-HERMES-009/010/011) — retrospective agent drafts SKILL.md for trajectories with ≥3 successful invocations (CISO-003 prompt-injection sanitization). New subcommands `/conduct promote-skill <slug>` and `/conduct promote-skill-patch <patch_path>` with operator APPROVE/REJECT stdin gate. Schema `skill_promotion` block (candidates[] + patches[]) with strict `additionalProperties: false` on array items.
+  - **Hardening (commits `2ef0a81`, `e26fdb1`)** — Code Hardener score 1000/1000 across 12 scanners (trivy, gitleaks, opengrep, checkov, grype, syft, ruff, oxlint, actionlint, jscpd, typos, package-validator). Claude adversarial review remediated 3 HIGH (grep-cF idiom causing silent marker-validation failure, macOS-missing `timeout` killing trigger classification, jq fan-out on PostToolUse hot path) + 3 MEDIUM + 2 LOW. Gemini-CLI structurally unavailable (agy is agent-mode shape, not one-shot); documented as single-reviewer degradation.
+- `SECURITY.md` with vulnerability disclosure policy, supported-version matrix, scope, and trust model
+- `CHANGELOG.md` (this file) for compliance-grade change history
+- `.github/workflows/validate.yml` CI workflow: shellcheck on hooks, JSON schema validation, YAML lint, agent registry consistency check
+- `tests/validate-plugin.sh` local validation runner for pre-commit verification
+- `.gitignore` covering auto-generated artifacts (`conductor-last-status.txt`, `.conductor-cache/`)
+- `agents/conductor-secrets-lifecycle.md` — credential lifecycle agent (rotation, vault enforcement, leak prevention)
+- `agents/conductor-supply-chain-security.md` — SLSA provenance + artifact signing agent
+- `agents/conductor-retrospective.md` — workflow retrospective + process-knowledge mining agent
+
+### Fixed
+- `hooks/scripts/post-state-write.sh`: replaced `${SESSION_DIR:-/tmp}/conductor_last_phase` with per-project `.conductor-cache/` to eliminate symlink race condition on shared hosts. Symlinks at the cache path are now rejected before write.
+
+### Changed
+- Code Hardener API calls in `conduct.md` migrated from the legacy `/api/*` routes to the redesigned `/api/v1/*` contract (`repoUrl`→`repoPath`, findings nested under scans).
+- `README.md` rewritten to reflect actual plugin contents: 34 agents (was claimed 13), 13 skills (was claimed 7), full PRDs 12-17 implementation, Gemini validation, and hookify enforcement integration
+- `skills/process-knowledge/SKILL.md` clarifies that the YAML-direct interface is v1 (current) and PRD-aligned MCP tools (`process_query`, `process_lookup`, `process_validate`) are tracked as v2
+- `.claude-plugin/plugin.json` restored explicit `hooks`, `commands`, `agents`, `skills` declarations for clearer compliance auditing
+
+### Documentation
+- Added cross-reference to PRDs 12-17 in `README.md`
+- Documented agent count source-of-truth as `skills/agent-interop/references/agent-registry.yaml`
+
+## [1.0.0] — 2026-04-16
+
+### Added
+- Initial plugin release with 31 agents, 13 skills, schema, hooks
+- `conductor-state.json` schema (v2.0.0, 1,913 lines)
+- PostToolUse hook with programmatic phase-gate enforcement for STANDARD/MAJOR tiers
+- Independent Gemini validation framework via `conductor-gemini-validator`
+- 4 hookify enforcement rules: `require-conductor-state`, `enforce-phase-sequence`, `require-gemini-validation`, `conductor-prompt-detection`
+- BRD tracking via `BRD-tracker.json` schema and extraction methodology
+- Tier-based critic gate enforcement (advisory for MINOR, blocking for STANDARD/MAJOR)
+- Cost tracking and denial-of-wallet protection
+- Intent engineering layer (objectives, trade-offs, delegation_boundaries, hard_limits)
+
+### Security
+- All hook scripts have `chmod 700` permissions
+- No hardcoded secrets in repository (verified via gitleaks)
+- Audit sink for external syslog emission survives agent compromise
+- Prohibited behavior monitoring with kill-switch via PostToolUse hook
+- NIST SSDF + OWASP Top 10 2025 + supply chain + container + Zero Trust coverage in `conductor-ciso`
+
+### Compliance
+- Schema covers SOC 2, GDPR, HIPAA, PCI-DSS, ISO27001, FedRAMP frameworks
+- C-BOM (Cryptographic Bill of Materials) generation in `conductor-ciso`
+- PQC readiness assessment field in `project_characteristics`
+
+[Unreleased]: https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev/releases/tag/v1.0.0

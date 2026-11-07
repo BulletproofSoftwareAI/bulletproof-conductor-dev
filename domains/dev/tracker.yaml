@@ -1,0 +1,12 @@
+# Dev-domain BRD tracker configuration (REQ-CDV-003)
+#
+# Defines where conductor-kernel:brd-tracking skill reads and writes the
+# requirement tracker for software-development workflows. SOC and other
+# domains supply their own tracker.yaml in domains/<domain>/.
+#
+# No hook or script reads this file: it is a convention for the kernel
+# brd-tracking skill. The change-tracker hook always assumes BRD-tracker.json
+# at the project root (hooks/scripts/lib/change-tracker-helpers.sh).
+
+brd_tracker_path: "BRD-tracker.json"
+default_format: "json"

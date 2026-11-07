@@ -1,0 +1,81 @@
+# Administrator Guide — bulletproof-conductor-dev
+
+This guide covers the operational surface: hooks, state-schema blocks, the audit sink, and validation. For end-user command usage see [HOW-TO-USE.md](HOW-TO-USE.md).
+
+## Hooks (`hooks/hooks.json`)
+
+### `SessionStart` → `session-start.sh`
+Detects an active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent when no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight. 10-second timeout.
+
+### `PostToolUse` (matcher `Write|Edit`) → `post-state-write.sh`
+Runs on every write. When the written file is `conductor-state.json` it:
+
+1. **Validates** the file against `schemas/conductor-state.schema.json` (Draft 2020-12) with `jsonschema` when installed, otherwise with a jq required-field check. Warning only: a schema failure or malformed JSON never blocks.
+2. **Enforces phase gates** — for STANDARD/MAJOR/CRITICAL tiers, reports a block if a forward phase transition occurred without every required gate satisfying `schemas/gate-contract.json`. The write has already landed (this is a PostToolUse hook): the hook prints `{"decision":"block","reason":...}` on stdout and the reason on stderr, exits 2, and keeps its phase cache at the previous phase, so every later state write re-blocks until the gates pass. MINOR/TRIVIAL get advisory warnings.
+3. **Git ratcheting** — for STANDARD/MAJOR/CRITICAL tiers, reports a block on a phase transition when the state directory has uncommitted changes (the state files, `.conductor-cache/`, `.conductor/change-log.jsonl` and the audit outbox fallback files `.conductor-audit-outbox.json`, `.conductor-audit-outbox.lock`, `.conductor-audit-outbox.spill-<32 hex>.json`, their `<name>.<8 chars>.tmp` temp files and `<name>.corrupt-<time>-<pid>` copies are excluded; each excluded name is compared whole, as a file, so a directory of that name or any other name with that prefix is not; a rename or copy is judged by its source as well, so moving a tracked file onto an excluded name still blocks).
+4. **Fails open on internal hook errors** — a bug in the hook never breaks a legitimate write.
+
+Writes to any other file are ignored. This makes a skipped gate visible to the model on every state write, but it is not a hard barrier: a state file written through Bash is never gated (the matcher is `Write|Edit`), and deleting `.conductor-cache/conductor_last_phase` skips enforcement for one transition, reported as `COLD START` and a `gate_cold_start` audit event. 30-second timeout.
+
+### `PostToolUse` (matcher `Write|Edit|NotebookEdit`) → `change-tracker.sh`
+Appends a JSONL record to `.conductor/change-log.jsonl` (and creates `.conductor/change-log-archive/`) after every Write/Edit/NotebookEdit: file path, sha256 of the file at git HEAD (`before_sha256`) and after the edit, lines changed, trigger classification, and BRD-ref attribution; the enrichment fields are dropped past a 70 ms budget. It runs in every project you edit, with or without an active workflow, and logs every edited path. Denylisted paths (`*.env` and other CISO-001 patterns) are logged as `REDACTED:<reason>` with no hashes. 5-second timeout.
+
+## State schema (`schemas/conductor-state.schema.json`)
+
+A JSON Schema (Draft 2020-12) — the **product schema** every Write/Edit of `conductor-state.json` is checked against (warnings only). Notable blocks:
+
+- **Tier classification** — tier, per-signal scores, override tracking.
+- **NHI registry** — every agent dispatch tracked with spawn/terminate times, parent lineage, tool usage, token consumption.
+- **Handoff history** — source/target, expected vs received deliverables, checkpoint IDs, rollback status.
+- **Gemini validations** — verdicts, completion %, per-finding RESOLVED/UNRESOLVED/REGRESSED status, attempt counts, aggregate stats.
+- **Verification gates** — the 15 gates of `schemas/gate-contract.json` (11 under `verification_status`, plus `spec_alignment`, `builder_readback`, `hardening` and `adversarialReview`), with `pass` / `fail` / `pending` / `advisory` / `skipped` states.
+- **Audit sink** — external SIEM destination + emit count (see below).
+- **Secrets policy** — vault enforcement, allowed credential sources, violation count.
+- **Cost tracking** — budget cap, total tokens in/out, estimated cost, exceeded flag. Recorded and reported (a `cost_threshold` audit event when the flag flips); nothing halts the workflow, the budget is an orchestrator instruction.
+- **Intent block** — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors. Orchestrator instructions only: no hook reads `prohibited_behaviors` and there is no kill switch.
+- **Recovery state** — last_recovery, MTTR per category, health snapshot, recovery_history.
+- **Event routing** — events emitted/routed/failed, DLQ count, throughput by category.
+- **Outcome metrics** — task completion rate, TTR, first-pass success rate, rework, cost per outcome, quality trend.
+- **Predictive scaling** — session prediction, cost forecast, model-routing override, routing log.
+- **Agent gateway** — active jobs, total external invocations, rate-limit hits.
+- **Circuit breaker** — state, failure count, opens_at threshold.
+- **Governance** — manifest_id/version/hash, trust_level, session_classification, audit_session_id, autonomy depth.
+
+## Audit sink (external SIEM)
+
+Conductor can emit audit events to an external SIEM (Wazuh, Splunk, syslog, file, or HTTP webhook) when `audit_sink.enabled = true` in `conductor-state.json`. The emitter (`hooks/scripts/lib/audit_emitter.py`) is standard-library-only and supports `syslog-udp` (the default), `syslog-tcp`, `syslog-tls`, `http`, `file` and `substrate` transports. Only `http` carries an integrity signature (HMAC-SHA256 in `X-Conductor-Signature`), and only when `auth.hmac_secret_env` is set; syslog and file records are unsigned. A failed send is retried on the next state write.
+
+Full transport configuration, field mapping, and examples are in **[AUDIT-SINK-CONFIG.md](AUDIT-SINK-CONFIG.md)**.
+
+## BRD tracker location
+
+`domains/dev/tracker.yaml` records where the dev-domain requirement tracker lives:
+
+```yaml
+brd_tracker_path: "BRD-tracker.json"   # project root
+default_format: "json"
+```
+
+No code reads this file: the change-tracker hook hardcodes `BRD-tracker.json` at the project root, and the kernel `brd-tracking` skill does not consult it. Changing the path here has no effect.
+
+## Agent cards
+
+`agent-cards/*.json` are the 10 dev-agent JSON identity manifests (`agent_id: conductor-dev:<name>`, where `<name>` is the agent's frontmatter name, e.g. `conductor-dev:conductor-qa`), written to `schemas/agent-card-schema.json` (no test or CI job validates them yet). Each declares the agent's `auth_scope`, `allowed_callers` and `data_classification_clearance`, which `conductor-agent-gateway` uses for A2A exposure.
+
+## Compliance scaffolding (product templates)
+
+- `templates/COMPLIANCE-OVERVIEW.md` — a reusable auditor-grade compliance-summary template the `conductor-kernel:compliance-overview` agent fills in at Phase 7 closeout.
+- `templates/scaffold-compliance.sh` — bootstraps the compliance-evidence layout.
+- `compliance-evidence/README.md` — describes the evidence directory structure (architecture, policies, pentest, sbom, attestations, etc.). These are scaffolds; populate per project.
+
+## Validation and CI
+
+Run `tests/validate-plugin.sh` locally before commits. Its registry-consistency and skill-reference checks always report SKIP here (the registry and the skills live in conductor-kernel). `.github/workflows/validate.yml` runs per-check equivalents in CI, not the script itself: shellcheck, JSON schema validity + state validation, agent frontmatter, the agent `tools:` gate, gitleaks secret scan, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, and the gate-contract suite.
+
+## Security posture
+
+An independent Code Hardener standard scan of 2026-07-24 (83 files analysed) reported **0 critical / 0 high** findings and a clean gitleaks pass — see [scan/scan-report.md](scan/scan-report.md). It has not been re-run since, and it did not catch the state-write hook command-injection flaw fixed on 2026-11-04. Report vulnerabilities via [`SECURITY.md`](../SECURITY.md), not public issues.
+
+---
+
+Apache-2.0 © 2026 bulletproofsoftware-ai. See [LICENSE](../LICENSE) and [NOTICE](../NOTICE).

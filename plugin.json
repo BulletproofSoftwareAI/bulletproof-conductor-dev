@@ -1,0 +1,24 @@
+{
+  "$comment": "NOT the Claude Code plugin manifest. Claude Code reads .claude-plugin/plugin.json, which is the single source of the plugin version and of the conductor-kernel dependency. This root file is kept for two reasons: (1) scripts/check-copies.sh and scripts/check-gate-contract.sh use it as the marker that identifies a conductor repo root (copies-manifest.json roots_required_marker); (2) it records the optional service dependencies, which the plugin loader has no field for. It deliberately carries no version.",
+  "name": "conductor-dev",
+  "description": "Dev-domain orchestrator plugin built on conductor-kernel.",
+  "requires": {
+    "conductor-kernel": "^0.2.0"
+  },
+  "services": {
+    "codehardener": {
+      "optional": true,
+      "required_at_tiers": ["STANDARD", "MAJOR"],
+      "url_env": "CODEHARDENER_URL",
+      "url_default": "http://localhost:7002",
+      "user_env": "CODEHARDENER_USER",
+      "user_default": "dev@codehardener.local",
+      "code_dir_env": "CODEHARDENER_CODE_DIR",
+      "code_dir_default": "$HOME/Code",
+      "health_path": "/api/v1/health",
+      "repository": "https://github.com/bulletproofsoftware-ai/bulletproof-codehardener",
+      "purpose": "Hardening gate. STANDARD and MAJOR workflows BLOCK at the gate when it is unreachable (an operator override is recorded); MINOR degrades; TRIVIAL does not run it. The SessionStart preflight only warns, and says so when CODEHARDENER_URL is not configured.",
+      "override_env": "CONDUCTOR_SKIP_HARDENING"
+    }
+  }
+}

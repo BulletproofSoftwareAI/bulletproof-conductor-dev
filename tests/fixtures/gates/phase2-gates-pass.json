@@ -1,0 +1,29 @@
+{
+  "project_name": "gate-fixture-phase2-pass",
+  "initiated_at": "2026-08-12T00:00:00Z",
+  "last_updated": "2026-08-12T00:00:00Z",
+  "tier": "STANDARD",
+  "domain": "dev",
+  "current_phase": {
+    "number": 2,
+    "name": "Architecture",
+    "started_at": "2026-08-12T00:00:00Z"
+  },
+  "current_step": {
+    "number": 10,
+    "name": "post-qa gate",
+    "status": "completed"
+  },
+  "task_queue": [],
+  "completed_tasks": [],
+  "spec_alignment": {
+    "verdict": "ALIGNED",
+    "checked_at": "2026-08-12T00:00:00Z"
+  },
+  "verification_status": {
+    "post_extraction": "pass",
+    "post_ciso": "pass",
+    "post_architect": "pass",
+    "post_qa": "pass"
+  }
+}

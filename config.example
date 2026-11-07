@@ -1,0 +1,26 @@
+# conductor-dev — example configuration (placeholders only; no secrets belong here).
+#
+# These are environment variables. Put the ones you need in the "env" block of
+# ~/.claude/settings.json or <project>/.claude/settings.json, or export them in
+# the shell that starts `claude`. Every variable is optional; see
+# docs/CONFIGURATION.md for defaults and behaviour when unset.
+
+# --- Code Hardener (optional service; powers the hardening gate) -------------
+# Unset: the session-start preflight probes http://localhost:7002 and, if
+# nothing answers, prints a "not configured" WARNING instead of failing.
+CODEHARDENER_URL=http://localhost:7002
+CODEHARDENER_USER=dev@codehardener.local
+# Host directory Code Hardener bind-mounts at /host-code (its LOCAL_CODE_DIR).
+CODEHARDENER_CODE_DIR=$HOME/Code
+# Any non-empty value silences the preflight when you do not run Code Hardener.
+# CONDUCTOR_SKIP_HARDENING=1
+
+# --- Optional integrations ---------------------------------------------------
+# Executable run with a generated compliance document path (e.g. a vault sync).
+# CONDUCTOR_DOC_SYNC_HOOK=/path/to/your/sync-script
+# Live Notes file edited by the memory-note hook (must already carry the markers).
+# MEMORY_FILE=$HOME/.claude/memory/MEMORY.md
+
+# --- Maintainers: cross-repo gate-contract checks -----------------------------
+# CONDUCTOR_KERNEL_ROOT=/path/to/conductor-kernel
+# CONDUCTOR_DEV_ROOT=/path/to/conductor-dev

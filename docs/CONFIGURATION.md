@@ -1,0 +1,85 @@
+# Configuration
+
+conductor-dev reads its runtime configuration from **environment variables**.
+Nothing machine-specific is hardcoded: every value below has a neutral default,
+and every optional integration is off (or degrades with a visible notice) when
+its variable is unset.
+
+Hooks run as child processes of Claude Code, so a variable must be in Claude
+Code's environment. Two ways to set one:
+
+- **Per user or per project:** the `env` block of `~/.claude/settings.json` or
+  `<project>/.claude/settings.json`:
+
+  ```json
+  { "env": { "CODEHARDENER_URL": "http://localhost:7002" } }
+  ```
+
+- **Per shell:** `export CODEHARDENER_URL=...` before starting `claude`.
+
+[`config.example`](../config.example) lists every variable with a placeholder
+value. Copy what you need; leave the rest unset.
+
+## Code Hardener (optional service)
+
+Code Hardener ([bulletproof-codehardener](https://github.com/bulletproofsoftware-ai/bulletproof-codehardener))
+powers the hardening gate. You do not have to run it.
+
+| Variable | Default | Used by | Purpose |
+|----------|---------|---------|---------|
+| `CODEHARDENER_URL` | unset → `http://localhost:7002` | `hooks/scripts/session-start.sh`, `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUrl`) | Base URL of the backend; API paths hang off `/api/v1`. |
+| `CODEHARDENER_USER` | `dev@codehardener.local` | `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUser`) | Identity sent as the `X-User-Id` header. |
+| `CODEHARDENER_CODE_DIR` | `$HOME/Code` | `commands/conduct.md` (hardening workflow args) | The host directory Code Hardener's Docker stack bind-mounts at `/host-code` (Code Hardener's own `LOCAL_CODE_DIR`). A repo at `$CODEHARDENER_CODE_DIR/org/repo` is scanned as `/host-code/org/repo`. |
+| `CONDUCTOR_SKIP_HARDENING` | unset | `hooks/scripts/session-start.sh` | Any non-empty value silences the session-start preflight (the operator has chosen to proceed without Code Hardener). The gate override itself is `/conduct workflow hardening --allow-unavailable`, which records `status: "skipped_operator_override"`; a skipped gate is never recorded as a pass. |
+
+### What the session-start preflight does
+
+The preflight runs only when the active `conductor-state.json` has tier
+`STANDARD` or `MAJOR` (the tiers whose hardening gate blocks). It is advisory —
+a SessionStart hook never blocks a session.
+
+| Situation | Output |
+|-----------|--------|
+| `CONDUCTOR_SKIP_HARDENING` set | silent |
+| `CODEHARDENER_URL` set and `<url>/api/v1/health` answers | silent |
+| `CODEHARDENER_URL` set and unreachable | `PREFLIGHT:` notice — the gate will block |
+| `CODEHARDENER_URL` **not set**, default `http://localhost:7002` answers | silent (zero-config local install) |
+| `CODEHARDENER_URL` **not set**, nothing answers | `WARNING:` — "Code Hardener is not configured", names the variable and the override |
+
+The gate itself (in `commands/conduct.md`) is unchanged: MAJOR and STANDARD
+block when Code Hardener is unreachable unless an override is recorded, MINOR
+records `hardening.status = "skipped_unavailable"` and continues, TRIVIAL does
+not run it.
+
+## Other variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `CONDUCTOR_KERNEL_ROOT` | unset | Absolute path to the installed `conductor-kernel` plugin directory (or a checkout). Required by `/conduct refresh-skill-index`, `skill publish`, `promote-skill` and `promote-skill-patch` and by the code-mode dispatch path, which run kernel scripts from `$CONDUCTOR_KERNEL_ROOT/scripts/` and stop with an error naming the variable when it is unset. Also read by `scripts/check-gate-contract.sh` (cross-repo assertions). |
+| `CONDUCTOR_AGY_REVIEW` | unset (off) | Set to `1` to enable the Gemini (agy) leg of the adversarial review and the third-party Gemini review steps. Off by default because the prompt is the untrusted diff. Even when enabled, every call goes through `scripts/gemini-review.sh`, which never passes `--dangerously-skip-permissions`. |
+| `AGY_BIN` | `agy` on `PATH`, then `~/.local/bin/agy` | `scripts/gemini-review.sh`: path to the agy binary. |
+| `AGY_PRINT_TIMEOUT` / `AGY_OUTER_TIMEOUT` | `22m` / `1380` | `scripts/gemini-review.sh`: agy's `--print-timeout`, and the hard kill in seconds. |
+| `CONDUCTOR_REQUIRED_ROOTS` | the roots set through `CONDUCTOR_<NAME>_ROOT` | `scripts/check-gate-contract.sh` (maintainer tool): space- or comma-separated copies-manifest root names that must be present. Under `STRICT=1` a missing required root fails; any other declared root that is absent is skipped with a notice. |
+| `CONDUCTOR_DEV_ROOT` | unset | Absolute path to this repo, for `scripts/check-gate-contract.sh` in CI layouts. |
+| `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory-note` hook edits. It is only touched when it already exists and carries the Live Notes region markers. |
+| `CONDUCTOR_DOC_SYNC_HOOK` | unset | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs (for example, to copy it into a notes vault). Unset means no sync. |
+| `AGENT_TOOLS_ALLOW_SKILLS_MEMORY` | unset | `scripts/verify-agent-tools.sh` only: set to `1` to allow `skills:` / `memory:` keys in agent frontmatter. |
+| `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` | `~/.config/conductor-kernel/audit-substrate.json` | Audit emitter (`hooks/scripts/lib/audit_emitter.py`, shared byte-for-byte with conductor-kernel): absolute path of the operator-owned JSON file naming the `substrate_python` interpreter and `substrate_cwd` for the `substrate` audit transport. Only read when a workflow's `audit_sink` selects that transport; the interpreter and cwd are never taken from `conductor-state.json`. |
+
+## External tools
+
+| Tool | Needed for | When absent |
+|------|-----------|-------------|
+| `agy` (the CLI formerly published as `gemini`) | the Gemini side of the adversarial review, only with `CONDUCTOR_AGY_REVIEW=1`; Gemini validation (conductor-kernel) | adversarial review: `GEMINI-STATUS: UNAVAILABLE` (or `SKIPPED` when not opted in), never a pass; the review continues with Claude alone |
+| `jq`, `python3` | hooks, tests | hooks fail open; tests report SKIP |
+| `git` | ratchet commits at phase boundaries | the git ratchet cannot run |
+
+## Maintainer tooling (not used at runtime)
+
+`scripts/copies-manifest.json`, `scripts/check-copies.sh` and
+`scripts/a12-propagate.sh` keep the files this repo shares with
+`conductor-kernel` identical across checkouts. The manifest's `.roots` are
+`~`-relative paths to the maintainers' checkouts; set
+`CONDUCTOR_<ROOT>_ROOT` (for example `CONDUCTOR_KERNEL_ROOT`) to point
+`check-gate-contract.sh` at your own layout, or pass
+`check-copies.sh --manifest <your-copy>`.

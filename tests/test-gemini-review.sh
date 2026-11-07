@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# test-gemini-review.sh — the agy/Gemini review leg is opt-in, never auto-approves
+# tools, and never reports a pass it did not earn.
+#
+#   A. scripts/gemini-review.sh, driven with a stub agy that records its argv and
+#      environment (no network, no real model):
+#        disabled (default)  -> GEMINI-STATUS: SKIPPED, exit 4, agy never started
+#        enabled, no binary  -> GEMINI-STATUS: UNAVAILABLE, exit 5, never PASS
+#        enabled, stub agy   -> RAN, argv has no --dangerously-skip-permissions,
+#                               has --disable-slash-commands, no-tools preamble,
+#                               GEMINI_API_KEY / GOOGLE_API_KEY stripped
+#        empty answer / non-zero exit -> ERROR, exit 3
+#   B. workflows/adversarial-review.js, run with stubbed Workflow primitives
+#      (tests/lib/run-adversarial-workflow.mjs):
+#        no agyReview arg    -> geminiStatus SKIPPED, no Gemini agent dispatched,
+#                               geminiRisk null
+#        Gemini UNAVAILABLE / ERROR / malformed -> geminiRisk null, findings ignored
+#        RAN                 -> Gemini findings counted, prompt names the wrapper
+#   C. Repository grep: no tracked file carries an agy command line with
+#      --dangerously-skip-permissions, and no command/agent/workflow file
+#      resolves agy with `command -v`.
+#
+# Run: bash tests/test-gemini-review.sh   (exit 0 = all pass)
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WRAPPER="$ROOT/scripts/gemini-review.sh"
+WORKFLOW="$ROOT/workflows/adversarial-review.js"
+HARNESS="$ROOT/tests/lib/run-adversarial-workflow.mjs"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/cd-gemini.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+ok()  { echo "PASS $*"; PASS=$((PASS + 1)); }
+bad() { echo "FAIL $*"; FAIL=$((FAIL + 1)); }
+
+# --- stub agy: records argv (one per line) and two env values, prints a review
+mkdir -p "$TMP/bin" "$TMP/empty-bin" "$TMP/home"
+cat > "$TMP/bin/agy" <<'STUB'
+#!/bin/sh
+: > "$STUB_DIR/argv"
+for a in "$@"; do printf '%s\n' "$a" >> "$STUB_DIR/argv"; done
+printf 'GEMINI_API_KEY=%s\nGOOGLE_API_KEY=%s\n' "${GEMINI_API_KEY-<unset>}" "${GOOGLE_API_KEY-<unset>}" > "$STUB_DIR/env"
+case "${STUB_MODE:-answer}" in
+    answer) printf 'VERDICT: NEEDS_CHANGES\n[SEVERITY: HIGH] [SECURITY] [a.sh:1] stub finding\n' ;;
+    empty)  printf '\n' ;;
+    fail)   echo "boom" >&2; exit 9 ;;
+esac
+exit 0
+STUB
+chmod +x "$TMP/bin/agy"
+printf 'Review this diff.\n+ echo hello\n' > "$TMP/prompt.txt"
+
+# run_wrapper <VAR=value ...> — stdout to $TMP/out, exit code to $RC
+run_wrapper() {
+    rm -f "$TMP/stub/argv" "$TMP/stub/env"; mkdir -p "$TMP/stub"
+    env -u CONDUCTOR_AGY_REVIEW -u AGY_BIN HOME="$TMP/home" STUB_DIR="$TMP/stub" "$@" \
+        bash "$WRAPPER" "$TMP/prompt.txt" > "$TMP/out" 2>"$TMP/err"
+    RC=$?
+}
+first_line() { head -1 "$TMP/out"; }
+
+# ---------------------------------------------------------------- A. wrapper
+# A1. default (unset) -> SKIPPED, even though agy is on PATH.
+run_wrapper PATH="$TMP/bin:$PATH"
+if [ "$RC" -eq 4 ] && [ "$(first_line)" = "GEMINI-STATUS: SKIPPED" ]; then
+    ok "disabled by default: SKIPPED, exit 4"
+else
+    bad "default run: rc=$RC first='$(first_line)'"
+fi
+[ ! -e "$TMP/stub/argv" ] && ok "disabled: agy is never started" || bad "disabled: agy was started"
+grep -q 'CONDUCTOR_AGY_REVIEW=1' "$TMP/out" && ok "SKIPPED names the opt-in variable" || bad "SKIPPED message does not name CONDUCTOR_AGY_REVIEW"
+
+# A2. any value other than 1 is still disabled.
+for v in 0 true yes ""; do
+    run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW="$v"
+    [ "$RC" -eq 4 ] && [ ! -e "$TMP/stub/argv" ] && ok "CONDUCTOR_AGY_REVIEW='$v' stays SKIPPED" \
+        || bad "CONDUCTOR_AGY_REVIEW='$v': rc=$RC"
+done
+
+# A3. enabled, no binary anywhere -> UNAVAILABLE, not PASS.
+run_wrapper PATH="$TMP/empty-bin:/usr/bin:/bin" CONDUCTOR_AGY_REVIEW=1
+if [ "$RC" -eq 5 ] && [ "$(first_line)" = "GEMINI-STATUS: UNAVAILABLE" ]; then
+    ok "enabled + no agy: UNAVAILABLE, exit 5"
+else
+    bad "enabled + no agy: rc=$RC first='$(first_line)'"
+fi
+grep -qiE '(^|[^A-Z_])PASS' "$TMP/out" && bad "UNAVAILABLE output contains PASS" || ok "UNAVAILABLE output never says PASS"
+
+# A4. enabled, AGY_BIN points at nothing -> UNAVAILABLE.
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 AGY_BIN="$TMP/nope/agy"
+[ "$RC" -eq 5 ] && [ "$(first_line)" = "GEMINI-STATUS: UNAVAILABLE" ] && ok "bad AGY_BIN: UNAVAILABLE" \
+    || bad "bad AGY_BIN: rc=$RC first='$(first_line)'"
+
+# A5. enabled + stub agy -> RAN, safe argv, keys stripped.
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 GEMINI_API_KEY=x-test GOOGLE_API_KEY=y-test
+if [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && grep -q 'stub finding' "$TMP/out"; then
+    ok "enabled + agy: RAN with the response"
+else
+    bad "enabled + agy: rc=$RC out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+if [ -f "$TMP/stub/argv" ] && ! grep -qx -- '--dangerously-skip-permissions' "$TMP/stub/argv"; then
+    ok "agy argv never contains --dangerously-skip-permissions"
+else
+    bad "agy argv contains --dangerously-skip-permissions (or agy was not run)"
+fi
+grep -qx -- '--disable-slash-commands' "$TMP/stub/argv" 2>/dev/null && ok "agy argv disables slash-command expansion" \
+    || bad "agy argv lacks --disable-slash-commands"
+grep -q '^Do not use any tools' "$TMP/stub/argv" 2>/dev/null && grep -q '^+ echo hello' "$TMP/stub/argv" \
+    && ok "prompt = no-tools preamble + the prompt file, verbatim" || bad "prompt does not carry the preamble and the file"
+grep -qx 'GEMINI_API_KEY=<unset>' "$TMP/stub/env" 2>/dev/null && grep -qx 'GOOGLE_API_KEY=<unset>' "$TMP/stub/env" \
+    && ok "metered API keys are removed from agy's environment" || bad "API keys leak into agy: $(cat "$TMP/stub/env" 2>/dev/null)"
+
+# A6. empty answer and non-zero exit -> ERROR, exit 3.
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=empty
+[ "$RC" -eq 3 ] && [ "$(first_line)" = "GEMINI-STATUS: ERROR" ] && ok "empty answer: ERROR, exit 3" \
+    || bad "empty answer: rc=$RC first='$(first_line)'"
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=fail
+[ "$RC" -eq 3 ] && [ "$(first_line)" = "GEMINI-STATUS: ERROR" ] && ok "agy exit 9: ERROR, exit 3" \
+    || bad "agy exit 9: rc=$RC first='$(first_line)'"
+
+# ---------------------------------------------------------------- B. workflow
+if ! command -v node >/dev/null 2>&1; then
+    bad "node is required for the workflow checks (B)"
+else
+    wf() { node "$HARNESS" "$WORKFLOW" "$1"; }
+    # Every workflow assertion also requires a clean run with a result, so a
+    # script that throws can never satisfy a "nothing was dispatched" check.
+    jqok() { printf '%s' "$1" | jq -e "(.error == null) and (.result != null) and ($2)" >/dev/null 2>&1; }
+    CF='[{"severity":"HIGH","domain":"SECURITY","file":"a.sh","line":1,"description":"d","fix":"f"}]'
+
+    OUT="$(wf "{\"args\":{\"diff\":\"+x\"},\"claudeFindings\":$CF}")"
+    jqok "$OUT" '.result.geminiStatus == "SKIPPED" and .result.geminiRisk == null and (.result.reviewers == ["claude"])' \
+        && ok "workflow: no agyReview -> SKIPPED, geminiRisk null" || bad "workflow default: $OUT"
+    jqok "$OUT" '[.calls[] | select(.label == "review:gemini")] | length == 0' \
+        && ok "workflow: disabled leg dispatches no Gemini agent" || bad "workflow default dispatched Gemini: $OUT"
+    jqok "$OUT" '[.calls[] | select(.prompt | test("gemini-review|agy"))] | length == 0' \
+        && ok "workflow: disabled leg never asks a challenger to run agy" || bad "workflow default debate mentions agy: $OUT"
+
+    OUT="$(wf "{\"args\":{\"diff\":\"+x\",\"agyReview\":\"0\",\"pluginRoot\":\"/p\"},\"claudeFindings\":$CF}")"
+    jqok "$OUT" '.result.geminiStatus == "SKIPPED"' && ok "workflow: agyReview '0' -> SKIPPED" || bad "agyReview 0: $OUT"
+
+    EN='"agyReview":"1","pluginRoot":"/plug/root"'
+    OUT="$(wf "{\"args\":{\"diff\":\"+x\",$EN},\"gemini\":{\"status\":\"UNAVAILABLE\",\"findings\":[],\"risk\":\"NOT_RUN\"},\"claudeFindings\":$CF}")"
+    jqok "$OUT" '.result.geminiStatus == "UNAVAILABLE" and .result.geminiRisk == null' \
+        && ok "workflow: UNAVAILABLE is not PASS" || bad "workflow UNAVAILABLE: $OUT"
+
+    # A Gemini agent that says UNAVAILABLE but still claims PASS with findings is ignored.
+    OUT="$(wf "{\"args\":{\"diff\":\"+x\",$EN},\"gemini\":{\"status\":\"UNAVAILABLE\",\"findings\":$CF,\"risk\":\"PASS\"},\"claudeFindings\":$CF}")"
+    jqok "$OUT" '.result.geminiRisk == null and (.result.agreedFindings | length) == 0' \
+        && ok "workflow: a non-RAN leg's PASS and findings are discarded" || bad "workflow lying UNAVAILABLE: $OUT"
+
+    for g in 'null' '{"status":"BOGUS","findings":[],"risk":"PASS"}' '{"findings":[],"risk":"PASS"}'; do
+        OUT="$(wf "{\"args\":{\"diff\":\"+x\",$EN},\"gemini\":$g,\"claudeFindings\":$CF}")"
+        jqok "$OUT" '.result.geminiStatus == "ERROR" and .result.geminiRisk == null' \
+            && ok "workflow: malformed Gemini result $g -> ERROR" || bad "workflow malformed $g: $OUT"
+    done
+
+    OUT="$(wf "{\"args\":{\"diff\":\"+x\",$EN},\"gemini\":{\"status\":\"RAN\",\"findings\":$CF,\"risk\":\"NEEDS_CHANGES\"},\"claudeFindings\":$CF}")"
+    jqok "$OUT" '.result.geminiStatus == "RAN" and .result.geminiRisk == "NEEDS_CHANGES" and (.result.agreedFindings | length) == 1 and (.result.reviewers == ["claude","gemini"])' \
+        && ok "workflow: RAN -> Gemini findings count (1 agreed)" || bad "workflow RAN: $OUT"
+    jqok "$OUT" '[.calls[] | select(.label == "review:gemini") | .prompt | contains("bash \"/plug/root/scripts/gemini-review.sh\"")] == [true]' \
+        && ok "workflow: Gemini agent is told to run the wrapper" || bad "workflow RAN prompt does not name the wrapper: $OUT"
+
+    OUT="$(wf '{"args":{"diff":"+x","agyReview":"1"},"claudeFindings":[]}')"
+    printf '%s' "$OUT" | jq -e '.error | test("pluginRoot")' >/dev/null 2>&1 && ok "workflow: enabled without pluginRoot refuses to run" \
+        || bad "workflow enabled without pluginRoot: $OUT"
+fi
+
+# ---------------------------------------------------------------- C. repo grep
+# An agy (or $AGY) command line that passes the flag, anywhere in the repo.
+# Between the binary and the flag only options (-x / --xx) and their values may
+# appear, so prose such as "never call agy directly and never pass --dangerous…"
+# is not a command line.
+CMD_RE='(^|[[:space:]"'"'"'`(|;&])(agy|\$AGY|\$\{AGY\}|\$\{AGY_BIN\}|\$AGY_BIN)([[:space:]]+-[^[:space:]]*([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+--dangerously-skip-permissions'
+HITS="$(git -C "$ROOT" grep -n -I -E -e "$CMD_RE" -- . 2>/dev/null || true)"
+if [ -z "$HITS" ]; then
+    ok "repo: no agy command line passes --dangerously-skip-permissions"
+else
+    bad "repo: agy command line(s) with --dangerously-skip-permissions:"; printf '      %s\n' "$HITS"
+fi
+# The flag may appear only as a prohibition in prose; never as an argument in a
+# shell/JS/Python file outside this test and the wrapper's header comment.
+HITS="$(git -C "$ROOT" grep -n -I -e '--dangerously-skip-permissions' -- '*.sh' '*.js' '*.mjs' '*.py' \
+        ':!tests/test-gemini-review.sh' 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|//)' \
+        | grep -vE 'never (pass|call)|never --dangerously|NEVER|without --dangerously' || true)"
+if [ -z "$HITS" ]; then
+    ok "repo: no script passes --dangerously-skip-permissions"
+else
+    bad "repo: script line(s) carrying --dangerously-skip-permissions:"; printf '      %s\n' "$HITS"
+fi
+HITS="$(git -C "$ROOT" grep -n -I -E 'command -v agy' -- commands agents workflows 2>/dev/null || true)"
+[ -z "$HITS" ] && ok "repo: no command/agent/workflow resolves agy with command -v" \
+    || { bad "repo: 'command -v agy' (alias hazard):"; printf '      %s\n' "$HITS"; }
+
+echo "gemini-review: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

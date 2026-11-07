@@ -1,0 +1,24 @@
+{
+  "name": "conductor-dev",
+  "description": "Dev-domain orchestrator (depends on conductor-kernel)",
+  "owner": { "name": "bulletproofsoftware-ai" },
+  "plugins": [
+    {
+      "name": "conductor-dev",
+      "description": "Dev-domain orchestrator built on conductor-kernel. Architect, builder, QA, devops, frontend-designer, and 12 other dev agents.",
+      "version": "1.2.8",
+      "source": "./",
+      "author": { "name": "bulletproofsoftware-ai" }
+    },
+    {
+      "name": "conductor-kernel",
+      "description": "Phase-gated delivery workflow kernel: risk tiers, gate contract, audit trail. Required by conductor-dev.",
+      "source": {
+        "source": "github",
+        "repo": "bulletproofsoftware-ai/bulletproof-conductor-kernel",
+        "ref": "conductor-kernel--v0.2.8"
+      },
+      "author": { "name": "bulletproofsoftware-ai" }
+    }
+  ]
+}

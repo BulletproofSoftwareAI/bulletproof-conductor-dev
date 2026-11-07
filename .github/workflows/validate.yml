@@ -1,0 +1,265 @@
+name: Plugin Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Note: this workflow does NOT use github.event.* fields directly in any run: block.
+# All inputs are repository contents (checked out via actions/checkout) plus tool output.
+
+jobs:
+# Not here: the yaml-lint, agent-consistency and skill-references jobs scan
+# skills/ and skills/agent-interop/references/agent-registry.yaml, which
+# live in conductor-kernel, not here. In this repo they would iterate over
+# nothing and always pass. The kernel's own CI owns those checks.
+  shell-lint:
+    name: Shell scripts (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run shellcheck on every hook script
+        run: |
+          set -euo pipefail
+          FAIL=0
+          while IFS= read -r script; do
+            echo "::group::shellcheck $script"
+            # -S error: gate only on error-severity findings (info/warning are advisory).
+            # -e SC1091: sourced files can't be resolved at lint time (paths are runtime-relative).
+            shellcheck -x -S error -e SC1091 "$script" || FAIL=1
+            echo "::endgroup::"
+          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f -name 'verify-agent-tools.sh')
+          [ "$FAIL" -eq 0 ] || { echo "::error::shellcheck errors"; exit 1; }
+
+  schema:
+    name: JSON schema (Draft 2020-12 + state validation)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install validators
+        run: pip install --quiet jsonschema check-jsonschema
+      - name: Validate schema is valid JSON Schema Draft 2020-12
+        run: |
+          python -c "
+          import json, jsonschema
+          schema = json.load(open('schemas/conductor-state.schema.json'))
+          jsonschema.Draft202012Validator.check_schema(schema)
+          print('PASS: schema is valid Draft 2020-12')
+          "
+      - name: Validate live conductor-state.json against schema (if present)
+        run: |
+          if [ -f conductor-state.json ]; then
+            python -c "
+          import json, jsonschema
+          schema = json.load(open('schemas/conductor-state.schema.json'))
+          state = json.load(open('conductor-state.json'))
+          jsonschema.validate(state, schema)
+          print('PASS: conductor-state.json validates')
+          "
+          else
+            echo "no conductor-state.json in repo, skipping"
+          fi
+
+  agent-frontmatter:
+    name: Agent files have valid frontmatter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet pyyaml
+      - name: Verify every agent has name + description + model
+        run: |
+          python <<'PY'
+          import os, sys, yaml, glob
+
+          required = {'name', 'description', 'model'}
+          fail = 0
+          for path in sorted(glob.glob('agents/*.md')):
+              with open(path) as f:
+                  text = f.read()
+              if not text.startswith('---\n'):
+                  print(f"::error file={path}::missing YAML frontmatter")
+                  fail += 1
+                  continue
+              try:
+                  end = text.index('\n---\n', 4)
+              except ValueError:
+                  print(f"::error file={path}::unterminated frontmatter")
+                  fail += 1
+                  continue
+              meta = yaml.safe_load(text[4:end])
+              missing = required - set(meta.keys() if isinstance(meta, dict) else [])
+              if missing:
+                  print(f"::error file={path}::missing keys: {missing}")
+                  fail += 1
+              if isinstance(meta, dict) and meta.get('name', '').strip() != os.path.splitext(os.path.basename(path))[0]:
+                  print(f"::error file={path}::name does not match filename")
+                  fail += 1
+          if fail:
+              sys.exit(1)
+          print(f"PASS: all agent files have valid frontmatter ({len(glob.glob('agents/*.md'))} agents)")
+          PY
+
+  agent-tools:
+    name: Agent tool declarations (least-privilege gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      # The gate parses agent frontmatter with a REAL YAML parser rather than
+      # matching strings, so PyYAML is a hard requirement. Without it the script
+      # exits 2 (structural) by design — "cannot verify" is never "passes" — so
+      # this install step is load-bearing, not incidental.
+      - run: pip install --quiet pyyaml
+      # Quoted: the step name contains ": ", which is invalid in a bare YAML scalar.
+      - name: "Every agent declares a non-empty tools: list and no allowed-tools:"
+        run: bash scripts/verify-agent-tools.sh agents
+
+  secrets-scan:
+    name: Secrets scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  runtime-hook-test:
+    name: Hook runtime smoke test
+    runs-on: ubuntu-latest
+    needs: [shell-lint, schema]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install jq + python jsonschema
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y jq
+          pip install --quiet jsonschema
+      - name: post-state-write hook accepts valid state
+        # conductor-state.json is gitignored workflow state, so it is never in a
+        # CI checkout — this step asserted nothing until it was pointed at a
+        # committed fixture.
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          cp tests/fixtures/gates/phase2-gates-pass.json "$WORK/conductor-state.json"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh
+      - name: post-state-write hook ignores non-conductor files
+        run: |
+          INPUT='{"tool_input":{"file_path":"/tmp/some-other-file.json"}}'
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh
+      - name: post-state-write hook BLOCKS an unsatisfied phase-2 exit at STANDARD
+        # Runs outside the workspace so the git-ratchet check sees no repo.
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          jq '.current_phase.number = 3 | .verification_status.post_qa = "fail"' \
+            tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
+          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          set +e
+          OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"; RC=$?
+          set -e
+          echo "rc=$RC out=$OUT"
+          # exit 2 = block (reason on stderr, JSON decision on stdout)
+          [ "$RC" -eq 2 ] || { echo "::error::hook did not block an unsatisfied phase-2 exit"; exit 1; }
+          echo "$OUT" | jq -e '.decision == "block"' >/dev/null
+      - name: post-state-write hook ALLOWS a satisfied phase-2 exit
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          jq '.current_phase.number = 3' \
+            tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
+          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"
+          echo "out=$OUT"
+          if printf '%s' "$OUT" | grep -q '"decision"'; then
+            echo "::error::hook blocked a satisfied transition"
+            exit 1
+          fi
+          echo "PASS: satisfied phase-2 exit allowed"
+      - name: session-start hook exits cleanly
+        run: bash hooks/scripts/session-start.sh
+      - name: No shell value becomes Python source (hooks, scripts, tests)
+        run: |
+          bash tests/test-hook-injection.sh
+          python3 tests/test-script-injection.py
+      - name: A failed audit send is re-sent on the next write
+        run: python3 tests/test-audit-emitter-retry.py
+      - name: The ratchet ignores exactly the audit outbox files, and emitter alerts reach the operator
+        run: python3 tests/test-audit-outbox-hook.py
+
+  gemini-review:
+    name: Gemini (agy) leg is opt-in and never auto-approves tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install jq
+        run: sudo apt-get update -qq && sudo apt-get install -y jq
+      - name: Wrapper, workflow and repo-wide flag checks
+        run: bash tests/test-gemini-review.sh
+      - name: Session-start preflight
+        run: bash tests/test-session-start-preflight.sh
+
+  gate-contract:
+    name: Gate contract (behavioural suite + cross-repo consistency)
+    runs-on: ubuntu-latest
+    needs: [shell-lint, schema]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install jq
+        run: sudo apt-get update -qq && sudo apt-get install -y jq
+      # This job is a REQUIRED check, so it must never report green without
+      # asserting anything. An unset CONDUCTOR_KERNEL_SHA fails the job outright
+      # rather than quietly skipping the cross-repo half of the contract.
+      - name: Require a pinned kernel revision
+        run: |
+          if [ -z "${CONDUCTOR_KERNEL_SHA}" ]; then
+            echo "::error::repository variable CONDUCTOR_KERNEL_SHA is not set."
+            echo "The gate contract spans two repos; without a pinned kernel revision the"
+            echo "cross-repo assertions (C, D-kernel, E, F) cannot be made. Set the variable"
+            echo "to the kernel commit this branch is verified against."
+            exit 1
+          fi
+          echo "pinned kernel revision: ${CONDUCTOR_KERNEL_SHA}"
+        env:
+          CONDUCTOR_KERNEL_SHA: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: bulletproofsoftware-ai/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          path: .kernel-pinned
+          persist-credentials: false
+      - name: Gate enforcement behavioural suite
+        run: tests/test-gate-contract.sh
+      - name: Gate contract consistency check
+        # STRICT=1 with kernel and dev REQUIRED: both checkouts are present, so a
+        # SKIP over them means something moved, and that is a failure. The
+        # private mirrors declared in copies-manifest.json (clue_soc, bp_kernel,
+        # bp_dev) do not exist on a runner; they are optional and skip with a
+        # ::notice::. Repos are matched by plugin.json name, so the kernel at
+        # .kernel-pinned is still conductor-kernel.
+        env:
+          CONDUCTOR_DEV_ROOT: ${{ github.workspace }}
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
+          CONDUCTOR_REQUIRED_ROOTS: "kernel dev"
+          STRICT: "1"
+        run: scripts/check-gate-contract.sh

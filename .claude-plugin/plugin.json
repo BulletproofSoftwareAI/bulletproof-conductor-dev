@@ -1,0 +1,14 @@
+{
+  "name": "conductor-dev",
+  "displayName": "Conductor (dev domain)",
+  "description": "Dev-domain orchestrator plugin built on conductor-kernel. Supplies architect, builder, QA, devops, and other software-development agents; delegates tier classification, validation, and gate enforcement to conductor-kernel.",
+  "version": "1.2.8",
+  "author": { "name": "bulletproofsoftware-ai" },
+  "homepage": "https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev",
+  "repository": "https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev",
+  "license": "Apache-2.0",
+  "keywords": ["orchestration", "multi-agent", "sdlc", "quality-gates"],
+  "dependencies": [
+    { "name": "conductor-kernel", "version": "^0.2.0" }
+  ]
+}
