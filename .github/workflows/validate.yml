@@ -244,7 +244,7 @@ jobs:
       - name: Check out pinned conductor-kernel
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: bulletproofsoftware-ai/bulletproof-conductor-kernel
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
           ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
           path: .kernel-pinned
           persist-credentials: false

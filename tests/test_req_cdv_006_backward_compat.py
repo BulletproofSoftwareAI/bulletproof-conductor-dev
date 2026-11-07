@@ -112,7 +112,7 @@ def main() -> int:
         print("  or name the schema file directly:")
         print("    export CONDUCTOR_KERNEL_SCHEMA=/path/to/workflow-state.schema.json")
         print()
-        print("  Kernel: https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel")
+        print("  Kernel: https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel")
         return 77
 
     with KERNEL_SCHEMA.open() as f:

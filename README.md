@@ -24,7 +24,7 @@ Key design properties:
 ## Installation
 
 `conductor-dev` is the development-workflow domain plugin. It requires
-[`conductor-kernel`](https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel),
+[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel),
 which supplies the shared agents and orchestration primitives. `/conduct` dispatches kernel
 agents and will not work without it; both install routes below pull the kernel in for you.
 
@@ -32,7 +32,7 @@ Recommended: install from the umbrella `bulletproof` marketplace, which lists ev
 Bulletproof Software plugin. Run these in Claude Code:
 
 ```
-/plugin marketplace add bulletproofsoftware-ai/bulletproof-marketplace
+/plugin marketplace add BulletproofSoftwareAI/bulletproof-marketplace
 /plugin install conductor-dev@bulletproof
 ```
 
@@ -46,7 +46,7 @@ Alternative: this repository is also a marketplace of its own (named `conductor-
 lists both plugins, so the per-repo route also pulls the kernel automatically:
 
 ```
-/plugin marketplace add bulletproofsoftware-ai/bulletproof-conductor-dev
+/plugin marketplace add BulletproofSoftwareAI/bulletproof-conductor-dev
 /plugin install conductor-dev@conductor-dev
 ```
 
@@ -397,10 +397,10 @@ rules live in [`commands/conduct.md`](commands/conduct.md).
 
 ## Companion Tools
 
-- **[conductor-kernel](https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel)** — required dependency (0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
+- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **conductor-dashboard *(companion, not yet open-sourced)*** — real-time UI watching `conductor-state.json` via filesystem events
-- **[claude-memory-plugin](https://github.com/bulletproofsoftware-ai/bulletproof-memory)** — Qdrant-backed persistent memory used by `conductor-kernel:retrospective`
-- **[governance-plugin](https://github.com/bulletproofsoftware-ai/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration
+- **[claude-memory-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — Qdrant-backed persistent memory used by `conductor-kernel:retrospective`
+- **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration
 - **hookify-plugin *(external)*** — needed only if you write your own `.claude/hookify.*.local.md` rules (none ship here)
 
 ## Reporting Issues / Vulnerabilities

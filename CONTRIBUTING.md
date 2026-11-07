@@ -6,7 +6,7 @@ plugin and what a change has to satisfy before it can be merged.
 ## Getting set up
 
 ```bash
-git clone https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev.git
+git clone https://github.com/BulletproofSoftwareAI/bulletproof-conductor-dev.git
 cd bulletproof-conductor-dev
 bash tests/validate-plugin.sh
 ```
@@ -19,7 +19,7 @@ install `jq`, `python3` (with `jsonschema` and `pyyaml`), `shellcheck`, and
 `gitleaks` for full coverage.
 
 `conductor-dev` depends on
-[`conductor-kernel`](https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel)
+[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)
 at runtime. You do not need it installed to run the validation suite, but you
 do need it to exercise `/conduct` end to end.
 

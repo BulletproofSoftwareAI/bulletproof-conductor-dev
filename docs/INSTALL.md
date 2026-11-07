@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **[Claude Code](https://claude.com/claude-code)** — this is a Claude Code plugin.
-- **[`conductor-kernel`](https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel) 0.2.x** — the required orchestration engine. conductor-dev 1.2.x declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.0`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
+- **[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) 0.2.x** — the required orchestration engine. conductor-dev 1.2.x declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.0`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
 - **POSIX shell + `jq`** — the hooks are bash and use `jq`. Present on macOS and Linux by default (install `jq` if missing).
 - **Python 3** — for the schema-validation and helper scripts (standard library only at runtime). The state-write hook uses `jsonschema` for schema validation when it is installed and otherwise falls back to a jq required-field check. The test suite additionally uses `pyyaml` and `jsonschema`.
 
@@ -16,7 +16,7 @@ Optional services and tools (Code Hardener, `agy`) and every environment variabl
 **Recommended — the umbrella `bulletproof` marketplace.** In Claude Code:
 
 ```
-/plugin marketplace add bulletproofsoftware-ai/bulletproof-marketplace
+/plugin marketplace add BulletproofSoftwareAI/bulletproof-marketplace
 /plugin install conductor-dev@bulletproof
 ```
 
@@ -25,7 +25,7 @@ The `conductor-kernel` dependency in `.claude-plugin/plugin.json` names no marke
 **Alternative — this repository's own marketplace** (named `conductor-dev`, listing conductor-dev and conductor-kernel). It also pulls the kernel automatically:
 
 ```
-/plugin marketplace add bulletproofsoftware-ai/bulletproof-conductor-dev
+/plugin marketplace add BulletproofSoftwareAI/bulletproof-conductor-dev
 /plugin install conductor-dev@conductor-dev
 ```
 
@@ -49,8 +49,8 @@ Read [CHANGELOG.md](../CHANGELOG.md) before upgrading across a minor version: it
 Load both checkouts for one session without installing them:
 
 ```bash
-git clone https://github.com/bulletproofsoftware-ai/bulletproof-conductor-kernel.git conductor-kernel
-git clone https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev.git conductor-dev
+git clone https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel.git conductor-kernel
+git clone https://github.com/BulletproofSoftwareAI/bulletproof-conductor-dev.git conductor-dev
 claude --plugin-dir ./conductor-kernel --plugin-dir ./conductor-dev
 ```
 

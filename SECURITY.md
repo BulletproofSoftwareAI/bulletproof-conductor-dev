@@ -16,7 +16,7 @@ The current version is recorded in `.claude-plugin/plugin.json`.
 **Do not open a public GitHub issue for security vulnerabilities.**
 
 Report vulnerabilities privately via
-[GitHub Security Advisories](https://github.com/bulletproofsoftware-ai/bulletproof-conductor-dev/security/advisories/new)
+[GitHub Security Advisories](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-dev/security/advisories/new)
 ("Report a vulnerability" on the repository's Security tab). Include:
 
 1. A description of the vulnerability
