@@ -248,11 +248,24 @@ jobs:
           echo "pinned kernel revision: ${CONDUCTOR_KERNEL_SHA}"
         env:
           CONDUCTOR_KERNEL_SHA: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+      # The kernel repository is private, and this workflow's own token can read only this repository.
+      # The secret is a read-only key for bulletproof-conductor-kernel (Contents: Read-only). Runs that
+      # get no repository secrets, such as Dependabot pull requests, fail here with this message.
+      - name: Require the kernel read credential
+        run: |
+          if [ "${HAS_KERNEL_READ}" != "true" ]; then
+            echo "::error::repository secret CONDUCTOR_KERNEL_READ_TOKEN is not available to this run."
+            echo "bulletproof-conductor-kernel is private; the checkout below needs a read-only key for it."
+            exit 1
+          fi
+        env:
+          HAS_KERNEL_READ: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN != '' }}
       - name: Check out pinned conductor-kernel
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
           ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
       - name: Gate enforcement behavioural suite
