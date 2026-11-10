@@ -4,7 +4,7 @@
 
 `bulletproof-conductor-dev` is a **Claude Code plugin**, not a compiled or packaged application. It ships:
 
-- **18 agent definitions** (`agents/*.md`) — Markdown with YAML frontmatter
+- **19 agent definitions** (`agents/*.md`) — Markdown with YAML frontmatter
 - **1 slash command** (`commands/conduct.md`)
 - **Bash hooks** (`hooks/scripts/*.sh`) plus shared libraries
 - **Standard-library-only Python helpers** (`hooks/scripts/lib/*.py`, `scripts/lib/*.py`, `templates/conductor-prefill.py`); the state-write hook additionally uses `jsonschema` when it happens to be installed

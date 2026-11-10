@@ -12,7 +12,7 @@ conductor-dev 1.2.x REQUIRES `conductor-kernel` 0.2.x, declared in `.claude-plug
 
 ```
 commands/conduct.md        Slash command — wraps kernel dispatcher-core via BEGIN_CANONICAL block
-agents/conductor*.md       18 dev-domain agent definitions (17 specialists + conductor.md orchestrator)
+agents/conductor*.md       19 dev-domain agent definitions (18 specialists + conductor.md orchestrator)
 hooks/hooks.json           Hook manifest (SessionStart + PostToolUse)
 hooks/scripts/             Bash scripts for hook execution
 schemas/                   conductor-state.schema.json (legacy v2.0 — kernel v3.0 schema lives in conductor-kernel/schemas/)
@@ -33,13 +33,13 @@ Inherited from `conductor-kernel/lib/dispatcher-core.md §1` (canonical block du
 ### Gemini Validation (Agent Accountability)
 Every agent dispatch is followed by an independent `conductor-kernel:gemini-validator` run. Gemini receives the agent's task, expected deliverables, and actual file changes, then returns a structured PASS/FAIL/PARTIAL verdict. Results are recorded in `conductor-state.json.gemini_validations[]` with aggregate stats in `gemini_validation_stats`. The orchestrator is instructed to treat FAIL/PARTIAL(<70%) as blocking and to re-dispatch; no hook enforces this. Gemini unavailability degrades gracefully (non-blocking; the verdict is recorded as an error, never a pass).
 
-### Dev-Domain Agents (17 specialists + conductor.md)
+### Dev-Domain Agents (18 specialists + conductor.md)
 
 **Dispatcher**: `conductor.md` (orchestrator entry)
 
 **Software development**: conductor-architect, conductor-builder, conductor-code-reviewer, conductor-refactor, conductor-database, conductor-api-design, conductor-api-docs, conductor-doc-gen, conductor-frontend-designer
 
-**Quality / ops**: conductor-qa, conductor-qa-review, conductor-performance, conductor-observability, conductor-devops
+**Quality / ops**: conductor-qa, conductor-qa-review, conductor-diff-reviewer (read-only; adversarial review), conductor-performance, conductor-observability, conductor-devops
 
 **Workflow / interop**: conductor-project-setup, conductor-n8n, conductor-agent-gateway
 

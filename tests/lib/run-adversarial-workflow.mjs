@@ -20,7 +20,7 @@ const src = fs.readFileSync(file, 'utf8').replace(/^export\s+const\s+meta/m, 'co
 
 const calls = [];
 const agent = async (prompt, opts) => {
-  calls.push({ label: opts.label, prompt });
+  calls.push({ label: opts.label, prompt, agentType: opts.agentType });
   if (opts.label === 'review:claude') {
     return { findings: scenario.claudeFindings || [], risk: 'NEEDS_CHANGES' };
   }
