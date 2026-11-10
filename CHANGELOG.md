@@ -2,6 +2,79 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.9 — 2026-11-10
+
+Security fixes from the 2026-11-10 review. This plugin's own marketplace now pins conductor-kernel
+`0.2.9`. `hooks/scripts/lib/audit_emitter.py`, `hooks/scripts/post-state-write.sh` (modulo its
+`SCHEMA_FILE` line), `schemas/gate-contract.json`, `tests/test-gate-contract.py`,
+`tests/test-audit-sink-trust.py`, `tests/test-audit-emitter-retry.py` and
+`tests/test-audit-outbox-hook.py` are byte-identical with conductor-kernel 0.2.9. The aggregate
+marketplace pin moves to `conductor-dev--v1.2.9`.
+
+### Behaviour changes — read before upgrading
+
+- **An audit sink configured only in `conductor-state.json` stops sending.** The destination
+  (`transport`, `syslog_target`, `syslog_facility`, `syslog_app_name`, `auth`) is now read only from
+  the operator-owned file named by `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` (default
+  `~/.config/conductor-kernel/audit-substrate.json`), under its `audit_sink` object. Move the keys
+  there, set `enabled: true` in both files, and events resume on the next state write; state changes
+  made while the sink was ignored are not sent afterwards. Until then the state write is not blocked
+  and one notice (`AUDIT SINK IGNORED: ...`) names the file. `"trust_state_sink": true` in that file
+  restores the old behaviour and removes the control; it is for migration and tests. See
+  `docs/AUDIT-SINK-CONFIG.md`.
+- **`/conduct` prompts for commands outside its list.** `allowed-tools` no longer pre-approves bare
+  `Bash`. Pre-approved prefixes: `git status`, `git diff`, `git log`, `git rev-parse`, `git add`,
+  `git commit`, `jq`, `mktemp`, `openssl rand`. `curl` to Code Hardener, the kernel skill scripts,
+  `scripts/gemini-review.sh`, `bash -c` and anything with a redirection or command substitution
+  prompt unless your own `settings.json` allows them.
+- **Leaving a phase from a sub-step is gated.** A workflow that went `3 -> 3.5 -> 4` was not gated at
+  either write; `3.5 -> 4` now blocks until the phase 3 exit gates pass.
+
+### Security
+
+- **The state file could choose where the audit trail went.** Any agent that can write
+  `conductor-state.json` could point the `file`, `http` or `syslog-*` sink at a file or host of its
+  choosing. The emitter now takes the destination from the operator-owned config; the same keys in
+  the state file are ignored. A sink sends only when both files say `enabled: true`, and
+  `events_to_emit` is the union of the two lists.
+- **A transition out of a fractional phase enforced nothing.** A move from a fractional phase across
+  an integer boundary now enforces the exit gates of every integer phase it leaves. A move between
+  sub-steps of one phase (`3.5 -> 3.7`) still enforces nothing.
+- **`/conduct` pre-approved an unscoped shell.** See the behaviour change above.
+- **Adversarial review handed an untrusted diff to full-tool agents (partial fix).** Claude reviewers
+  and challengers now run as the new `conductor-diff-reviewer` agent (tools: Read, Grep, Glob).
+  Every prompt fences the diff or finding between markers carrying a per-run nonce
+  (`openssl rand -hex 16`, supplied by the conductor) with a data-only instruction;
+  `workflows/adversarial-review.js` refuses to run without a well-formed nonce or when the diff
+  contains it, and a finding that echoes the nonce is reported DISPUTED instead of debated. Not
+  closed: the Gemini legs must run `scripts/gemini-review.sh`, so they stay `general-purpose` agents
+  with full tools. They are fenced too, and exist only when the operator opted in
+  (`CONDUCTOR_AGY_REVIEW=1`).
+
+### Changed
+
+- New agent `conductor-diff-reviewer`: 19 agent files (18 agents and the dispatcher), 104 tool
+  grants (`docs/agent-tool-declarations.md`).
+- CI: CodeQL runs behind a gate job that skips the analysis while the repository is private and
+  code scanning is unavailable (`CODEQL_ON_PRIVATE=true` overrides). The secrets scan runs the
+  gitleaks 8.30.1 command-line tool, checked against its published SHA-256, instead of
+  gitleaks-action. The gate-contract job checks out the private kernel with the read-only secret
+  `CONDUCTOR_KERNEL_READ_TOKEN`.
+- Repository links, install commands and package metadata point at the `BulletproofSoftwareAI`
+  organization. Author and copyright names are unchanged.
+
+### Tests
+
+- New: `tests/test-audit-sink-trust.py`; runs in CI.
+- `tests/test-command-refs.py`: no `/conduct` Bash entry is unscoped; runs in CI.
+- `tests/test-gemini-review.sh`: the read-only reviewer's tool list, the nonce fence on every
+  prompt, the refusals, and that only agents that must run the wrapper are not read-only.
+- `tests/test-gate-contract.py`: S6 covers a fractional source across an integer boundary, between
+  sub-steps, backward, and `5.7 -> 6`.
+- `tests/test-audit-emitter-retry.py`, `tests/test-audit-outbox-hook.py` and
+  `tests/test-audit-emitter.sh` build their sink in the state file, so each runs with a private
+  trusted config that sets `trust_state_sink`.
+
 ## 1.2.8 — 2026-11-06
 
 Seventh patch from the 2026-11-04 release audit, after an independent re-verify of 1.2.7. This
