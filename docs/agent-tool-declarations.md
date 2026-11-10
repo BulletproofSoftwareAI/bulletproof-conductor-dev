@@ -1,7 +1,7 @@
 # Agent Tool Declarations
 
 Reference for REQ-AIA-083 (PRD-AIA-0001 v0.5.1 §3.7 WS-8). Covers what changed, why, the resulting
-18-agent tool matrix, the rule for adding a new agent, how to run the gate, and its known limitation.
+19-agent tool matrix, the rule for adding a new agent, how to run the gate, and its known limitation.
 
 ## Why `tools:` and not `allowed-tools:`
 
@@ -17,7 +17,7 @@ parent can dispatch a child that runs unrestricted.
 runtime effect on an agent file. Any conductor-dev agent that carries it and not `tools:` is reporting a
 grant it is not actually enforcing.
 
-## The 18-agent tool matrix
+## The 19-agent tool matrix
 
 Every agent below now declares an explicit `tools:` list, derived from that agent's own body prose (what
 it actually instructs the agent to do), not granted by analogy to a sibling agent. This table is the
@@ -33,6 +33,7 @@ current, as-shipped state, verified directly against the frontmatter in `agents/
 | `conductor-code-reviewer.md` | Read, Write, Edit, Grep, Glob, Bash, Skill | 7 |
 | `conductor-database.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall` | 5 |
 | `conductor-devops.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall` | 5 |
+| `conductor-diff-reviewer.md` | Read, Grep, Glob | 3 |
 | `conductor-doc-gen.md` | Read, Write, Edit, Grep, Glob, Bash | 6 |
 | `conductor-frontend-designer.md` | Read, Write, Edit, Skill | 4 |
 | `conductor-n8n.md` | Read, Write, Skill, `mcp__n8n-mcp__search_nodes`, `mcp__n8n-mcp__get_node`, `mcp__n8n-mcp__search_templates`, `mcp__n8n-mcp__validate_workflow`, `mcp__n8n-mcp__n8n_validate_workflow`, `mcp__n8n-mcp__n8n_autofix_workflow` | 9 |
@@ -44,7 +45,7 @@ current, as-shipped state, verified directly against the frontmatter in `agents/
 | `conductor-refactor.md` | Read, Write, Edit, Bash | 4 |
 | `conductor.md` | Task, Read, Write, Edit, Grep, Glob, Bash, Skill, AskUserQuestion, `mcp__claude-memory__memory_recall`, `mcp__claude-memory__memory_store` | 11 |
 
-**Total: 101 tool grants across 18 agents.**
+**Total: 104 tool grants across 19 agents.** `conductor-diff-reviewer.md` was added after the original 18-agent change described on this page; it is the one agent with no tool that writes, executes or dispatches, because the adversarial review hands it an untrusted diff.
 
 `Task` — the tool that lets an agent dispatch another agent — is now held by exactly one agent,
 `conductor.md`. Every other agent in this plugin lost it. That is the direct fix for the PRD §2.1.7

@@ -82,6 +82,10 @@ The plugin code (hooks, agents, scripts) has these security properties:
 | No hardcoded secrets | Repository scanned with gitleaks at commit and CI | `gitleaks detect --source .` returns 0 findings |
 | Hook scripts not world-writable | Tracked in git as mode 0755 (owner-writable only); nothing changes the mode at install | `git ls-files -s hooks/scripts` |
 | State file integrity | Schema validation after Write/Edit (warning only; malformed JSON is a warning). An unknown or missing tier is treated as MAJOR (blocking). At STANDARD/MAJOR/CRITICAL an unsatisfied forward phase transition is reported as a block | `tests/validate-plugin.sh`, `tests/test-gate-contract.sh` |
+| Audit destination is operator-owned | `transport`, `syslog_target`, `syslog_facility`, `syslog_app_name` and `auth` are read only from `audit_sink` in the operator-owned file named by `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` (outside the project, not group/world-writable). The state file can switch the sink on and add event types; a destination written there is ignored with a one-time notice. `"trust_state_sink": true` in that file restores the old behaviour and removes this control | `tests/test-audit-sink-trust.py` |
+| Sub-phase exits are gated | `N.x -> N+1` enforces the exit gates of every integer phase it leaves; a move between sub-steps of one phase enforces nothing | `tests/test-gate-contract.py` (S6) |
+| `/conduct` does not pre-approve a shell | `allowed-tools` lists `Bash(<prefix>)` entries for `git status/diff/log/rev-parse/add/commit`, `jq`, `mktemp` and `openssl rand` only. `curl`, the kernel scripts and `gemini-review.sh` prompt unless the operator allows them | `tests/test-command-refs.py` |
+| Adversarial review treats the diff as data | Claude reviewers and challengers run as `conductor-diff-reviewer` (tools: Read, Grep, Glob). Every prompt fences the diff or finding between markers carrying a per-run random nonce supplied by the conductor, with a data-only instruction; the workflow refuses to run without a nonce or when the diff contains it | `tests/test-gemini-review.sh` |
 | Cache file safety | Per-project cache dir, symlinks rejected, fail-secure | `hooks/scripts/post-state-write.sh` |
 
 CI runs per-check equivalents of the validation script on every PR and push to `main` (`.github/workflows/validate.yml`).
@@ -104,6 +108,8 @@ The conductor-kernel `ciso` agent (`conductor-kernel:ciso`) maps controls to the
 
 - **Single-operator state file.** Concurrent writers can corrupt `conductor-state.json`. Use git ratcheting + checkpoints to recover.
 - **Hookify rules are advisory unless paired with PreToolUse implementation.** An operator's `.claude/hookify.*.local.md` rules are enforced by the hookify plugin; they are not part of conductor's own governance.
+- **The opt-in Gemini review leg can run commands.** With `CONDUCTOR_AGY_REVIEW=1`, the agent that drives `scripts/gemini-review.sh` (and a Gemini-side debate challenger) must have Bash, so it is a `general-purpose` agent reading an untrusted diff. It gets the same nonce fence and data-only instruction as the read-only reviewers, but no tool restriction. Leave the leg off for diffs from untrusted contributors.
+- **The nonce fence is an instruction, not a sandbox.** It stops text in a diff from closing its own delimiter; it does not make a model immune to persuasion. The tool restriction on `conductor-diff-reviewer` is what bounds the damage. In the prose (non-workflow) review path the conductor itself builds the prompts, and nothing verifies that it used the fence or the read-only agent type.
 - **Gemini validation degrades open.** If the `agy` CLI is unavailable, the Gemini steps are recorded as `UNAVAILABLE` or `ERROR` (never as a pass) and the workflow continues. This is intentional (preserve workflow availability) but reduces accountability.
 
 ## Audit Trail
@@ -111,7 +117,7 @@ The conductor-kernel `ciso` agent (`conductor-kernel:ciso`) maps controls to the
 Every workflow action is recorded in:
 
 1. `conductor-state.json` — `agent_instances[]`, `handoff_history[]`, `gemini_validations[]`, `completed_tasks[]`, `recovery.recovery_history[]`
-2. Optional external SIEM via `audit_sink` (`syslog-udp` when `transport` is omitted; also `syslog-tcp`, `syslog-tls`, `http`, `file`, `substrate`), see `docs/AUDIT-SINK-CONFIG.md`
+2. Optional external SIEM via `audit_sink` (`syslog-udp` when `transport` is omitted; also `syslog-tcp`, `syslog-tls`, `http`, `file`, `substrate`). The destination is read from the operator-owned config file, never from `conductor-state.json`; see `docs/AUDIT-SINK-CONFIG.md`
 3. Git history of state file writes
 
 For compliance audits, the relevant evidence is the git log of `conductor-state.json` plus the events your audit sink received.

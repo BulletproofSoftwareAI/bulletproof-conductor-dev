@@ -143,7 +143,7 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 
 Auto-escalation (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook; no hook reads the field): any task touching the `intent.hard_limits[]` should go to STANDARD minimum.
 
-## Dev-Domain Agents (17 agents + the dispatcher = 18 files)
+## Dev-Domain Agents (18 agents + the dispatcher = 19 files)
 
 Dispatched as `conductor-dev:<name>`, where `<name>` is the agent's frontmatter `name` (for example `conductor-dev:conductor-builder`).
 
@@ -151,7 +151,7 @@ Dispatched as `conductor-dev:<name>`, where `<name>` is the agent's frontmatter 
 `conductor-architect`, `conductor-builder`, `conductor-code-reviewer`, `conductor-refactor`, `conductor-database`, `conductor-api-design`, `conductor-api-docs`, `conductor-doc-gen`, `conductor-frontend-designer`
 
 ### Quality and operations (5)
-`conductor-qa`, `conductor-qa-review`, `conductor-performance`, `conductor-observability`, `conductor-devops`
+`conductor-qa`, `conductor-qa-review`, `conductor-diff-reviewer` (read-only; adversarial review), `conductor-performance`, `conductor-observability`, `conductor-devops`
 
 ### Workflow and interop (3)
 `conductor-project-setup`, `conductor-n8n`, `conductor-agent-gateway`
@@ -321,7 +321,7 @@ CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. 
 plugin.json                  Loader-ignored descriptor: repo-root marker for the copy checkers + optional services
 commands/
   conduct.md                 /conduct slash command (BEGIN_CANONICAL block duplicates conductor-kernel/lib/dispatcher-core.md verbatim)
-agents/                      18 agent definitions (17 agents + dispatcher) (.md with YAML frontmatter)
+agents/                      19 agent definitions (18 agents + dispatcher) (.md with YAML frontmatter)
 hooks/
   hooks.json                 Hook trigger manifest
   scripts/

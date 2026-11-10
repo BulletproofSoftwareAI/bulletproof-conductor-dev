@@ -1,18 +1,32 @@
 # Audit Sink — Operator Configuration
 
-Conductor emits audit events to an external SIEM (Wazuh, Splunk, syslog, file, HTTP webhook, or a local substrate audit chain) when `audit_sink.enabled = true` in `conductor-state.json`. This document explains how to configure it.
+Conductor emits audit events to an external SIEM (Wazuh, Splunk, syslog, file, HTTP webhook, or a local substrate audit chain) when `audit_sink.enabled = true` in `conductor-state.json` AND an operator-owned config file names the destination. This document explains how to configure it.
+
+> **Where the destination lives.** `transport`, `syslog_target`, `syslog_facility`, `syslog_app_name` and `auth` are read ONLY from the `audit_sink` object of the file named by `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` (default `~/.config/conductor-kernel/audit-substrate.json`). That file must be outside every project and `/tmp`, owned by you or root, and not group/world-writable (file `0600`, directory `0700`). The same keys in `conductor-state.json` are ignored: the state file is written by agents, and an agent must not be able to choose where the audit trail goes or which file it appends to. The transport snippets below show the keys; put them in the operator file.
+>
+> **Upgrading.** If your `conductor-state.json` already carries `transport`/`syslog_target`, the sink stops sending and you get one notice (`AUDIT SINK IGNORED: ...` from the hook, and in `audit_sink.last_error`) naming the file to move them to. Move the keys, keep `enabled` and `events_to_emit` in the state file, and events resume on the next state write. State changes made while the sink was ignored are not sent afterwards.
 
 ## Quick start
 
 1. Pick a transport (see §Transports below)
-2. Edit your project's `conductor-state.json` and add the `audit_sink` block:
+2. Put the destination in the operator-owned file (`mkdir -p -m 700 ~/.config/conductor-kernel`, then create `audit-substrate.json` with mode `600`):
 
 ```json
 {
   "audit_sink": {
     "enabled": true,
     "transport": "file",
-    "syslog_target": "/var/log/conductor/audit.jsonl",
+    "syslog_target": "/var/log/conductor/audit.jsonl"
+  }
+}
+```
+
+   Then switch the sink on in your project's `conductor-state.json` and choose the events (event types listed in the operator file are always sent as well):
+
+```json
+{
+  "audit_sink": {
+    "enabled": true,
     "events_to_emit": [
       "phase_transition",
       "gate_pass",
@@ -410,7 +424,8 @@ This is the simplest production setup if you already have Wazuh agents deployed.
 - The `.conductor-cache/prior_state.json` file is the diff baseline. Deleting it makes the next write derive every event in the current state again, as if from an empty state, but it does not force a re-emit: an event whose `event_id` is already in the outbox's delivered list (`.conductor-cache/audit-outbox.json`, last 2,000 ids) is not sent again, and an event identical to one derived from an empty state before (the first write after enabling the sink, for example) gets the same `event_id` again. Events with a new `event_id` are sent.
 - `events_to_emit` is an allowlist. An empty array (`[]`) disables the state-diff events even when `enabled: true`, but the enforcement-visibility events (`gate_shed`, `domain_initiator_mismatch`, `phase_unparseable`) are still sent whenever the sink is enabled and has a target.
 - `last_error` clears on the next write that has nothing left queued and nothing to report.
-- Per-project audit_sink config lives in each project's `conductor-state.json` — no global config.
+- The destination is global and operator-owned (`CONDUCTOR_AUDIT_SUBSTRATE_CONFIG`); each project's `conductor-state.json` only switches the sink on and selects event types. Point the variable at a different file per project if projects need different destinations.
+- `"trust_state_sink": true` in the operator file makes the emitter take the whole sink from the state file again. It is unsafe (any agent that can write the state file picks the destination) and exists for migration and the test suite.
 - The schema lists the allowed `transport`, `syslog_facility`, and `events_to_emit` values. A bad value only produces a schema WARNING from the PostToolUse hook; nothing is rejected, and the emitter ignores an event name it does not know.
 
 ## Verification

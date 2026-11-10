@@ -10,6 +10,26 @@ EMITTER="$PLUGIN_ROOT/hooks/scripts/lib/audit_emitter.py"
 PASS=0
 FAIL=0
 
+# The emitter no longer takes transport/target/auth from conductor-state.json
+# (tests/test-audit-sink-trust.py covers that). These smoke tests build their
+# destination in the state file, so they opt in through a private operator
+# config that sets "trust_state_sink": true. It must not live under /tmp (the
+# emitter refuses a trusted config there), and the operator's real config is
+# never read.
+SINKCFG_DIR="$(mktemp -d)"
+case "$(cd "$SINKCFG_DIR" && pwd -P)" in
+    /tmp/*|/private/tmp/*|/var/tmp/*|/private/var/tmp/*)
+        rmdir "$SINKCFG_DIR"
+        mkdir -p "$HOME/.cache/conductor-kernel-tests"
+        chmod 700 "$HOME/.cache/conductor-kernel-tests"
+        SINKCFG_DIR="$(mktemp -d "$HOME/.cache/conductor-kernel-tests/sinkcfg-XXXXXX")"
+        ;;
+esac
+chmod 700 "$SINKCFG_DIR"
+printf '{"trust_state_sink": true}\n' > "$SINKCFG_DIR/audit-substrate.json"
+chmod 600 "$SINKCFG_DIR/audit-substrate.json"
+export CONDUCTOR_AUDIT_SUBSTRATE_CONFIG="$SINKCFG_DIR/audit-substrate.json"
+
 # ---- Test 1: file transport ----
 TESTDIR=$(mktemp -d)
 OUT="/tmp/conductor-emitter-test-$$.jsonl"

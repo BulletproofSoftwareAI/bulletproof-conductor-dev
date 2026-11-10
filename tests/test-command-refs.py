@@ -16,6 +16,11 @@ Checks:
      docs/, README.md and CLAUDE.md names an agent frontmatter `name:` or the
      `conduct` command;
   2. no shipped file reaches the kernel through `${CLAUDE_PLUGIN_ROOT}/../`.
+  3. no command pre-approves an unscoped shell: `allowed-tools` once listed bare
+     `Bash`, so every command the conductor chose to run (including one a
+     prompt-injected diff or BRD talked it into) ran without a prompt. Each Bash
+     entry must be `Bash(<prefix>)`, and the prefix may not be an interpreter,
+     a downloader or a wildcard.
 Exit 0 = all pass, 1 = any failure.
 """
 import re
@@ -69,6 +74,45 @@ for p in ROOT.rglob("*"):
             if "CLAUDE_PLUGIN_ROOT}/../" in line:
                 up.append(f"{p.relative_to(ROOT)}:{i}")
 rec("no shipped file reaches the kernel through ${CLAUDE_PLUGIN_ROOT}/../", not up, "sites=" + ", ".join(up))
+
+import json
+
+# Prefixes that are an arbitrary-code or arbitrary-network grant in practice.
+OPEN_PREFIXES = {"", "*", "bash", "sh", "zsh", "env", "eval", "exec", "sudo", "xargs", "python", "python3", "node",
+                 "perl", "ruby", "curl", "wget", "nc", "ssh", "git", "docker", "npx", "npm", "rm", "find"}
+
+
+def unscoped(entry):
+    """Why a Bash allowed-tools entry is too broad, or '' when it is scoped."""
+    if entry == "Bash":
+        return "bare Bash"
+    m = re.fullmatch(r"Bash\((.*)\)", entry)
+    if not m:
+        return "not Bash(<prefix>)"
+    prefix = re.sub(r"[:\s]*\*$", "", m.group(1)).strip()
+    return "open prefix" if prefix in OPEN_PREFIXES else ""
+
+
+broad, checked = [], 0
+for p in sorted((ROOT / "commands").glob("*.md")):
+    m = re.search(r"^allowed-tools:\s*(.*)$", p.read_text().split("\n---", 1)[0], re.M)
+    if not m:
+        continue
+    try:
+        tools = json.loads(m.group(1))
+    except ValueError:
+        tools = [x.strip() for x in m.group(1).split(",")]
+    for entry in tools:
+        if str(entry).startswith("Bash"):
+            checked += 1
+            why = unscoped(str(entry))
+            if why:
+                broad.append(f"{p.name}: {entry} ({why})")
+rec(f"no command pre-approves an unscoped shell ({checked} Bash entries checked)", checked > 0 and not broad,
+    "; ".join(broad) or "no Bash entry found to check")
+for entry, want in (("Bash", True), ("Bash(*)", True), ("Bash(bash:*)", True), ("Bash(curl:*)", True),
+                    ("Bash(git:*)", True), ("Bash(python3 *)", True), ("Bash(git diff:*)", False), ("Bash(mktemp)", False)):
+    rec(f"the scope check {'rejects' if want else 'accepts'} {entry}", bool(unscoped(entry)) == want)
 
 print(f"test-command-refs: {PASS} passed, {FAIL} failed")
 sys.exit(0 if FAIL == 0 else 1)
