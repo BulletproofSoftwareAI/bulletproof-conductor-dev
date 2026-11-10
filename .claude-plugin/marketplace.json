@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "conductor-dev",
-      "description": "Dev-domain orchestrator built on conductor-kernel. Architect, builder, QA, devops, frontend-designer, and 12 other dev agents.",
+      "description": "Dev-domain orchestrator built on conductor-kernel. Architect, builder, QA, devops, frontend-designer, and 13 other dev agents.",
       "version": "1.2.9",
       "source": "./",
       "author": { "name": "bulletproofsoftware-ai" }
