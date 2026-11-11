@@ -64,7 +64,8 @@ marketplace pin moves to `conductor-dev--v1.2.9`.
   repository variable `BP_RUNNER_LINUX` is set, and on GitHub-hosted runners when it is not. To
   work on both, the `jq` install is skipped where `jq` is already present, the secrets scan
   downloads the gitleaks build for the runner's architecture (x64 or arm64, each checked against
-  its published SHA-256), and the hook smoke test sets up its own Python 3.12.
+  its published SHA-256), the hook smoke test sets up its own Python 3.12, and the Gemini-leg job
+  sets up Node 22.
 - Repository links, install commands and package metadata point at the `BulletproofSoftwareAI`
   organization. Author and copyright names are unchanged.
 
