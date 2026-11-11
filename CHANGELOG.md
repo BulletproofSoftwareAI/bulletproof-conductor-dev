@@ -60,6 +60,11 @@ marketplace pin moves to `conductor-dev--v1.2.9`.
   gitleaks 8.30.1 command-line tool, checked against its published SHA-256, instead of
   gitleaks-action. The gate-contract job checks out the private kernel with the read-only secret
   `CONDUCTOR_KERNEL_READ_TOKEN`.
+- CI: every job runs on the organization's self-hosted runner (linux/arm64, no sudo) when the
+  repository variable `BP_RUNNER_LINUX` is set, and on GitHub-hosted runners when it is not. To
+  work on both, the `jq` install is skipped where `jq` is already present, the secrets scan
+  downloads the gitleaks build for the runner's architecture (x64 or arm64, each checked against
+  its published SHA-256), and the hook smoke test sets up its own Python 3.12.
 - Repository links, install commands and package metadata point at the `BulletproofSoftwareAI`
   organization. Author and copyright names are unchanged.
 
