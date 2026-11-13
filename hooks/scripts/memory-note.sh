@@ -36,14 +36,23 @@ source "${SCRIPT_DIR}/lib/memory-helpers.sh"
 # ---------------------------------------------------------------------------
 # Lock (R-E4-D: concurrent write protection)
 # Uses mkdir-based locking (POSIX atomic, macOS-compatible; no flock needed).
+# The lock sits beside MEMORY_FILE, not at a fixed name in the shared /tmp: there
+# another local user holding the name blocked every write, and two different
+# MEMORY_FILEs blocked each other.
 # ---------------------------------------------------------------------------
-LOCK_DIR="/tmp/memory-note.lock.d"
+LOCK_DIR="${MEMORY_FILE}.lock.d"
 _LOCK_HELD=0
 
 _acquire_lock() {
     local deadline
     deadline=$(( $(date +%s) + 2 ))
     while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
+        # Not contention: the directory holding MEMORY_FILE is missing or not
+        # writable. Nothing can be written there, so there is nothing to
+        # serialise; the action reports the real error (exit 3 or 9).
+        if [[ ! -e "${LOCK_DIR}" ]] && { [[ ! -d "$(dirname "${LOCK_DIR}")" ]] || [[ ! -w "$(dirname "${LOCK_DIR}")" ]]; }; then
+            return 0
+        fi
         if (( $(date +%s) > deadline )); then
             echo "memory-note: ERROR: lock timeout — another memory-note.sh call is in progress" >&2
             exit 7

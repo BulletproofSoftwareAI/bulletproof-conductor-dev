@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// Behavioural harness for workflows/hardening-loop.js (the repo's OWN script,
+// not untrusted input): runs the body with stubbed Workflow primitives and prints
+// one JSON line {result, calls, logs, error}.
+//
+// Usage: node run-hardening-workflow.mjs <workflow.js> <scenario-json-file>
+//   scenario = { args: {...}, scans: [ <object the stubbed scan agent returns in iteration 1>, ... ] }
+// The stubbed agent answers by label: scan:iterN (scenario.scans[N-1], or a clean
+// scan once the list is exhausted), fix:<file>, ratchet:iterN.
+// The scenario is read from a file so that hostile strings in it never pass
+// through a shell command line.
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const [file, scenarioFile] = process.argv.slice(2);
+if (!file || !scenarioFile) {
+  console.error('usage: run-hardening-workflow.mjs <workflow.js> <scenario-json-file>');
+  process.exit(2);
+}
+const scenario = JSON.parse(fs.readFileSync(scenarioFile, 'utf8'));
+const src = fs.readFileSync(file, 'utf8').replace(/^export\s+const\s+meta/m, 'const meta');
+
+const calls = [];
+const logs = [];
+const agent = async (prompt, opts) => {
+  calls.push({ label: opts.label, prompt, agentType: opts.agentType });
+  const scan = /^scan:iter(\d+)$/.exec(opts.label);
+  if (scan) {
+    return (scenario.scans || [])[Number(scan[1]) - 1] || { scanId: 'clean', score: 1000, findings: [] };
+  }
+  if (opts.label.startsWith('fix:')) return { file: opts.label.slice(4), fixes: [] };
+  return 'stub';
+};
+const parallel = async (thunks) => Promise.all(thunks.map((t) => t()));
+const phase = () => {};
+const log = (m) => { logs.push(String(m)); };
+
+const ctx = vm.createContext({ args: scenario.args, agent, parallel, phase, log, Promise, JSON, String, Set, Error, Object });
+const wrapped = `(async function (){\n${src}\n})()`;
+try {
+  const result = await new vm.Script(wrapped, { filename: file }).runInContext(ctx);
+  process.stdout.write(JSON.stringify({ result, calls, logs }) + '\n');
+} catch (e) {
+  process.stdout.write(JSON.stringify({ error: String(e && e.message ? e.message : e), calls, logs }) + '\n');
+}

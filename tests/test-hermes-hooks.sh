@@ -24,7 +24,7 @@ done
 PASS=0
 FAIL=0
 TMPROOT=$(mktemp -d /tmp/hermes-hooks-test.XXXXXX)
-trap 'rm -rf "${TMPROOT}" 2>/dev/null; rm -rf /tmp/memory-note.lock.d 2>/dev/null' EXIT
+trap 'rm -rf "${TMPROOT}" 2>/dev/null' EXIT
 
 # ----------------------------------------------------------------------------
 # HIGH#1 — mn_check_markers no longer silently passes on corrupted MEMORY.md

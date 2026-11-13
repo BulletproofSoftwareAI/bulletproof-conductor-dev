@@ -217,6 +217,8 @@ jobs:
           echo "PASS: satisfied phase-2 exit allowed"
       - name: session-start hook exits cleanly
         run: bash hooks/scripts/session-start.sh
+      - name: Live Notes lock sits beside MEMORY_FILE, not at a fixed /tmp name
+        run: bash tests/test-memory-note-lock.sh
       - name: No shell value becomes Python source (hooks, scripts, tests)
         run: |
           bash tests/test-hook-injection.sh
@@ -244,6 +246,8 @@ jobs:
         run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
       - name: Wrapper, workflow and repo-wide flag checks
         run: bash tests/test-gemini-review.sh
+      - name: Hardening loop fences scanner findings and shell-quotes scanner-reported paths
+        run: bash tests/test-hardening-loop.sh
       - name: Session-start preflight
         run: bash tests/test-session-start-preflight.sh
 
