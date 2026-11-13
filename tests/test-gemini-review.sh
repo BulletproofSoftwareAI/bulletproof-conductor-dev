@@ -10,6 +10,8 @@
 #                               has --disable-slash-commands, no-tools preamble,
 #                               GEMINI_API_KEY / GOOGLE_API_KEY stripped
 #        empty answer / non-zero exit -> ERROR, exit 3
+#        working directory   -> agy starts in an empty directory it cannot write
+#                               to, never in the caller's; the review still comes back
 #   B. workflows/adversarial-review.js, run with stubbed Workflow primitives
 #      (tests/lib/run-adversarial-workflow.mjs):
 #        no agyReview arg    -> geminiStatus SKIPPED, no Gemini agent dispatched,
@@ -44,6 +46,12 @@ cat > "$TMP/bin/agy" <<'STUB'
 : > "$STUB_DIR/argv"
 for a in "$@"; do printf '%s\n' "$a" >> "$STUB_DIR/argv"; done
 printf 'GEMINI_API_KEY=%s\nGOOGLE_API_KEY=%s\n' "${GEMINI_API_KEY-<unset>}" "${GOOGLE_API_KEY-<unset>}" > "$STUB_DIR/env"
+if [ -n "${STUB_PROBE_CWD:-}" ]; then
+    # What a prompt-injected agy would try first: a file in its working directory.
+    pwd -P > "$STUB_DIR/cwd"
+    ls -A . > "$STUB_DIR/cwd-listing" 2>&1
+    if ( : > ./written-by-agy ) 2>/dev/null; then echo written > "$STUB_DIR/write"; else echo refused > "$STUB_DIR/write"; fi
+fi
 case "${STUB_MODE:-answer}" in
     answer) printf 'VERDICT: NEEDS_CHANGES\n[SEVERITY: HIGH] [SECURITY] [a.sh:1] stub finding\n' ;;
     empty)  printf '\n' ;;
@@ -121,6 +129,48 @@ run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=empty
 run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=fail
 [ "$RC" -eq 3 ] && [ "$(first_line)" = "GEMINI-STATUS: ERROR" ] && ok "agy exit 9: ERROR, exit 3" \
     || bad "agy exit 9: rc=$RC first='$(first_line)'"
+
+# A7. agy's working directory. The caller's working directory is the repository
+# under review; agy must not start there. It starts in an empty directory with no
+# write permission, so a file it is talked into creating "here" is refused, and
+# the review on stdout is still collected.
+mkdir -p "$TMP/repo/bin"
+cp "$TMP/bin/agy" "$TMP/repo/bin/agy"
+CALLER_CWD="$(cd "$TMP/repo" && pwd -P)"
+run_wrapper_in_repo() {
+    rm -f "$TMP/stub/argv" "$TMP/stub/env" "$TMP/stub/cwd" "$TMP/stub/cwd-listing" "$TMP/stub/write"; mkdir -p "$TMP/stub"
+    ( cd "$TMP/repo" && env -u CONDUCTOR_AGY_REVIEW -u AGY_BIN HOME="$TMP/home" STUB_DIR="$TMP/stub" STUB_PROBE_CWD=1 "$@" \
+        bash "$WRAPPER" "$TMP/prompt.txt" > "$TMP/out" 2>"$TMP/err" )
+    RC=$?
+}
+run_wrapper_in_repo PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1
+AGY_CWD="$(cat "$TMP/stub/cwd" 2>/dev/null || true)"
+if [ -n "$AGY_CWD" ] && [ "$AGY_CWD" != "$CALLER_CWD" ]; then
+    ok "cwd: agy does not start in the caller's working directory"
+else
+    bad "cwd: agy started in '$AGY_CWD' (caller: '$CALLER_CWD')"
+fi
+[ -f "$TMP/stub/cwd-listing" ] && [ ! -s "$TMP/stub/cwd-listing" ] && ok "cwd: agy's working directory is empty" \
+    || bad "cwd: agy's working directory is not empty (or agy was not run): $(cat "$TMP/stub/cwd-listing" 2>/dev/null)"
+[ "$(cat "$TMP/stub/write" 2>/dev/null)" = "refused" ] && ok "cwd: a write by agy into its working directory is refused" \
+    || bad "cwd: agy wrote a file into its working directory '$AGY_CWD' (write=$(cat "$TMP/stub/write" 2>/dev/null))"
+[ ! -e "$TMP/repo/written-by-agy" ] && ok "cwd: nothing was written into the caller's working directory" \
+    || bad "cwd: agy created $TMP/repo/written-by-agy"
+if [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && grep -q 'stub finding' "$TMP/out"; then
+    ok "cwd: the review is still returned (RAN with the response)"
+else
+    bad "cwd: rc=$RC out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+[ -n "$AGY_CWD" ] && [ "$AGY_CWD" != "$CALLER_CWD" ] && [ ! -e "$AGY_CWD" ] && ok "cwd: agy's working directory is removed afterwards" \
+    || bad "cwd: agy's working directory '$AGY_CWD' is the caller's or still exists"
+# A relative AGY_BIN is resolved against the caller's directory, not agy's.
+rm -f "$TMP/repo/written-by-agy"
+run_wrapper_in_repo PATH="$TMP/empty-bin:/usr/bin:/bin" CONDUCTOR_AGY_REVIEW=1 AGY_BIN="bin/agy"
+if [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && [ "$(cat "$TMP/stub/write" 2>/dev/null)" = "refused" ]; then
+    ok "cwd: a relative AGY_BIN still runs, and its write is refused"
+else
+    bad "cwd: relative AGY_BIN: rc=$RC first='$(first_line)' write=$(cat "$TMP/stub/write" 2>/dev/null)"
+fi
 
 # ---------------------------------------------------------------- B. workflow
 if ! command -v node >/dev/null 2>&1; then
