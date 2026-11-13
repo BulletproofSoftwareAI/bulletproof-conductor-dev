@@ -217,6 +217,8 @@ jobs:
           echo "PASS: satisfied phase-2 exit allowed"
       - name: session-start hook exits cleanly
         run: bash hooks/scripts/session-start.sh
+      - name: Live Notes lock sits beside MEMORY_FILE, not at a fixed /tmp name
+        run: bash tests/test-memory-note-lock.sh
       - name: No shell value becomes Python source (hooks, scripts, tests)
         run: |
           bash tests/test-hook-injection.sh

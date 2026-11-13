@@ -117,19 +117,24 @@ rewrite_capacity_header() {
     # and the next session start will recompute. Without this lock, SessionStart
     # and memory-note.sh could race on the mv-replace, clobbering each other's
     # write.
-    local mh_lock_dir="/tmp/memory-note.lock.d"
+    local mh_lock_dir="${MEMORY_FILE}.lock.d"
     local mh_lock_held=0 mh_deadline
     mh_deadline=$(( $(date +%s) + 2 ))
     while ! mkdir "${mh_lock_dir}" 2>/dev/null; do
+        # Not contention: the directory is not writable, so the rewrite below
+        # reports that itself and there is nothing to serialise.
+        if [[ ! -e "${mh_lock_dir}" ]] && [[ ! -w "$(dirname "${mh_lock_dir}")" ]]; then
+            break
+        fi
         if (( $(date +%s) > mh_deadline )); then
             echo "memory-helpers: WARNING: lock contention on ${mh_lock_dir} — skipping capacity-header rewrite (will refresh next SessionStart)" >&2
             return 0
         fi
         sleep 0.05
     done
-    mh_lock_held=1
+    [[ -d "${mh_lock_dir}" ]] && mh_lock_held=1
     # Ensure lock is released on every return path of this function
-    trap "if [[ \${mh_lock_held:-0} -eq 1 ]]; then rm -rf '${mh_lock_dir}' 2>/dev/null; fi" RETURN
+    trap "if [[ \${mh_lock_held:-0} -eq 1 ]]; then rm -rf \"\${mh_lock_dir}\" 2>/dev/null; fi" RETURN
 
     mn_extract_live_notes
     mn_extract_notes_body
