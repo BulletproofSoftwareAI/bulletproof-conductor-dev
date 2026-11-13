@@ -244,6 +244,8 @@ jobs:
         run: command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y jq; }
       - name: Wrapper, workflow and repo-wide flag checks
         run: bash tests/test-gemini-review.sh
+      - name: Hardening loop fences scanner findings and shell-quotes scanner-reported paths
+        run: bash tests/test-hardening-loop.sh
       - name: Session-start preflight
         run: bash tests/test-session-start-preflight.sh
 
