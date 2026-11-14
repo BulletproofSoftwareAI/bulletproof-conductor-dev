@@ -6,7 +6,7 @@
     {
       "name": "conductor-dev",
       "description": "Dev-domain orchestrator built on conductor-kernel. Architect, builder, QA, devops, frontend-designer, and 13 other dev agents.",
-      "version": "1.2.9",
+      "version": "1.2.10",
       "source": "./",
       "author": { "name": "bulletproofsoftware-ai" }
     },
@@ -16,7 +16,7 @@
       "source": {
         "source": "github",
         "repo": "BulletproofSoftwareAI/bulletproof-conductor-kernel",
-        "ref": "conductor-kernel--v0.2.9"
+        "ref": "conductor-kernel--v0.2.10"
       },
       "author": { "name": "bulletproofsoftware-ai" }
     }

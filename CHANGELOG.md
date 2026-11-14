@@ -2,6 +2,59 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.10 — 2026-11-14
+
+Security fixes: the opt-in Gemini review leg no longer starts `agy` in the repository under review,
+and two rows of the 2026-11-13 Low-findings triage (row 35, re-rated Medium, and row 40). Two pull
+requests: #4, #5. This plugin's own marketplace now pins conductor-kernel `0.2.10`. The aggregate
+marketplace pin moves to `conductor-dev--v1.2.10`.
+
+### Behaviour changes — read before upgrading
+
+- **`workflows/hardening-loop.js` requires a nonce (row 35).** It now requires `args.nonce` (32-128
+  lowercase hex) and throws without it. `commands/conduct.md` tells the conductor to generate it
+  with `openssl rand -hex 16`. Any caller that builds the args itself must add it.
+- **The fix agent reads the file name from the fenced findings (row 35).** The fix-agent prompt no
+  longer states the file path in its instruction text; the agent reads it from the `file` field of
+  the fenced findings. The ratchet prompt carries its command inside the fence.
+- **Some files are withheld from the hardening loop (row 35).** A file whose name contains a control
+  character, or whose findings contain the nonce, is no longer fixed or staged; it is listed in the
+  new `droppedUnsafe` result field for review by hand.
+- **The Live Notes lock moved (row 40).** It moved from `/tmp/memory-note.lock.d` to
+  `<MEMORY_FILE>.lock.d`. A lock left behind by a killed process is no longer cleared by a reboot
+  and has to be removed by hand (`docs/CONFIGURATION.md`). During an upgrade, a writer on the old
+  version and one on the new do not exclude each other.
+- **The opt-in Gemini review leg can refuse to run.** `scripts/gemini-review.sh` starts `agy` in a
+  fresh, empty directory with mode 0555. If that directory is still writable (running as root), the
+  leg reports `GEMINI-STATUS: ERROR` and does not run. The review on stdout is collected as before.
+
+### Security
+
+- **The `agy` review leg started in the repository under review (partial fix, #4).** When the opt-in
+  Gemini review leg runs, `scripts/gemini-review.sh` starts `agy` in an empty read-only directory: a
+  relative write is refused by the filesystem and there is no checkout under its working directory.
+  A relative `AGY_BIN` is resolved against the caller's directory first. Not closed: both driving
+  agents are still `general-purpose`, `agy` has no tool allow-list flag, and this is not a sandbox
+  (a command `agy` starts, or a write to an absolute path, still succeeds). Not run against a real
+  `agy`: whether `agy` answers when its working directory is not writable is untested; if it does
+  not, the leg reports `ERROR` (never a pass) and the review continues with one reviewer.
+- **Low-findings fixes, 2026-11-13 triage rows 35 and 40 (#5).** Row 35 (re-rated Medium):
+  `workflows/hardening-loop.js` appended Code Hardener findings unfenced to the prompt of a fix
+  agent with Bash and edit rights, wrote the scanner-reported file name into the instruction text,
+  and quoted paths in the git-ratchet command with `JSON.stringify`. Findings are now fenced with a
+  conductor-supplied nonce and a data-only instruction, as `workflows/adversarial-review.js` does;
+  paths are POSIX single-quoted and follow `--`. Row 40: `hooks/scripts/memory-note.sh` and
+  `rewrite_capacity_header` in `hooks/scripts/lib/memory-helpers.sh` locked on the fixed name
+  `/tmp/memory-note.lock.d`; the lock is now `<MEMORY_FILE>.lock.d`. Not covered: no live run
+  against a model shows whether an agent honours the fence, and the control-character filter covers
+  U+0000-U+001F and U+007F only.
+
+### Tests
+
+- `tests/test-gemini-review.sh` 44 -> 51: section A7, the working directory `agy` starts in (#4).
+- New with #5: `tests/test-hardening-loop.sh` (26) and `tests/test-memory-note-lock.sh` (10). Both
+  run in CI.
+
 ## 1.2.9 — 2026-11-10
 
 Security fixes from the 2026-11-10 review. This plugin's own marketplace now pins conductor-kernel
