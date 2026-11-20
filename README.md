@@ -150,7 +150,7 @@ Dispatched as `conductor-dev:<name>`, where `<name>` is the agent's frontmatter 
 ### Software development (9)
 `conductor-architect`, `conductor-builder`, `conductor-code-reviewer`, `conductor-refactor`, `conductor-database`, `conductor-api-design`, `conductor-api-docs`, `conductor-doc-gen`, `conductor-frontend-designer`
 
-### Quality and operations (5)
+### Quality and operations (6)
 `conductor-qa`, `conductor-qa-review`, `conductor-diff-reviewer` (read-only; adversarial review), `conductor-performance`, `conductor-observability`, `conductor-devops`
 
 ### Workflow and interop (3)
@@ -327,7 +327,9 @@ hooks/
   scripts/
     session-start.sh         SessionStart hook
     post-state-write.sh      PostToolUse hook (validate + enforce phase gates)
-    lib/state-utils.sh       Shared bash utilities
+    change-tracker.sh        PostToolUse hook (Write/Edit/NotebookEdit): append-only change log
+    memory-note.sh           Live Notes editor (add/replace/remove)
+    lib/                     Shared helpers (state-utils.sh, memory-helpers.sh, change-tracker-helpers.sh, audit_emitter.py)
 schemas/
   conductor-state.schema.json    Legacy v2.0 schema (kernel v3.0 schema lives in conductor-kernel/schemas/)
 domains/dev/
@@ -339,6 +341,26 @@ tests/
   validate.yml               CI: shellcheck, schema, agent frontmatter + tools gate, secrets, hook tests, agy wrapper, gate contract
 docs/                        Architecture decisions, retrospectives, runbooks
 ```
+
+## Place in the Bulletproof suite
+
+conductor-dev is one of the six Claude Code plugins in release one of the Bulletproof suite
+([`bulletproofsoftware`](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)), which
+is in progress: nothing from that release is published yet. In that repository, at the time of
+writing:
+
+- `components.lock` pins conductor-dev at tag `conductor-dev--v1.2.10`, commit
+  `df1b2fa157129a0c7db7f86ace20acf3d949289e`, for the `workspace` image. This repository's
+  default branch is at that same commit.
+- `build/components/conductor-dev.files` lists the paths of this repository that go into that
+  image: the plugin as Claude Code loads it, without `tests/`, `media/`, `docs/media/` and
+  `.github/`.
+- In the workspace container, `bp-claude-plugins` installs the six plugins offline from the
+  image's own `bulletproof` marketplace, `conductor-kernel` first because conductor-dev depends
+  on it.
+
+The install routes above (the GitHub marketplaces) are for using conductor-dev on its own,
+outside the suite.
 
 ## Optional integrations
 

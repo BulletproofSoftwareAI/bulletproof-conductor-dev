@@ -35,7 +35,7 @@ User → /conduct new "<request>"
    BRD-tracker.json      ←── requirement tracking (project root)
 ```
 
-- **conductor-dev supplies** the 17 dev agents + the dispatcher, the `/conduct` slash command, the `domains/dev/tracker.yaml` BRD-location record (not read by any code), the `conductor-state.schema.json` product schema, and the SessionStart / PostToolUse hooks.
+- **conductor-dev supplies** the 18 dev agents + the dispatcher, the `/conduct` slash command, the `domains/dev/tracker.yaml` BRD-location record (not read by any code), the `conductor-state.schema.json` product schema, and the SessionStart / PostToolUse hooks.
 - **conductor-kernel supplies** tier classification, dispatch/validation/gate-enforcement/state-persistence semantics, 19 kernel agents (`critic`, `ciso`, `gemini-validator`, `completeness-validator`, and 15 others), and 14 skills. conductor-dev references them as `conductor-kernel:<name>`.
 
 ## Tier classification
@@ -51,13 +51,13 @@ Five-signal weighted matrix: `scope` 0.25 + `type` 0.20 + `risk` 0.20 + `ambigui
 
 Any task touching `intent.hard_limits[]` should go to STANDARD minimum. This is guidance to the conductor agent (`agents/conductor.md`); no hook reads the field or enforces it.
 
-## The dev agents (17 + dispatcher)
+## The dev agents (18 + dispatcher)
 
 Dispatched as `conductor-dev:<name>`, where `<name>` is the frontmatter name (for example `conductor-dev:conductor-builder`). Models are set per agent in frontmatter (`opus[1m]` for the architect/builder/dispatcher, `sonnet` for most specialists, `haiku` for doc-gen and project-setup).
 
 **Software development (9):** `conductor-architect` (exhaustive implementation-ready specs with BRD integration), `conductor-builder` (plan-only / implement-only / plan-and-implement modes), `conductor-code-reviewer`, `conductor-refactor`, `conductor-database` (Postgres/MySQL/MongoDB/Redis + ORMs), `conductor-api-design` (OpenAPI/GraphQL/contract testing), `conductor-api-docs`, `conductor-doc-gen`, `conductor-frontend-designer`.
 
-**Quality and operations (5):** `conductor-qa` (final gatekeeper, BRD gap analysis, 25+ testing tools), `conductor-qa-review` (multi-model Claude+Gemini+Codex adversarial review with consensus engine), `conductor-performance` (K6/Locust/Artillery/Lighthouse), `conductor-observability` (Prometheus/Grafana/OpenTelemetry), `conductor-devops` (CI/CD, Docker, Kubernetes).
+**Quality and operations (6):** `conductor-qa` (final gatekeeper, BRD gap analysis, 25+ testing tools), `conductor-qa-review` (multi-model Claude+Gemini+Codex adversarial review with consensus engine), `conductor-diff-reviewer` (read-only reviewer for the adversarial review: tools `Read`, `Grep`, `Glob` only), `conductor-performance` (K6/Locust/Artillery/Lighthouse), `conductor-observability` (Prometheus/Grafana/OpenTelemetry), `conductor-devops` (CI/CD, Docker, Kubernetes).
 
 **Workflow and interop (3):** `conductor-project-setup`, `conductor-n8n` (idea → importable n8n workflow JSON), `conductor-agent-gateway` (A2A interop — exposes agents via REST/MCP/A2A adapters).
 
