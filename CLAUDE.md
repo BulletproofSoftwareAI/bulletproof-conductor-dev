@@ -25,7 +25,7 @@ plugin.json                Loader-ignored descriptor: repo-root marker for the c
 ## Architecture
 
 ### Tier System
-Inherited from `conductor-kernel/lib/dispatcher-core.md §1` (canonical block duplicated in `commands/conduct.md`). Five signals — scope, type, risk, ambiguity, intent_sensitivity — weighted to a 1.0–4.0 score mapped to TRIVIAL/MINOR/STANDARD/MAJOR. Dev-specific tier-matrix weights live in `domains/dev/tier-matrix.yaml` (Phase 3 deliverable; currently inline in conduct.md).
+Inherited from `conductor-kernel/lib/dispatcher-core.md §1` (canonical block duplicated in `commands/conduct.md`). Five signals — scope, type, risk, ambiguity, intent_sensitivity — weighted to a 1.0–4.0 score mapped to TRIVIAL/MINOR/STANDARD/MAJOR. The dev tier-matrix weights are inline in `commands/conduct.md` §1; there is no `domains/dev/tier-matrix.yaml`.
 
 ### Workflow Flow
 `/conduct new <desc>` → kernel `workflow.tier_classify` → phase sequencing → agent dispatch via Task tool → **Gemini validation (every agent)** → quality gates via `conductor-kernel:critic` → state persistence in `conductor-state.json`. Additional subcommands: `/conduct promote-skill`, `/conduct promote-skill-patch`, `/conduct refresh-skill-index`, `/conduct skill publish` (Hermes E1–E5, REQ-CDV-HERMES-005/009-015).

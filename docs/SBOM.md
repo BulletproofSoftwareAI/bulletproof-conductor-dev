@@ -48,7 +48,8 @@ The GitHub Actions validation workflow (`.github/workflows/validate.yml`) pulls 
 |-----------|---------|---------|---------|
 | `actions/checkout` | v4 | MIT | check out the repo |
 | `actions/setup-python` | v5 | MIT | provision Python 3.12 |
-| `gitleaks/gitleaks-action` | v2 | MIT | secret scanning |
+| `actions/setup-node` | v7 | MIT | provision Node for the gemini-review job (workflow-script tests) |
+| `gitleaks` (CLI, release tarball, SHA-256 pinned) | 8.30.1 | MIT | secret scanning |
 | `jsonschema`, `check-jsonschema` | latest (pip) | MIT | schema validation |
 | `pyyaml` | latest (pip) | MIT | frontmatter parsing |
 | `shellcheck` | ubuntu-provided | GPL-3.0 | shell linting |

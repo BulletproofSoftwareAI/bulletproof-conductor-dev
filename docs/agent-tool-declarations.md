@@ -71,7 +71,7 @@ the CI gate described below fails the build.
   comparison of four agent files from other plugins, the agent files carrying either key (`orchestrator-plugin`'s
   `scout.md`, `verifier.md`, `worker.md`) had their declared `tools:` set silently widened by the harness
   — two of the three gained `Write` and `Edit` they never declared — while a file carrying neither key
-  (`hookify`'s `conversation-analyzer.md`) was honored exactly. All 18 conductor-dev agents currently
+  (`hookify`'s `conversation-analyzer.md`) was honored exactly. All 19 conductor-dev agent files currently
   match the exact-honor shape (only `name`, `description`, `model` and `tools`). The
   mechanism behind the widening is unconfirmed; the correlation is the only evidence available. Because of
   this, `scripts/verify-agent-tools.sh` treats `skills:` or `memory:` on any agent file as a failure by

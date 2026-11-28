@@ -81,7 +81,7 @@ Verify both are enabled:
 | `git` | **Required** | Ratchet commits at phase boundaries. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, Gemini steps are recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass — the workflow continues. |
-| [Code Hardener](https://github.com/bulletproofsoftware-ai/bulletproof-codehardener) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:7002`, the session-start preflight only **warns**. Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
+| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is not public) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:7002`, the session-start preflight only **warns**. Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
 `agy` and Code Hardener are not bundled. Code Hardener is an **optional service
@@ -150,7 +150,7 @@ Dispatched as `conductor-dev:<name>`, where `<name>` is the agent's frontmatter 
 ### Software development (9)
 `conductor-architect`, `conductor-builder`, `conductor-code-reviewer`, `conductor-refactor`, `conductor-database`, `conductor-api-design`, `conductor-api-docs`, `conductor-doc-gen`, `conductor-frontend-designer`
 
-### Quality and operations (5)
+### Quality and operations (6)
 `conductor-qa`, `conductor-qa-review`, `conductor-diff-reviewer` (read-only; adversarial review), `conductor-performance`, `conductor-observability`, `conductor-devops`
 
 ### Workflow and interop (3)
@@ -259,7 +259,7 @@ Covers:
 
 ## PRD Coverage
 
-This plugin implements or integrates with 16 of the 17 [BulletproofSoftware PRDs](https://bulletproofsoftware.ai/code/prds/) (PRD 9 is not part of this release):
+This plugin implements or integrates with 16 of the 17 BulletproofSoftware PRDs, the product requirement documents the suite was built from (they are not published; PRD 9 is not part of this release):
 
 | # | PRD | Conductor responsibility |
 |---|-----|--------------------------|
@@ -276,7 +276,7 @@ This plugin implements or integrates with 16 of the 17 [BulletproofSoftware PRDs
 | 11 | Runtime Security | Integrated via `audit_sink` (prohibited-behavior detection is not implemented; its event is reserved) |
 | 12 | Self-Healing Workflows | `conductor-kernel:recovery-engine` + `self-healing` skill |
 | 13 | Event-Driven Automation | `conductor-kernel:event-router` + `event-automation` skill |
-| 14 | Process Knowledge Base | `process-knowledge` skill (YAML-direct interface; MCP tools roadmapped) |
+| 14 | Process Knowledge Base | `process-knowledge` skill (YAML-direct interface); the MCP server ships separately as [bulletproof-process-knowledge-mcp](https://github.com/BulletproofSoftwareAI/bulletproof-process-knowledge-mcp) |
 | 15 | Outcome Measurement | `conductor-kernel:outcome-collector` + `outcome-measurement` skill |
 | 16 | Predictive Scaling | `conductor-kernel:prediction-engine` + `predictive-scaling` skill |
 | 17 | A2A Interoperability | `conductor-agent-gateway` + `agent-interop` skill |
@@ -327,17 +327,22 @@ hooks/
   scripts/
     session-start.sh         SessionStart hook
     post-state-write.sh      PostToolUse hook (validate + enforce phase gates)
-    lib/state-utils.sh       Shared bash utilities
+    change-tracker.sh        PostToolUse hook (Write/Edit/NotebookEdit): append-only change log
+    memory-note.sh           Live Notes editor (add/replace/remove)
+    lib/                     Shared helpers (state-utils.sh, memory-helpers.sh, change-tracker-helpers.sh, audit_emitter.py)
 schemas/
   conductor-state.schema.json    Legacy v2.0 schema (kernel v3.0 schema lives in conductor-kernel/schemas/)
 domains/dev/
   tracker.yaml               Records the BRD tracker path convention (no code reads it)
 agent-cards/                 10 dev-agent JSON identity manifests (agent_id: conductor-dev:<name>, e.g. conductor-dev:conductor-qa)
+scripts/                     gemini-review.sh (agy wrapper), verify-agent-tools.sh, ingest helpers, maintainer copy/gate-contract checkers
+workflows/                   hardening-loop.js, adversarial-review.js (Workflow-tool scripts)
+templates/                   Compliance-overview template and scaffolder
 tests/
   validate-plugin.sh         Local CI mirror
 .github/workflows/
   validate.yml               CI: shellcheck, schema, agent frontmatter + tools gate, secrets, hook tests, agy wrapper, gate contract
-docs/                        Architecture decisions, retrospectives, runbooks
+docs/                        Operator guides (install, use, administration, configuration, audit sink, SBOM, agent tools) and the security scan
 ```
 
 ## Optional integrations
@@ -371,9 +376,9 @@ reviewer challenges each finding.
 
 ### Code Hardener
 
-Powers the hardening gate (scan → fix → rescan, up to 5 iterations). Run
-[bulletproof-codehardener](https://github.com/bulletproofsoftware-ai/bulletproof-codehardener)
-per its own README.
+Powers the hardening gate (scan → fix → rescan, up to 5 iterations). Code Hardener is a
+separate Bulletproof product ([product page](https://bulletproofsoftware.ai/projects/codehardener.html)); its repository is not public, so
+this plugin cannot point you at its install steps.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -399,7 +404,7 @@ rules live in [`commands/conduct.md`](commands/conduct.md).
 
 - **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **conductor-dashboard *(companion, not yet open-sourced)*** — real-time UI watching `conductor-state.json` via filesystem events
-- **[claude-memory-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — Qdrant-backed persistent memory used by `conductor-kernel:retrospective`
+- **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `mcp__claude-memory__memory_recall` / `memory_store` in their `tools:`. Those tool names resolve only when the server is registered in Claude Code under the name `claude-memory` (bulletproof-memory's own README example uses `bulletproof-memory`); under another name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration
 - **hookify-plugin *(external)*** — needed only if you write your own `.claude/hookify.*.local.md` rules (none ship here)
 

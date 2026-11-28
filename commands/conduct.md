@@ -664,9 +664,9 @@ After all implementation and verification phases complete, run the Code Hardener
 - **Code Hardener backend.** Resolve the base URL from `$CODEHARDENER_URL`,
   defaulting to `http://localhost:7002`. The API base path is `/api/v1`, so
   requests go to `${CODEHARDENER_URL:-http://localhost:7002}/api/v1/...`.
-  Code Hardener is a separate, optional service:
-  [bulletproof-codehardener](https://github.com/bulletproofsoftware-ai/bulletproof-codehardener).
-  Start it per its own README (it ships a Docker stack) and export
+  Code Hardener is a separate, optional Bulletproof product
+  ([product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is not public).
+  It ships a Docker stack; start it as its own documentation says and export
   `CODEHARDENER_URL` if you publish it on a different host or port.
 - The `X-User-Id` identity (from `$CODEHARDENER_USER`, default
   `dev@codehardener.local`) must have an active plan with available **scan
