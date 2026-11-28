@@ -22,8 +22,8 @@ value. Copy what you need; leave the rest unset.
 
 ## Code Hardener (optional service)
 
-Code Hardener ([bulletproof-codehardener](https://github.com/bulletproofsoftware-ai/bulletproof-codehardener))
-powers the hardening gate. You do not have to run it.
+Code Hardener (a separate Bulletproof product, [product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is
+not public) powers the hardening gate. You do not have to run it.
 
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
@@ -64,7 +64,7 @@ not run it.
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory-note` hook edits. It is only touched when it already exists and carries the Live Notes region markers. Writers take a lock directory beside it (`<MEMORY_FILE>.lock.d`) for the duration of a write; if one is left behind by a killed process, remove it. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | unset | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs (for example, to copy it into a notes vault). Unset means no sync. |
 | `AGENT_TOOLS_ALLOW_SKILLS_MEMORY` | unset | `scripts/verify-agent-tools.sh` only: set to `1` to allow `skills:` / `memory:` keys in agent frontmatter. |
-| `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` | `~/.config/conductor-kernel/audit-substrate.json` | Audit emitter (`hooks/scripts/lib/audit_emitter.py`, shared byte-for-byte with conductor-kernel): absolute path of the operator-owned JSON file naming the `substrate_python` interpreter and `substrate_cwd` for the `substrate` audit transport. Only read when a workflow's `audit_sink` selects that transport; the interpreter and cwd are never taken from `conductor-state.json`. |
+| `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` | `~/.config/conductor-kernel/audit-substrate.json` | Audit emitter (`hooks/scripts/lib/audit_emitter.py`, shared byte-for-byte with conductor-kernel): absolute path of the operator-owned JSON file that holds the audit destination for every transport (`audit_sink.transport`, `syslog_target`, `syslog_facility`, `syslog_app_name`, `auth`) and, for the `substrate` transport, the `substrate_python` interpreter and `substrate_cwd`. The same keys in `conductor-state.json` are ignored (the state file only switches the sink on and picks events) unless this file sets `"trust_state_sink": true`. Without the file nothing is sent. See [AUDIT-SINK-CONFIG.md](AUDIT-SINK-CONFIG.md). |
 
 ## External tools
 

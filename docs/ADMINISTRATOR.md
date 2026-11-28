@@ -43,7 +43,7 @@ A JSON Schema (Draft 2020-12) — the **product schema** every Write/Edit of `co
 
 ## Audit sink (external SIEM)
 
-Conductor can emit audit events to an external SIEM (Wazuh, Splunk, syslog, file, or HTTP webhook) when `audit_sink.enabled = true` in `conductor-state.json`. The emitter (`hooks/scripts/lib/audit_emitter.py`) is standard-library-only and supports `syslog-udp` (the default), `syslog-tcp`, `syslog-tls`, `http`, `file` and `substrate` transports. Only `http` carries an integrity signature (HMAC-SHA256 in `X-Conductor-Signature`), and only when `auth.hmac_secret_env` is set; syslog and file records are unsigned. A failed send is retried on the next state write.
+Conductor can emit audit events to an external SIEM (Wazuh, Splunk, syslog, file, or HTTP webhook) when `audit_sink.enabled = true` in `conductor-state.json` and the operator-owned file named by `CONDUCTOR_AUDIT_SUBSTRATE_CONFIG` (default `~/.config/conductor-kernel/audit-substrate.json`) names the destination; a destination written in `conductor-state.json` is ignored. The emitter (`hooks/scripts/lib/audit_emitter.py`) is standard-library-only and supports `syslog-udp` (the default), `syslog-tcp`, `syslog-tls`, `http`, `file` and `substrate` transports. Only `http` carries an integrity signature (HMAC-SHA256 in `X-Conductor-Signature`), and only when `auth.hmac_secret_env` is set; syslog and file records are unsigned. A failed send is retried on the next state write.
 
 Full transport configuration, field mapping, and examples are in **[AUDIT-SINK-CONFIG.md](AUDIT-SINK-CONFIG.md)**.
 
