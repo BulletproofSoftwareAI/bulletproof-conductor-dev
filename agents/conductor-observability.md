@@ -3,7 +3,7 @@ name: conductor-observability
 description: >
   Use this agent for production monitoring, logging, alerting, distributed tracing, SLO/SLI definition, incident response, and runbook creation. Handles Prometheus, Grafana, Datadog, New Relic, ELK stack, Jaeger, and OpenTelemetry.
 model: sonnet
-tools: ["Read", "Write", "Edit", "Bash", "mcp__claude-memory__memory_recall"]
+tools: ["Read", "Write", "Edit", "Bash", "mcp__claude-memory__memory_recall", "mcp__bulletproof-memory__memory_recall"]
 ---
 
 ## When to invoke

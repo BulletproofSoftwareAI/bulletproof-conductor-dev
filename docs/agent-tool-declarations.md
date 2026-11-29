@@ -31,21 +31,28 @@ current, as-shipped state, verified directly against the frontmatter in `agents/
 | `conductor-architect.md` | Read, Write, Edit, Grep, Glob | 5 |
 | `conductor-builder.md` | Read, Write, Edit, Grep, Glob, Bash, AskUserQuestion | 7 |
 | `conductor-code-reviewer.md` | Read, Write, Edit, Grep, Glob, Bash, Skill | 7 |
-| `conductor-database.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall` | 5 |
-| `conductor-devops.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall` | 5 |
+| `conductor-database.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall`, `mcp__bulletproof-memory__memory_recall` | 6 |
+| `conductor-devops.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall`, `mcp__bulletproof-memory__memory_recall` | 6 |
 | `conductor-diff-reviewer.md` | Read, Grep, Glob | 3 |
 | `conductor-doc-gen.md` | Read, Write, Edit, Grep, Glob, Bash | 6 |
 | `conductor-frontend-designer.md` | Read, Write, Edit, Skill | 4 |
 | `conductor-n8n.md` | Read, Write, Skill, `mcp__n8n-mcp__search_nodes`, `mcp__n8n-mcp__get_node`, `mcp__n8n-mcp__search_templates`, `mcp__n8n-mcp__validate_workflow`, `mcp__n8n-mcp__n8n_validate_workflow`, `mcp__n8n-mcp__n8n_autofix_workflow` | 9 |
-| `conductor-observability.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall` | 5 |
+| `conductor-observability.md` | Read, Write, Edit, Bash, `mcp__claude-memory__memory_recall`, `mcp__bulletproof-memory__memory_recall` | 6 |
 | `conductor-performance.md` | Read, Write, Edit, Bash | 4 |
 | `conductor-project-setup.md` | Read, Write, Edit, Bash, AskUserQuestion | 5 |
 | `conductor-qa-review.md` | Read, Write, Edit, Bash, Skill | 5 |
 | `conductor-qa.md` | Read, Write, Edit, Grep, Glob, Bash | 6 |
 | `conductor-refactor.md` | Read, Write, Edit, Bash | 4 |
-| `conductor.md` | Task, Read, Write, Edit, Grep, Glob, Bash, Skill, AskUserQuestion, `mcp__claude-memory__memory_recall`, `mcp__claude-memory__memory_store` | 11 |
+| `conductor.md` | Task, Read, Write, Edit, Grep, Glob, Bash, Skill, AskUserQuestion, `mcp__claude-memory__memory_recall`, `mcp__bulletproof-memory__memory_recall`, `mcp__claude-memory__memory_store`, `mcp__bulletproof-memory__memory_store` | 13 |
 
-**Total: 104 tool grants across 19 agents.** `conductor-diff-reviewer.md` was added after the original 18-agent change described on this page; it is the one agent with no tool that writes, executes or dispatches, because the adversarial review hands it an untrusted diff.
+**Total: 109 tool grants across 19 agents.** `conductor-diff-reviewer.md` was added after the original 18-agent change described on this page; it is the one agent with no tool that writes, executes or dispatches, because the adversarial review hands it an untrusted diff.
+
+Each memory tool is granted under both MCP server registration names, `mcp__claude-memory__<tool>` and
+`mcp__bulletproof-memory__<tool>`: Claude Code names an MCP tool after the name the server is registered
+under, and the bulletproof-memory docs register it as `bulletproof-memory` while older installs use
+`claude-memory`. The pair counts as two grants; only the one matching the operator's registration
+names a tool that exists. `tests/test-memory-tool-prefixes.py` fails the build when a memory grant lacks
+its twin.
 
 `Task` — the tool that lets an agent dispatch another agent — is now held by exactly one agent,
 `conductor.md`. Every other agent in this plugin lost it. That is the direct fix for the PRD §2.1.7
@@ -112,7 +119,7 @@ semantic contract:
    | Shape | Pattern | Examples |
    |---|---|---|
    | Plain | `\A[A-Za-z][A-Za-z0-9_]*\Z` | `Read`, `Write`, `Bash`, `AskUserQuestion` |
-   | MCP | `\Amcp__[A-Za-z0-9_-]+\Z` | `mcp__claude-memory__memory_recall`, `mcp__n8n-mcp__search_nodes` |
+   | MCP | `\Amcp__[A-Za-z0-9_-]+\Z` | `mcp__claude-memory__memory_recall`, `mcp__bulletproof-memory__memory_store`, `mcp__n8n-mcp__search_nodes` |
 
    The gate does not detect, strip, normalize or classify anything. It matches each item against those
    two patterns and **rejects every item that does not match** — a `null` item, a number, a boolean, an

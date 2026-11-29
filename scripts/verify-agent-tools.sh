@@ -205,7 +205,8 @@ BANNED_KEYS = ("allowed-tools", "skills", "memory")
 # character classes, so anything else -- invisible, combining, format, homoglyph
 # or merely malformed -- is rejected by default rather than needing to have been
 # anticipated. The hyphen in the MCP pattern is required by the live grants
-# (mcp__claude-memory__memory_recall, mcp__n8n-mcp__search_nodes): the server
+# (mcp__claude-memory__memory_recall, mcp__bulletproof-memory__memory_recall,
+# mcp__n8n-mcp__search_nodes): the server
 # segment of a real MCP tool name may contain one.
 #
 # THE ANCHORS ARE \A AND \Z, NOT ^ AND $, AND THAT IS LOAD-BEARING.

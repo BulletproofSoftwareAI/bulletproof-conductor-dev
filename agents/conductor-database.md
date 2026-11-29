@@ -3,7 +3,7 @@ name: conductor-database
 description: >
   Use this agent for database schema management, migrations, query optimization, data modeling, and database operations. Handles PostgreSQL, MySQL, MongoDB, Redis, and supports ORMs like Prisma, TypeORM, Sequelize, SQLAlchemy, and Django ORM.
 model: sonnet
-tools: ["Read", "Write", "Edit", "Bash", "mcp__claude-memory__memory_recall"]
+tools: ["Read", "Write", "Edit", "Bash", "mcp__claude-memory__memory_recall", "mcp__bulletproof-memory__memory_recall"]
 ---
 
 ## When to invoke

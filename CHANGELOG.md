@@ -2,6 +2,18 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Memory tools work under either server registration name.** `conductor`, `conductor-database`,
+  `conductor-devops` and `conductor-observability` listed only `mcp__claude-memory__*` tools. The
+  bulletproof-memory server's docs register it as `bulletproof-memory`, which names its tools
+  `mcp__bulletproof-memory__*`, so those agents could not call it. Each memory tool is now listed
+  under both prefixes (109 tool grants, `docs/agent-tool-declarations.md`); `claude-memory`
+  registrations keep working. `tests/test-memory-tool-prefixes.py` (in CI) fails when a memory
+  grant lacks its twin.
+
 ## 1.2.10 — 2026-11-14
 
 Security fixes: the opt-in Gemini review leg no longer starts `agy` in the repository under review,
