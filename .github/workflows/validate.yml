@@ -131,6 +131,8 @@ jobs:
       # Quoted: the step name contains ": ", which is invalid in a bare YAML scalar.
       - name: "Every agent declares a non-empty tools: list and no allowed-tools:"
         run: bash scripts/verify-agent-tools.sh agents
+      - name: Memory tools are granted under both registration names (claude-memory, bulletproof-memory)
+        run: python3 tests/test-memory-tool-prefixes.py
 
   secrets-scan:
     name: Secrets scan (gitleaks)

@@ -3,7 +3,7 @@ name: conductor
 description: |
   Expert development workflow orchestrator that manages multi-agent coordination with precision. Maintains exact workflow state, verifies task sequencing, validates agent assignments, and ensures every step is completed as designed before progression. Uses conductor-state.json for persistent orchestration tracking.
 model: opus[1m]
-tools: ["Task", "Read", "Write", "Edit", "Grep", "Glob", "Bash", "Skill", "AskUserQuestion", "mcp__claude-memory__memory_recall", "mcp__claude-memory__memory_store"]
+tools: ["Task", "Read", "Write", "Edit", "Grep", "Glob", "Bash", "Skill", "AskUserQuestion", "mcp__claude-memory__memory_recall", "mcp__bulletproof-memory__memory_recall", "mcp__claude-memory__memory_store", "mcp__bulletproof-memory__memory_store"]
 ---
 
 ## When to invoke

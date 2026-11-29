@@ -304,6 +304,7 @@ fi
 if python3 -c "import yaml" 2>/dev/null; then
     run_suite "tests/test-verify-agent-tools.sh (least-privilege tools: gate)" bash tests/test-verify-agent-tools.sh
     run_suite "scripts/verify-agent-tools.sh agents" bash scripts/verify-agent-tools.sh agents
+    run_suite "tests/test-memory-tool-prefixes.py (memory tools under both registration names)" python3 tests/test-memory-tool-prefixes.py
 else
     skip "pyyaml missing — agent tools gate not run"
 fi
