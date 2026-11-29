@@ -345,6 +345,26 @@ tests/
 docs/                        Operator guides (install, use, administration, configuration, audit sink, SBOM, agent tools) and the security scan
 ```
 
+## Place in the Bulletproof suite
+
+[bulletproofsoftware](https://github.com/BulletproofSoftwareAI/bulletproofsoftware) runs
+the Bulletproof tools as one Docker Compose stack.
+[Bulletproof suite v1.0.0](https://github.com/BulletproofSoftwareAI/bulletproofsoftware/releases/tag/v1.0.0),
+released 2026-11-28, records:
+
+- **Pinned release.** `components.lock` pins this repo at tag `conductor-dev--v1.2.10`, commit
+  `df1b2fa157129a0c7db7f86ace20acf3d949289e`, for the `workspace` image.
+- **What goes into the image.** `build/components/conductor-dev.files` lists the paths copied in:
+  the plugin as Claude Code loads it, with its README, `CLAUDE.md`, changelog, `SECURITY.md`,
+  licence files and the documents in `docs/`. `tests/`, `media/`, `docs/media/` and
+  `.github/` are left out.
+- **How it is installed there.** In the workspace container, `bp-claude-plugins` installs
+  the six suite plugins from the image's own `bulletproof` marketplace, with no network,
+  `conductor-kernel` first because conductor-dev depends on it. The managed settings
+  allow no other marketplace (`strictKnownMarketplaces`).
+
+The install steps above are for using conductor-dev on its own, outside the suite.
+
 ## Optional integrations
 
 Two external tools sharpen the workflow. Neither is bundled, and the plugin
