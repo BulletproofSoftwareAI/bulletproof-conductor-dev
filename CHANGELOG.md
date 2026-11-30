@@ -2,6 +2,19 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixes
+
+- **The hardening gate's project create sends `consent`.** Code Hardener 0.2.2 refuses
+  `POST /api/v1/projects` without an explicit LLM egress-consent decision (`consent`: `granted`
+  or `denied`, no default; REQ-SB-SEC-034), answering `400 CONSENT_REQUIRED`, so on a project
+  Code Hardener did not know yet the gate's first call failed. Both create bodies
+  (`commands/conduct.md`, `workflows/hardening-loop.js`) now send `"consent": "denied"`: the
+  gate never lets Code Hardener send the project's code to an LLM on the operator's behalf. The
+  scanners run either way (measured against Code Hardener 0.2.2: a comprehensive scan of a
+  project created with `denied` completed with bandit and opengrep findings).
+
 ## 1.2.12 — 2026-11-30
 
 One fix: the hardening gate works against a stock, production-mode Code Hardener 0.2.2. One pull
