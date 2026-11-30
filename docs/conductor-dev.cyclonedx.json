@@ -7,7 +7,7 @@
     "component": {
       "type": "application",
       "name": "conductor-dev",
-      "version": "1.2.12",
+      "version": "1.2.13",
       "description": "conductor-dev \u2014 no third-party runtime dependencies"
     }
   },
@@ -16,7 +16,7 @@
     {
       "aggregate": "complete",
       "assemblies": [
-        "conductor-dev@1.2.12"
+        "conductor-dev@1.2.13"
       ]
     }
   ]
