@@ -92,7 +92,7 @@ Agent self-reporting is untrusted. Following agent dispatches, the orchestrator 
 *   **git**: Required for phase-boundary git ratcheting.
 *   **jq & Python 3**: Recommended for hook scripts and JSON schema parsing (standard library only; `jsonschema` used if installed).
 *   **agy (Gemini CLI)**: Optional. Required for dual-AI adversarial reviews (when `CONDUCTOR_AGY_REVIEW=1`) and Gemini verification legs.
-*   **Code Hardener**: Optional external service (`http://localhost:7002`). Powers automated SAST/DAST scan-fix loops.
+*   **Code Hardener**: Optional external service (`http://localhost:4000`). Powers automated SAST/DAST scan-fix loops.
 
 ---
 
@@ -125,8 +125,9 @@ Agent self-reporting is untrusted. Following agent dispatches, the orchestrator 
 
 | Variable | Default Value | Operational Purpose |
 | :--- | :--- | :--- |
-| `CODEHARDENER_URL` | `http://localhost:7002` | API base endpoint for Code Hardener security analysis service. |
-| `CODEHARDENER_USER` | `dev@codehardener.local` | Service identity string transmitted via `X-User-Id` header. |
+| `CODEHARDENER_URL` | `http://localhost:4000` | API base endpoint for Code Hardener security analysis service. |
+| `CODEHARDENER_API_KEY` | Unset | Code Hardener API key, sent as `Authorization: ApiKey <key>`; required for a production-mode Code Hardener. |
+| `CODEHARDENER_USER` | `dev@codehardener.local` | Fallback identity sent via `X-User-Id` header when no API key is set (development-mode Code Hardener only). |
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | Local path mapped to container mount `/host-code` for static analysis. |
 | `CONDUCTOR_SKIP_HARDENING` | Unset | Silences advisory SessionStart preflight warnings when Code Hardener is offline. |
 | `CONDUCTOR_KERNEL_ROOT` | Unset | Absolute filesystem path to `conductor-kernel`. Required for skill management subcommands. |

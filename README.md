@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.2.11:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.2.x requires `conductor-kernel` 0.2.x (declared as a plugin dependency, `^0.2.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.2.12:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.2.x requires `conductor-kernel` 0.2.x (declared as a plugin dependency, `^0.2.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -81,7 +81,7 @@ Verify both are enabled:
 | `git` | **Required** | Ratchet commits at phase boundaries. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, Gemini steps are recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass — the workflow continues. |
-| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is not public) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:7002`, the session-start preflight only **warns**. Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
+| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
 `agy` and Code Hardener are not bundled. Code Hardener is an **optional service
@@ -308,7 +308,7 @@ Run `tests/validate-plugin.sh` to verify locally before commits:
 - Secrets scan (gitleaks)
 - Hermes E1–E6 hook regression tests (`tests/test-hermes-hooks.sh`)
 - Plugin manifest sanity
-- Unit suites: quoted-secret redaction, the Code Hardener preflight, the agy wrapper, and the agent `tools:` gate
+- Unit suites: quoted-secret redaction, the Code Hardener preflight and API-key requests, the agy wrapper, and the agent `tools:` gate
 
 CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. Its jobs are per-check equivalents: shellcheck, schema validity, agent frontmatter, the agent `tools:` gate, gitleaks, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, and the gate-contract suite.
 
@@ -397,13 +397,16 @@ reviewer challenges each finding.
 ### Code Hardener
 
 Powers the hardening gate (scan → fix → rescan, up to 5 iterations). Code Hardener is a
-separate Bulletproof product ([product page](https://bulletproofsoftware.ai/projects/codehardener.html)); its repository is not public, so
-this plugin cannot point you at its install steps.
+separate Bulletproof product ([product page](https://bulletproofsoftware.ai/projects/codehardener.html),
+[repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)); install it as its own
+README says. A stock install runs the backend in production mode on `http://localhost:4000` and
+the dashboard on `http://localhost:3001`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `CODEHARDENER_URL` | `http://localhost:7002` | Base URL of the backend. API paths hang off `/api/v1`. |
-| `CODEHARDENER_USER` | `dev@codehardener.local` | Identity sent as the `X-User-Id` header. |
+| `CODEHARDENER_URL` | `http://localhost:4000` | Base URL of the backend (the port a stock Code Hardener `docker-compose.yml` publishes). API paths hang off `/api/v1`; the health probe tries `/health`, then `/api/v1/health`. Set it when you publish the backend elsewhere. |
+| `CODEHARDENER_API_KEY` | — | Code Hardener API key. When set, every request sends `Authorization: ApiKey <key>` and no `X-User-Id`. Required for a production-mode Code Hardener (the stock install). Never logged, never written into state files or reports, redacted from any output. |
+| `CODEHARDENER_USER` | `dev@codehardener.local` | Fallback only, when `CODEHARDENER_API_KEY` is unset: sent as the `X-User-Id` header, with a warning. Only a development-mode Code Hardener accepts it (`CODEHARDENER_DEV_HEADER_AUTH=1` and `NODE_ENV` not `production`). |
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | Host directory Code Hardener bind-mounts at `/host-code` (its own `LOCAL_CODE_DIR`); used to map a repo's host path to the path the scanner sees. |
 | `CONDUCTOR_SKIP_HARDENING` | — | Any non-empty value silences the session-start preflight. The gate override is `--allow-unavailable` (above). |
 
@@ -411,6 +414,61 @@ The gate is **mandatory by default** and degrades by tier when the service is
 unreachable — MAJOR blocks, STANDARD blocks with an explicit override, MINOR
 records `hardening.status = "skipped_unavailable"` and continues. The full
 rules live in [`commands/conduct.md`](commands/conduct.md).
+
+#### The API key the hardening gate needs
+
+Every Code Hardener request the conductor makes goes through
+[`scripts/codehardener-curl.sh`](scripts/codehardener-curl.sh). These are the routes it calls and
+the permission each needs (Code Hardener `backend/src/middleware/api-key-permissions.ts`). An API key
+can reach every one of them; a key without the listed permission gets `403`.
+
+| Route | Used for | Permission |
+|-------|----------|------------|
+| `GET /api/v1/projects` | find the project by name | `projects:read` |
+| `POST /api/v1/projects` | create it when missing | `projects:write` |
+| `POST /api/v1/scans` | start a scan | `scans:write` |
+| `GET /api/v1/scans/:id` | poll the scan | `scans:read` |
+| `GET /api/v1/scans/:id/findings` | list open findings | `findings:read` |
+| `POST /api/v1/reports` | generate the final report | `reports:write` |
+| `GET /api/v1/reports/:id/download` | download it | `reports:read` |
+| `GET /health` (fallback `/api/v1/health`) | reachability probe | none (no credential is sent) |
+
+So create the key with exactly: `projects:read`, `projects:write`, `scans:read`, `scans:write`,
+`findings:read`, `reports:read`, `reports:write`. The key acts as the user who created it, so that
+user needs scan quota (`POST /api/v1/scans` is limited by the user's plan). A key can never manage
+keys, so create it while signed in, in either of two ways:
+
+- **Dashboard:** open `http://localhost:3001` (a stock install), sign in, go to
+  **Settings → API Keys**, click **Create New Key**, name it (e.g. `conductor-dev`), tick the seven
+  permissions above, and create it. The full key is shown once; copy it then.
+- **API:** sign in for a session token, then create the key with it:
+
+  ```bash
+  CH=http://localhost:4000
+  read -r -p 'Code Hardener email: ' CH_EMAIL
+  read -r -s -p 'Code Hardener password: ' CH_PW; echo
+  TOKEN=$(jq -n --arg e "$CH_EMAIL" --arg p "$CH_PW" '{email: $e, password: $p}' \
+    | curl -sS -X POST "$CH/api/v1/auth/login" -H 'Content-Type: application/json' --data-binary @- \
+    | jq -r '.data.tokens.accessToken')
+  unset CH_PW
+  curl -sS -X POST "$CH/api/v1/api-keys" \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"name":"conductor-dev","permissions":["projects:read","projects:write","scans:read","scans:write","findings:read","reports:read","reports:write"]}' \
+    | jq -r '.data.key'
+  ```
+
+  The last command prints the key once (`data.key`); Code Hardener stores only its hash.
+
+Then set the two variables where Claude Code can see them (your shell profile, a secret manager
+that exports them, or the `env` block of `~/.claude/settings.json`, which is a plain-text file):
+
+```bash
+export CODEHARDENER_URL=http://localhost:4000
+export CODEHARDENER_API_KEY='<the key>'
+```
+
+With the key unset the conductor falls back to `X-User-Id: $CODEHARDENER_USER` and warns (at
+session start and on every request) that only a development-mode Code Hardener accepts it.
 
 ### Other environment variables
 

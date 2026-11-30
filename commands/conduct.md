@@ -93,7 +93,7 @@ Run a phase-scoped deterministic Workflow script. **Opt-in only** — never auto
 1. Parse the workflow name from `$ARGUMENTS` (after the literal `workflow`). Accept `hardening` or `adversarial`. If empty/unknown, list the two valid names and stop.
 2. Resolve the script path with an explicit name→file mapping (do NOT template the filename): `hardening` → `$CLAUDE_PLUGIN_ROOT/workflows/hardening-loop.js`; `adversarial` → `$CLAUDE_PLUGIN_ROOT/workflows/adversarial-review.js`. Expand `$CLAUDE_PLUGIN_ROOT` via `bash -c 'echo "$CLAUDE_PLUGIN_ROOT"'`.
 3. Build `args`:
-   - `hardening`: `{ projectName, projectPath, hostPath, nonce, codehardenerUrl, codehardenerUser }`. `nonce` = the output of `openssl rand -hex 16`, generated fresh for this run and never reused (the sandboxed script has no randomness source; it fences the untrusted scanner findings with this value before a fix agent sees them, and refuses to run without it). `projectName` = `conductor-state.json.project_name`. `hostPath` = the absolute host path of the TARGET repo (the repo being hardened) — NEVER the conductor's own cwd; if `/conduct` is running from somewhere else (e.g. the codehardener checkout), `hostPath` is still the target repo. `projectPath` = the SAME repo as the scanner sees it. Code Hardener's Docker stack bind-mounts one host directory (its `LOCAL_CODE_DIR`, default `~/Code`) at `/host-code`, so `projectPath` = `/host-code/<path of hostPath relative to ${CODEHARDENER_CODE_DIR:-$HOME/Code}>` (e.g. `hostPath=$HOME/Code/my-org/my-repo` → `projectPath=/host-code/my-org/my-repo`). One repo per run. Before calling `Workflow`, the conductor MUST verify `hostPath` is an existing directory (`test -d "$hostPath"`) and is the target repo (its `.git` / project files are the ones being hardened) — the sandboxed script has no filesystem and cannot check this itself; it only enforces path containment against the value it is given. `codehardenerUrl` comes from `$CODEHARDENER_URL` and `codehardenerUser` from `$CODEHARDENER_USER` (read via `bash -c 'echo "$CODEHARDENER_URL"'`), each omitted when unset so the script falls back to `http://localhost:7002` / `dev@codehardener.local`.
+   - `hardening`: `{ projectName, projectPath, hostPath, nonce, pluginRoot, codehardenerUrl, codehardenerUser }`. `nonce` = the output of `openssl rand -hex 16`, generated fresh for this run and never reused (the sandboxed script has no randomness source; it fences the untrusted scanner findings with this value before a fix agent sees them, and refuses to run without it). `projectName` = `conductor-state.json.project_name`. `hostPath` = the absolute host path of the TARGET repo (the repo being hardened) — NEVER the conductor's own cwd; if `/conduct` is running from somewhere else (e.g. the codehardener checkout), `hostPath` is still the target repo. `projectPath` = the SAME repo as the scanner sees it. Code Hardener's Docker stack bind-mounts one host directory (its `LOCAL_CODE_DIR`, default `~/Code`) at `/host-code`, so `projectPath` = `/host-code/<path of hostPath relative to ${CODEHARDENER_CODE_DIR:-$HOME/Code}>` (e.g. `hostPath=$HOME/Code/my-org/my-repo` → `projectPath=/host-code/my-org/my-repo`). One repo per run. Before calling `Workflow`, the conductor MUST verify `hostPath` is an existing directory (`test -d "$hostPath"`) and is the target repo (its `.git` / project files are the ones being hardened) — the sandboxed script has no filesystem and cannot check this itself; it only enforces path containment against the value it is given. `codehardenerUrl` comes from `$CODEHARDENER_URL` and `codehardenerUser` from `$CODEHARDENER_USER` (read via `bash -c 'echo "$CODEHARDENER_URL"'`), each omitted when unset so the script falls back to `http://localhost:4000` / `dev@codehardener.local`. `pluginRoot` = the expanded `$CLAUDE_PLUGIN_ROOT`: the scan agent makes every Code Hardener request through `<pluginRoot>/scripts/codehardener-curl.sh`. NEVER put `CODEHARDENER_API_KEY` or its value into `args`, a prompt, `conductor-state.json` or a report: the helper reads it from the environment itself.
    - `adversarial`: `{ diff, nonce, agyReview, pluginRoot }` — `nonce` = the output of `openssl rand -hex 16`, generated fresh for this run and never reused (the sandboxed script has no randomness source; it fences the untrusted diff with this value and refuses to run without it, or when the diff contains it). Build `diff` exactly as the Adversarial Code Review Phase Step 1 prescribes (`git diff main...HEAD`, fallback `git diff HEAD~10..HEAD`). `agyReview` = the value of `$CONDUCTOR_AGY_REVIEW` (read via `bash -c 'echo "$CONDUCTOR_AGY_REVIEW"'`; the Gemini leg runs only when it is `1`), `pluginRoot` = the expanded `$CLAUDE_PLUGIN_ROOT` (the workflow's Gemini agent runs `<pluginRoot>/scripts/gemini-review.sh`).
 4. Invoke `Workflow({ scriptPath: "<resolved path>", args })`.
 5. On the completion notification, read the returned JSON and persist via `state_advance` (the workflow does NOT write state). Field mapping is the conductor's job:
@@ -101,7 +101,7 @@ Run a phase-scoped deterministic Workflow script. **Opt-in only** — never auto
    - `adversarial`: dispatch fix agents for `mustFix` (same pattern as the Hardening Loop — which now includes the `hostPath` containment rule: every fix agent MUST be told the repo root is `hostPath`, be given the file as an absolute path under it, and any `mustFix` finding whose file does not resolve under `hostPath` is dropped and reported, not dispatched), document `disputed` only, then re-run `/conduct workflow hardening` to confirm the score still holds; record `mustFix`/`disputed`/`debateRoundsUsed`/`geminiStatus` into `conductor-state.json.adversarialReview` (`geminiReviewComplete` is true only when `geminiStatus` is `RAN`; `geminiRisk` is null otherwise and is never recorded as a pass).
 6. Commit the state update (git ratchet) — the conductor owns this, not the workflow.
 
-**Prerequisite (hardening)**: a reachable Code Hardener backend. Resolve the base URL from `$CODEHARDENER_URL`, defaulting to `http://localhost:7002`. If unreachable, apply the degradation rules in [Prerequisites](#prerequisites) below — never silently skip.
+**Prerequisite (hardening)**: a reachable Code Hardener backend. Resolve the base URL from `$CODEHARDENER_URL`, defaulting to `http://localhost:4000`. If unreachable, apply the degradation rules in [Prerequisites](#prerequisites) below — never silently skip.
 
 ### If `$ARGUMENTS` starts with "agent-status":
 1. Read `data/agent-quality-registry.json` (relative to plugin root)
@@ -662,21 +662,34 @@ After all implementation and verification phases complete, run the Code Hardener
 ### Prerequisites
 
 - **Code Hardener backend.** Resolve the base URL from `$CODEHARDENER_URL`,
-  defaulting to `http://localhost:7002`. The API base path is `/api/v1`, so
-  requests go to `${CODEHARDENER_URL:-http://localhost:7002}/api/v1/...`.
+  defaulting to `http://localhost:4000` (the port a stock Code Hardener
+  `docker-compose.yml` publishes the backend on). The API base path is
+  `/api/v1`, so requests go to `${CODEHARDENER_URL:-http://localhost:4000}/api/v1/...`.
   Code Hardener is a separate, optional Bulletproof product
-  ([product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is not public).
+  ([product page](https://bulletproofsoftware.ai/projects/codehardener.html)).
   It ships a Docker stack; start it as its own documentation says and export
   `CODEHARDENER_URL` if you publish it on a different host or port.
-- The `X-User-Id` identity (from `$CODEHARDENER_USER`, default
-  `dev@codehardener.local`) must have an active plan with available **scan
-  quota** — `POST /api/v1/scans` is gated by `enforceScanLimit`; an exhausted
-  or zero quota rejects scans before they start.
+- **Authentication.** Make every Code Hardener request with
+  `bash "$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh" GET|POST <path> [json]`,
+  never with a hand-built `curl`. With `CODEHARDENER_API_KEY` set it sends
+  `Authorization: ApiKey <key>` (the key goes to curl on stdin, never on the
+  command line, and is redacted from any output); a production Code Hardener
+  accepts nothing else. Without a key it falls back to `X-User-Id:
+  ${CODEHARDENER_USER:-dev@codehardener.local}` and warns, which only a
+  development-mode Code Hardener (`CODEHARDENER_DEV_HEADER_AUTH=1`, `NODE_ENV`
+  not `production`) accepts. Never print, echo, store or report the key or its
+  value. The key needs `projects:read`, `projects:write`, `scans:read`,
+  `scans:write`, `findings:read`, `reports:read` and `reports:write` (README,
+  Code Hardener section).
+- The key's user (or the `X-User-Id` identity) must have an active plan with
+  available **scan quota** — `POST /api/v1/scans` is gated by
+  `enforceScanLimit`; an exhausted or zero quota rejects scans before they start.
 
 #### When Code Hardener is unreachable
 
 Probe once with a short timeout
-(`curl -sf --max-time 5 "${CODEHARDENER_URL:-http://localhost:7002}/api/v1/health"`).
+(`bash "$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh" health`, which tries
+`/health` and then `/api/v1/health`).
 The gate is **mandatory by default** — it degrades, it is never silently
 skipped, and the outcome is always recorded in `conductor-state.json`:
 
@@ -693,7 +706,7 @@ Record the outcome in `conductor-state.json.hardening`:
 {
   "status": "skipped_unavailable",
   "reason": "codehardener_unreachable",
-  "resolved_url": "http://localhost:7002",
+  "resolved_url": "http://localhost:4000",
   "tier": "MINOR",
   "observed_at": "<ISO-8601>"
 }
@@ -711,33 +724,28 @@ Execute scan-fix-rescan cycles until quality score = 1000 and zero open findings
 
 **For each iteration:**
 
-1. **Trigger scan** via curl:
+1. **Trigger scan** through the request helper (it adds the `Authorization: ApiKey` header from `$CODEHARDENER_API_KEY`; see Prerequisites):
 ```bash
+CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
 # Get or create project
-PROJECT_ID=$(curl -s -X POST "${CODEHARDENER_URL:-http://localhost:7002}"/api/v1/projects \
-  -H "Content-Type: application/json" \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" \
-  -d '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH"}' | jq -r '.data.id // empty')
+PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
+  '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH"}' | jq -r '.data.id // empty')
 
 # Start comprehensive scan
-SCAN_ID=$(curl -s -X POST "${CODEHARDENER_URL:-http://localhost:7002}"/api/v1/scans \
-  -H "Content-Type: application/json" \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" \
-  -d "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\"}" | jq -r '.data.id')
+SCAN_ID=$(bash "$CH" POST /api/v1/scans \
+  "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\"}" | jq -r '.data.id')
 ```
 
 2. **Poll until complete** (max 600s):
 ```bash
-curl -s "${CODEHARDENER_URL:-http://localhost:7002}"/api/v1/scans/$SCAN_ID \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" | jq '.data.status, .data.score, .data.findingsCount'
+bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.status, .data.score, .data.findingsCount'
 ```
 
 3. **Check score**: If score = 1000 and total open findings = 0 → exit loop, proceed to adversarial review.
 
 4. **Fetch open findings**:
 ```bash
-curl -s "${CODEHARDENER_URL:-http://localhost:7002}/api/v1/scans/$SCAN_ID/findings?status=open" \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" | jq '.data'
+bash "$CH" GET "/api/v1/scans/$SCAN_ID/findings?status=open" | jq '.data'
 ```
 
 5. **Group findings by file** and dispatch fix agents via Task tool:
@@ -945,15 +953,13 @@ Write verbose dialog to `docs/adversarial-review-YYYY-MM-DD.md` with format:
 ### Step 7: Generate Final PDF Report
 
 ```bash
-# Generate report via API
-REPORT_ID=$(curl -s -X POST "${CODEHARDENER_URL:-http://localhost:7002}"/api/v1/reports \
-  -H "Content-Type: application/json" \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" \
-  -d "{\"title\": \"Final Hardening Report\", \"reportType\": \"scan_detail\", \"format\": \"markdown\", \"scanId\": \"$LAST_SCAN_ID\"}" | jq -r '.data.id')
+# Generate report via API (request helper: see Code Hardener QA Phase, Prerequisites)
+CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
+REPORT_ID=$(bash "$CH" POST /api/v1/reports \
+  "{\"title\": \"Final Hardening Report\", \"reportType\": \"scan_detail\", \"format\": \"markdown\", \"scanId\": \"$LAST_SCAN_ID\"}" | jq -r '.data.id')
 
 # Download report
-curl -s "${CODEHARDENER_URL:-http://localhost:7002}"/api/v1/reports/$REPORT_ID/download \
-  -H "X-User-Id: ${CODEHARDENER_USER:-dev@codehardener.local}" > docs/hardening-report-$(date +%Y-%m-%d).md
+bash "$CH" GET "/api/v1/reports/$REPORT_ID/download" > docs/hardening-report-$(date +%Y-%m-%d).md
 ```
 
 ---

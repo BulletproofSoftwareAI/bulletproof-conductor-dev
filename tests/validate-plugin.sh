@@ -289,7 +289,7 @@ run_suite() {
     # script's `set -e` would leak into the suite and abort it on its first
     # deliberate non-zero command.
     if env -u SHELLOPTS "$@" > "$log" 2>&1; then
-        pass "$label — $(grep -E '^(OK|RESULT|preflight|gemini-review):' "$log" | tail -1)"
+        pass "$label — $(grep -E '^(OK|RESULT|preflight|gemini-review|codehardener-client):' "$log" | tail -1)"
     else
         fail "$label — see $log"
     fi
@@ -297,6 +297,7 @@ run_suite() {
 run_suite "tests/test-sanitize.py (quoted-secret redaction)" python3 tests/test-sanitize.py
 run_suite "tests/test-session-start-preflight.sh (Code Hardener preflight)" bash tests/test-session-start-preflight.sh
 if command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    run_suite "tests/test-codehardener-client.sh (Code Hardener API-key auth, no key in output)" bash tests/test-codehardener-client.sh
     run_suite "tests/test-gemini-review.sh (opt-in agy leg, no tool auto-approval)" bash tests/test-gemini-review.sh
 else
     skip "node or jq missing — tests/test-gemini-review.sh not run"

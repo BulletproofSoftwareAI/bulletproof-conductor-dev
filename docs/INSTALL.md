@@ -73,7 +73,7 @@ It checks:
 - Hook runtime smoke tests (including `tests/test-hook-injection.sh`)
 - Secrets scan (`gitleaks`)
 - Plugin manifest sanity: required fields, plugin/marketplace version agreement, a CHANGELOG entry for the version, and `claude plugin validate`
-- Unit suites: quoted-secret redaction, the Code Hardener preflight, and the least-privilege agent `tools:` gate
+- Unit suites: quoted-secret redaction, the Code Hardener preflight and API-key requests, and the least-privilege agent `tools:` gate
 
 CI (`.github/workflows/validate.yml`) runs per-check equivalents of most of these, not the script itself; see the README's Validation section.
 

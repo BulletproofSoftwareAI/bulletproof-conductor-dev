@@ -2,6 +2,48 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.12 — 2026-11-30
+
+One fix: the hardening gate works against a stock, production-mode Code Hardener 0.2.2. One pull
+request: #14. This plugin's own marketplace still pins conductor-kernel `0.2.11`. The aggregate
+marketplace pin moves to `conductor-dev--v1.2.12`.
+
+### Behaviour changes — read before upgrading
+
+- **New setting `CODEHARDENER_API_KEY`.** A stock Code Hardener runs `NODE_ENV=production`, where
+  the `X-User-Id` header login is refused (it is honoured only with
+  `CODEHARDENER_DEV_HEADER_AUTH=1` and `NODE_ENV` not `production`), so every request the gate made
+  was rejected. With `CODEHARDENER_API_KEY` set, every Code Hardener request now sends
+  `Authorization: ApiKey <key>` and no `X-User-Id`. Without it the gate falls back to
+  `X-User-Id: $CODEHARDENER_USER` and warns, on stderr and at session start, that only a
+  development-mode Code Hardener accepts it. The README's Code Hardener section lists the seven
+  permissions the key needs (`projects:read`, `projects:write`, `scans:read`, `scans:write`,
+  `findings:read`, `reports:read`, `reports:write`) and how to create it in the dashboard or with
+  the API.
+- **Default URL is `http://localhost:4000`** (was `http://localhost:7002`), the port a stock Code
+  Hardener `docker-compose.yml` publishes the backend on. `CODEHARDENER_URL` still overrides it;
+  if you relied on the old default, set `CODEHARDENER_URL=http://localhost:7002`.
+- **Health probe asks `/health` first**, which is what Code Hardener serves; `/api/v1/health` is
+  kept only as a fallback. Before, the probe asked `/api/v1/health` alone, which a stock Code
+  Hardener answers with 404, so the preflight reported a running Code Hardener as unreachable.
+- **The session-start preflight warns when Code Hardener answers but `CODEHARDENER_API_KEY` is
+  unset.** It used to be silent in that case.
+
+### Added
+
+- `scripts/codehardener-curl.sh`, the one place a Code Hardener request is built
+  (`health`, `GET <path>`, `POST <path> <json>`). It hands the header to curl on stdin
+  (`--config -`), so the key is never on a command line, and replaces every occurrence of the key
+  in curl's output with `[REDACTED]`. It refuses a key or user containing a control character and
+  a path outside `/api/v1/`. `commands/conduct.md` and `workflows/hardening-loop.js` now make every
+  Code Hardener request through it; the workflow takes a new optional `args.pluginRoot` and never
+  receives the key.
+- `tests/test-codehardener-client.sh` (in CI): key set → `Authorization: ApiKey` and no
+  `X-User-Id`; key unset → `X-User-Id` with one warning line; the key never in argv, stdout or
+  stderr; `/health` before `/api/v1/health`; default `http://localhost:4000`; the workflow's scan
+  prompt routes through the helper. `tests/test-session-start-preflight.sh` covers the new probe
+  order, the missing-key warning and that the key never reaches the hook output.
+
 ## 1.2.11 — 2026-11-29
 
 One fix: memory tools under both server registration names. One pull request: #12. This plugin's own

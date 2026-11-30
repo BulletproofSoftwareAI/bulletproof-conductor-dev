@@ -12,7 +12,7 @@ Code's environment. Two ways to set one:
   `<project>/.claude/settings.json`:
 
   ```json
-  { "env": { "CODEHARDENER_URL": "http://localhost:7002" } }
+  { "env": { "CODEHARDENER_URL": "http://localhost:4000" } }
   ```
 
 - **Per shell:** `export CODEHARDENER_URL=...` before starting `claude`.
@@ -22,13 +22,16 @@ value. Copy what you need; leave the rest unset.
 
 ## Code Hardener (optional service)
 
-Code Hardener (a separate Bulletproof product, [product page](https://bulletproofsoftware.ai/projects/codehardener.html); its repository is
-not public) powers the hardening gate. You do not have to run it.
+Code Hardener (a separate Bulletproof product, [product page](https://bulletproofsoftware.ai/projects/codehardener.html),
+[repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) powers the hardening gate. You do not have to run it.
+Every request the gate makes goes through `scripts/codehardener-curl.sh`. The API key's permissions
+and how to create one are in the README, section "Code Hardener".
 
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
-| `CODEHARDENER_URL` | unset → `http://localhost:7002` | `hooks/scripts/session-start.sh`, `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUrl`) | Base URL of the backend; API paths hang off `/api/v1`. |
-| `CODEHARDENER_USER` | `dev@codehardener.local` | `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUser`) | Identity sent as the `X-User-Id` header. |
+| `CODEHARDENER_URL` | unset → `http://localhost:4000` | `hooks/scripts/session-start.sh`, `scripts/codehardener-curl.sh`, `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUrl`) | Base URL of the backend (a stock Code Hardener `docker-compose.yml` publishes it on port 4000); API paths hang off `/api/v1`. Health: `/health`, then `/api/v1/health`. |
+| `CODEHARDENER_API_KEY` | unset | `scripts/codehardener-curl.sh`, `hooks/scripts/session-start.sh` (set or not; the value is never read into a message) | Code Hardener API key, sent as `Authorization: ApiKey <key>` with no `X-User-Id`. Required for a production-mode Code Hardener. Passed to curl on stdin, never on its command line; redacted from any output; never written into `args`, state files or reports. |
+| `CODEHARDENER_USER` | `dev@codehardener.local` | `scripts/codehardener-curl.sh`, `workflows/hardening-loop.js` (as `args.codehardenerUser`) | Fallback when `CODEHARDENER_API_KEY` is unset: sent as the `X-User-Id` header, with a warning. Only a development-mode Code Hardener (`CODEHARDENER_DEV_HEADER_AUTH=1`, `NODE_ENV` not `production`) accepts it. |
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | `commands/conduct.md` (hardening workflow args) | The host directory Code Hardener's Docker stack bind-mounts at `/host-code` (Code Hardener's own `LOCAL_CODE_DIR`). A repo at `$CODEHARDENER_CODE_DIR/org/repo` is scanned as `/host-code/org/repo`. |
 | `CONDUCTOR_SKIP_HARDENING` | unset | `hooks/scripts/session-start.sh` | Any non-empty value silences the session-start preflight (the operator has chosen to proceed without Code Hardener). The gate override itself is `/conduct workflow hardening --allow-unavailable`, which records `status: "skipped_operator_override"`; a skipped gate is never recorded as a pass. |
 
@@ -41,9 +44,10 @@ a SessionStart hook never blocks a session.
 | Situation | Output |
 |-----------|--------|
 | `CONDUCTOR_SKIP_HARDENING` set | silent |
-| `CODEHARDENER_URL` set and `<url>/api/v1/health` answers | silent |
+| `<url>/health` (or `<url>/api/v1/health`) answers and `CODEHARDENER_API_KEY` is set | silent |
+| it answers and `CODEHARDENER_API_KEY` is **not** set | `WARNING:` — the gate will fall back to `X-User-Id`, which only a development-mode Code Hardener accepts |
 | `CODEHARDENER_URL` set and unreachable | `PREFLIGHT:` notice — the gate will block |
-| `CODEHARDENER_URL` **not set**, default `http://localhost:7002` answers | silent (zero-config local install) |
+| `CODEHARDENER_URL` **not set**, default `http://localhost:4000` answers | as the first two rows (zero-config local install) |
 | `CODEHARDENER_URL` **not set**, nothing answers | `WARNING:` — "Code Hardener is not configured", names the variable and the override |
 
 The gate itself (in `commands/conduct.md`) is unchanged: MAJOR and STANDARD

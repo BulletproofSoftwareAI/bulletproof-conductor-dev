@@ -38,7 +38,7 @@ jobs:
             # -e SC1091: sourced files can't be resolved at lint time (paths are runtime-relative).
             shellcheck -x -S error -e SC1091 "$script" || FAIL=1
             echo "::endgroup::"
-          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f -name 'verify-agent-tools.sh')
+          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f \( -name 'verify-agent-tools.sh' -o -name 'codehardener-curl.sh' \))
           [ "$FAIL" -eq 0 ] || { echo "::error::shellcheck errors"; exit 1; }
 
   schema:
@@ -252,6 +252,8 @@ jobs:
         run: bash tests/test-hardening-loop.sh
       - name: Session-start preflight
         run: bash tests/test-session-start-preflight.sh
+      - name: Code Hardener requests send the API key (never X-User-Id with a key set, never the key in output)
+        run: bash tests/test-codehardener-client.sh
 
   gate-contract:
     name: Gate contract (behavioural suite + cross-repo consistency)
