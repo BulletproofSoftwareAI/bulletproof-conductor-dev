@@ -39,7 +39,7 @@ run_hook() {
     local bindir="$1"; shift
     (
         cd "$TMP/proj" || exit 99
-        env -u CODEHARDENER_URL -u CONDUCTOR_SKIP_HARDENING \
+        env -u CODEHARDENER_URL -u CODEHARDENER_API_KEY -u CONDUCTOR_SKIP_HARDENING \
             HOME="$TMP/home" MEMORY_FILE="$TMP/home/MEMORY.md" \
             PATH="$bindir:$PATH" "$@" bash "$HOOK" 2>/dev/null
     )
@@ -67,13 +67,47 @@ else
     bad "configured-but-unreachable: got '$OUT'"
 fi
 
-# 3. Configured + reachable -> silent ({}).
-OUT="$(run_hook "$TMP/bin-up" CODEHARDENER_URL=http://ch.example.com:7002)"
-[ "$OUT" = "{}" ] && ok "configured and reachable is silent" || bad "configured+reachable: got '$OUT'"
+# 3. Configured + reachable + API key set -> silent ({}).
+FAKE_KEY="test-only-key-not-a-credential"
+OUT="$(run_hook "$TMP/bin-up" CODEHARDENER_URL=http://ch.example.com:7002 "CODEHARDENER_API_KEY=$FAKE_KEY")"
+[ "$OUT" = "{}" ] && ok "configured, reachable and keyed is silent" || bad "configured+reachable: got '$OUT'"
 
-# 4. Not configured but the default answers -> silent (zero-config local install).
-OUT="$(run_hook "$TMP/bin-up")"
+# 4. Not configured but the default answers (key set) -> silent (zero-config local install).
+OUT="$(run_hook "$TMP/bin-up" "CODEHARDENER_API_KEY=$FAKE_KEY")"
 [ "$OUT" = "{}" ] && ok "default localhost answering is silent" || bad "default answering: got '$OUT'"
+
+# 4b. Reachable but no API key -> WARNING that X-User-Id works only on a
+#     development-mode Code Hardener (a stock install runs NODE_ENV=production).
+OUT="$(run_hook "$TMP/bin-up" CODEHARDENER_URL=http://ch.example.com:4000)"
+if printf '%s' "$OUT" | jq -e '.systemMessage | startswith("WARNING: CODEHARDENER_API_KEY is not set") and contains("X-User-Id") and contains("development-mode")' >/dev/null 2>&1; then
+    ok "reachable without CODEHARDENER_API_KEY warns that X-User-Id is development-only"
+else
+    bad "reachable without key: got '$OUT'"
+fi
+
+# 4c. The key never appears in the hook's output, whatever the outcome.
+for bin in bin-up bin-down; do
+    OUT="$(run_hook "$TMP/$bin" CODEHARDENER_URL=http://ch.example.com:4000 "CODEHARDENER_API_KEY=$FAKE_KEY")"
+    case "$OUT" in
+        *"$FAKE_KEY"*) bad "the API key leaked into the hook output ($bin)" ;;
+        *) ok "the API key is not in the hook output ($bin)" ;;
+    esac
+done
+
+# 4d. The probe asks <default http://localhost:4000>/health first and
+#     /api/v1/health only when /health does not answer.
+mkdir -p "$TMP/bin-rec"
+printf '#!/bin/sh\nfor a in "$@"; do last="$a"; done\necho "$last" >> "%s"\ncase "$last" in */api/v1/health) exit 0 ;; esac\nexit 22\n' \
+    "$TMP/probes.log" > "$TMP/bin-rec/curl"
+chmod +x "$TMP/bin-rec/curl"
+: > "$TMP/probes.log"
+OUT="$(run_hook "$TMP/bin-rec" "CODEHARDENER_API_KEY=$FAKE_KEY")"
+PROBES="$(tr '\n' ' ' < "$TMP/probes.log")"
+[ "$PROBES" = "http://localhost:4000/health http://localhost:4000/api/v1/health " ] \
+    && ok "health probe: /health first, /api/v1/health as fallback, default port 4000" \
+    || bad "health probe order: '$PROBES'"
+[ "$OUT" = "{}" ] && ok "a deployment that serves only /api/v1/health counts as reachable" \
+    || bad "fallback health path: got '$OUT'"
 
 # 5. Explicit operator opt-out -> silent even when unreachable.
 OUT="$(run_hook "$TMP/bin-down" CONDUCTOR_SKIP_HARDENING=1)"

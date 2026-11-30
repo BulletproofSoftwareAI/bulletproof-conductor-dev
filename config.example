@@ -6,9 +6,16 @@
 # docs/CONFIGURATION.md for defaults and behaviour when unset.
 
 # --- Code Hardener (optional service; powers the hardening gate) -------------
-# Unset: the session-start preflight probes http://localhost:7002 and, if
-# nothing answers, prints a "not configured" WARNING instead of failing.
-CODEHARDENER_URL=http://localhost:7002
+# Unset: the session-start preflight probes http://localhost:4000 (the port a
+# stock Code Hardener install publishes) and, if nothing answers, prints a
+# "not configured" WARNING instead of failing.
+CODEHARDENER_URL=http://localhost:4000
+# API key created in Code Hardener (README, "Code Hardener"). Required for a
+# production-mode Code Hardener. Keep the value out of this file and out of git:
+# export it from your shell profile or a secret manager.
+# CODEHARDENER_API_KEY=
+# Fallback identity, sent as X-User-Id only when CODEHARDENER_API_KEY is unset;
+# only a development-mode Code Hardener accepts it.
 CODEHARDENER_USER=dev@codehardener.local
 # Host directory Code Hardener bind-mounts at /host-code (its LOCAL_CODE_DIR).
 CODEHARDENER_CODE_DIR=$HOME/Code

@@ -1,7 +1,7 @@
 export const meta = {
   name: 'conductor-hardening-loop',
   description: 'Code Hardener scan-fix-rescan loop until score 1000 / zero open findings, max 5 iterations',
-  whenToUse: 'STANDARD/MINOR/MAJOR dev workflows after implementation, when a Code Hardener backend is reachable (args.codehardenerUrl, default http://localhost:7002)',
+  whenToUse: 'STANDARD/MINOR/MAJOR dev workflows after implementation, when a Code Hardener backend is reachable (args.codehardenerUrl, default http://localhost:4000)',
   phases: [
     { title: 'Scan' },
     { title: 'Fix' },
@@ -22,10 +22,17 @@ if (!args || !args.projectName || !args.projectPath || !args.hostPath) {
 const PROJECT = args.projectName;
 const PROJECT_PATH = args.projectPath;
 // Code Hardener base URL. The conductor passes args.codehardenerUrl, resolved
-// from $CODEHARDENER_URL; the default matches the service's own default port.
-const CH_URL = args.codehardenerUrl || 'http://localhost:7002';
-// Identity sent as X-User-Id. Override for a non-default Code Hardener install.
-const CH_USER = args.codehardenerUser || 'dev@codehardener.local';
+// from $CODEHARDENER_URL; the default is the port a stock Code Hardener
+// docker-compose.yml publishes the backend on.
+const CH_URL = args.codehardenerUrl || 'http://localhost:4000';
+// Identity sent as X-User-Id, used ONLY when CODEHARDENER_API_KEY is not set (a
+// development-mode Code Hardener). Unset here = the helper's own default.
+const CH_USER = args.codehardenerUser || '';
+// Every request goes through scripts/codehardener-curl.sh, which reads
+// CODEHARDENER_API_KEY from the agent's environment and sends it as
+// "Authorization: ApiKey <key>". The key is never an arg of this script, never
+// part of a prompt, and never in the returned result. args.pluginRoot is the
+// expanded $CLAUDE_PLUGIN_ROOT; without it the agent's own $CLAUDE_PLUGIN_ROOT is used.
 const MAX_ITER = 5;
 
 // Scanner output is untrusted: finding titles, descriptions and file names are
@@ -72,6 +79,20 @@ const hasControlChar = (s) => /[\u0000-\u001f\u007f]/.test(String(s));
 // git ratchet). Inside single quotes a shell expands nothing; JSON.stringify
 // double-quotes, and $(...), backticks and $VAR still expand inside those.
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+const PLUGIN_ROOT = args.pluginRoot ? String(args.pluginRoot).replace(/\/+$/, '') : '';
+if (PLUGIN_ROOT && (!PLUGIN_ROOT.startsWith('/') || hasControlChar(PLUGIN_ROOT))) {
+  throw new Error('hardening-loop: args.pluginRoot must be an absolute path without control characters');
+}
+if (hasControlChar(CH_URL) || hasControlChar(CH_USER)) {
+  throw new Error('hardening-loop: args.codehardenerUrl / args.codehardenerUser must not contain control characters');
+}
+// The command prefix the scan agent runs for every Code Hardener request. Only
+// conductor-supplied values go into it, each single-quoted.
+const CH_CMD =
+  `CODEHARDENER_URL=${shq(CH_URL)} ` +
+  (CH_USER ? `CODEHARDENER_USER=${shq(CH_USER)} ` : '') +
+  `bash ${PLUGIN_ROOT ? shq(PLUGIN_ROOT + '/scripts/codehardener-curl.sh') : '"$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"'}`;
 
 // Pure-string POSIX normalisation. The Workflow sandbox has no fs/path
 // (workflows/README.md rule 3), so path containment is decided on normalised
@@ -189,7 +210,13 @@ const FIX_SCHEMA = {
 
 const scanPrompt = (iter) =>
   `Run a Code Hardener COMPREHENSIVE scan for project "${PROJECT}" at repo path "${PROJECT_PATH}". ` +
-  `Use the Code Hardener API at ${CH_URL} with header "X-User-Id: ${CH_USER}":\n` +
+  `Use the Code Hardener API at ${CH_URL}. Make EVERY request with this command, never with curl directly:\n` +
+  `  ${CH_CMD} GET <path>\n` +
+  `  ${CH_CMD} POST <path> '<json body>'\n` +
+  `It authenticates for you: it reads CODEHARDENER_API_KEY from the environment and sends it as an ` +
+  `"Authorization: ApiKey" header (when no key is set it falls back to X-User-Id and warns). Do not add an ` +
+  `Authorization or X-User-Id header yourself, and never print, echo or report CODEHARDENER_API_KEY or its value. ` +
+  `A 401 or 403 answer means the key is missing, invalid or lacks a permission: stop and report the response body.\n` +
   `1. GET /api/v1/projects and REUSE the existing project whose name is exactly "${PROJECT}". ` +
   `Only if none exists, POST /api/v1/projects {"name":"${PROJECT}","repositoryUrl":"${PROJECT_PATH}"}. ` +
   `The field is repositoryUrl (a file:// URL as the scanner sees it), NOT repoPath. ` +

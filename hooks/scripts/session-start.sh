@@ -45,11 +45,18 @@ fi
 #
 #   CODEHARDENER_URL set    -> probe it; unreachable => PREFLIGHT notice.
 #   CODEHARDENER_URL unset  -> "not configured": probe the service's default
-#                              (http://localhost:7002) briefly; if nothing
+#                              (http://localhost:4000) briefly; if nothing
 #                              answers, emit a WARNING that names the variable
 #                              instead of asserting a failure. Users who do not
 #                              run Code Hardener get a hint, not an error.
 #   CONDUCTOR_SKIP_HARDENING set -> silent (explicit operator opt-out).
+#   Reachable, CODEHARDENER_API_KEY unset -> WARNING: the gate falls back to
+#                              the X-User-Id header, which only a
+#                              development-mode Code Hardener accepts. The key
+#                              itself is never put into a message.
+#
+# Health: GET <url>/health (what Code Hardener serves), then <url>/api/v1/health
+# as a fallback for a deployment that serves it there. Neither needs a credential.
 #
 # Fail-open: any error here is silent and never disrupts session start.
 # ============================================================================
@@ -71,21 +78,27 @@ _preflight_services() {
     # Operator has explicitly opted out for this run
     [ -n "${CONDUCTOR_SKIP_HARDENING:-}" ] && return 0
 
-    local url health configured max_time msg
+    local url configured max_time msg
     if [ -n "${CODEHARDENER_URL:-}" ]; then
         configured=1
         url="$CODEHARDENER_URL"
         max_time=5
     else
         configured=0
-        url="http://localhost:7002"
+        url="http://localhost:4000"
         max_time=2
     fi
-    health="${url%/}/api/v1/health"
 
-    if command -v curl >/dev/null 2>&1 \
-        && curl -sf --max-time "$max_time" "$health" >/dev/null 2>&1; then
-        return 0
+    local path
+    if command -v curl >/dev/null 2>&1; then
+        for path in /health /api/v1/health; do
+            if curl -sf --max-time "$max_time" "${url%/}${path}" >/dev/null 2>&1; then
+                [ -n "${CODEHARDENER_API_KEY:-}" ] && return 0
+                msg="WARNING: CODEHARDENER_API_KEY is not set, so the hardening gate will send the X-User-Id header to Code Hardener at ${url}, which only a development-mode Code Hardener accepts (CODEHARDENER_DEV_HEADER_AUTH=1, NODE_ENV not production). Create a Code Hardener API key and set CODEHARDENER_API_KEY; see the README's Code Hardener section."
+                jq -cn --arg m "$msg" '{systemMessage: $m}' 2>/dev/null || return 0
+                return 1
+            fi
+        done
     fi
 
     if [ "$configured" -eq 1 ]; then
