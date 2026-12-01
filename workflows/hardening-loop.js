@@ -218,8 +218,10 @@ const scanPrompt = (iter) =>
   `Authorization or X-User-Id header yourself, and never print, echo or report CODEHARDENER_API_KEY or its value. ` +
   `A 401 or 403 answer means the key is missing, invalid or lacks a permission: stop and report the response body.\n` +
   `1. GET /api/v1/projects and REUSE the existing project whose name is exactly "${PROJECT}". ` +
-  `Only if none exists, POST /api/v1/projects {"name":"${PROJECT}","repositoryUrl":"${PROJECT_PATH}"}. ` +
+  `Only if none exists, POST /api/v1/projects {"name":"${PROJECT}","repositoryUrl":"${PROJECT_PATH}","consent":"denied"}. ` +
   `The field is repositoryUrl (a file:// URL as the scanner sees it), NOT repoPath. ` +
+  `"consent" is Code Hardener's required LLM egress-consent decision (400 CONSENT_REQUIRED without it); send ` +
+  `"denied" so the project's code is never sent to an LLM on the operator's behalf. Never send "granted". ` +
   `Do not create a duplicate project — several near-identical ones already accumulate otherwise.\n` +
   `2. POST /api/v1/scans {"projectId":"<id>","profile":"comprehensive"} to start a scan.\n` +
   `3. Poll GET /api/v1/scans/<scanId> until status is terminal. A comprehensive scan runs ~59 tools ` +

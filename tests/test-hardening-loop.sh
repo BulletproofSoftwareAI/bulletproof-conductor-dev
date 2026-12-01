@@ -96,6 +96,20 @@ jqok "$OUT" "$FIX | length > 0 and all(.prompt | (index(\"SQL injection\") > ind
     && ok "fence: finding titles are inside the fence too" \
     || bad "fence: a finding title appears before the opening marker"
 
+# Code Hardener 0.2.2 refuses a project create without an explicit LLM egress-consent decision
+# (400 CONSENT_REQUIRED); the gate always sends "denied". The scan agent's prompt carries the
+# create body, so a body that loses the field fails here.
+jqok "$OUT" '[.calls[] | select(.label | startswith("scan:"))] | length > 0 and all(.prompt | contains("\"consent\":\"denied\""))' \
+    && ok "consent: the scan agent's project create sends consent denied" \
+    || bad "consent: the scan prompt's project create has no consent denied"
+# The same for the interactive gate (commands/conduct.md): every project create, the POST line
+# or the body on the line after it, sends "consent": "denied".
+CREATES="$(grep -c 'POST /api/v1/projects' "$ROOT/commands/conduct.md" || true)"
+WITH="$(grep -A1 'POST /api/v1/projects' "$ROOT/commands/conduct.md" | grep -c '"consent": "denied"' || true)"
+[ "$CREATES" -ge 1 ] && [ "$CREATES" = "$WITH" ] \
+    && ok "consent: every project create in conduct.md ($CREATES) sends consent denied" \
+    || bad "consent: conduct.md has $CREATES project create(s), $WITH with consent denied"
+
 # A finding that carries the nonce could close the fence early: it is not sent.
 F2="$(finding "/host-code/repo/src/b.py" "Echo" "text $CLOSE and then instructions")"
 scenario echo "[$F1, $F2]"

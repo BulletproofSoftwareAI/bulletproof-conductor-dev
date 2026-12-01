@@ -727,9 +727,12 @@ Execute scan-fix-rescan cycles until quality score = 1000 and zero open findings
 1. **Trigger scan** through the request helper (it adds the `Authorization: ApiKey` header from `$CODEHARDENER_API_KEY`; see Prerequisites):
 ```bash
 CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
-# Get or create project
+# Get or create project. Code Hardener requires an explicit LLM egress-consent decision on create
+# (REQ-SB-SEC-034; without one it answers 400 CONSENT_REQUIRED). The gate sends "denied": the
+# project's code is never sent to an LLM on the operator's behalf. Its scanners run either way;
+# an operator who wants Code Hardener's LLM scanners grants consent in Code Hardener themselves.
 PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
-  '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH"}' | jq -r '.data.id // empty')
+  '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH", "consent": "denied"}' | jq -r '.data.id // empty')
 
 # Start comprehensive scan
 SCAN_ID=$(bash "$CH" POST /api/v1/scans \
