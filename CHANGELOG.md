@@ -5,7 +5,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 ## 1.2.13 — 2026-11-30
 
 One fix: the hardening gate's project create works against Code Hardener 0.2.2. One pull
-request. This plugin's own marketplace still pins conductor-kernel `0.2.11`. The aggregate
+request: #15. This plugin's own marketplace still pins conductor-kernel `0.2.11`. The aggregate
 marketplace pin moves to `conductor-dev--v1.2.13`.
 
 ### Fixes
