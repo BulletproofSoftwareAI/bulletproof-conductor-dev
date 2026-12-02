@@ -143,6 +143,8 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 
 Auto-escalation (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook; no hook reads the field): any task touching the `intent.hard_limits[]` should go to STANDARD minimum.
 
+Adoption Default (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook): a request that adopts or updates existing software (installing, upgrading or reviving a third-party or existing codebase, not writing new features) is tiered MINOR whatever the score says. The conductor still shows the score, and only the operator raises the tier, through one question whose answer is recorded as `tier_override: true` with their words in `tier_rationale`.
+
 ## Dev-Domain Agents (18 agents + the dispatcher = 19 files)
 
 Dispatched as `conductor-dev:<name>`, where `<name>` is the agent's frontmatter `name` (for example `conductor-dev:conductor-builder`).

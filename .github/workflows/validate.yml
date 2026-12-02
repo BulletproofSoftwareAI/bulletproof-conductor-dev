@@ -233,6 +233,8 @@ jobs:
         run: python3 tests/test-audit-sink-trust.py
       - name: Dispatch ids resolve and /conduct pre-approves no unscoped shell
         run: python3 tests/test-command-refs.py
+      - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
+        run: python3 tests/test-adoption-default.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools

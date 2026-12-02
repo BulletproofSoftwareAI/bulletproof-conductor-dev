@@ -61,6 +61,10 @@
       "default": false,
       "description": "Whether user has manually overridden the tier"
     },
+    "tier_rationale": {
+      "type": ["string", "null"],
+      "description": "Why the tier differs from the weighted score, in the operator's own words when they chose it (an explicit override, or the answer to the Adoption Default question in agents/conductor.md)"
+    },
     "tier_signals": {
       "type": "object",
       "description": "Individual signal scores used for tier classification",
