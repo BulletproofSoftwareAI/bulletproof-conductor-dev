@@ -32,6 +32,8 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   plugin's `templates/scaffold-compliance.sh` at `conductor-dev--v1.2.13` and the published
   docs-portal 0.2.10 image: the generated `docs/COMPLIANCE-OVERVIEW.md` is listed, opens and
   exports as PDF with the hook unset.
+- **Companion Tools names the BPS.ai Dashboard** (README). The "conductor-dashboard" entry pointed at
+  a repo that was never published; the run shows in the Bulletproof suite's "Current project" panel.
 
 ## 1.2.13 — 2026-11-30
 
