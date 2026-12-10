@@ -2,7 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.2.14 — 2026-12-10
+
+One behaviour change: adopting or updating existing software defaults to tier MINOR (#18). Docs:
+the docs portal needs no doc-sync hook, and Companion Tools names the BPS.ai Dashboard (#19).
+This plugin's own marketplace still pins conductor-kernel `0.2.11`. The aggregate marketplace
+pin moves to `conductor-dev--v1.2.14`.
 
 ### Behaviour changes
 
