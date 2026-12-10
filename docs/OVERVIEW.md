@@ -51,6 +51,8 @@ Five-signal weighted matrix: `scope` 0.25 + `type` 0.20 + `risk` 0.20 + `ambigui
 
 Any task touching `intent.hard_limits[]` should go to STANDARD minimum. This is guidance to the conductor agent (`agents/conductor.md`); no hook reads the field or enforces it.
 
+Adoption Default (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook): a request that adopts or updates existing software (installing, upgrading or reviving a third-party or existing codebase, not writing new features) is tiered MINOR whatever the score says. The conductor still shows the score, and only the operator raises the tier, through one question whose answer is recorded as `tier_override: true` with their words in `tier_rationale`.
+
 ## The dev agents (18 + dispatcher)
 
 Dispatched as `conductor-dev:<name>`, where `<name>` is the frontmatter name (for example `conductor-dev:conductor-builder`). Models are set per agent in frontmatter (`opus[1m]` for the architect/builder/dispatcher, `sonnet` for most specialists, `haiku` for doc-gen and project-setup).

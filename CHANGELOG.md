@@ -4,6 +4,25 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
+### Behaviour changes
+
+- **Adopting or updating existing software defaults to tier MINOR.** A request that installs,
+  deploys, upgrades or revives a third-party or existing codebase, or swaps in a maintained
+  package, rather than writing new features, is tiered MINOR whatever the 5-signal score says
+  (`agents/conductor.md`, "Adoption Default"). Such work scores high on scope and ambiguity
+  because a whole codebase arrives at once, and rescoring the Type signal alone moves it by about
+  0.4, which leaves it at STANDARD with the full phase ladder. The conductor still shows the
+  weighted score, and only the operator raises the tier: one AskUserQuestion (MINOR recommended
+  vs the scored tier), answer recorded as `tier_override: true` with the operator's words in
+  `tier_rationale`. The conductor never raises it on its own, including through the hard-limits
+  auto-escalation; it names the hard limit in the question instead. `/conduct new` applies it at
+  init step 3a, outside the canonical block. Like auto-escalation, this is guidance to the
+  conductor agent; no hook enforces it.
+- **`conductor-state.json` may carry `tier_rationale`** (string or null). The schema forbids
+  unknown properties, so the rationale an override records was reported as a schema warning.
+  `tests/test-adoption-default.py` (in CI and `validate-plugin.sh`) fails without the section,
+  the init step or the schema property.
+
 ### Docs
 
 - **`CONDUCTOR_DOC_SYNC_HOOK` is not needed for the Bulletproof docs portal** (README, Other

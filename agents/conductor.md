@@ -105,6 +105,14 @@ Before dispatching ANY agent, check the task against `conductor-state.json.inten
 | 2.4–3.2 | **STANDARD** | New feature, multi-file changes, API additions |
 | 3.3–4.0 | **MAJOR** | Greenfield build, architectural change, new service |
 
+### Adoption Default (dev domain; overrides the weighted score)
+
+If the request **adopts or updates existing software** rather than building it (installing, deploying or upgrading a third-party or open-source project or an upstream release, reviving a copy of an existing application, swapping in a maintained package), the tier is **MINOR** whatever the weighted score says. Glue code, configuration, patches and a deploy on top of the existing software do not change this. Writing new features into that software is not adoption: score that work normally.
+
+- Still compute and display the 5-signal score, then show: `Adoption default: MINOR (weighted score X → would be <TIER>)`.
+- Only the operator raises it. Ask once with AskUserQuestion (MINOR (Recommended) vs the scored tier, each with its rough effort) and record the operator's choice as `tier_override: true` with their own words in `tier_rationale`; `tier_score` keeps the weighted score. Never raise it on your own, including through the hard-limits auto-escalation in Delegation Boundary Enforcement: name the hard limit in the question instead, so the operator decides with it in view.
+- Why a default and not a signal tweak: adoption work scores high on scope and ambiguity because a whole codebase arrives at once, although most of it was written and tested upstream. Rescoring the Type signal alone moves such a run by about 0.4 (for example 3.0 → 2.6), which leaves it at STANDARD and running the full phase ladder.
+
 ### Tier Classification Protocol
 
 1. Score at session start using the 5-signal matrix
