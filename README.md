@@ -481,7 +481,7 @@ session start and on every request) that only a development-mode Code Hardener a
 ## Companion Tools
 
 - **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
-- **conductor-dashboard *(companion, not yet open-sourced)*** — real-time UI watching `conductor-state.json` via filesystem events
+- **[BPS.ai Dashboard](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)** (in the Bulletproof suite): its "Current project" panel shows the run in the suite's workspace from its `conductor-state.json` (milestones, current step, task counts, gates, last update), and its Project page adds the open decisions. Outside the suite, read `conductor-state.json` directly: it is plain JSON (kernel skill `dashboard-integration`).
 - **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `memory_recall` / `memory_store` in their `tools:`. Each memory tool is listed under both registration names, `mcp__claude-memory__*` and `mcp__bulletproof-memory__*`, so the agents can call the server whether it is registered in Claude Code as `claude-memory` or as `bulletproof-memory` (the name bulletproof-memory's own README uses). Under any other name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration
 - **hookify-plugin *(external)*** — needed only if you write your own `.claude/hookify.*.local.md` rules (none ship here)
