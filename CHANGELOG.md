@@ -5,7 +5,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 ## 1.2.14 — 2026-12-10
 
 One behaviour change: adopting or updating existing software defaults to tier MINOR (#18). Docs:
-the docs portal needs no doc-sync hook, and Companion Tools names the BPS.ai Dashboard (#19).
+the docs portal needs no doc-sync hook (#16), and Companion Tools names the BPS.ai Dashboard (#19).
 This plugin's own marketplace still pins conductor-kernel `0.2.11`. The aggregate marketplace
 pin moves to `conductor-dev--v1.2.14`.
 
