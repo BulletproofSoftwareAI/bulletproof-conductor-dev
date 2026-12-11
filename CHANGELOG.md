@@ -26,6 +26,17 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   - `review_budget` is in `schemas/conductor-state.schema.json`; `audit_emitter.py` (byte-identical with the kernel) emits each new `review_budget.cap_hits` entry as `review_cap_hit` or `review_cap_stop`.
   - New settings: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (`docs/CONFIGURATION.md`). Tests: `tests/test-gemini-review.sh` (budget cases), `tests/test-review-budget-state.py`.
 
+- **A STANDARD or MAJOR build ends at a tagged release candidate with provenance.** Phase 7 now runs the Release Candidate Gate, `scripts/rc-gate.py`, which is on by default. It creates a local annotated tag `vX.Y.Z-rc.N` in the built project only when all of these are present:
+  - the tests pass with coverage recorded;
+  - a SAST, a secrets and a dependency scan ran and their reports are attached, from Code Hardener's recorded scan, then local `semgrep`, `gitleaks` and `trivy`;
+  - a README, plus API docs for an API;
+  - the `bpc report` compliance report.
+
+  Otherwise it refuses with exit 1 and lists every missing item by id. A missing scanner or `bpc` is a listed gap, never a pass.
+  - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
+  - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
+  - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.
+
 ### Changed
 
 - **A PRD without Section 3.6 (Intent Engineering) warns, then the intent is derived or asked; the PRD is never refused for it.** In both run modes, a missing or empty `3.6` or `3.6.1`–`3.6.4` is a `PRD-INTENT-MISSING` warning line in `scripts/prd-intake.py`, counted in the `PRD-CHECK PASS` line, and the check exits `0` when nothing else is missing; the `UserPromptSubmit` hook no longer blocks the prompt for it, including `/conduct --interactive new --prd <path>`. Unattended runs are otherwise unchanged (`PRD-INTENT-TO-DERIVE`, `prd_intake.intent_to_derive`, derived at Phase 1 step 4b for sign-off). Interactive runs record the parts in the new `prd_intake.intent_to_ask`, and at step 4b `scripts/intent-intake.py` returns action `ask` and the conductor asks the operator for them. Before, interactive mode exited `1` and the hook blocked the prompt. Every other required section still fails the check when missing or empty, and input refusals (exit `2`) are unchanged.
@@ -39,16 +50,6 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
 
 ### Added
 
-- **A STANDARD or MAJOR build ends at a tagged release candidate with provenance.** Phase 7 now runs the Release Candidate Gate, `scripts/rc-gate.py`, which is on by default. It creates a local annotated tag `vX.Y.Z-rc.N` in the built project only when all of these are present:
-  - the tests pass with coverage recorded;
-  - a SAST, a secrets and a dependency scan ran and their reports are attached, from Code Hardener's recorded scan, then local `semgrep`, `gitleaks` and `trivy`;
-  - a README, plus API docs for an API;
-  - the `bpc report` compliance report.
-
-  Otherwise it refuses with exit 1 and lists every missing item by id. A missing scanner or `bpc` is a listed gap, never a pass.
-  - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
-  - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
-  - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.
 - **Memory tool references are checked against the memory server's published manifest.** `contracts/bulletproof-memory/mcp-tools-v1.json` is a copy of bulletproof-memory's generated `contracts/mcp-tools-v1.json`. `pin.json` pins it by SHA-256 and records the source commit.
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
   - It runs in CI (`agent-tools`) and in `tests/validate-plugin.sh`. All 45 references found today resolve.
