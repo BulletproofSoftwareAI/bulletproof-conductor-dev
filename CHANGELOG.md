@@ -15,6 +15,12 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
   - It runs in CI (`agent-tools`) and in `tests/validate-plugin.sh`. All 45 references found today resolve.
 
+- **Review loops are capped and external validations are time-boxed.** On the measured 2026-12-11 PRD-to-delivery run the 90-minute cap ended in Phase 2: review rounds had no cap, and one Gemini validation held the run for 595 s although Gemini answered in about 45 s.
+  - `agents/conductor.md` gains a mandatory REVIEW BUDGET section: every review round goes through conductor-kernel's `scripts/review-budget.py round`, whose PASS / REVISE / CARRY_FORWARD / STOP decision overrides every "retry" or "escalate after N attempts" rule. At the cap, blocking findings become open items (`docs/OPEN-ITEMS.md`, the final summary) and the gate is `advisory_pass_with_findings`; a security-critical finding sets the gate to `fail` and ends the run with the reason.
+  - `scripts/gemini-review.sh` takes its limits from `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (default 300 s; was 23 min), enforces them with its own watchdog when `timeout`/`gtimeout` is missing, and ends a timeout with a `BUDGET:` line.
+  - `review_budget` is in `schemas/conductor-state.schema.json`; `audit_emitter.py` (byte-identical with the kernel) emits each new `review_budget.cap_hits` entry as `review_cap_hit` or `review_cap_stop`.
+  - New settings: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (`docs/CONFIGURATION.md`). Tests: `tests/test-gemini-review.sh` (budget cases), `tests/test-review-budget-state.py`.
+
 ## 1.2.14 — 2026-12-10
 
 One behaviour change: adopting or updating existing software defaults to tier MINOR (#18). Docs:

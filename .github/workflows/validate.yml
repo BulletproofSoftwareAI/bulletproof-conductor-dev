@@ -239,6 +239,8 @@ jobs:
         run: python3 tests/test-command-refs.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
         run: python3 tests/test-adoption-default.py
+      - name: Review budget state is schema-valid, a stopped gate blocks the phase exit, cap hits are audit events
+        run: python3 tests/test-review-budget-state.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools

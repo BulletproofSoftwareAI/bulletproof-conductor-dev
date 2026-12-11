@@ -22,6 +22,16 @@ CODEHARDENER_CODE_DIR=$HOME/Code
 # Any non-empty value silences the preflight when you do not run Code Hardener.
 # CONDUCTOR_SKIP_HARDENING=1
 
+# --- Review budget (read by conductor-kernel's scripts/review-budget.py) --------
+# Review rounds per review gate (default 2; 3 in phases 3, 3.5 and 4). At the cap
+# the blocking findings become open items and the phase continues; a
+# security-critical one stops the run.
+# CONDUCTOR_REVIEW_MAX_ROUNDS=2
+# One phase only ("." becomes "_"):
+# CONDUCTOR_REVIEW_MAX_ROUNDS_P3=3
+# Wall-clock budget of one external (agy/Gemini) validation or review, seconds:
+# CONDUCTOR_VALIDATION_BUDGET_SECONDS=300
+
 # --- Optional integrations ---------------------------------------------------
 # Executable run with a generated compliance document path (e.g. a vault sync).
 # CONDUCTOR_DOC_SYNC_HOOK=/path/to/your/sync-script
