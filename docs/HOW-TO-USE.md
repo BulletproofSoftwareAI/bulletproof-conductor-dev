@@ -35,7 +35,7 @@ Put the PRD in the project as Markdown and name it with `--prd`:
 /conduct new --prd docs/prd.md Build the API described in the PRD   # optional description
 ```
 
-Before anything starts, `scripts/prd-intake.py` checks the PRD against the 66 required sections of the BRD template built into `conductor-kernel:research` (listed in `schemas/prd-v1.sections.json`; print them with `python3 scripts/prd-intake.py sections`). A section counts when a heading has the template's number and title (or the title alone, unnumbered) and has content under it. Case, punctuation, parenthetical notes such as `(MANDATORY)` and the heading level do not matter.
+Before anything starts, `scripts/prd-intake.py` checks the PRD against the 66 required sections of the BRD template built into `conductor-kernel:research` (listed in `schemas/prd-v1.sections.json`; print them with `python3 scripts/prd-intake.py sections`). Headings are Markdown `#` headings; underlined (setext) headings and headings inside code blocks or HTML comments do not count. A section counts when a heading has the template's number and title (or the title alone, unnumbered) and has content under it. Case, punctuation, parenthetical notes such as `(MANDATORY)` and the heading level do not matter.
 
 If a section is missing or empty, the command stops before any tier classification, state file or agent, and lists each one:
 
@@ -45,7 +45,7 @@ PRD-EMPTY-SECTION 7.3 UAT Plan (line 187): the heading is there but has no conte
 PRD-CHECK FAIL PRD.md (prd/v1): 2 of 66 required sections missing or empty (1 missing, 1 empty). Nothing was started. Fix the PRD and run the command again.
 ```
 
-The PRD must be a `.md` or `.markdown` file inside the project directory, at most 4 MiB of UTF-8 text. A path that leaves the project (`..`, an absolute path elsewhere, or a symlink that points outside) is refused, as are missing, empty, binary, PDF and Word files. Convert a PDF or Word PRD to Markdown first, for example `pandoc prd.docx -t gfm -o PRD.md`.
+A section with only a comment, a rule or a bare placeholder (`TBD`, `TODO`, `[...]`) counts as empty. The PRD must be a `.md` or `.markdown` file inside the project directory, at most 4 MiB and 50,000 lines of UTF-8 text. A path that leaves the project (`..`, an absolute path elsewhere, or a symlink that points outside) is refused, as are missing, empty, binary, PDF and Word files. Convert a PDF or Word PRD to Markdown first, for example `pandoc prd.docx -t gfm -o PRD.md`.
 
 A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_intake`, and the PRD becomes the BRD for Phase 0 and Phase 1.
 

@@ -26,7 +26,8 @@ Exit codes (check)
   0  the PRD has every required section, each with content
   1  one or more required sections are missing or empty (each is named on its own line)
   2  the input was refused or the call was malformed: no such file, outside the project,
-     symlink escape, not a regular file, empty, binary or not UTF-8, too large, or not Markdown
+     symlink escape, not a regular file, empty, binary or not UTF-8, over 4 MiB or 50,000 lines,
+     or not Markdown
   3  internal error: the section list is missing or invalid
 
 Only the Python standard library is used.
@@ -47,6 +48,7 @@ PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECTIONS_FILE = os.path.join(PLUGIN_ROOT, "schemas", "prd-v1.sections.json")
 
 MAX_BYTES = 4 * 1024 * 1024
+MAX_LINES = 50_000  # a real PRD is hundreds of lines; this bounds the check to well under a second
 MARKDOWN_SUFFIXES = (".md", ".markdown")
 CONVERTIBLE_SUFFIXES = (".pdf", ".docx", ".doc", ".odt", ".rtf", ".pages")
 
@@ -55,11 +57,14 @@ EXIT_PASS, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERNAL = 0, 1, 2, 3
 TEMPLATE_START = "### BRD Template"
 TEMPLATE_END = "### BRD Creation Process"
 
-_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+# Every pattern here runs in linear time on any input: no nested or overlapping quantifiers.
+# The PRD comes from outside the project's authors, and the hook has a 15-second budget.
+_ATX_OPEN = re.compile(r" {0,3}(#{1,6})(?=[ \t]|$)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_NUMBERED = re.compile(r"^(\d+(?:\.\d+)*)\.?[ \t]+(.+)$")
+_NUMBERED = re.compile(r"^(\d+(?:\.\d+)*)\.?[ \t]+(\S.*)$")
 _HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_PLACEHOLDER_LINE = re.compile(r"^(?:\[[^\]]*\]|tbd|todo|tba|\.\.\.|…)\.?$", re.I)
+_PLACEHOLDER_LINE = re.compile(r"^(?:\[[^\]]*\]|tbd|todo|tba|\.\.\.|…)[.!?:;]*$", re.I)
+MAX_TITLE = 512  # longer heading titles are cut before matching; every template title is far shorter
 
 
 class Refused(Exception):
@@ -74,6 +79,7 @@ class Refused(Exception):
 # ---------------------------------------------------------------- Markdown headings
 
 def _strip_inline(text: str) -> str:
+    text = text[:MAX_TITLE]
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # [text](url) -> text
     return re.sub(r"[*_`]", "", text).strip()
 
@@ -96,50 +102,94 @@ def split_number(title: str):
     return None, title
 
 
-def parse_headings(lines):
-    """ATX headings outside fenced code blocks: list of dicts with level, number, title, line (1-based)."""
-    out = []
+def _atx(line: str):
+    """(level, title) for an ATX heading line, else None. Linear: no backtracking regex."""
+    m = _ATX_OPEN.match(line)
+    if not m:
+        return None
+    rest = line[m.end():].strip(" \t")
+    closed = rest.rstrip("#")
+    if closed != rest and (not closed or closed[-1] in " \t"):
+        rest = closed.rstrip(" \t")  # optional closing sequence: `## Title ##`
+    return len(m.group(1)), rest
+
+
+def _strip_comments(line: str, in_comment: bool):
+    """Remove HTML comments from one line. Returns (visible text, still inside a comment).
+
+    One left-to-right scan with str.find, so an unclosed `<!--` costs one pass, not one per line.
+    """
+    out, pos = [], 0
+    while True:
+        if in_comment:
+            close = line.find("-->", pos)
+            if close < 0:
+                return "".join(out), True
+            pos, in_comment = close + 3, False
+        else:
+            open_ = line.find("<!--", pos)
+            if open_ < 0:
+                out.append(line[pos:])
+                return "".join(out), False
+            out.append(line[pos:open_])
+            pos, in_comment = open_ + 4, True
+
+
+def scan_markdown(lines):
+    """One linear pass over the PRD. Returns (headings, content) where content[i] says whether
+    line i (0-based) is section content.
+
+    Headings are ATX headings outside fenced code and HTML comments; a heading inside a comment
+    does not exist. Content is any visible line that is not a heading, blank, a horizontal rule or
+    a bare placeholder (TBD, TODO, [..], ...), with HTML comments removed. Code counts as content.
+    """
+    headings, content = [], [False] * len(lines)
     fence = None  # (char, length) of the open fence
+    in_comment = False
     for i, line in enumerate(lines):
-        fm = _FENCE.match(line)
-        if fence is None:
+        if fence is not None:
+            fm = _FENCE.match(line)
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= fence[1] and not fm.group(2).strip():
+                fence = None
+            else:
+                content[i] = bool(line.strip())
+            continue
+        started_in_comment = in_comment
+        visible, in_comment = _strip_comments(line, in_comment)
+        if not started_in_comment and visible == line:
+            fm = _FENCE.match(line)
             if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
                 fence = (fm.group(1)[0], len(fm.group(1)))
                 continue
-        else:
-            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= fence[1] and not fm.group(2).strip():
-                fence = None
-            continue
-        hm = _ATX.match(line)
-        if hm:
-            raw = (hm.group(2) or "").strip()
-            number, title = split_number(raw)
-            out.append({"level": len(hm.group(1)), "number": number, "title": title, "raw": raw, "line": i + 1})
-    return out
+        if not started_in_comment:
+            h = _atx(visible)
+            if h is not None:
+                raw = h[1][:MAX_TITLE]
+                number, title = split_number(raw)
+                headings.append({"level": h[0], "number": number, "title": title, "raw": raw, "line": i + 1})
+                continue
+        s = visible.strip()
+        if s and not _HR.match(visible) and not _PLACEHOLDER_LINE.match(re.sub(r"[*_`]", "", s)):
+            content[i] = True
+    return headings, content
 
 
-def _is_content(line: str) -> bool:
-    s = line.strip()
-    if not s or _HR.match(line) or _ATX.match(line):
-        return False
-    return not _PLACEHOLDER_LINE.match(s)
+def parse_headings(lines):
+    """ATX headings outside fenced code and HTML comments: dicts with level, number, title, line (1-based)."""
+    return scan_markdown(lines)[0]
 
 
-def section_has_content(lines, headings, idx) -> bool:
-    """True when heading idx has content before the next heading of the same or a higher level.
-
-    Child headings belong to the section, so a parent whose text sits in its subsections counts
-    as filled. HTML comments, horizontal rules and a bare placeholder (TBD, TODO, [..], ...) do not.
-    """
-    h = headings[idx]
-    end = len(lines)
-    for nxt in headings[idx + 1:]:
-        if nxt["level"] <= h["level"]:
-            end = nxt["line"] - 1
-            break
-    body = "\n".join(lines[h["line"]:end])
-    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    return any(_is_content(line) for line in body.split("\n"))
+def section_spans(headings, n_lines):
+    """For each heading, the 0-based [start, end) line range of its body, children included."""
+    spans, stack = [None] * len(headings), []
+    for idx, h in enumerate(headings):
+        while stack and headings[stack[-1]]["level"] >= h["level"]:
+            j = stack.pop()
+            spans[j] = (headings[j]["line"], h["line"] - 1)
+        stack.append(idx)
+    for j in stack:
+        spans[j] = (headings[j]["line"], n_lines)
+    return spans
 
 
 # ---------------------------------------------------------------- the template's section list
@@ -205,26 +255,35 @@ def _heading_label(h) -> str:
 # ---------------------------------------------------------------- the check
 
 def check_sections(text: str, sections):
-    """Return (missing, empty): each a list of dicts naming the template section."""
+    """Return (missing, empty): each a list of dicts naming the template section.
+
+    Linear in the PRD size: one scan, prefix sums over the content flags, and a title index.
+    """
     lines = text.split("\n")
-    headings = parse_headings(lines)
+    headings, content = scan_markdown(lines)
+    prefix = [0]
+    for flag in content:
+        prefix.append(prefix[-1] + flag)
+    spans = section_spans(headings, len(lines))
+    filled = [prefix[b] - prefix[a] > 0 for a, b in spans]
+    by_title, by_number = {}, {}
+    for idx, h in enumerate(headings):
+        by_title.setdefault(normalize_title(h["title"]), []).append(idx)
+        if h["number"] is not None:
+            by_number.setdefault(h["number"], []).append(idx)
     missing, empty = [], []
     for sec in sections:
-        want = normalize_title(sec["title"])
-        matches = []
-        for idx, h in enumerate(headings):
-            if normalize_title(h["title"]) != want:
-                continue
-            if sec.get("number") is None or h["number"] is None or h["number"] == sec["number"]:
-                matches.append(idx)
+        matches = [idx for idx in by_title.get(normalize_title(sec["title"]), [])
+                   if sec.get("number") is None or headings[idx]["number"] is None
+                   or headings[idx]["number"] == sec["number"]]
         if not matches:
             entry = {"number": sec.get("number"), "title": sec["title"], "level": sec.get("level", 2)}
-            if sec.get("number"):
-                same_number = [h for h in headings if h["number"] == sec["number"]]
-                if same_number:
-                    entry["found"] = {"heading": _heading_label(same_number[0]), "line": same_number[0]["line"]}
+            same_number = by_number.get(sec.get("number") or "", [])
+            if same_number:
+                first = headings[same_number[0]]
+                entry["found"] = {"heading": _heading_label(first), "line": first["line"]}
             missing.append(entry)
-        elif not any(section_has_content(lines, headings, idx) for idx in matches):
+        elif not any(filled[idx] for idx in matches):
             empty.append({"number": sec.get("number"), "title": sec["title"], "line": headings[matches[0]]["line"]})
     return missing, empty
 
@@ -330,6 +389,9 @@ def decode_prd(display: str, data: bytes) -> str:
         raise Refused("PRD-BINARY", f"{display}: not UTF-8 text (invalid byte at offset {exc.start})")
     if not text.strip():
         raise Refused("PRD-EMPTY", f"{display}: the file has only whitespace")
+    n_lines = text.count("\n") + text.count("\r") + 1
+    if n_lines > MAX_LINES:
+        raise Refused("PRD-TOO-LARGE", f"{display}: more than {MAX_LINES} lines; the limit is {MAX_LINES}")
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -382,8 +444,8 @@ def format_text(res) -> str:
 
 # ---------------------------------------------------------------- hook mode
 
-_PROMPT = re.compile(r"^\s*/(?:conductor-dev:)?conduct[ \t]+new[ \t]+--prd(?:=|[ \t]+)(.*)$", re.S)
-_PROMPT_NO_PATH = re.compile(r"^\s*/(?:conductor-dev:)?conduct[ \t]+new[ \t]+--prd[ \t]*$")
+_PROMPT = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd(?:=|\s+)(.*)\Z", re.S)
+_PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*\Z")
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
 
 

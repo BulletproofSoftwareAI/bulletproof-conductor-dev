@@ -190,6 +190,42 @@ try:
     rec("a heading inside a fenced code block does not count",
         [pi.section_label(m) for m in missing] == ["12. Approvals"])
 
+    commented = "<!--\n" + complete + "\n-->\n"
+    missing, _ = pi.check_sections(commented, sections)
+    rec("headings inside an HTML comment do not exist (a fully commented-out PRD has every section missing)",
+        len(missing) == len(sections), f"missing={len(missing)}")
+    tail = complete.replace("## 12. Approvals\n", "<!-- old\n--> ## 12. Approvals\n")
+    missing, _ = pi.check_sections(tail, sections)
+    rec("text after a comment closes mid-line is not a heading",
+        tail != complete and [pi.section_label(m) for m in missing] == ["12. Approvals"], repr(missing)[:200])
+    shouty ="\n".join("TBD!" if l and not l.startswith("#") and "Notes API" in l else l for l in lines)
+    _, empty = pi.check_sections(shouty, sections)
+    rec("a bare placeholder with trailing punctuation (TBD!) is still empty", len(empty) == len(sections), f"empty={len(empty)}")
+
+    # ------------------------------------------------------------ crafted inputs stay fast
+    # The hook has a 15-second budget. Each of these took 7-50 s (or never finished) with the
+    # first, backtracking parser; each must now finish well inside the budget.
+    import time
+    budget = 5.0
+    near_cap = "## Document Control\n" + "### 1.2 Foo <!-- x -->\n" * (pi.MAX_LINES - 10)
+    slow_inputs = {
+        f"{pi.MAX_LINES - 9} lines, nearly all numbered headings with comments": near_cap,
+        "100 KB of unclosed <!-- lines": "## Document Control\n" + "<!--\n" * 20000,
+        "a heading with 40,000 spaces before its last word": "# a" + " " * 40000 + "b\n",
+        "a heading of 1 MB of [ characters": "# " + "[" * (1 << 20) + "\n",
+        "a heading of 1 MB of ( characters": "## 1. " + "(" * (1 << 20) + "\n",
+        "4 MB of alternating headings and comments": ("## x <!--\n-->\n" * 300000)[: pi.MAX_BYTES - 16],
+        "a 4 MB line of spaces and #": "#" + " #" * (pi.MAX_BYTES // 2 - 4) + "\n",
+    }
+    for name, text in slow_inputs.items():
+        f = proj / "slow.md"
+        f.write_text(text)
+        t0 = time.monotonic()
+        code, out, err = hook("/conductor-dev:conduct new --prd slow.md", proj)
+        took = time.monotonic() - t0
+        rec(f"crafted input checked in under {budget:.0f} s and blocked: {name}", took < budget and code == 2,
+            f"took {took:.1f} s rc={code} {err[:120]}")
+
     # ------------------------------------------------------------ refused inputs
     def refused(name, args, want_code, cwd=proj, absent=None):
         code, out, err = run(["check", "--prd"] + args, cwd)
@@ -223,6 +259,8 @@ try:
     with open(proj / "huge.md", "wb") as fh:
         fh.write(b"# x\n" + b"a" * (pi.MAX_BYTES + 10))
     refused("a file over 4 MiB is refused (PRD-TOO-LARGE)", ["huge.md"], "PRD-TOO-LARGE")
+    (proj / "long.md").write_text("x\n" * (pi.MAX_LINES + 1))
+    refused(f"a file over {pi.MAX_LINES} lines is refused (PRD-TOO-LARGE)", ["long.md"], "PRD-TOO-LARGE")
     code, out, err = run(["check", "--prd", ""], proj)
     rec("an empty --prd value is refused (PRD-USAGE, exit 2)", code == 2 and "PRD-USAGE" in err, err)
 
@@ -275,6 +313,9 @@ try:
     rec("hook: traversal through the short /conduct name is blocked", code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err)
     code, out, err = hook("/conductor-dev:conduct new --prd nope.md", proj)
     rec("hook: a missing file blocks the prompt", code == 2 and "PRD-NOT-FOUND" in err)
+    for prompt in ("/conduct new --prd\nnope.md", "/conduct new\n--prd nope.md", "/conductor-dev:conduct\tnew \n --prd=nope.md"):
+        code, out, err = hook(prompt, proj)
+        rec(f"hook: a line break inside the command does not slip past: {prompt!r}", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err}")
     code, out, err = hook("/conductor-dev:conduct new --prd", proj)
     rec("hook: --prd with no path blocks with PRD-USAGE", code == 2 and "PRD-USAGE" in err, err)
     shutil.copy(proj / "PRD.md", proj / "my prd.md")
