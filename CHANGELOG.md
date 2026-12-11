@@ -2,6 +2,21 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **A STANDARD or MAJOR build ends at a tagged release candidate with provenance.** Phase 7 now runs the Release Candidate Gate, `scripts/rc-gate.py`, which is on by default. It creates a local annotated tag `vX.Y.Z-rc.N` in the built project only when all of these are present:
+  - the tests pass with coverage recorded;
+  - a SAST, a secrets and a dependency scan ran and their reports are attached, from Code Hardener's recorded scan, then local `semgrep`, `gitleaks` and `trivy`;
+  - a README, plus API docs for an API;
+  - the `bpc report` compliance report.
+
+  Otherwise it refuses with exit 1 and lists every missing item by id. A missing scanner or `bpc` is a listed gap, never a pass.
+  - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
+  - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
+  - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.
+
 ## 1.2.15 — 2026-12-11
 
 No behaviour change. One new CI check: every memory tool reference is tested against the pinned

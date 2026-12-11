@@ -240,6 +240,21 @@ jobs:
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
         run: python3 tests/test-adoption-default.py
 
+  rc-gate:
+    name: Release-candidate gate (tags only a complete build, names every missing item)
+    runs-on: ${{ vars.BP_RUNNER_LINUX || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      # The gate runs a fixture project's tests with pytest under coverage.py, and the suite
+      # checks the state patch against the schema. Pinned releases, all older than 14 days.
+      - name: Install pytest, coverage and jsonschema
+        run: pip install --quiet pytest==8.3.5 coverage==7.6.12 jsonschema==4.23.0
+      - name: Fixture projects are tagged when complete and refused, by item, when not
+        run: python3 tests/test-rc-gate.py
+
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools
     runs-on: ${{ vars.BP_RUNNER_LINUX || 'ubuntu-latest' }}

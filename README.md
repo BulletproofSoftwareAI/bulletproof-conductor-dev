@@ -126,6 +126,9 @@ is missing report SKIP rather than failing.
 # Validate completeness before release
 /conduct validate
 
+# Run the release-candidate gate now (the Phase 7 closeout runs it for STANDARD and MAJOR builds)
+/conduct rc
+
 # Reset (deletes conductor-state.json — irreversible)
 /conduct reset
 ```
@@ -225,6 +228,35 @@ no mandatory step can be skipped. Trigger with `/conduct workflow hardening` or
 enforcement, human-approval gates, and the git ratchet; the scripts return validated JSON the
 conductor persists. Verified structurally and at the Code Hardener `/api/v1` contract level.
 See `workflows/README.md` for authoring rules.
+
+## Release Candidate Gate (on by default)
+
+A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor runs
+`scripts/rc-gate.py` in the built project. The script creates a local annotated tag
+`vX.Y.Z-rc.N` (never pushed) only when all of these are present:
+
+- the tests pass with coverage recorded;
+- a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
+  Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
+  `gitleaks` and `trivy`;
+- a README, plus API docs when the project is an API;
+- the compliance report from `bpc report` (bulletproof-compliance).
+
+Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
+installed is a listed gap, never a pass. The tests and scanners run in the working tree, so the
+gate also refuses uncommitted changes and ignored files other than installed dependencies,
+virtual environments, tool caches and local env files. The project's tests, build and scanners
+never see the gate's own credentials (`CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE`,
+`CODEHARDENER_API_KEY`).
+
+On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
+digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an
+`rc-manifest.json` of their digests to `.conductor/rc/<tag>/`. The level reached is **SLSA Build
+L1**: Build L2 needs provenance signed by a hosted build platform, so the gate does not claim it.
+`/conduct rc` runs the same gate on demand. Rules and the remediation loop are in
+[`commands/conduct.md`](commands/conduct.md), "Release Candidate Gate". Optional per-project
+settings (`test_command`, `coverage_report`, `min_coverage`, `api`, `build_command`, `artifacts`)
+go in `.conductor/rc-gate.json`.
 
 ## Hookify Enforcement (operator-authored, not shipped)
 
@@ -477,6 +509,10 @@ session start and on every request) that only a development-mode Code Hardener a
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `CONDUCTOR_KERNEL_ROOT` | — | Absolute path to the installed `conductor-kernel` plugin directory. Required by `/conduct refresh-skill-index`, `skill publish`, `promote-skill` and `promote-skill-patch` and by the code-mode dispatch path, which run kernel scripts from `$CONDUCTOR_KERNEL_ROOT/scripts/`; they stop with an error naming the variable when it is unset. |
+| `CONDUCTOR_RC_SIGNING_KEY` | — | Path to an Ed25519 or ECDSA private key (PEM). When set, the release-candidate gate signs its provenance with it and publishes the public half beside the evidence; a key it cannot use refuses the tag. `CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE` unlocks an encrypted key. Unset means unsigned provenance. |
+| `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
+| `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
+| `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 

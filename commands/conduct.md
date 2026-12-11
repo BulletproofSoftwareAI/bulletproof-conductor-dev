@@ -1,6 +1,6 @@
 ---
 description: "Orchestrate multi-agent development workflows with tiered quality gates"
-argument-hint: "[new <desc> | resume | status | reset | validate | agent-status | agent-suspend <name> | agent-unsuspend <name> | workflow <hardening|adversarial> | refresh-skill-index | skill publish <slug> | promote-skill <slug> | promote-skill-patch <patch_path>]"
+argument-hint: "[new <desc> | resume | status | reset | validate | agent-status | agent-suspend <name> | agent-unsuspend <name> | workflow <hardening|adversarial> | rc [--version X.Y.Z] | refresh-skill-index | skill publish <slug> | promote-skill <slug> | promote-skill-patch <patch_path>]"
 allowed-tools: ["Read", "Write", "Edit", "Glob", "Grep", "Task", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "AskUserQuestion", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git rev-parse:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(jq:*)", "Bash(mktemp)", "Bash(openssl rand:*)"]
 ---
 
@@ -16,7 +16,7 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 
 - `Write` and `Edit` are required: the conductor persists `conductor-state.json` and `BRD-tracker.json` with them, and the phase-gate hook (`hooks/scripts/post-state-write.sh`) fires only on those two tools.
 - `Bash` is pre-approved for these command prefixes only: `git status`, `git diff`, `git log`, `git rev-parse` (evidence and the review diff), `git add` and `git commit` (the git ratchet), `jq`, `mktemp`, and `openssl rand` (the review nonce).
-- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
+- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, the release-candidate gate (`python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py"`), the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
 
 ## Argument Routing
 
@@ -102,6 +102,17 @@ Run a phase-scoped deterministic Workflow script. **Opt-in only** — never auto
 6. Commit the state update (git ratchet) — the conductor owns this, not the workflow.
 
 **Prerequisite (hardening)**: a reachable Code Hardener backend. Resolve the base URL from `$CODEHARDENER_URL`, defaulting to `http://localhost:4000`. If unreachable, apply the degradation rules in [Prerequisites](#prerequisites) below — never silently skip.
+
+### If `$ARGUMENTS` starts with "rc":
+
+Run the [Release Candidate Gate](#release-candidate-gate-standard--major-tiers-on-by-default) now, on the project in the current directory, whatever phase the workflow is in. It is the same gate the closeout runs.
+
+**Invocation**: `/conduct rc [--version X.Y.Z]`
+
+**Behavior**:
+1. Run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json`, adding `--version X.Y.Z` only when the operator gave one (the script refuses anything that is not `X.Y.Z` with exit 2).
+2. Display the outcome: on exit 0 the tag, the provenance path and the SLSA level the script states; on exit 1 every entry of `missing` (`item`: `detail`) exactly as the script reported it.
+3. If `conductor-state.json` exists, write the script's `state_patch.release_candidate` into it with Write/Edit (never with Bash) and commit it (git ratchet).
 
 ### If `$ARGUMENTS` starts with "agent-status":
 1. Read `data/agent-quality-registry.json` (relative to plugin root)
@@ -734,9 +745,11 @@ CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
 PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
   '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH", "consent": "denied"}' | jq -r '.data.id // empty')
 
-# Start comprehensive scan
+# Start comprehensive scan, tied to the commit it scans (the Release Candidate Gate counts a
+# Code Hardener scan only for the commit it tags)
+COMMIT=$(git rev-parse HEAD)
 SCAN_ID=$(bash "$CH" POST /api/v1/scans \
-  "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\"}" | jq -r '.data.id')
+  "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
 ```
 
 2. **Poll until complete** (max 600s):
@@ -964,6 +977,37 @@ REPORT_ID=$(bash "$CH" POST /api/v1/reports \
 # Download report
 bash "$CH" GET "/api/v1/reports/$REPORT_ID/download" > docs/hardening-report-$(date +%Y-%m-%d).md
 ```
+
+---
+
+## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)
+
+A STANDARD or MAJOR build ends at a tagged release candidate: a local annotated tag `vX.Y.Z-rc.N` in the built project, with provenance. The gate is a script, so the decision to tag is code, not prose: `scripts/rc-gate.py` refuses to tag unless every item below is present, and when it refuses it lists exactly what is missing. It runs in Phase 7 after the compliance overview (`agents/conductor.md`), and on demand with `/conduct rc`. MINOR and TRIVIAL builds may run it with `/conduct rc`; the closeout does not run it for them.
+
+```bash
+python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json   # exit 0 tagged, 1 refused, 2 usage error
+```
+
+| Item (`missing[].item`) | Present when |
+|---|---|
+| `git`, `clean_tree` | the project is the top of a git repository with a commit, and nothing outside `.conductor/rc/`, `.conductor/change-log.jsonl`, `.conductor-cache/`, `compliance-evidence/attestations/` and the state files is uncommitted (so `.conductor/rc-gate.json` must be committed). Ignored files count too: an ignored path other than installed dependencies and virtual environments, tool caches, editor folders, coverage output and local env files is refused, because the tests, scanners and build would read it |
+| `version` | `[project].version` in `pyproject.toml`, `version` in `package.json`, or `--version`, as `X.Y.Z`, and `vX.Y.Z` is not already tagged |
+| `tests` | the suite ran and passed: pytest under coverage.py for a Python project (at least one test passed, not all skipped), `npm test` for a `package.json` test script, or the `test_command` in `.conductor/rc-gate.json` |
+| `coverage` | that run recorded a coverage figure (coverage.py JSON, Istanbul JSON, LCOV or Cobertura), at least `min_coverage` when `.conductor/rc-gate.json` sets one |
+| `scan_sast`, `scan_secrets`, `scan_dependencies` | a scan of that category ran and its report is attached. Code Hardener's recorded scan (`CODEHARDENER_URL` set, `hardening.lastScanId` in state) counts for the categories its scanners covered, but only when it is completed and records the commit being tagged (`commitSha`, which the hardening loop sends; re-run the loop after the last code change). Local `semgrep`, `gitleaks` and `trivy` cover the rest. A scanner that is not installed or fails is a gap, named with the reason; it is never a pass |
+| `readme`, `api_docs` | a README with real content; API docs (an OpenAPI document or `docs/API.md`) when the project is an API (`api` in `.conductor/rc-gate.json` decides; otherwise `project_characteristics.has_api: true` or an API framework dependency; the state file can add the requirement but not waive it) |
+| `compliance_report` | `bpc report` (bulletproof-compliance) ran and wrote its report. Without `bpc` on `PATH` (or `BPC_BIN`) this is a gap |
+
+When nothing is missing the script writes the provenance (an in-toto statement with a SLSA v1 predicate, as a DSSE envelope) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It covers the commit, the build inputs (the commit and every manifest and lock file) and the sha256 of every artifact (the source archive of the commit, plus `artifacts` from `.conductor/rc-gate.json`). The script then runs `bpc report`, so the compliance report sees that provenance, writes `.conductor/rc/<tag>/rc-manifest.json` with the digest of every evidence file, and creates the tag; the tag message carries the summary and the manifest's sha256. The tag is never pushed.
+
+**SLSA level, as the script states it:** Build L1. The envelope is signed when `CONDUCTOR_RC_SIGNING_KEY` names an Ed25519 or ECDSA private key (PEM), and unsigned otherwise. Build L2 needs provenance generated and signed by a hosted build platform, which an operator's key is not, so the gate never claims L2. Report the level the script states, never a higher one.
+
+**On refusal (headless-safe, never a question):**
+1. Write `state_patch.release_candidate` (status `refused`, the missing item ids) into `conductor-state.json` with Write/Edit and commit it.
+2. Remediate what an agent can fix, at most two rounds, re-running the gate after each: `tests`/`coverage` → `conductor-dev:conductor-qa`, then `conductor-dev:conductor-builder`; `readme` → `conductor-dev:conductor-doc-gen`; `api_docs` → `conductor-dev:conductor-api-docs`; `clean_tree` → commit (git ratchet), or remove the stray ignored files it names; `version` → set the version in the project manifest.
+3. Items an agent cannot fix (a scanner or `bpc` that is not installed, Code Hardener unreachable, a signing key that does not work) end the run: report the refusal list verbatim as the build's final result. Never mark the workflow complete, never tag by hand, and never record a refused gate as a pass.
+
+**On success:** write `state_patch.release_candidate` (status `tagged`, the tag, the provenance path, the SLSA level, the manifest sha256) with Write/Edit, then commit `conductor-state.json`, `.conductor/rc/<tag>/` and `compliance-evidence/attestations/<tag>.intoto.jsonl` (git ratchet). That commit follows the tagged one; the tag stays on the commit that was tested and scanned.
 
 ---
 
