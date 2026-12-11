@@ -9,8 +9,9 @@ and the conductor prose that act on those decisions. The cases:
      schemas/conductor-state.schema.json; a cap hit with an unknown action or kind does not.
   2. The phase-gate hook lets a phase-2 exit through when a capped gate was CARRIED FORWARD
      (verification_status = advisory_pass_with_findings) and prints no schema warning, and
-     BLOCKS it when the gate was STOPPED (verification_status = fail): a security-critical blocker
-     cannot be walked past.
+     BLOCKS it when the gate was STOPPED (verification_status = fail). The hook acts on the gate
+     value the conductor writes as agents/conductor.md tells it to; it does not read
+     review_budget.stopped itself.
   3. The audit emitter (byte-identical with the kernel's) turns each new cap hit into one
      review_cap_hit / review_cap_stop event.
   4. agents/conductor.md carries the decision table for every line the script prints, and the
