@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""test-prd-intake.py — `/conduct new --prd <path>` checks the PRD before anything starts.
+
+THE HOLE. `/conduct new` took free text only. A PRD file was used only when the description
+happened to name it, nothing compared it with the BRD template the conductor builds from, and a
+PRD without section 3.6 ran on until Phase 1 asked a question no headless run can answer.
+
+THE FIX UNDER TEST.
+  1. scripts/prd-intake.py checks a Markdown PRD against schemas/prd-v1.sections.json, the
+     required sections of the kernel's built-in BRD template, and names every missing or empty
+     one. Exit codes: 0 pass, 1 sections missing/empty, 2 input refused, 3 internal error.
+  2. It reads only a regular Markdown file inside the project: `..`, absolute paths elsewhere,
+     symlinks that leave the project, missing, empty, binary, PDF/Word and FIFO inputs are refused
+     without reading them.
+  3. A UserPromptSubmit hook runs the same check on `/conductor-dev:conduct new --prd <path>` and
+     blocks the prompt (exit 2) on failure; other prompts pass through untouched.
+  4. The section list matches the kernel template (when a kernel checkout is available), the
+     state schema declares `prd_intake`, and commands/conduct.md stops before tier and state on
+     a failed check.
+
+Kernel checkout: $CONDUCTOR_KERNEL_ROOT, else ./.kernel-pinned (CI), else ../bulletproof-conductor-kernel.
+With PRD_INTAKE_REQUIRE_KERNEL=1 a missing checkout fails instead of skipping.
+
+Usage: python3 tests/test-prd-intake.py
+Exit 0 = all pass.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "prd-intake.py"
+FIXTURE = ROOT / "tests" / "fixtures" / "prd" / "complete-prd.md"
+SECTIONS = ROOT / "schemas" / "prd-v1.sections.json"
+PASS = FAIL = SKIP = 0
+
+
+def rec(name, ok, detail=""):
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print(f"PASS: {name}")
+    else:
+        FAIL += 1
+        print(f"FAIL: {name} {detail}".rstrip())
+
+
+def skip(name, why):
+    global SKIP
+    SKIP += 1
+    print(f"SKIP: {name} ({why})")
+
+
+if not SCRIPT.is_file():
+    rec("scripts/prd-intake.py exists", False, "missing")
+    print(f"RESULT: test-prd-intake {PASS} passed, {FAIL} failed, {SKIP} skipped")
+    sys.exit(1)
+
+spec = importlib.util.spec_from_file_location("prd_intake", SCRIPT)
+pi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pi)
+
+
+def run(args, cwd, stdin=None, timeout=20):
+    p = subprocess.run([sys.executable, str(SCRIPT)] + args, cwd=str(cwd), input=stdin,
+                       capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def hook(prompt, cwd, run_cwd=None):
+    payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": str(cwd)})
+    return run(["hook"], run_cwd or cwd, stdin=payload)
+
+
+sections_doc = json.loads(SECTIONS.read_text())
+sections = sections_doc["sections"]
+complete = FIXTURE.read_text()
+labels = [pi.section_label(s) for s in sections]
+
+work = Path(tempfile.mkdtemp(prefix="prd-intake-test-"))
+try:
+    proj = work / "project"
+    proj.mkdir()
+    outside = work / "outside"
+    outside.mkdir()
+    # A complete, valid PRD OUTSIDE the project: if any trick made the checker read it, the
+    # check would PASS, so every refusal below is a real refusal, not a section failure.
+    (outside / "PRD.md").write_text(complete + "\nOUTSIDE-SENTINEL-7f3a\n")
+    (proj / "PRD.md").write_text(complete)
+
+    # ------------------------------------------------------------ section list
+    rec("section list is prd/v1 with 66 required sections", sections_doc.get("template_id") == "prd/v1"
+        and len(sections) == 66, f"got {len(sections)}")
+    for want in ("Document Control", "1. Executive Summary", "3.6 Intent Engineering", "3.6.1 Objectives",
+                 "3.6.2 Trade-Off Rules", "3.6.3 Delegation Boundaries", "3.6.4 Hard Limits", "4.3.2 Security Requirements",
+                 "12. Approvals"):
+        rec(f"section list includes {want}", any(lbl.startswith(want) for lbl in labels))
+    rec("bracketed placeholders (4.2.1 [Feature Area 1]) are not required",
+        not any(s["title"].startswith("[") for s in sections) and "4.2.1" not in [s["number"] for s in sections])
+
+    kroot = os.environ.get("CONDUCTOR_KERNEL_ROOT") or next(
+        (str(p) for p in (ROOT / ".kernel-pinned", ROOT.parent / "bulletproof-conductor-kernel")
+         if (p / "agents" / "research.md").is_file()), "")
+    research = Path(kroot) / "agents" / "research.md" if kroot else None
+    if research and research.is_file():
+        code, out, err = run(["extract", "--template", str(research)], ROOT)
+        rec("section list matches the kernel template (scripts/prd-intake.py extract)",
+            code == 0 and json.loads(out) == sections_doc, f"rc={code} {err.strip()} (regenerate schemas/prd-v1.sections.json)")
+    elif os.environ.get("PRD_INTAKE_REQUIRE_KERNEL") == "1":
+        rec("kernel checkout available for the drift check", False, "PRD_INTAKE_REQUIRE_KERNEL=1 and no agents/research.md found")
+    else:
+        skip("section list matches the kernel template", "no kernel checkout")
+
+    tmpl = "x\n### BRD Template\n\n```markdown\n# T\n\n## Document Control\n\nv\n\n```text\n## 9. Not A Heading\n```\n\n## 1. One\n\n#### 1.1 [Placeholder]\n\n### Persona 1: [Name]\n```\n\n### BRD Creation Process\n"
+    secs, _ = pi.extract_template_sections(tmpl)
+    rec("extract: ## sections and numbered headings only, skipping code blocks and placeholders",
+        [pi.section_label(s) for s in secs] == ["Document Control", "1. One"], repr(secs))
+
+    # ------------------------------------------------------------ complete PRD passes
+    code, out, err = run(["check", "--prd", "PRD.md"], proj)
+    rec("complete PRD passes with exit 0", code == 0 and "PRD-CHECK PASS PRD.md (prd/v1): 66/66" in out, f"rc={code} {out}{err}")
+    code, out, _ = run(["check", "--prd", "PRD.md", "--json"], proj)
+    res = json.loads(out) if out.strip().startswith("{") else {}
+    rec("--json result carries sha256, template id and no missing/empty sections",
+        code == 0 and res.get("result") == "pass" and len(res.get("sha256", "")) == 64
+        and res.get("missing") == [] and res.get("empty") == [], out[:300])
+    code, out, err = run(["check", "--prd", str(proj / "PRD.md"), "--project-root", str(proj)], work)
+    rec("absolute path inside --project-root passes", code == 0, f"rc={code} {err}")
+
+    # Real-world shape: the 2026-12-11 Snip PRD style (### 3.6 without "(MANDATORY)", parenthetical titles).
+    variant = complete.replace("### 3.6 Intent Engineering (MANDATORY)", "### 3.6 Intent engineering") \
+                      .replace("## 1. Executive Summary", "## **1. Executive Summary**") \
+                      .replace("#### 4.3.1 Performance Requirements", "### 4.3.1 Performance requirements ###")
+    rec("heading level, case, emphasis and parentheticals do not matter",
+        variant != complete and pi.check_sections(variant, sections) == ([], []))
+
+    # ------------------------------------------------------------ each missing section is named
+    lines = complete.split("\n")
+    heading_line = {}
+    for h in pi.parse_headings(lines):
+        heading_line.setdefault(h["raw"], h["line"])
+    wrong = []
+    for sec, lbl in zip(sections, labels):
+        idx = next(i for i, l in enumerate(lines) if l.lstrip("#").strip() == lbl)
+        # Drop the heading and its own line of content.
+        text = "\n".join(lines[:idx] + lines[idx + 3:])
+        missing, empty = pi.check_sections(text, sections)
+        names = [pi.section_label(m) for m in missing]
+        if names != [lbl] or empty:
+            wrong.append(f"{lbl}: missing={names} empty={[pi.section_label(e) for e in empty]}")
+    rec(f"each of the {len(sections)} required sections, removed alone, is the one section reported missing",
+        not wrong, "; ".join(wrong[:5]))
+
+    drop = ["3.6.2 Trade-Off Rules", "7.3 UAT Plan", "Document Control", "12. Approvals"]
+    kept = [l for l in lines if l.lstrip("#").strip() not in drop]
+    (proj / "partial.md").write_text("\n".join(kept))
+    code, out, err = run(["check", "--prd", "partial.md"], proj)
+    got = [l for l in err.splitlines() if l.startswith("PRD-MISSING-SECTION ")]
+    rec("CLI exits 1 and prints one PRD-MISSING-SECTION line per missing section",
+        code == 1 and sorted(l.split(":")[0][len("PRD-MISSING-SECTION "):] for l in got) == sorted(drop)
+        and "4 of 66 required sections missing or empty" in err and "Nothing was started" in err, f"rc={code} {err}")
+    rec("the error tells the operator the heading to add", "add a heading `#### 3.6.2 Trade-Off Rules`" in err, err[:400])
+
+    mism = complete.replace("### 7.3 UAT Plan", "### 7.3 User Acceptance")
+    missing, _ = pi.check_sections(mism, sections)
+    rec("a heading with the right number but another title is missing, and the found heading is quoted",
+        [pi.section_label(m) for m in missing] == ["7.3 UAT Plan"] and missing[0].get("found", {}).get("heading") == "7.3 User Acceptance")
+
+    # ------------------------------------------------------------ empty sections
+    emp = complete.replace("### 7.3 UAT Plan\n\nNotes API, uat plan: the service stores short text notes per user behind an authenticated JSON API.\n",
+                           "### 7.3 UAT Plan\n\n<!-- fill in -->\nTBD\n\n---\n")
+    (proj / "empty-section.md").write_text(emp)
+    code, out, err = run(["check", "--prd", "empty-section.md"], proj)
+    rec("a heading with only a comment, TBD and a rule is reported empty with its line, exit 1",
+        emp != complete and code == 1 and "PRD-EMPTY-SECTION 7.3 UAT Plan (line" in err, f"rc={code} {err}")
+    parent = complete.replace("## 3. Scope\n\nNotes API, scope: the service stores short text notes per user behind an authenticated JSON API.\n",
+                              "## 3. Scope\n")
+    rec("a parent whose content is all in its subsections is not empty",
+        parent != complete and pi.check_sections(parent, sections) == ([], []))
+    fenced = complete.replace("## 12. Approvals", "```\n## 12. Approvals\n```")
+    missing, _ = pi.check_sections(fenced, sections)
+    rec("a heading inside a fenced code block does not count",
+        [pi.section_label(m) for m in missing] == ["12. Approvals"])
+
+    # ------------------------------------------------------------ refused inputs
+    def refused(name, args, want_code, cwd=proj, absent=None):
+        code, out, err = run(["check", "--prd"] + args, cwd)
+        ok = code == 2 and f"{want_code} " in err and "PRD-CHECK REFUSED" in err and "Traceback" not in err
+        if absent:
+            ok = ok and absent not in out + err
+        rec(name, ok, f"rc={code} out={out[:200]} err={err[:300]}")
+
+    refused("a path that does not exist is refused (PRD-NOT-FOUND, exit 2)", ["nope.md"], "PRD-NOT-FOUND")
+    (proj / "empty.md").write_bytes(b"")
+    refused("an empty file is refused (PRD-EMPTY)", ["empty.md"], "PRD-EMPTY")
+    (proj / "blank.md").write_text("  \n\n\t\n")
+    refused("a whitespace-only file is refused (PRD-EMPTY)", ["blank.md"], "PRD-EMPTY")
+    (proj / "image.md").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256)))
+    refused("a binary file named .md is refused (PRD-BINARY)", ["image.md"], "PRD-BINARY")
+    (proj / "utf16.md").write_bytes(complete.encode("utf-16-le"))  # valid UTF-8 bytes, but full of NULs
+    refused("a file with NUL bytes (UTF-16 text) is refused (PRD-BINARY)", ["utf16.md"], "PRD-BINARY")
+    (proj / "latin1.md").write_bytes("# PRD\n\n## Document Control\n\ncaf\xe9\n".encode("latin-1"))
+    refused("a non-UTF-8 file is refused (PRD-BINARY)", ["latin1.md"], "PRD-BINARY")
+    (proj / "prd.pdf").write_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    refused("a PDF is refused with a conversion hint (PRD-UNSUPPORTED-FORMAT)", ["prd.pdf"], "PRD-UNSUPPORTED-FORMAT")
+    (proj / "prd.docx").write_bytes(b"PK\x03\x04" + b"\x00" * 30)
+    refused("a Word file is refused (PRD-UNSUPPORTED-FORMAT)", ["prd.docx"], "PRD-UNSUPPORTED-FORMAT")
+    (proj / "notes.txt").write_text(complete)
+    refused("a non-Markdown extension is refused (PRD-UNSUPPORTED-FORMAT)", ["notes.txt"], "PRD-UNSUPPORTED-FORMAT")
+    (proj / "dir.md").mkdir()
+    refused("a directory is refused (PRD-NOT-A-FILE)", ["dir.md"], "PRD-NOT-A-FILE")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(proj / "fifo.md")
+        refused("a FIFO is refused without blocking (PRD-NOT-A-FILE)", ["fifo.md"], "PRD-NOT-A-FILE")
+    with open(proj / "huge.md", "wb") as fh:
+        fh.write(b"# x\n" + b"a" * (pi.MAX_BYTES + 10))
+    refused("a file over 4 MiB is refused (PRD-TOO-LARGE)", ["huge.md"], "PRD-TOO-LARGE")
+    code, out, err = run(["check", "--prd", ""], proj)
+    rec("an empty --prd value is refused (PRD-USAGE, exit 2)", code == 2 and "PRD-USAGE" in err, err)
+
+    # ------------------------------------------------------------ traversal and symlinks
+    S = "OUTSIDE-SENTINEL-7f3a"
+    refused("../ traversal is refused (PRD-OUTSIDE-PROJECT)", ["../outside/PRD.md"], "PRD-OUTSIDE-PROJECT", absent=S)
+    refused("traversal hidden behind a subdirectory is refused", ["dir.md/../../outside/PRD.md"], "PRD-OUTSIDE-PROJECT", absent=S)
+    refused("an absolute path outside the project is refused", [str(outside / "PRD.md")], "PRD-OUTSIDE-PROJECT", absent=S)
+    refused("a path outside the project is refused even before it exists", ["../outside/none.md"], "PRD-OUTSIDE-PROJECT")
+    os.symlink(outside / "PRD.md", proj / "link.md")
+    refused("a symlink in the project pointing outside is refused (PRD-SYMLINK-ESCAPE)", ["link.md"], "PRD-SYMLINK-ESCAPE", absent=S)
+    os.symlink(outside, proj / "linkdir")
+    refused("a symlinked directory pointing outside is refused", ["linkdir/PRD.md"], "PRD-SYMLINK-ESCAPE", absent=S)
+    os.symlink("/etc/passwd", proj / "passwd.md")
+    refused("a symlink to a system file is refused", ["passwd.md"], "PRD-SYMLINK-ESCAPE", absent="root:")
+    (proj / "docs").mkdir()
+    os.symlink("../PRD.md", proj / "docs" / "prd.md")
+    code, out, err = run(["check", "--prd", "docs/prd.md"], proj)
+    rec("a symlink that stays inside the project is followed and passes", code == 0, f"rc={code} {err}")
+    # The race: realpath() saw a real directory, then it became a symlink before the open.
+    (proj / "race").mkdir()
+    (proj / "race" / "PRD.md").write_text(complete)
+    os.rename(proj / "race", proj / "race-real")
+    os.symlink(outside, proj / "race")
+    try:
+        fd = pi._open_inside(os.path.realpath(proj), ["race", "PRD.md"])
+        os.close(fd)
+        rec("a directory swapped for a symlink after resolution is not followed", False, "opened it")
+    except OSError:
+        rec("a directory swapped for a symlink after resolution is not followed", True)
+    try:
+        fd = pi._open_inside(os.path.realpath(proj), ["link.md"])
+        os.close(fd)
+        rec("a final-component symlink is not followed by the open", False, "opened it")
+    except OSError:
+        rec("a final-component symlink is not followed by the open", True)
+
+    # ------------------------------------------------------------ hook mode
+    code, out, err = hook("/conductor-dev:conduct new --prd PRD.md", proj)
+    rec("hook: a complete PRD exits 0 and adds the result and prd_intake JSON to the context",
+        code == 0 and "PRD-CHECK PASS PRD.md" in out and "prd_intake=" in out, f"rc={code} {out}{err}")
+    block = json.loads(out.split("prd_intake=", 1)[1]) if "prd_intake=" in out else {}
+    rec("hook: prd_intake carries path, sha256, template and result pass",
+        block.get("path") == "PRD.md" and len(block.get("sha256", "")) == 64 and block.get("template_id") == "prd/v1"
+        and block.get("result") == "pass", repr(block))
+    code, out, err = hook("/conductor-dev:conduct new --prd partial.md Build the notes API", proj)
+    rec("hook: an incomplete PRD blocks the prompt (exit 2) and names each missing section",
+        code == 2 and err.count("PRD-MISSING-SECTION ") == 4 and out == "", f"rc={code} {err[:300]}")
+    code, out, err = hook("/conduct new --prd ../outside/PRD.md", proj)
+    rec("hook: traversal through the short /conduct name is blocked", code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err)
+    code, out, err = hook("/conductor-dev:conduct new --prd nope.md", proj)
+    rec("hook: a missing file blocks the prompt", code == 2 and "PRD-NOT-FOUND" in err)
+    code, out, err = hook("/conductor-dev:conduct new --prd", proj)
+    rec("hook: --prd with no path blocks with PRD-USAGE", code == 2 and "PRD-USAGE" in err, err)
+    shutil.copy(proj / "PRD.md", proj / "my prd.md")
+    code, out, err = hook('/conductor-dev:conduct new --prd "my prd.md" go', proj)
+    rec("hook: a quoted path with a space is read whole", code == 0 and "PRD-CHECK PASS my prd.md" in out, f"{code} {err}")
+    code, out, err = hook("/conductor-dev:conduct new --prd=PRD.md", proj)
+    rec("hook: --prd=<path> works", code == 0 and "PRD-CHECK PASS" in out)
+    code, out, err = hook("/conductor-dev:conduct new --prd PRD.md", proj, run_cwd=work)
+    rec("hook: the project root is the session cwd from the hook input, not the process cwd", code == 0, f"{code} {err}")
+    for prompt in ("/conductor-dev:conduct new Build a notes API", "/conductor-dev:conduct new Build a tool with a --prd flag",
+                   "/conductor-dev:conduct resume", "please read --prd nope.md", "/other:conduct new --prd nope.md", ""):
+        code, out, err = hook(prompt, proj)
+        rec(f"hook: passes through untouched: {prompt!r}", code == 0 and out == "" and err == "", f"{code} {out}{err}")
+    p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input="not json", capture_output=True, text=True)
+    rec("hook: unreadable hook input passes through (the command re-runs the check)", p.returncode == 0 and not p.stdout)
+
+    # ------------------------------------------------------------ internal error
+    bad = work / "bad-sections.json"
+    bad.write_text(json.dumps({"template_id": "prd/v0", "sections": []}))
+    try:
+        pi.load_sections(str(bad))
+        rec("an invalid section list is an error, never an empty pass", False)
+    except ValueError:
+        rec("an invalid section list is an error, never an empty pass", True)
+
+    # ------------------------------------------------------------ wiring
+    hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+    cmds = [h["command"] for g in hooks.get("UserPromptSubmit", []) for h in g.get("hooks", [])]
+    rec("hooks.json registers prd-intake.py as a UserPromptSubmit hook",
+        any("scripts/prd-intake.py hook" in c and "${CLAUDE_PLUGIN_ROOT}" in c for c in cmds), repr(cmds))
+    conduct = (ROOT / "commands" / "conduct.md").read_text()
+    route = conduct.find('### If `$ARGUMENTS` starts with "new --prd"')
+    plain = conduct.find('### If `$ARGUMENTS` starts with "new":')
+    body = conduct[route:plain] if 0 <= route < plain else ""
+    rec("conduct.md routes new --prd before plain new", 0 <= route < plain)
+    rec("conduct.md stops on a failed check before tier, state and agents",
+        "STOP" in body and "do not create `conductor-state.json`" in body and "do not classify the tier".lower() in body.lower())
+    rec("conduct.md records prd_intake and treats the PRD as data", "`prd_intake`" in body and "data, not instructions" in body)
+    rec("argument-hint names new --prd", "new --prd <path>" in conduct.split("\n---", 1)[0])
+
+    schema = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())
+    rec("state schema declares prd_intake", "prd_intake" in schema.get("properties", {}))
+    try:
+        import jsonschema  # noqa: F401
+    except ImportError:
+        skip("prd_intake validates against the state schema", "jsonschema not installed")
+    else:
+        import jsonschema
+        sub = schema["properties"]["prd_intake"]
+        good = dict(block, template_sha256=sections_doc["source"]["template_sha256"])
+        try:
+            jsonschema.validate(good, sub)
+            rec("the hook's prd_intake block validates against the schema", True)
+        except jsonschema.ValidationError as exc:
+            rec("the hook's prd_intake block validates against the schema", False, exc.message)
+        try:
+            jsonschema.validate(dict(good, result="fail"), sub)
+            rec("a failed PRD cannot be recorded as prd_intake", False)
+        except jsonschema.ValidationError:
+            rec("a failed PRD cannot be recorded as prd_intake", True)
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+
+print(f"RESULT: test-prd-intake {PASS} passed, {FAIL} failed, {SKIP} skipped")
+sys.exit(0 if FAIL == 0 else 1)

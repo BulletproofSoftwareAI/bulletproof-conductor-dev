@@ -11,6 +11,12 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
 
 ### Added
 
+- **`/conduct new --prd <path>` starts a workflow from a PRD file, after a deterministic section check.** `scripts/prd-intake.py` compares the PRD's headings with the 66 required sections of the BRD template built into `conductor-kernel:research` (every `##` section and every numbered subsection, bracketed placeholders excluded), listed in `schemas/prd-v1.sections.json` with the SHA-256 of the template block they came from.
+  - A missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line, and nothing starts: no tier, no state file, no agent. A new `UserPromptSubmit` hook runs the check on the prompt as typed and blocks it, so this does not depend on the model following the command text.
+  - Only Markdown inside the project is read. Paths that leave the project (`..`, absolute paths elsewhere, symlinks), missing, empty, binary, non-UTF-8, PDF, Word and over-4 MiB files are refused. The file is opened one path component at a time with `O_NOFOLLOW`, so a symlink swapped in after the path was resolved is refused too.
+  - Headless: `python3 scripts/prd-intake.py check --prd PRD.md [--json]` exits `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error.
+  - A passing PRD is recorded in `conductor-state.json` as `prd_intake` (path, SHA-256, template id and hash), and is the BRD for Phases 0 and 1. `tests/test-prd-intake.py` covers it; when a kernel checkout is available it also checks the section list against the kernel template.
+
 - **Memory tool references are checked against the memory server's published manifest.** `contracts/bulletproof-memory/mcp-tools-v1.json` is a copy of bulletproof-memory's generated `contracts/mcp-tools-v1.json`. `pin.json` pins it by SHA-256 and records the source commit.
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
   - It runs in CI (`agent-tools`) and in `tests/validate-plugin.sh`. All 45 references found today resolve.

@@ -13,7 +13,7 @@ conductor-dev 1.2.x REQUIRES `conductor-kernel` 0.2.x, declared in `.claude-plug
 ```
 commands/conduct.md        Slash command — wraps kernel dispatcher-core via BEGIN_CANONICAL block
 agents/conductor*.md       19 dev-domain agent definitions (18 specialists + conductor.md orchestrator)
-hooks/hooks.json           Hook manifest (SessionStart + PostToolUse)
+hooks/hooks.json           Hook manifest (SessionStart + UserPromptSubmit + PostToolUse)
 hooks/scripts/             Bash scripts for hook execution
 schemas/                   conductor-state.schema.json (legacy v2.0 — kernel v3.0 schema lives in conductor-kernel/schemas/)
 agent-cards/               JSON identity manifests for gateway-exposed dev agents
@@ -28,7 +28,7 @@ plugin.json                Loader-ignored descriptor: repo-root marker for the c
 Inherited from `conductor-kernel/lib/dispatcher-core.md §1` (canonical block duplicated in `commands/conduct.md`). Five signals — scope, type, risk, ambiguity, intent_sensitivity — weighted to a 1.0–4.0 score mapped to TRIVIAL/MINOR/STANDARD/MAJOR. The dev tier-matrix weights are inline in `commands/conduct.md` §1; there is no `domains/dev/tier-matrix.yaml`. The dev-domain Adoption Default (`agents/conductor.md`, applied at `/conduct new` step 3a) tiers adopting or updating existing software MINOR whatever the score; only the operator raises it (`tier_override: true`, their words in `tier_rationale`).
 
 ### Workflow Flow
-`/conduct new <desc>` → kernel `workflow.tier_classify` → phase sequencing → agent dispatch via Task tool → **Gemini validation (every agent)** → quality gates via `conductor-kernel:critic` → state persistence in `conductor-state.json`. Additional subcommands: `/conduct promote-skill`, `/conduct promote-skill-patch`, `/conduct refresh-skill-index`, `/conduct skill publish` (Hermes E1–E5, REQ-CDV-HERMES-005/009-015).
+`/conduct new <desc>` (or `/conduct new --prd <path>`, which first runs the deterministic PRD section check in `scripts/prd-intake.py`) → kernel `workflow.tier_classify` → phase sequencing → agent dispatch via Task tool → **Gemini validation (every agent)** → quality gates via `conductor-kernel:critic` → state persistence in `conductor-state.json`. Additional subcommands: `/conduct promote-skill`, `/conduct promote-skill-patch`, `/conduct refresh-skill-index`, `/conduct skill publish` (Hermes E1–E5, REQ-CDV-HERMES-005/009-015).
 
 ### Gemini Validation (Agent Accountability)
 Every agent dispatch is followed by an independent `conductor-kernel:gemini-validator` run. Gemini receives the agent's task, expected deliverables, and actual file changes, then returns a structured PASS/FAIL/PARTIAL verdict. Results are recorded in `conductor-state.json.gemini_validations[]` with aggregate stats in `gemini_validation_stats`. The orchestrator is instructed to treat FAIL/PARTIAL(<70%) as blocking and to re-dispatch; no hook enforces this. Gemini unavailability degrades gracefully (non-blocking; the verdict is recorded as an error, never a pass).
@@ -56,6 +56,7 @@ Skills moved to `conductor-kernel` (14 skills: context-management, retry-policy,
 
 ### Hooks
 - **SessionStart**: recomputes the Live Notes capacity header, writes a status summary to `conductor-last-status.txt` when a `conductor-state.json` is active (it does not print the status), and runs the Code Hardener preflight for STANDARD/MAJOR workflows, whose notice is its only output
+- **UserPromptSubmit**: `scripts/prd-intake.py hook` checks the PRD of `/conduct new --prd <path>` against `schemas/prd-v1.sections.json` and blocks the prompt (exit 2) when a required section is missing or empty or the path is refused; other prompts pass through
 - **PostToolUse** (Write/Edit): `post-state-write.sh` validates the state file against the schema (warning only), enforces phase gates and the git ratchet (a block exits 2 with the reason on stderr; the write has already landed), and runs the audit emitter
 - **PostToolUse** (Write/Edit/NotebookEdit): `change-tracker.sh` appends to `.conductor/change-log.jsonl` in the project, with or without an active workflow
 

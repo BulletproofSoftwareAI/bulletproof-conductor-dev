@@ -40,6 +40,51 @@
       ],
       "description": "Type of workflow being executed"
     },
+    "prd_intake": {
+      "type": "object",
+      "description": "The PRD this workflow was started from with `/conduct new --prd <path>`, as checked by scripts/prd-intake.py before the state file was created. Written once, at init. Absent when the workflow was started from a description.",
+      "required": [
+        "path",
+        "sha256",
+        "template_id",
+        "required_sections",
+        "result"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PRD path relative to the project root"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 of the PRD bytes that passed the check"
+        },
+        "template_id": {
+          "type": "string",
+          "const": "prd/v1"
+        },
+        "template_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 of the kernel BRD template block the section list was extracted from (schemas/prd-v1.sections.json source.template_sha256)"
+        },
+        "required_sections": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "result": {
+          "type": "string",
+          "const": "pass",
+          "description": "Only a passing PRD starts a workflow"
+        }
+      }
+    },
     "tier": {
       "type": "string",
       "enum": [

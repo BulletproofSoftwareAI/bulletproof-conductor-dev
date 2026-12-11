@@ -7,6 +7,9 @@ This guide covers the operational surface: hooks, state-schema blocks, the audit
 ### `SessionStart` → `session-start.sh`
 Detects an active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent when no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight. 10-second timeout.
 
+### `UserPromptSubmit` → `scripts/prd-intake.py hook`
+Acts only on a prompt of the form `/conductor-dev:conduct new --prd <path> ...` (or `/conduct new --prd ...`); every other prompt exits 0 with no output. It checks the PRD inside the session's working directory against `schemas/prd-v1.sections.json`. A failing or refused PRD exits 2 with the `PRD-*` lines on stderr, which blocks the prompt before any model turn. A passing PRD exits 0 and prints its result and `prd_intake` JSON, which Claude Code adds to the context. If the check itself cannot run on a `--prd` prompt, the hook blocks rather than letting the run start unchecked. Requires `python3` (standard library only). 15-second timeout.
+
 ### `PostToolUse` (matcher `Write|Edit`) → `post-state-write.sh`
 Runs on every write. When the written file is `conductor-state.json` it:
 
