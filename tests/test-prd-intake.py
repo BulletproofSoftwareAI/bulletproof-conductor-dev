@@ -198,6 +198,21 @@ try:
     missing, _ = pi.check_sections(tail, sections)
     rec("text after a comment closes mid-line is not a heading",
         tail != complete and [pi.section_label(m) for m in missing] == ["12. Approvals"], repr(missing)[:200])
+    inline_code = complete.replace("### 1.1 Purpose\n\n", "### 1.1 Purpose\n\nWrite `<!--` to open a comment.\n\n")
+    rec("an unclosed <!-- in the middle of a line (inline code) hides nothing",
+        inline_code != complete and pi.check_sections(inline_code, sections) == ([], []))
+    after = complete.replace("### 1.1 Purpose", "<!-- x -->### 1.1 Purpose")
+    missing, _ = pi.check_sections(after, sections)
+    rec("a line that starts with a comment is an HTML block, not a heading",
+        [pi.section_label(m) for m in missing] == ["1.1 Purpose"], repr(missing)[:200])
+    fence_info = complete.replace("## 12. Approvals", "```<!-- x -->\n## 12. Approvals\n```")
+    missing, _ = pi.check_sections(fence_info, sections)
+    rec("a fence whose info string holds a comment is still a fence",
+        [pi.section_label(m) for m in missing] == ["12. Approvals"], repr(missing)[:200])
+    filler = {"- [Objective 1]": False, "- TBD": False, "-": False, "|---|---|": False, "| [Goal] | TBD |": False,
+              "1. [Step]": False, "> TODO.": False, "N/A": True, "- Keep p95 under 200 ms": True, "| G-001 | [Goal] |": True}
+    wrong = [k for k, want in filler.items() if pi._is_content(k) != want]
+    rec("list markers, placeholder table rows and separators are not content; real text and N/A are", not wrong, repr(wrong))
     shouty ="\n".join("TBD!" if l and not l.startswith("#") and "Notes API" in l else l for l in lines)
     _, empty = pi.check_sections(shouty, sections)
     rec("a bare placeholder with trailing punctuation (TBD!) is still empty", len(empty) == len(sections), f"empty={len(empty)}")
@@ -216,6 +231,10 @@ try:
         "a heading of 1 MB of ( characters": "## 1. " + "(" * (1 << 20) + "\n",
         "4 MB of alternating headings and comments": ("## x <!--\n-->\n" * 300000)[: pi.MAX_BYTES - 16],
         "a 4 MB line of spaces and #": "#" + " #" * (pi.MAX_BYTES // 2 - 4) + "\n",
+        "8,176 headings of 509 [ characters": ("## " + "[" * 509 + "\n") * 8176,
+        "8,176 headings of 509 ( characters": ("## 1. " + "(" * 506 + "\n") * 8176,
+        "8,176 headings of 170 []( links": ("## " + "[](" * 170 + "\n") * 8176,
+        "49,990 lines of 80 unclosed inline <!--": ("x " + "<!--" * 20 + "\n") * 49990,
     }
     for name, text in slow_inputs.items():
         f = proj / "slow.md"
@@ -259,6 +278,9 @@ try:
     with open(proj / "huge.md", "wb") as fh:
         fh.write(b"# x\n" + b"a" * (pi.MAX_BYTES + 10))
     refused("a file over 4 MiB is refused (PRD-TOO-LARGE)", ["huge.md"], "PRD-TOO-LARGE")
+    (proj / "crlf.md").write_bytes((complete.replace("\n", "\r\n") + "x\r\n" * 30000).encode())
+    code, out, err = run(["check", "--prd", "crlf.md"], proj)
+    rec("CRLF line endings count once against the line limit (30,000 extra CRLF lines pass)", code == 0, f"rc={code} {err[:200]}")
     (proj / "long.md").write_text("x\n" * (pi.MAX_LINES + 1))
     refused(f"a file over {pi.MAX_LINES} lines is refused (PRD-TOO-LARGE)", ["long.md"], "PRD-TOO-LARGE")
     code, out, err = run(["check", "--prd", ""], proj)
@@ -325,7 +347,13 @@ try:
     rec("hook: --prd=<path> works", code == 0 and "PRD-CHECK PASS" in out)
     code, out, err = hook("/conductor-dev:conduct new --prd PRD.md", proj, run_cwd=work)
     rec("hook: the project root is the session cwd from the hook input, not the process cwd", code == 0, f"{code} {err}")
-    for prompt in ("/conductor-dev:conduct new Build a notes API", "/conductor-dev:conduct new Build a tool with a --prd flag",
+    for prompt in ("/conductor-dev:conduct new Build it --prd PRD.md", "/conductor-dev:conduct new Build a tool with a --prd flag"):
+        code, out, err = hook(prompt, proj)
+        rec(f"hook: --prd anywhere but right after new is refused (PRD-USAGE), never started unchecked: {prompt!r}",
+            code == 2 and "PRD-USAGE" in err, f"{code} {err}")
+    code, out, err = hook("/conduct NEW --PRD nope.md", proj)
+    rec("hook: upper-case NEW --PRD is still checked", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err}")
+    for prompt in ("/conductor-dev:conduct new Build a notes API",
                    "/conductor-dev:conduct resume", "please read --prd nope.md", "/other:conduct new --prd nope.md", ""):
         code, out, err = hook(prompt, proj)
         rec(f"hook: passes through untouched: {prompt!r}", code == 0 and out == "" and err == "", f"{code} {out}{err}")

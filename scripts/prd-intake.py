@@ -64,6 +64,12 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _NUMBERED = re.compile(r"^(\d+(?:\.\d+)*)\.?[ \t]+(\S.*)$")
 _HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 _PLACEHOLDER_LINE = re.compile(r"^(?:\[[^\]]*\]|tbd|todo|tba|\.\.\.|…)[.!?:;]*$", re.I)
+_COMMENT_BLOCK = re.compile(r" {0,3}<!--")
+_LIST_NUMBER = re.compile(r"\d{1,9}[.)](?=[ \t]|$)")
+# A bracket or parenthesis class that also excludes its own opener: each match attempt stops at
+# the next opener, so a title of 500 `[` or `(` costs one pass, not one pass per character.
+_LINK = re.compile(r"!?\[([^\[\]]*)\]\([^()]*\)")
+_PAREN = re.compile(r"\([^()]*\)")
 MAX_TITLE = 512  # longer heading titles are cut before matching; every template title is far shorter
 
 
@@ -80,14 +86,14 @@ class Refused(Exception):
 
 def _strip_inline(text: str) -> str:
     text = text[:MAX_TITLE]
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # [text](url) -> text
+    text = _LINK.sub(r"\1", text)  # [text](url) -> text
     return re.sub(r"[*_`]", "", text).strip()
 
 
 def normalize_title(title: str) -> str:
     """Comparison key for a heading title: case, parentheticals and punctuation do not count."""
     t = _strip_inline(title).lower()
-    t = re.sub(r"\([^)]*\)", " ", t)
+    t = _PAREN.sub(" ", t)
     t = t.replace("&", " and ")
     t = re.sub(r"[^a-z0-9]+", " ", t)
     return " ".join(t.split())
@@ -114,38 +120,56 @@ def _atx(line: str):
     return len(m.group(1)), rest
 
 
-def _strip_comments(line: str, in_comment: bool):
-    """Remove HTML comments from one line. Returns (visible text, still inside a comment).
-
-    One left-to-right scan with str.find, so an unclosed `<!--` costs one pass, not one per line.
-    """
+def _strip_inline_comments(text: str) -> str:
+    """Remove `<!-- ... -->` pairs that open and close on this line. An unclosed `<!--` in the
+    middle of a line is literal text, as in CommonMark. One left-to-right pass."""
     out, pos = [], 0
     while True:
-        if in_comment:
-            close = line.find("-->", pos)
-            if close < 0:
-                return "".join(out), True
-            pos, in_comment = close + 3, False
-        else:
-            open_ = line.find("<!--", pos)
-            if open_ < 0:
-                out.append(line[pos:])
-                return "".join(out), False
-            out.append(line[pos:open_])
-            pos, in_comment = open_ + 4, True
+        open_ = text.find("<!--", pos)
+        close = text.find("-->", open_ + 4) if open_ >= 0 else -1
+        if close < 0:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos:open_])
+        pos = close + 3
+
+
+def _is_placeholder(text: str) -> bool:
+    return bool(_PLACEHOLDER_LINE.match(text.replace("*", "").replace("_", "").replace("`", "").strip()))
+
+
+def _is_content(text: str) -> bool:
+    """Visible text that says something: not blank, a rule, a bare list marker, a placeholder
+    (TBD, TODO, [..], ...), or a table row whose cells are all blank, placeholders or `---`."""
+    s = text.strip()
+    if not s or _HR.match(text):
+        return False
+    s = s.lstrip("> \t")
+    if s[:1] in ("-", "*", "+") and (len(s) == 1 or s[1] in " \t"):
+        s = s[1:].strip()
+    else:
+        m = _LIST_NUMBER.match(s)
+        if m:
+            s = s[m.end():].strip()
+    if not s:
+        return False
+    if "|" in s:
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        return not all(not c or _is_placeholder(c) or not c.strip(":- ") for c in cells)
+    return not _is_placeholder(s)
 
 
 def scan_markdown(lines):
     """One linear pass over the PRD. Returns (headings, content) where content[i] says whether
     line i (0-based) is section content.
 
-    Headings are ATX headings outside fenced code and HTML comments; a heading inside a comment
-    does not exist. Content is any visible line that is not a heading, blank, a horizontal rule or
-    a bare placeholder (TBD, TODO, [..], ...), with HTML comments removed. Code counts as content.
+    Follows CommonMark where it matters here: headings are ATX (`#`) headings; a fenced code block
+    and an HTML comment block (a line starting with `<!--`, through the line holding `-->`) hide
+    every heading inside them. Code counts as content; comments do not.
     """
     headings, content = [], [False] * len(lines)
     fence = None  # (char, length) of the open fence
-    in_comment = False
+    in_block_comment = False
     for i, line in enumerate(lines):
         if fence is not None:
             fm = _FENCE.match(line)
@@ -154,23 +178,31 @@ def scan_markdown(lines):
             else:
                 content[i] = bool(line.strip())
             continue
-        started_in_comment = in_comment
-        visible, in_comment = _strip_comments(line, in_comment)
-        if not started_in_comment and visible == line:
-            fm = _FENCE.match(line)
-            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
-                fence = (fm.group(1)[0], len(fm.group(1)))
-                continue
-        if not started_in_comment:
-            h = _atx(visible)
-            if h is not None:
-                raw = h[1][:MAX_TITLE]
-                number, title = split_number(raw)
-                headings.append({"level": h[0], "number": number, "title": title, "raw": raw, "line": i + 1})
-                continue
-        s = visible.strip()
-        if s and not _HR.match(visible) and not _PLACEHOLDER_LINE.match(re.sub(r"[*_`]", "", s)):
-            content[i] = True
+        if in_block_comment:
+            close = line.find("-->")
+            if close >= 0:
+                in_block_comment = False
+                content[i] = _is_content(_strip_inline_comments(line[close + 3:]))
+            continue
+        fm = _FENCE.match(line)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            continue
+        if _COMMENT_BLOCK.match(line):
+            close = line.find("-->", line.find("<!--") + 4)
+            if close < 0:
+                in_block_comment = True
+            else:
+                content[i] = _is_content(_strip_inline_comments(line[close + 3:]))
+            continue
+        visible = _strip_inline_comments(line)
+        h = _atx(visible)
+        if h is not None:
+            raw = h[1][:MAX_TITLE]
+            number, title = split_number(raw)
+            headings.append({"level": h[0], "number": number, "title": title, "raw": raw, "line": i + 1})
+            continue
+        content[i] = _is_content(visible)
     return headings, content
 
 
@@ -389,10 +421,10 @@ def decode_prd(display: str, data: bytes) -> str:
         raise Refused("PRD-BINARY", f"{display}: not UTF-8 text (invalid byte at offset {exc.start})")
     if not text.strip():
         raise Refused("PRD-EMPTY", f"{display}: the file has only whitespace")
-    n_lines = text.count("\n") + text.count("\r") + 1
-    if n_lines > MAX_LINES:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.count("\n") + 1 > MAX_LINES:
         raise Refused("PRD-TOO-LARGE", f"{display}: more than {MAX_LINES} lines; the limit is {MAX_LINES}")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 
 
 def run_check(path_arg: str, project_root: str, sections_doc):
@@ -444,19 +476,21 @@ def format_text(res) -> str:
 
 # ---------------------------------------------------------------- hook mode
 
-_PROMPT = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd(?:=|\s+)(.*)\Z", re.S)
-_PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*\Z")
+_PROMPT = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd(?:=|\s+)(.*)\Z", re.S | re.I)
+_PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*\Z", re.I)
+# `new ... --prd` with the flag anywhere later: refused, so it can never start unchecked.
+_PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd(?:=|\s|\Z)", re.S | re.I)
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
 
 
 def parse_prd_prompt(prompt: str):
-    """Return the --prd path for `/conduct new --prd <path> ...`, '' if --prd has no value,
-    or None when the prompt is not a --prd intake at all."""
+    """Return the --prd path for `/conduct new --prd <path> ...`, '' if --prd has no value or is
+    not right after `new`, or None when the prompt is not a --prd intake at all."""
     if _PROMPT_NO_PATH.match(prompt):
         return ""
     m = _PROMPT.match(prompt)
     if not m:
-        return None
+        return "" if _PROMPT_PRD_LATER.match(prompt) else None
     tm = _PATH_TOKEN.match(m.group(1).strip())
     if not tm:
         return ""
@@ -475,7 +509,8 @@ def hook_main() -> int:
     if path_arg is None:
         return 0
     if not path_arg:
-        sys.stderr.write("PRD-USAGE no PRD path after --prd: use /conductor-dev:conduct new --prd <path> [description]\n")
+        sys.stderr.write("PRD-USAGE --prd must come right after `new` and name a path: "
+                         "use /conductor-dev:conduct new --prd <path> [description]\n")
         return 2
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
     try:
