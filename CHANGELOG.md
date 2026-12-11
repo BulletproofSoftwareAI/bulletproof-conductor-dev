@@ -2,12 +2,7 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.2.15 — 2026-12-11
-
-No behaviour change. One new CI check: every memory tool reference is tested against the pinned
-bulletproof-memory MCP tool manifest (#21). This plugin's own marketplace still pins
-conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) moves its pin from
-`conductor-dev--v1.2.14` to this tag in its own change.
+## Unreleased
 
 ### Added
 
@@ -21,6 +16,16 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
   - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
   - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
   - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.
+
+## 1.2.15 — 2026-12-11
+
+No behaviour change. One new CI check: every memory tool reference is tested against the pinned
+bulletproof-memory MCP tool manifest (#21). This plugin's own marketplace still pins
+conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) moves its pin from
+`conductor-dev--v1.2.14` to this tag in its own change.
+
+### Added
+
 - **Memory tool references are checked against the memory server's published manifest.** `contracts/bulletproof-memory/mcp-tools-v1.json` is a copy of bulletproof-memory's generated `contracts/mcp-tools-v1.json`. `pin.json` pins it by SHA-256 and records the source commit.
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
   - It runs in CI (`agent-tools`) and in `tests/validate-plugin.sh`. All 45 references found today resolve.
