@@ -38,7 +38,7 @@ jobs:
             # -e SC1091: sourced files can't be resolved at lint time (paths are runtime-relative).
             shellcheck -x -S error -e SC1091 "$script" || FAIL=1
             echo "::endgroup::"
-          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f \( -name 'verify-agent-tools.sh' -o -name 'codehardener-curl.sh' \))
+          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f \( -name 'verify-agent-tools.sh' -o -name 'codehardener-curl.sh' -o -name 'run-mode.sh' \))
           [ "$FAIL" -eq 0 ] || { echo "::error::shellcheck errors"; exit 1; }
 
   schema:
@@ -239,6 +239,10 @@ jobs:
         run: python3 tests/test-command-refs.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
         run: python3 tests/test-adoption-default.py
+      - name: Unattended runs derive a missing Section 3.6 intent and never ask; interactive still asks
+        run: python3 tests/test-unattended-mode.py
+      - name: Every ask point in the prompts has a classified unattended behaviour
+        run: python3 tests/test-unattended-ask-points.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools

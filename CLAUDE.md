@@ -13,7 +13,7 @@ conductor-dev 1.2.x REQUIRES `conductor-kernel` 0.2.x, declared in `.claude-plug
 ```
 commands/conduct.md        Slash command — wraps kernel dispatcher-core via BEGIN_CANONICAL block
 agents/conductor*.md       19 dev-domain agent definitions (18 specialists + conductor.md orchestrator)
-hooks/hooks.json           Hook manifest (SessionStart + PostToolUse)
+hooks/hooks.json           Hook manifest (SessionStart + PreToolUse AskUserQuestion guard + PostToolUse)
 hooks/scripts/             Bash scripts for hook execution
 schemas/                   conductor-state.schema.json (legacy v2.0 — kernel v3.0 schema lives in conductor-kernel/schemas/)
 agent-cards/               JSON identity manifests for gateway-exposed dev agents
@@ -56,6 +56,7 @@ Skills moved to `conductor-kernel` (14 skills: context-management, retry-policy,
 
 ### Hooks
 - **SessionStart**: recomputes the Live Notes capacity header, writes a status summary to `conductor-last-status.txt` when a `conductor-state.json` is active (it does not print the status), and runs the Code Hardener preflight for STANDARD/MAJOR workflows, whose notice is its only output
+- **PreToolUse** (AskUserQuestion): `ask-guard.sh` refuses the question in an unattended run and points at the ask-point table (`docs/UNATTENDED.md`)
 - **PostToolUse** (Write/Edit): `post-state-write.sh` validates the state file against the schema (warning only), enforces phase gates and the git ratchet (a block exits 2 with the reason on stderr; the write has already landed), and runs the audit emitter
 - **PostToolUse** (Write/Edit/NotebookEdit): `change-tracker.sh` appends to `.conductor/change-log.jsonl` in the project, with or without an active workflow
 

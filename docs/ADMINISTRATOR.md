@@ -7,6 +7,9 @@ This guide covers the operational surface: hooks, state-schema blocks, the audit
 ### `SessionStart` → `session-start.sh`
 Detects an active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent when no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight. 10-second timeout.
 
+### `PreToolUse` (matcher `AskUserQuestion`) → `ask-guard.sh`
+Refuses AskUserQuestion in an unattended conductor workflow, and only when a `conductor-state.json` exists at or above the working directory (so `CONDUCTOR_UNATTENDED=1` never blocks questions in unrelated sessions). Inside a workflow it refuses when `scripts/run-mode.sh` reads an unattended environment (`CONDUCTOR_UNATTENDED=1`, `CLAUDE_CODE_SESSION_ATTENDED=0`, or `claude -p`), or when the state records `--unattended` given in this session (`run_mode.source` `flag --unattended` and `run_mode.session_id` equal to the hook payload's `session_id`). A state written by a headless run never blocks a question in an interactive session; `CONDUCTOR_UNATTENDED=0` always lets questions through. The deny reason sends the agent to the ask-point table in [UNATTENDED.md](UNATTENDED.md). Fails open. 10-second timeout.
+
 ### `PostToolUse` (matcher `Write|Edit`) → `post-state-write.sh`
 Runs on every write. When the written file is `conductor-state.json` it:
 
@@ -32,7 +35,8 @@ A JSON Schema (Draft 2020-12) — the **product schema** every Write/Edit of `co
 - **Audit sink** — external SIEM destination + emit count (see below).
 - **Secrets policy** — vault enforcement, allowed credential sources, violation count.
 - **Cost tracking** — budget cap, total tokens in/out, estimated cost, exceeded flag. Recorded and reported (a `cost_threshold` audit event when the flag flips); nothing halts the workflow, the budget is an orchestrator instruction.
-- **Intent block** — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors. Orchestrator instructions only: no hook reads `prohibited_behaviors` and there is no kill switch.
+- **Run mode** — `run_mode`: interactive or unattended, the signal that decided it, every ask point an unattended run resolved on its own (`decisions`) and a hard stop (`stopped`). See [UNATTENDED.md](UNATTENDED.md).
+- **Intent block** — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors; when an unattended run derived it from the PRD, also `users`, `derived: true`, `derived_from`, `derived_fields` and `sign_off_required`. Orchestrator instructions only: no hook reads `prohibited_behaviors` and there is no kill switch.
 - **Recovery state** — last_recovery, MTTR per category, health snapshot, recovery_history.
 - **Event routing** — events emitted/routed/failed, DLQ count, throughput by category.
 - **Outcome metrics** — task completion rate, TTR, first-pass success rate, rework, cost per outcome, quality trend.

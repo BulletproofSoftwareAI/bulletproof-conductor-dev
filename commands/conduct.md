@@ -1,6 +1,6 @@
 ---
 description: "Orchestrate multi-agent development workflows with tiered quality gates"
-argument-hint: "[new <desc> | resume | status | reset | validate | agent-status | agent-suspend <name> | agent-unsuspend <name> | workflow <hardening|adversarial> | refresh-skill-index | skill publish <slug> | promote-skill <slug> | promote-skill-patch <patch_path>]"
+argument-hint: "[--unattended | --interactive] [new <desc> | resume | status | reset | validate | agent-status | agent-suspend <name> | agent-unsuspend <name> | workflow <hardening|adversarial> | refresh-skill-index | skill publish <slug> | promote-skill <slug> | promote-skill-patch <patch_path>]"
 allowed-tools: ["Read", "Write", "Edit", "Glob", "Grep", "Task", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "AskUserQuestion", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git rev-parse:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(jq:*)", "Bash(mktemp)", "Bash(openssl rand:*)"]
 ---
 
@@ -16,11 +16,14 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 
 - `Write` and `Edit` are required: the conductor persists `conductor-state.json` and `BRD-tracker.json` with them, and the phase-gate hook (`hooks/scripts/post-state-write.sh`) fires only on those two tools.
 - `Bash` is pre-approved for these command prefixes only: `git status`, `git diff`, `git log`, `git rev-parse` (evidence and the review diff), `git add` and `git commit` (the git ratchet), `jq`, `mktemp`, and `openssl rand` (the review nonce).
-- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
+- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, `scripts/run-mode.sh` and `scripts/intent-intake.py` (run mode and intent intake, `docs/UNATTENDED.md`), the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
 
 ## Argument Routing
 
 **Parse `$ARGUMENTS` to determine the mode:**
+
+### Run mode flags (any subcommand)
+Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before routing, and remember which one was given. `new` and `resume` decide the run mode first (`agents/conductor.md`, RUN MODE: `scripts/run-mode.sh`, recorded in `conductor-state.json.run_mode`). In unattended mode nothing below waits on a person: every step that asks or confirms follows its entry in `data/unattended-ask-points.json` (`docs/UNATTENDED.md`). Interactive mode behaves exactly as written.
 
 ### If `$ARGUMENTS` is empty or blank:
 1. Check if `conductor-state.json` exists in the current working directory
@@ -32,7 +35,7 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 2. If no description provided after "new", ask for one
 3. Initialize a new workflow:
    a. Run tier classification using the 5-signal weighted matrix (canonical block §1), then apply the dev-domain **Adoption Default** (`agents/conductor.md`): if the request adopts or updates existing software instead of building it, the tier is MINOR unless the operator raises it
-   b. Create `conductor-state.json` with initial state (see canonical block §4)
+   b. Create `conductor-state.json` with initial state (see canonical block §4), including `run_mode` from the run-mode step
    c. Record the workflow initiator (NC-13): set `verification_status.workflow_initiator` to the plain string `conductor-dev:conduct`. This is written **only here, at init** — it is the provenance the kernel's `post-state-write.sh` cross-checks against `domain`. A state that declares a known non-dev domain (which sheds the dev-domain gates) while a dev initiator authored it is audited as `domain_initiator_mismatch`. Self-declared applicability with no cross-check is an honour system, not an access-control decision. Absence is **not** an error and is never reported — no state file written before this existed carries the field, and retrofitting is out of scope.
    d. Display tier classification results
    e. Begin the tier-appropriate workflow (canonical block §7)
@@ -40,9 +43,10 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 ### If `$ARGUMENTS` is "resume":
 1. Read `conductor-state.json`
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
-3. Display current position (phase, step, assigned agent)
-4. Verify no steps were skipped
-5. Continue from the current step
+3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
+4. Display current position (phase, step, assigned agent) and the run mode
+5. Verify no steps were skipped
+6. Continue from the current step
 
 ### If `$ARGUMENTS` is "status":
 1. Read `conductor-state.json`
