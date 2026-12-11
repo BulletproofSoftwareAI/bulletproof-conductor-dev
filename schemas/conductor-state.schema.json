@@ -1656,6 +1656,11 @@
           "type": "string",
           "description": "The signal that decided the mode, as scripts/run-mode.sh printed it (for example 'flag --unattended' or 'env CLAUDE_CODE_SESSION_ATTENDED=0')."
         },
+        "session_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+$",
+          "description": "Claude Code session id that decided this mode (CLAUDE_CODE_SESSION_ID). hooks/scripts/ask-guard.sh honours an unattended state only for this session."
+        },
         "detected_at": {
           "type": "string",
           "format": "date-time"

@@ -18,6 +18,8 @@ Interactive runs (a person in a terminal session) behave exactly as before.
 
 If the script cannot run (for example, the operator's permissions refuse it), the conductor uses the flag if one was given. Otherwise it treats a session without the AskUserQuestion tool as unattended, because Claude Code does not offer that tool under `claude -p`.
 
+When Claude Code sets `CLAUDE_CODE_SESSION_ID` (it equals the session id hooks receive), the script adds it as `session_id`, and the conductor records it in `run_mode.session_id`.
+
 The mode is decided again on every `resume`, so a workflow started in a terminal can be finished headless. `run_mode.decisions` is kept across resumes.
 
 To let an unattended run execute the two scripts without a permission prompt, allow them in your own `settings.json`, as with the other conductor scripts (`commands/conduct.md`, Tool Pre-Approval).
@@ -56,7 +58,7 @@ Failure is never turned into success. A step that runs out of remediation attemp
 Two mechanisms enforce this:
 
 - `tests/test-unattended-ask-points.py` scans `agents/`, `commands/`, `lib/`, `skills/` and `workflows/` for asking language. It fails on any line no entry covers, so a new ask point fails CI until someone classifies it. It also fails on a stale entry, on a hard stop without an allowed risk and a reason, and on an id missing from this page.
-- `hooks/scripts/ask-guard.sh`, a `PreToolUse` hook on AskUserQuestion, refuses the tool in unattended mode. The refusal reason points the agent at this table.
+- `hooks/scripts/ask-guard.sh`, a `PreToolUse` hook on AskUserQuestion, refuses the tool in unattended mode. The refusal reason points the agent at this table. It trusts the state file's `run_mode` only when `run_mode.session_id` is the current session's id, so a state left behind by an earlier headless run never blocks a question in a later interactive session.
 
 ## Final report and sign-off
 

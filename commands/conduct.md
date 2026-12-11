@@ -43,7 +43,7 @@ Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before ro
 ### If `$ARGUMENTS` is "resume":
 1. Read `conductor-state.json`
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
-3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source` and `detected_at`, keeping `run_mode.decisions`
+3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
 4. Display current position (phase, step, assigned agent) and the run mode
 5. Verify no steps were skipped
 6. Continue from the current step

@@ -8,7 +8,7 @@ This guide covers the operational surface: hooks, state-schema blocks, the audit
 Detects an active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent when no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight. 10-second timeout.
 
 ### `PreToolUse` (matcher `AskUserQuestion`) → `ask-guard.sh`
-Refuses AskUserQuestion in an unattended run: when `scripts/run-mode.sh` reads an unattended environment (`CONDUCTOR_UNATTENDED=1`, `CLAUDE_CODE_SESSION_ATTENDED=0`, or `claude -p`), or the nearest `conductor-state.json` has `run_mode.mode` `unattended` (the operator passed `--unattended`). The deny reason sends the agent to the ask-point table in [UNATTENDED.md](UNATTENDED.md). In interactive mode it prints nothing and the question goes through. Fails open. 10-second timeout.
+Refuses AskUserQuestion in an unattended run: when `scripts/run-mode.sh` reads an unattended environment (`CONDUCTOR_UNATTENDED=1`, `CLAUDE_CODE_SESSION_ATTENDED=0`, or `claude -p`), or the nearest `conductor-state.json` has `run_mode.mode` `unattended` with this session's `run_mode.session_id` (the operator passed `--unattended` in this session; a state file left by another session never blocks a question). The deny reason sends the agent to the ask-point table in [UNATTENDED.md](UNATTENDED.md). In interactive mode it prints nothing and the question goes through. Fails open. 10-second timeout.
 
 ### `PostToolUse` (matcher `Write|Edit`) → `post-state-write.sh`
 Runs on every write. When the written file is `conductor-state.json` it:
