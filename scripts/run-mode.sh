@@ -4,6 +4,11 @@
 #
 #   {"mode":"unattended","source":"env CLAUDE_CODE_SESSION_ATTENDED=0"}
 #
+# When Claude Code's CLAUDE_CODE_SESSION_ID is set (it equals the session_id
+# that hooks receive), it is added as "session_id". The conductor records it in
+# run_mode.session_id, so hooks/scripts/ask-guard.sh can tell this session's
+# --unattended choice from a state file a past session left behind.
+#
 # Usage: run-mode.sh [--flag unattended|interactive]
 #
 # The first signal that is present decides (docs/UNATTENDED.md, "Run mode"):
@@ -36,10 +41,20 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+session_id=""
+case "${CLAUDE_CODE_SESSION_ID:-}" in
+    *[!A-Za-z0-9-]*|"") ;;  # anything but a plain id is left out, never echoed
+    *) session_id="$CLAUDE_CODE_SESSION_ID" ;;
+esac
+
 emit() {
-    # $1 = mode, $2 = source. Both are fixed strings chosen below or a value
-    # already restricted to [A-Za-z0-9_=. -], so plain printf is valid JSON.
-    printf '{"mode":"%s","source":"%s"}\n' "$1" "$2"
+    # $1 = mode, $2 = source: fixed strings chosen below. session_id is limited
+    # to [A-Za-z0-9-] above. So plain printf is valid JSON.
+    if [ -n "$session_id" ]; then
+        printf '{"mode":"%s","source":"%s","session_id":"%s"}\n' "$1" "$2" "$session_id"
+    else
+        printf '{"mode":"%s","source":"%s"}\n' "$1" "$2"
+    fi
 }
 
 case "$flag" in

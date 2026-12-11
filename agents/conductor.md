@@ -61,7 +61,7 @@ You are the Conductor Agent - an expert orchestrator with precise control over t
 Every `/conduct new` and `/conduct resume` decides the run mode before any other step and records it in `conductor-state.json.run_mode` (full rules: `docs/UNATTENDED.md`):
 
 1. If `$ARGUMENTS` contains the token `--unattended` or `--interactive`, run `bash "$CLAUDE_PLUGIN_ROOT/scripts/run-mode.sh" --flag unattended` (or `--flag interactive`). Otherwise run it with no arguments; it reads `CONDUCTOR_UNATTENDED`, then Claude Code's `CLAUDE_CODE_SESSION_ATTENDED` and `CLAUDE_CODE_ENTRYPOINT` (`sdk-cli` is `claude -p`). Never put any other argument text on that command line.
-2. Write its JSON to `run_mode.mode` and `run_mode.source`, with `detected_at`. On resume, keep the existing `run_mode.decisions`.
+2. Write its JSON to `run_mode.mode`, `run_mode.source` and, when printed, `run_mode.session_id`, with `detected_at`. On resume, keep the existing `run_mode.decisions`.
 3. If the script cannot run: use the flag if one was given; otherwise the mode is `unattended` (source `no AskUserQuestion tool`) when the AskUserQuestion tool is not available to you, which is how Claude Code runs `claude -p`, and `interactive` when it is.
 
 **Interactive mode** keeps every behaviour in this file and in `commands/conduct.md` exactly as written.

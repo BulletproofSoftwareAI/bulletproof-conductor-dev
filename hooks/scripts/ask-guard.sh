@@ -6,7 +6,9 @@
 #   - scripts/run-mode.sh, reading only the environment, says unattended
 #     (CONDUCTOR_UNATTENDED=1, CLAUDE_CODE_SESSION_ATTENDED=0, or claude -p);
 #   - the nearest conductor-state.json records run_mode.mode == "unattended"
-#     (the operator passed --unattended to /conduct).
+#     AND its run_mode.session_id is this session's id (the operator passed
+#     --unattended to /conduct in this session). A state file left by another
+#     session never blocks a question here, whatever its mode.
 #
 # Nobody is there to answer, so a question would stall the run. The deny reason
 # points the agent at the ask-point table (docs/UNATTENDED.md): apply the
@@ -24,8 +26,19 @@ PLUGIN_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck disable=SC1091  # sourced file is sibling, not in shellcheck CWD
 source "$SCRIPT_DIR/lib/state-utils.sh"
 
-# Drain the hook payload; the decision does not depend on the question's text.
-cat >/dev/null 2>&1 || true
+# The payload's session_id is the only field read; the question's text is not.
+payload="$(cat 2>/dev/null || true)"
+hook_session=""
+if command -v jq >/dev/null 2>&1; then
+    hook_session="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || hook_session=""
+else
+    hook_session="$(printf '%s' "$payload" | python3 -c 'import json,sys
+try:
+    v = json.load(sys.stdin).get("session_id")
+    print(v if isinstance(v, str) else "")
+except Exception:
+    pass' 2>/dev/null)" || hook_session=""
+fi
 
 source_desc=""
 env_mode="$(bash "$PLUGIN_ROOT/scripts/run-mode.sh" 2>/dev/null)" || env_mode=""
@@ -35,10 +48,11 @@ case "$env_mode" in
         ;;
 esac
 
-if [ -z "$source_desc" ]; then
+if [ -z "$source_desc" ] && [ -n "$hook_session" ]; then
     state_mode="$(read_state_field '.run_mode.mode' 2>/dev/null)" || state_mode=""
-    if [ "$state_mode" = "unattended" ]; then
-        source_desc="conductor-state.json run_mode.mode=unattended"
+    state_session="$(read_state_field '.run_mode.session_id' 2>/dev/null)" || state_session=""
+    if [ "$state_mode" = "unattended" ] && [ "$state_session" = "$hook_session" ]; then
+        source_desc="conductor-state.json run_mode.mode=unattended for this session"
     fi
 fi
 

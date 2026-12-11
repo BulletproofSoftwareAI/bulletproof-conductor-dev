@@ -39,7 +39,7 @@ PART_PATTERNS = {
     "hard_limits": re.compile(r"hard[\s-]?limit|inviolable", re.I),
 }
 
-HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+HEADING = re.compile(r"^(#{1,6})[ \t]+(.*)$")
 NUMBERING = re.compile(r"^(?:§\s*)?((?:\d+\.)*\d+)\.?\s+")
 FENCE = re.compile(r"^\s*(```|~~~)")
 INTENT_HEADING = re.compile(r"intent\s+engineering", re.I)
@@ -118,7 +118,9 @@ def parse_sections(text):
         if not m:
             stack[-1].body.append(line)
             continue
-        sec = Section(len(m.group(1)), m.group(2), n)
+        # Trailing closing hashes and spaces are stripped with rstrip, not a regex:
+        # a backtracking pattern here took ~30 s on one 2,000-space heading line.
+        sec = Section(len(m.group(1)), m.group(2).rstrip().rstrip("#").rstrip(), n)
         while stack[-1].level >= sec.level:
             stack.pop()
         sec.parent = stack[-1]

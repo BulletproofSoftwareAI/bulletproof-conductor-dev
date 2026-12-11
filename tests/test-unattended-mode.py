@@ -49,7 +49,8 @@ def check(cond, name, detail=""):
 def clean_env(**extra):
     """An environment with no run-mode signal, plus extra."""
     env = {k: v for k, v in os.environ.items()
-           if k not in ("CONDUCTOR_UNATTENDED", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT")}
+           if k not in ("CONDUCTOR_UNATTENDED", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT",
+                        "CLAUDE_CODE_SESSION_ID")}
     env.update(extra)
     return env
 
@@ -90,6 +91,13 @@ for name, args, env, mode, source in cases:
         got = {}
     check(r.returncode == 0 and got == {"mode": mode, "source": source}, f"run-mode: {name}",
           f"rc={r.returncode} out={r.stdout.strip()} err={r.stderr.strip()}")
+r = run(["bash", str(RUN_MODE)], env=clean_env(CLAUDE_CODE_SESSION_ID="abc-123", CLAUDE_CODE_SESSION_ATTENDED="0"))
+check(json.loads(r.stdout or "{}") == {"mode": "unattended", "source": "env CLAUDE_CODE_SESSION_ATTENDED=0",
+                                       "session_id": "abc-123"},
+      "run-mode: reports Claude Code's session id", r.stdout)
+r = run(["bash", str(RUN_MODE)], env=clean_env(CLAUDE_CODE_SESSION_ID='x","mode":"interactive'))
+check(r.returncode == 0 and json.loads(r.stdout or "{}") == {"mode": "interactive", "source": "default"},
+      "run-mode: a session id with JSON in it is left out, not echoed", r.stdout)
 for bad in (["--flag", "sometimes"], ["--flag"], ["--unattended"], ["$(touch pwned)"]):
     r = run(["bash", str(RUN_MODE)] + bad)
     check(r.returncode == 2 and r.stdout == "", f"run-mode: rejects {bad!r}", f"rc={r.returncode} out={r.stdout!r}")
@@ -170,6 +178,14 @@ with tempfile.TemporaryDirectory() as td:
     goal = out.get("derived_intent", {}).get("objectives", [{}])[0].get("goal", "")
     check(rc == 0 and not marker.exists() and len(goal) <= 300,
           "PRD text is never executed and each item is capped at 300 characters", f"len={len(goal)}")
+    slow = Path(td) / "slow.md"
+    slow.write_text("# x" + " " * 20000 + "a\n## Goals\n- Ship it\n" + ("#" * 3 + " " + "\t " * 5000 + "#\n") * 20)
+    import time
+    t0 = time.monotonic()
+    rc, out = intake(slow, "unattended")
+    took = time.monotonic() - t0
+    check(rc == 0 and took < 10, "a crafted heading line cannot stall the intake (no regex backtracking)",
+          f"rc={rc} took={took:.1f}s")
     rc, out = intake(Path(td) / "missing.md", "unattended")
     check(rc == 2, "an unreadable PRD exits 2")
 
@@ -197,11 +213,15 @@ except ImportError:
 
 
 # ---------------------------------------------------------------- 3. ask guard
-def guard(env, state=None):
+SESSION = "11111111-2222-3333-4444-555555555555"
+
+
+def guard(env, state=None, session=SESSION):
     with tempfile.TemporaryDirectory() as td:
         if state is not None:
             (Path(td) / "conductor-state.json").write_text(json.dumps(state))
-        payload = json.dumps({"tool_name": "AskUserQuestion", "tool_input": {"questions": []}, "cwd": td})
+        payload = json.dumps({"session_id": session, "tool_name": "AskUserQuestion",
+                              "tool_input": {"questions": []}, "cwd": td})
         r = run(["bash", str(GUARD)], env=env, cwd=td, stdin=payload)
         return r.returncode, r.stdout
 
@@ -225,8 +245,19 @@ rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="0"))
 check(rc == 0 and denies(out), "ask-guard: headless session -> refused with a pointer to the table", out)
 rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"))
 check(rc == 0 and denies(out), "ask-guard: CONDUCTOR_UNATTENDED=1 -> refused", out)
+flag_state = {"run_mode": {"mode": "unattended", "source": "flag --unattended", "session_id": SESSION}}
+rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="1"), flag_state)
+check(rc == 0 and denies(out), "ask-guard: --unattended given in this session -> refused", out)
+stale = {"run_mode": {"mode": "unattended", "source": "env CLAUDE_CODE_SESSION_ATTENDED=0",
+                      "session_id": "99999999-0000-0000-0000-000000000000"}}
+for env in ({"CONDUCTOR_UNATTENDED": "0"}, {"CLAUDE_CODE_SESSION_ATTENDED": "1"}, {"CLAUDE_CODE_ENTRYPOINT": "cli"}, {}):
+    rc, out = guard(clean_env(**env), stale)
+    check(rc == 0 and out.strip() == "",
+          f"ask-guard: unattended state left by another session does not block an interactive question ({env})", out)
 rc, out = guard(clean_env(), {"run_mode": {"mode": "unattended", "source": "flag --unattended"}})
-check(rc == 0 and denies(out), "ask-guard: state run_mode unattended (--unattended flag) -> refused", out)
+check(rc == 0 and out.strip() == "", "ask-guard: unattended state with no session id is not trusted", out)
+rc, out = guard(clean_env(), flag_state, session="")
+check(rc == 0 and out.strip() == "", "ask-guard: a payload without a session id never matches the state", out)
 if shutil.which("jq") is None:
     print("NOTE: jq not on PATH; ask-guard read the state through the python fallback")
 
