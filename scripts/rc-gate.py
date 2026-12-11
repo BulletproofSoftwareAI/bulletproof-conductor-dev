@@ -223,7 +223,7 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
     """Create path (it must not exist) under root without following a link anywhere on the way."""
     if not inside(root, path):
         raise OSError(f"{rel(root, path)} is not a plain path inside the project")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
 
