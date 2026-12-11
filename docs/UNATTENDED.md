@@ -12,7 +12,7 @@ Interactive runs (a person in a terminal session) behave exactly as before.
 |---|---|---|
 | 1 | `--unattended` or `--interactive` on the command, for example `/conduct --unattended new ...` | as given |
 | 2 | `CONDUCTOR_UNATTENDED` in the environment or the `env` block of `settings.json`: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` | as given |
-| 3 | `CLAUDE_CODE_SESSION_ATTENDED`, which Claude Code sets to `0` under `claude -p` and `1` in a terminal session | `0` unattended, `1` interactive |
+| 3 | `CLAUDE_CODE_SESSION_ATTENDED`, which Claude Code sets to `0` under `claude -p` and `1` in a terminal session. A `0` counts only when `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli` or unset: a host that drives Claude Code over stream-json for a person (an IDE extension, for example) can report `0` while that person can still answer, so it stays interactive unless `CONDUCTOR_UNATTENDED=1` or `--unattended` says otherwise | `0` unattended, `1` interactive |
 | 4 | `CLAUDE_CODE_ENTRYPOINT=sdk-cli` (Claude Code's print mode) | unattended |
 | 5 | nothing set | interactive |
 

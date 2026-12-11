@@ -18,7 +18,7 @@
 #   2. CONDUCTOR_UNATTENDED: the operator's setting (env, or the "env" block of
 #      settings.json). 1/true/yes/on = unattended, 0/false/no/off = interactive.
 #   3. CLAUDE_CODE_SESSION_ATTENDED: Claude Code sets 0 under `claude -p`, 1 in
-#      a terminal session.
+#      a terminal session. A 0 counts only with entrypoint sdk-cli or none.
 #   4. CLAUDE_CODE_ENTRYPOINT=sdk-cli: Claude Code's print mode (`claude -p`).
 #   5. Otherwise interactive: the current behaviour stays the default.
 #
@@ -72,8 +72,18 @@ case "$(printf '%s' "$setting" | tr '[:upper:]' '[:lower:]')" in
     *) echo "run-mode.sh: CONDUCTOR_UNATTENDED must be 1/true/yes/on or 0/false/no/off; ignoring it" >&2 ;;
 esac
 
+# SESSION_ATTENDED=0 is trusted only from claude -p (entrypoint sdk-cli) or when no
+# entrypoint is set. Hosts that drive Claude Code over stream-json for a person, such
+# as an IDE extension, can report 0 while that person can still answer AskUserQuestion,
+# so a 0 from any other entrypoint stays interactive. Such hosts run unattended only
+# with CONDUCTOR_UNATTENDED=1 or --unattended.
+entrypoint="${CLAUDE_CODE_ENTRYPOINT:-}"
 case "${CLAUDE_CODE_SESSION_ATTENDED:-}" in
-    0) emit unattended "env CLAUDE_CODE_SESSION_ATTENDED=0"; exit 0 ;;
+    0)
+        if [ -z "$entrypoint" ] || [ "$entrypoint" = "sdk-cli" ]; then
+            emit unattended "env CLAUDE_CODE_SESSION_ATTENDED=0"; exit 0
+        fi
+        ;;
     1) emit interactive "env CLAUDE_CODE_SESSION_ATTENDED=1"; exit 0 ;;
 esac
 
