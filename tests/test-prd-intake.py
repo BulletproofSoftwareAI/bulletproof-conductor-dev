@@ -213,6 +213,16 @@ try:
               "1. [Step]": False, "> TODO.": False, "N/A": True, "- Keep p95 under 200 ms": True, "| G-001 | [Goal] |": True}
     wrong = [k for k, want in filler.items() if pi._is_content(k) != want]
     rec("list markers, placeholder table rows and separators are not content; real text and N/A are", not wrong, repr(wrong))
+    lvl = complete.replace("### 3.5 Dependencies\n\nNotes API, dependencies: the service stores short text notes per user behind an authenticated JSON API.\n",
+                           "### 3.5 Dependencies\n\n").replace("### 3.6 Intent Engineering", "#### 3.6 Intent Engineering")
+    _, empty = pi.check_sections(lvl, sections)
+    rec("an empty section is not filled by a deeper heading that is not its subsection (3.5, then #### 3.6)",
+        lvl != complete and [pi.section_label(e) for e in empty] == ["3.5 Dependencies"], repr(empty)[:200])
+    short = complete.replace("### 1.1 Purpose\n\n", "<!-->\n\n### 1.1 Purpose\n\nSee <!--> and <!---> here.\n\n")
+    rec("<!--> and <!---> are complete comments and hide nothing after them",
+        short != complete and pi.check_sections(short, sections) == ([], []))
+    rec("inline comment stripping: <!--> and <!----> are whole comments, an unclosed <!-- is literal",
+        pi._strip_inline_comments("a<!-->b<!---->c") == "abc" and pi._strip_inline_comments("x <!-- y") == "x <!-- y")
     shouty ="\n".join("TBD!" if l and not l.startswith("#") and "Notes API" in l else l for l in lines)
     _, empty = pi.check_sections(shouty, sections)
     rec("a bare placeholder with trailing punctuation (TBD!) is still empty", len(empty) == len(sections), f"empty={len(empty)}")
@@ -229,11 +239,12 @@ try:
         "a heading with 40,000 spaces before its last word": "# a" + " " * 40000 + "b\n",
         "a heading of 1 MB of [ characters": "# " + "[" * (1 << 20) + "\n",
         "a heading of 1 MB of ( characters": "## 1. " + "(" * (1 << 20) + "\n",
-        "4 MB of alternating headings and comments": ("## x <!--\n-->\n" * 300000)[: pi.MAX_BYTES - 16],
+        "4 MB of alternating headings and comments in 49,990 lines": ("## x <!--" + "y" * 150 + "\n-->\n") * 24995,
+        "49,990 table rows of 41 cells": ("-|" * 41 + "\n") * 49990,
         "a 4 MB line of spaces and #": "#" + " #" * (pi.MAX_BYTES // 2 - 4) + "\n",
         "8,176 headings of 509 [ characters": ("## " + "[" * 509 + "\n") * 8176,
         "8,176 headings of 509 ( characters": ("## 1. " + "(" * 506 + "\n") * 8176,
-        "8,176 headings of 170 []( links": ("## " + "[](" * 170 + "\n") * 8176,
+        "8,176 headings of 168 []( links": ("## " + "[](" * 168 + "\n") * 8176,
         "49,990 lines of 80 unclosed inline <!--": ("x " + "<!--" * 20 + "\n") * 49990,
     }
     for name, text in slow_inputs.items():
@@ -242,8 +253,9 @@ try:
         t0 = time.monotonic()
         code, out, err = hook("/conductor-dev:conduct new --prd slow.md", proj)
         took = time.monotonic() - t0
-        rec(f"crafted input checked in under {budget:.0f} s and blocked: {name}", took < budget and code == 2,
-            f"took {took:.1f} s rc={code} {err[:120]}")
+        # PRD-CHECK FAIL proves the input was parsed, not refused early by a size limit.
+        rec(f"crafted input parsed in under {budget:.0f} s and blocked: {name}",
+            took < budget and code == 2 and "PRD-CHECK FAIL" in err, f"took {took:.1f} s rc={code} {err[-160:]}")
 
     # ------------------------------------------------------------ refused inputs
     def refused(name, args, want_code, cwd=proj, absent=None):
@@ -281,6 +293,9 @@ try:
     (proj / "crlf.md").write_bytes((complete.replace("\n", "\r\n") + "x\r\n" * 30000).encode())
     code, out, err = run(["check", "--prd", "crlf.md"], proj)
     rec("CRLF line endings count once against the line limit (30,000 extra CRLF lines pass)", code == 0, f"rc={code} {err[:200]}")
+    (proj / "exact.md").write_text("x\n" * pi.MAX_LINES)
+    code, out, err = run(["check", "--prd", "exact.md"], proj)
+    rec(f"exactly {pi.MAX_LINES} newline-terminated lines are parsed, not refused", code == 1 and "PRD-TOO-LARGE" not in err, f"rc={code} {err[-120:]}")
     (proj / "long.md").write_text("x\n" * (pi.MAX_LINES + 1))
     refused(f"a file over {pi.MAX_LINES} lines is refused (PRD-TOO-LARGE)", ["long.md"], "PRD-TOO-LARGE")
     code, out, err = run(["check", "--prd", ""], proj)
@@ -351,6 +366,12 @@ try:
         code, out, err = hook(prompt, proj)
         rec(f"hook: --prd anywhere but right after new is refused (PRD-USAGE), never started unchecked: {prompt!r}",
             code == 2 and "PRD-USAGE" in err, f"{code} {err}")
+    code, out, err = hook("/conduct new --prdx PRD.md", proj)
+    rec("hook: --prdx is refused (PRD-USAGE), not passed through", code == 2 and "PRD-USAGE" in err, f"{code} {err}")
+    code, out, err = hook("/conduct new --prd nope.md " + "x" * 1_100_000, proj)
+    rec("hook: a --prd prompt over 1 MiB is still checked", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err[:200]}")
+    p2 = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input='{"prompt": "/conduct new --prd x.md', capture_output=True, text=True)
+    rec("hook: unreadable hook input that mentions --prd is refused, not passed", p2.returncode == 2 and "PRD-USAGE" in p2.stderr)
     code, out, err = hook("/conduct NEW --PRD nope.md", proj)
     rec("hook: upper-case NEW --PRD is still checked", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err}")
     for prompt in ("/conductor-dev:conduct new Build a notes API",

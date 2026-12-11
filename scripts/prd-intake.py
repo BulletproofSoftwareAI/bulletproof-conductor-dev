@@ -126,7 +126,7 @@ def _strip_inline_comments(text: str) -> str:
     out, pos = [], 0
     while True:
         open_ = text.find("<!--", pos)
-        close = text.find("-->", open_ + 4) if open_ >= 0 else -1
+        close = text.find("-->", open_ + 2) if open_ >= 0 else -1  # `<!-->` closes itself
         if close < 0:
             out.append(text[pos:])
             return "".join(out)
@@ -155,7 +155,7 @@ def _is_content(text: str) -> bool:
         return False
     if "|" in s:
         cells = [c.strip() for c in s.strip("|").split("|")]
-        return not all(not c or _is_placeholder(c) or not c.strip(":- ") for c in cells)
+        return not all(not c.strip(":- ") or _is_placeholder(c) for c in cells)
     return not _is_placeholder(s)
 
 
@@ -189,7 +189,7 @@ def scan_markdown(lines):
             fence = (fm.group(1)[0], len(fm.group(1)))
             continue
         if _COMMENT_BLOCK.match(line):
-            close = line.find("-->", line.find("<!--") + 4)
+            close = line.find("-->", line.find("<!--") + 2)
             if close < 0:
                 in_block_comment = True
             else:
@@ -212,10 +212,21 @@ def parse_headings(lines):
 
 
 def section_spans(headings, n_lines):
-    """For each heading, the 0-based [start, end) line range of its body, children included."""
+    """For each heading, the 0-based [start, end) line range of its body, children included.
+
+    A child is a deeper heading that, when both are numbered, extends the parent's number
+    (`3.6.1` under `3.6`). A deeper numbered heading that does not (`#### 3.6` after `### 3.5`)
+    ends the section, so an empty `3.5` is not filled by the next section's text.
+    """
+    def ends(parent, h):
+        if parent["level"] >= h["level"]:
+            return True
+        return parent["number"] is not None and h["number"] is not None \
+            and not h["number"].startswith(parent["number"] + ".")
+
     spans, stack = [None] * len(headings), []
     for idx, h in enumerate(headings):
-        while stack and headings[stack[-1]]["level"] >= h["level"]:
+        while stack and ends(headings[stack[-1]], h):
             j = stack.pop()
             spans[j] = (headings[j]["line"], h["line"] - 1)
         stack.append(idx)
@@ -422,7 +433,7 @@ def decode_prd(display: str, data: bytes) -> str:
     if not text.strip():
         raise Refused("PRD-EMPTY", f"{display}: the file has only whitespace")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if text.count("\n") + 1 > MAX_LINES:
+    if text.count("\n") + (0 if text.endswith("\n") else 1) > MAX_LINES:
         raise Refused("PRD-TOO-LARGE", f"{display}: more than {MAX_LINES} lines; the limit is {MAX_LINES}")
     return text
 
@@ -479,7 +490,7 @@ def format_text(res) -> str:
 _PROMPT = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd(?:=|\s+)(.*)\Z", re.S | re.I)
 _PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*\Z", re.I)
 # `new ... --prd` with the flag anywhere later: refused, so it can never start unchecked.
-_PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd(?:=|\s|\Z)", re.S | re.I)
+_PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd", re.S | re.I)
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
 
 
@@ -499,9 +510,13 @@ def parse_prd_prompt(prompt: str):
 
 def hook_main() -> int:
     try:
-        payload = json.loads(sys.stdin.read(1024 * 1024) or "{}")
+        raw = sys.stdin.read()
+        payload = json.loads(raw or "{}")
     except ValueError:
-        return 0  # not a prompt we can read; the command itself runs the check again
+        if "--prd" in raw.lower():  # cannot tell whether this is a --prd intake: refuse, never pass unchecked
+            sys.stderr.write("PRD-USAGE the hook input could not be read; run the command again\n")
+            return 2
+        return 0
     prompt = payload.get("prompt") if isinstance(payload, dict) else None
     if not isinstance(prompt, str):
         return 0

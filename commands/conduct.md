@@ -29,7 +29,7 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 
 ### If `$ARGUMENTS` starts with "new --prd" (start from a PRD file):
 
-Syntax: `new --prd <path> [description]`. `--prd` must be the first word after `new`. If `--prd` appears anywhere later in the arguments, do not start: print `PRD-USAGE --prd must come right after new` and STOP (the hook refuses that form too). the path may be quoted (`--prd "docs/my prd.md"`) or written `--prd=<path>`. The PRD must be a Markdown file (`.md`, `.markdown`) inside the project directory. PDF and Word files are refused: convert them to Markdown first. This route takes precedence over the plain `new` route below.
+Syntax: `new --prd <path> [description]`. `--prd` must be the first word after `new`. If `--prd` (or a word starting with it, such as `--prdx`) appears anywhere later in the arguments, do not start: print `PRD-USAGE --prd must come right after new` and STOP (the hook refuses that form too). the path may be quoted (`--prd "docs/my prd.md"`) or written `--prd=<path>`. The PRD must be a Markdown file (`.md`, `.markdown`) inside the project directory. PDF and Word files are refused: convert them to Markdown first. This route takes precedence over the plain `new` route below.
 
 The PRD is checked by `scripts/prd-intake.py` against `schemas/prd-v1.sections.json`, the required sections of the BRD template built into `conductor-kernel:research` (every `##` section plus every numbered subsection, 66 in all, including `3.6 Intent Engineering` and `3.6.1`–`3.6.4`). The check is deterministic and runs **before** anything else:
 
