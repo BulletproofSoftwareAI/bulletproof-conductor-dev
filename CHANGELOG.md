@@ -2,12 +2,7 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.2.15 — 2026-12-11
-
-No behaviour change. One new CI check: every memory tool reference is tested against the pinned
-bulletproof-memory MCP tool manifest (#21). This plugin's own marketplace still pins
-conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) moves its pin from
-`conductor-dev--v1.2.14` to this tag in its own change.
+## Unreleased
 
 ### Added
 
@@ -16,6 +11,15 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
   - Only Markdown inside the project is read. Paths that leave the project (`..`, absolute paths elsewhere, symlinks), missing, empty, binary, non-UTF-8, PDF, Word, over-4 MiB and over-50,000-line files are refused. The parser runs in linear time, so a crafted PRD cannot stall the hook. The file is opened one path component at a time with `O_NOFOLLOW`, so a symlink swapped in after the path was resolved is refused too.
   - Headless: `python3 scripts/prd-intake.py check --prd PRD.md [--json]` exits `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error.
   - A passing PRD is recorded in `conductor-state.json` as `prd_intake` (path, SHA-256, template id and hash), and is the BRD for Phases 0 and 1. `tests/test-prd-intake.py` covers it; when a kernel checkout is available it also checks the section list against the kernel template.
+
+## 1.2.15 — 2026-12-11
+
+No behaviour change. One new CI check: every memory tool reference is tested against the pinned
+bulletproof-memory MCP tool manifest (#21). This plugin's own marketplace still pins
+conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) moves its pin from
+`conductor-dev--v1.2.14` to this tag in its own change.
+
+### Added
 
 - **Memory tool references are checked against the memory server's published manifest.** `contracts/bulletproof-memory/mcp-tools-v1.json` is a copy of bulletproof-memory's generated `contracts/mcp-tools-v1.json`. `pin.json` pins it by SHA-256 and records the source commit.
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
