@@ -22,6 +22,8 @@ Controls (built at run time, so this file contains no literal bad reference):
   - a copy with one byte changed fails the pin;
   - a reference to a tool that does not exist is reported, under either server name;
   - a glob that matches nothing is reported, while a bare `*` passes;
+  - a hyphenated name is read whole, a trailing `-` is punctuation, and a name in markdown
+    bold (`**...**`) is not read as a glob;
   - another server's tool with a memory-like name (`mcp__n8n-mcp__...`) is ignored.
 
 To re-vendor after a bulletproof-memory release, copy `contracts/mcp-tools-v<N>.json` from a
@@ -90,8 +92,15 @@ def load_pinned():
 def reference_pattern(servers):
     alt = "|".join(re.escape(s) for s in sorted(servers))
     # The tool segment: what an MCP tool name may hold (letters, digits, `_`, `-`), plus `*` for
-    # grant globs. A trailing `-` is prose punctuation, not part of the name.
-    return re.compile(r"mcp__(" + alt + r")__([A-Za-z0-9_*](?:[A-Za-z0-9_*-]*[A-Za-z0-9_*])?)")
+    # grant globs. tool_name() then trims the prose and markdown around it.
+    return re.compile(r"mcp__(" + alt + r")__([A-Za-z0-9_*-]+)")
+
+
+def tool_name(segment):
+    """The tool a matched segment names. `**` is markdown emphasis, never a glob, so the name
+    ends there (`**...__memory_stor**` must not pass as the glob `memory_stor**`), and a
+    trailing `-` is prose punctuation. Empty when nothing is left."""
+    return segment.split("**", 1)[0].rstrip("-")
 
 
 def find_references(files, pattern):
@@ -108,7 +117,9 @@ def find_references(files, pattern):
             continue
         for n, line in enumerate(text.splitlines(), 1):
             for m in pattern.finditer(line):
-                out.append((rel, n, m.group(1), m.group(2)))
+                tool = tool_name(m.group(2))
+                if tool:
+                    out.append((rel, n, m.group(1), tool))
     return out
 
 
@@ -177,6 +188,10 @@ with tempfile.TemporaryDirectory() as td:
         scan(f"mcp__{EXPECTED_SERVER}__memory_store-v2") == [f"probe.md:1: mcp__{EXPECTED_SERVER}__memory_store-v2 is not a {EXPECTED_SERVER} tool"])
     rec("control: a trailing hyphen is punctuation",
         scan(f"mcp__{EXPECTED_SERVER}__memory_store- based") == [])
+    rec("control: a typo in markdown bold is reported, not read as a glob",
+        scan(f"**mcp__{EXPECTED_SERVER}__memory_stor**") == [f"probe.md:1: mcp__{EXPECTED_SERVER}__memory_stor is not a {EXPECTED_SERVER} tool"])
+    rec("control: a correct name in markdown bold passes",
+        scan(f"**mcp__{EXPECTED_SERVER}__memory_store**") == [])
     rec("control: a glob that matches nothing is reported",
         len(scan("mcp__" + EXPECTED_SERVER + "__zz_" + "*")) == 1)
     rec("control: a bare * and a matching glob pass",
