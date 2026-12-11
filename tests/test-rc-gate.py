@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""test-rc-gate.py — the release-candidate gate tags only a complete build, and names what is missing.
+
+THE HOLE. A conductor build never produced a tagged release candidate, provenance or a security
+scan of the project it built: Phase 6 "Deployment & Release" is optional and nothing at the end of
+a build checks tests, coverage, scans, docs or the compliance report.
+
+THE FIX UNDER TEST. scripts/rc-gate.py, run at the end of every STANDARD/MAJOR build:
+  - a complete fixture project gets a local annotated tag vX.Y.Z-rc.N on its HEAD, a DSSE/in-toto
+    SLSA provenance statement in compliance-evidence/attestations/ whose subject digests match the
+    artifacts, and rc-manifest.json whose digest the tag message carries;
+  - a fixture missing exactly one item (tests, coverage, each scan category, README, API docs, the
+    compliance report, a clean tree, a version, a git repository) is refused with exit 1, that item
+    and only that item named, and no tag and no provenance left behind;
+  - a missing scanner or bpc is a recorded gap, never a pass; Code Hardener's recorded scan covers
+    the categories its scanners ran;
+  - provenance is signed when CONDUCTOR_RC_SIGNING_KEY is set, and the signature verifies;
+  - credentials in the origin URL never reach the provenance.
+
+The scanners, npm and bpc are stand-ins on a private PATH (tests must not depend on network rule
+downloads); pytest and coverage.py are real and must be importable by this interpreter.
+
+Usage: python3 tests/test-rc-gate.py
+Exit 0 = all pass.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GATE = ROOT / "scripts" / "rc-gate.py"
+PASS = FAIL = 0
+
+
+def rec(name: str, ok: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print(f"PASS: {name}")
+    else:
+        FAIL += 1
+        print(f"FAIL: {name} {detail}")
+
+
+FAKE_SCANNER = r'''#!/usr/bin/env python3
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+code = int(os.environ.get("FAKE_" + name.upper() + "_EXIT", "0"))
+if code:
+    print(name + ": simulated failure"); sys.exit(code)
+args = sys.argv[1:]
+out = None
+for flag in ("--output", "--report-path"):
+    if flag in args:
+        out = args[args.index(flag) + 1]
+results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}}] if name == "semgrep" else []
+with open(out, "w") as fh:
+    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
+'''
+
+FAKE_BPC = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+code = int(os.environ.get("FAKE_BPC_EXIT", "0"))
+if code:
+    print("bpc: no conductor evidence for any build", file=sys.stderr); sys.exit(code)
+path = args[args.index("--path") + 1]
+fmt = args[args.index("--format") + 1]
+out = args[args.index("--out") + 1]
+att = os.path.join(path, "compliance-evidence", "attestations")
+seen = sorted(os.listdir(att)) if os.path.isdir(att) else []
+if fmt == "json":
+    with open(out, "w") as fh:
+        json.dump({"summary": {"pass": 9, "fail": 1, "no_evidence": 3}, "attestations_seen": seen,
+                   "yardstick": [{"framework": "nist-ssdf-1.1", "verdict": "gap"}]}, fh)
+else:
+    with open(out, "w") as fh:
+        fh.write("# Build compliance report\n")
+'''
+
+FAKE_NPM = r'''#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:2] != ["test"]:
+    sys.exit(2)
+if os.environ.get("FAKE_NPM_EXIT"):
+    print("1 failing"); sys.exit(int(os.environ["FAKE_NPM_EXIT"]))
+if not os.environ.get("FAKE_NPM_NO_COVERAGE"):
+    os.makedirs("coverage", exist_ok=True)
+    with open("coverage/lcov.info", "w") as fh:
+        fh.write("TN:\nSF:src/index.js\nLF:10\nLH:8\nend_of_record\n")
+print("2 passing")
+'''
+
+README = "# Fixture API\n\n" + ("This service shortens URLs. Install it with pip, run it with uvicorn, and test it "
+                                "with pytest. Configuration comes from environment variables. ") * 3 + "\n"
+
+
+class Env:
+    """A private PATH with only the tools the gate may use, plus the stand-ins chosen per test."""
+
+    def __init__(self, base: Path):
+        self.base = base
+        self.sysbin = base / "sysbin"
+        self.fakebin = base / "fakebin"
+        self.sysbin.mkdir()
+        self.fakebin.mkdir()
+        # git and openssl for the gate; bash, curl, mktemp, cat and rm for the Code Hardener helper.
+        for tool in ("git", "openssl", "bash", "curl", "mktemp", "cat", "rm"):
+            found = shutil.which(tool)
+            if found:
+                (self.sysbin / tool).symlink_to(found)
+        (self.sysbin / "python3").symlink_to(sys.executable)
+        self.home = base / "home"
+        self.home.mkdir()
+
+    def fakes(self, *names: str) -> None:
+        for p in self.fakebin.iterdir():
+            p.unlink()
+        for n in names:
+            body = {"bpc": FAKE_BPC, "npm": FAKE_NPM}.get(n, FAKE_SCANNER)
+            p = self.fakebin / n
+            p.write_text(body)
+            p.chmod(0o755)
+
+    def environ(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "PATH": f"{self.fakebin}:{self.sysbin}",
+            "HOME": str(self.home),
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            "LANG": "C.UTF-8",
+        }
+        env.update(extra or {})
+        return env
+
+
+ALL_FAKES = ("semgrep", "gitleaks", "trivy", "bpc")
+
+
+def git(env: Env, repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, env=env.environ(), check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True).stdout
+
+
+def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
+                 tests: bool = True, readme: str | None = README, api_doc: bool = True,
+                 state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
+    repo = env.base / name
+    (repo / "tests").mkdir(parents=True)
+    deps = '"fastapi>=0.110"' if api else '"rich>=13"'
+    ver = f'version = "{version}"\n' if version else ""
+    (repo / "pyproject.toml").write_text(f'[project]\nname = "{name}"\n{ver}dependencies = [{deps}]\n')
+    (repo / "app.py").write_text("def shorten(url):\n    return url[:8]\n\n\ndef unused():\n    return 1\n")
+    if tests:
+        expect = "'nope'" if failing else "'https://'"
+        (repo / "tests" / "test_app.py").write_text(
+            "import sys, os\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\nimport app\n\n\n"
+            f"def test_shorten():\n    assert app.shorten('https://example.com') == {expect}\n")
+    if readme is not None:
+        (repo / "README.md").write_text(readme)
+    if api_doc:
+        (repo / "docs").mkdir()
+        (repo / "docs" / "API.md").write_text("# API\n\nPOST /links creates a short link.\n")
+    st = {"project_name": name, "initiated_at": "2026-12-11T00:00:00Z", "tier": "STANDARD",
+          "governance": {"audit_session_id": "c0ffee00-0000-4000-8000-00000000b11d"}}
+    st.update(state or {})
+    (repo / "conductor-state.json").write_text(json.dumps(st, indent=2))
+    for rel, body in (extra or {}).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], env=env.environ(), check=True)
+    git(env, repo, "add", "-A")
+    git(env, repo, "commit", "-qm", "fixture")
+    return repo
+
+
+def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str) -> tuple[int, dict]:
+    proc = subprocess.run([sys.executable, str(GATE), "--project", str(repo), "--format", "json", *args],
+                          env=env.environ(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          timeout=600)
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError:
+        result = {"_stdout": proc.stdout, "_stderr": proc.stderr}
+    return proc.returncode, result
+
+
+def tags(env: Env, repo: Path) -> list[str]:
+    if not (repo / ".git").exists():
+        return []
+    return git(env, repo, "tag", "--list").split()
+
+
+def attestations(repo: Path) -> list[str]:
+    d = repo / "compliance-evidence" / "attestations"
+    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+
+def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, extra: dict[str, str] | None = None) \
+        -> None:
+    rc, res = gate(env, repo, extra)
+    items = [m.get("item") for m in res.get("missing", [])]
+    detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == item)
+    rec(f"{label}: refused (exit 1) naming exactly {item!r}",
+        rc == 1 and items == [item] and res.get("status") == "refused", f"rc={rc} missing={res.get('missing')}"
+        + (f" out={res}" if "missing" not in res else ""))
+    rec(f"{label}: the refusal says why ({needle!r})", needle in detail, f"detail={detail!r}")
+    rec(f"{label}: no tag and no provenance left behind", tags(env, repo) == [] and attestations(repo) == [],
+        f"tags={tags(env, repo)} att={attestations(repo)}")
+
+
+class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
+    scanners: list[dict] = []
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_GET(self):
+        if self.path in ("/health",):
+            body = {"status": "healthy"}
+        elif self.path == "/api/v1/scans/scan-42":
+            body = {"data": {"id": "scan-42", "status": "completed", "score": 940,
+                             "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+                             "scannerResults": self.scanners}}
+        elif self.path.startswith("/api/v1/scans/scan-42/findings"):
+            body = {"data": [{"id": "f1", "severity": "medium", "title": "demo"}]}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def main() -> int:
+    try:
+        import coverage  # noqa: F401
+        import pytest  # noqa: F401
+    except ImportError:
+        print("FAIL: pytest and coverage must be importable by this interpreter (pip install pytest coverage)")
+        return 1
+    if not GATE.is_file():
+        rec("scripts/rc-gate.py exists", False, "missing")
+        print(f"\nRESULT: {PASS} passed, {FAIL} failed")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="rc-gate-test-") as tmp:
+        env = Env(Path(tmp))
+
+        # ---- the complete fixture is tagged ----
+        env.fakes(*ALL_FAKES)
+        repo = make_project(env, "complete")
+        git(env, repo, "remote", "add", "origin", "https://ci-user:s3cr3t-token@example.invalid/org/complete.git")
+        head = git(env, repo, "rev-parse", "HEAD").strip()
+        rc, res = gate(env, repo)
+        rec("complete fixture: tagged (exit 0)", rc == 0 and res.get("status") == "tagged",
+            f"rc={rc} missing={res.get('missing')} res={str(res)[:400]}")
+        rec("complete fixture: tag is v1.2.3-rc.1", tags(env, repo) == ["v1.2.3-rc.1"], f"tags={tags(env, repo)}")
+        kind = git(env, repo, "cat-file", "-t", "v1.2.3-rc.1").strip() if tags(env, repo) else ""
+        target = git(env, repo, "rev-parse", "v1.2.3-rc.1^{commit}").strip() if tags(env, repo) else ""
+        rec("complete fixture: the tag is annotated and points at HEAD", kind == "tag" and target == head,
+            f"kind={kind} target={target} head={head}")
+        att = repo / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+        envelope = json.loads(att.read_text()) if att.is_file() else {}
+        statement = json.loads(base64.b64decode(envelope.get("payload", "e30="))) if envelope else {}
+        rec("provenance: DSSE envelope with an in-toto statement and a SLSA v1 predicate",
+            envelope.get("payloadType") == "application/vnd.in-toto+json"
+            and statement.get("_type") == "https://in-toto.io/Statement/v1"
+            and statement.get("predicateType") == "https://slsa.dev/provenance/v1", f"envelope={str(envelope)[:200]}")
+        ev = repo / (res.get("evidence_dir") or "missing")
+        subj = {s["name"]: s["digest"]["sha256"] for s in statement.get("subject", [])}
+        src = ev / "complete-v1.2.3-rc.1.src.tar"
+        import hashlib
+        rec("provenance: the subject digest is the source archive's sha256",
+            src.is_file() and subj.get(src.name) == hashlib.sha256(src.read_bytes()).hexdigest(), f"subj={subj}")
+        pred = statement.get("predicate", {})
+        deps = pred.get("buildDefinition", {}).get("resolvedDependencies", [])
+        rec("provenance: build inputs carry the commit and pyproject.toml digest",
+            any(d.get("digest", {}).get("gitCommit") == head for d in deps)
+            and any(d.get("name") == "pyproject.toml" for d in deps), f"deps={deps}")
+        byproducts = [b["name"] for b in pred.get("runDetails", {}).get("byproducts", [])]
+        rec("provenance: byproducts include the test log, coverage and every scan report",
+            any(b.endswith("tests-python.log") for b in byproducts)
+            and any(b.endswith("coverage-python.json") for b in byproducts)
+            and all(any(b.endswith(f"scans/{t}.sarif") for b in byproducts) for t in ("semgrep", "gitleaks", "trivy")),
+            f"byproducts={byproducts}")
+        rec("provenance: the invocation id is the conductor build id",
+            pred.get("runDetails", {}).get("metadata", {}).get("invocationId") == "c0ffee00-0000-4000-8000-00000000b11d")
+        rec("provenance: credentials in the origin URL never reach it",
+            att.is_file() and "s3cr3t" not in att.read_text() and "s3cr3t" not in base64.b64decode(envelope.get("payload", "")).decode()
+            and "example.invalid/org/complete.git" in json.dumps(statement), "")
+        rec("provenance: unsigned without a key, and the level stated is SLSA Build L1, not L2",
+            envelope.get("signatures") == [] and res.get("checks", {}).get("provenance", {}).get("slsa_build_level") == 1
+            and "Build L2 needs" in res.get("checks", {}).get("provenance", {}).get("slsa_note", ""),
+            f"prov={res.get('checks', {}).get('provenance')}")
+        comp = json.loads((ev / "compliance-report.json").read_text()) if (ev / "compliance-report.json").is_file() else {}
+        rec("compliance: bpc report ran after the provenance was written, so it sees it",
+            comp.get("attestations_seen") == ["v1.2.3-rc.1.intoto.jsonl"], f"comp={comp}")
+        tests = res.get("checks", {}).get("tests", [])
+        rec("tests: pytest ran under coverage and the coverage figure is recorded",
+            len(tests) == 1 and tests[0].get("passed") and isinstance(tests[0].get("coverage_percent"), float)
+            and tests[0].get("counts", {}).get("passed") == 1, f"tests={tests}")
+        manifest = ev / "rc-manifest.json"
+        msg = git(env, repo, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("manifest: the tag message carries the manifest's sha256",
+            manifest.is_file() and hashlib.sha256(manifest.read_bytes()).hexdigest() in msg, f"msg={msg!r}")
+        mf = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        rec("manifest: every listed file's digest matches",
+            mf.get("files") and all(hashlib.sha256((repo / f["path"]).read_bytes()).hexdigest() == f["sha256"]
+                                    for f in mf["files"]), "")
+        rec("state patch: release_candidate records the tag for the conductor to write",
+            res.get("state_patch", {}).get("release_candidate", {}).get("tag") == "v1.2.3-rc.1"
+            and res["state_patch"]["release_candidate"]["status"] == "tagged", f"{res.get('state_patch')}")
+        try:
+            import jsonschema
+            schema = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())
+            state = json.loads((ROOT / "tests" / "fixtures" / "gates" / "phase2-gates-pass.json").read_text())
+            state.update(res.get("state_patch", {}))
+            jsonschema.validate(state, schema)
+            rec("state patch: a state carrying it validates against schemas/conductor-state.schema.json", True)
+        except ImportError:
+            print("SKIP: jsonschema not importable; state patch not validated against the schema")
+        except Exception as exc:  # jsonschema.ValidationError and friends
+            rec("state patch: a state carrying it validates against schemas/conductor-state.schema.json", False,
+                str(exc)[:300])
+        rc2, res2 = gate(env, repo)
+        rec("a second run on the same version tags v1.2.3-rc.2 (gate output does not dirty the tree)",
+            rc2 == 0 and res2.get("tag") == "v1.2.3-rc.2", f"rc={rc2} missing={res2.get('missing')}")
+
+        # ---- each missing item is refused, by name ----
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "failing test", make_project(env, "failing", failing=True), "tests", "1 failed")
+        expect_refused(env, "no tests", make_project(env, "notests", tests=False), "tests", "collected no tests")
+        expect_refused(env, "no coverage", make_project(env, "nocov", extra={
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('ok')"]})}),
+            "coverage", "names no coverage_report")
+        expect_refused(env, "coverage below min_coverage", make_project(env, "lowcov", extra={
+            ".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})}), "coverage", "below min_coverage")
+        expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
+        expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
+                       "characters of text")
+        expect_refused(env, "API without API docs", make_project(env, "noapidoc", api_doc=False), "api_docs",
+                       "depends on fastapi")
+        expect_refused(env, "no version", make_project(env, "nover", version=None), "version", "no version")
+        dirty = make_project(env, "dirty")
+        (dirty / "app.py").write_text("def shorten(url):\n    return url[:8]  # edited\n")
+        expect_refused(env, "uncommitted change", dirty, "clean_tree", "app.py")
+        nogit = env.base / "nogit"
+        nogit.mkdir()
+        (nogit / "README.md").write_text(README)
+        expect_refused(env, "not a git repository", nogit, "git", "not a git repository")
+
+        env.fakes("gitleaks", "trivy", "bpc")
+        expect_refused(env, "semgrep not installed", make_project(env, "nosast"), "scan_sast",
+                       "semgrep: not installed")
+        env.fakes("semgrep", "trivy", "bpc")
+        expect_refused(env, "gitleaks not installed", make_project(env, "nosecrets"), "scan_secrets",
+                       "gitleaks: not installed")
+        env.fakes("semgrep", "gitleaks", "bpc")
+        expect_refused(env, "trivy not installed", make_project(env, "nodeps"), "scan_dependencies",
+                       "trivy: not installed")
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "scanner fails", make_project(env, "sastfail"), "scan_sast", "failed (exit 2)",
+                       {"FAKE_SEMGREP_EXIT": "2"})
+        env.fakes("semgrep", "gitleaks", "trivy")
+        expect_refused(env, "bpc not installed", make_project(env, "nobpc"), "compliance_report",
+                       "bpc is not on PATH")
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "bpc finds no evidence", make_project(env, "bpcfail"), "compliance_report",
+                       "found no build evidence", {"FAKE_BPC_EXIT": "3"})
+
+        # ---- a project that is not an API needs no API docs ----
+        rc, res = gate(env, make_project(env, "notapi", api=False, api_doc=False))
+        rec("a non-API project without API docs is tagged", rc == 0 and res.get("tag") == "v1.2.3-rc.1",
+            f"rc={rc} missing={res.get('missing')}")
+
+        # ---- a TypeScript/JS project: npm test with coverage ----
+        pkg = json.dumps({"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run --coverage"}})
+        node = make_project(env, "nodeproj", api=False, api_doc=False, tests=False,
+                            extra={"package.json": pkg})
+        (node / "pyproject.toml").unlink()
+        git(env, node, "commit", "-qam", "node only")
+        env.fakes(*ALL_FAKES, "npm")
+        rc, res = gate(env, node)
+        suites = res.get("checks", {}).get("tests", [])
+        rec("node project: npm test with an LCOV report is tagged v0.4.0-rc.1 with 80% coverage",
+            rc == 0 and res.get("tag") == "v0.4.0-rc.1" and suites and suites[0].get("coverage_percent") == 80.0,
+            f"rc={rc} missing={res.get('missing')} suites={suites}")
+        node2 = make_project(env, "nodenocov", api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+        (node2 / "pyproject.toml").unlink()
+        git(env, node2, "commit", "-qam", "node only")
+        expect_refused(env, "node project without coverage", node2, "coverage", "wrote no coverage report",
+                       {"FAKE_NPM_NO_COVERAGE": "1"})
+
+        # ---- Code Hardener's recorded scan covers the categories its scanners ran ----
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCodeHardener)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        ch_env = {"CODEHARDENER_URL": f"http://127.0.0.1:{server.server_address[1]}"}
+        hard = {"hardening": {"status": "completed", "lastScanId": "scan-42"}}
+        try:
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            rc, res = gate(env, make_project(env, "chfull", state=hard), ch_env)
+            covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+            rec("Code Hardener scan covering all three categories is enough without local scanners",
+                rc == 0 and set(covered) == {"sast", "secrets", "dependencies"}
+                and all(v == "codehardener scan scan-42" for v in covered.values()),
+                f"rc={rc} missing={res.get('missing')} covered={covered}")
+            FakeCodeHardener.scanners = [{"scanner": "opengrep", "status": "success"},
+                                         {"scanner": "gitleaks", "status": "success"},
+                                         {"scanner": "trivy", "status": "skipped"}]
+            expect_refused(env, "Code Hardener skipped trivy and none is installed",
+                           make_project(env, "chpartial", state=hard), "scan_dependencies", "trivy: not installed",
+                           ch_env)
+            env.fakes("trivy", "bpc")
+            rc, res = gate(env, make_project(env, "chplustrivy", state=hard), ch_env)
+            covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+            rec("a local scanner fills the category Code Hardener did not cover",
+                rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
+                f"rc={rc} covered={covered} missing={res.get('missing')}")
+            env.fakes("gitleaks", "trivy", "bpc")
+            expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
+                           "hardening.lastScanId", ch_env)
+        finally:
+            server.shutdown()
+
+        # ---- signed provenance ----
+        env.fakes(*ALL_FAKES)
+        key = env.base / "signing.pem"
+        kgen = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key)],
+                              env=env.environ(), capture_output=True)
+        if kgen.returncode != 0:
+            rec("openssl can make an Ed25519 key for the signing test", False, kgen.stderr.decode()[-200:])
+        else:
+            signed = make_project(env, "signed")
+            rc, res = gate(env, signed, {"CONDUCTOR_RC_SIGNING_KEY": str(key)})
+            att = signed / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+            envelope = json.loads(att.read_text()) if att.is_file() else {}
+            sigs = envelope.get("signatures") or []
+            ok = False
+            if rc == 0 and len(sigs) == 1:
+                payload = base64.b64decode(envelope["payload"])
+                t = b"application/vnd.in-toto+json"
+                pae = b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload)
+                (env.base / "pae").write_bytes(pae)
+                (env.base / "sig").write_bytes(base64.b64decode(sigs[0]["sig"]))
+                pub = signed / res["evidence_dir"] / "provenance-signing-key.pub.pem"
+                v = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin", "-in",
+                                    str(env.base / "pae"), "-sigfile", str(env.base / "sig")],
+                                   env=env.environ(), capture_output=True)
+                ok = v.returncode == 0
+            rec("signed provenance: the DSSE signature verifies against the published public key", ok,
+                f"rc={rc} sigs={sigs} missing={res.get('missing')}")
+            rec("signed provenance: still SLSA Build L1 (an operator key is not a hosted platform)",
+                res.get("checks", {}).get("provenance", {}).get("slsa_build_level") == 1
+                and "operator key" in res.get("checks", {}).get("provenance", {}).get("slsa_note", ""), "")
+            bad = make_project(env, "badkey")
+            (env.base / "notakey.pem").write_text("not a key\n")
+            expect_refused(env, "unusable signing key", bad, "provenance", "signing with CONDUCTOR_RC_SIGNING_KEY",
+                           {"CONDUCTOR_RC_SIGNING_KEY": str(env.base / "notakey.pem")})
+
+        # ---- text output lists what is missing ----
+        env.fakes("semgrep", "gitleaks", "trivy")
+        txt = subprocess.run([sys.executable, str(GATE), "--project", str(make_project(env, "textout", readme=None))],
+                             env=env.environ(), capture_output=True, text=True)
+        rec("text output: REFUSED with one line per missing item",
+            txt.returncode == 1 and txt.stdout.startswith("REFUSED: release candidate v1.2.3-rc.1 not tagged")
+            and "  - readme: " in txt.stdout and "  - compliance_report: " in txt.stdout, txt.stdout)
+    # ---- the conductor runs the gate by default ----
+    conduct = (ROOT / "commands" / "conduct.md").read_text()
+    conductor = (ROOT / "agents" / "conductor.md").read_text()
+    phase7 = conductor.split("### Phase 7:", 1)[-1].split("\n### ", 1)[0]
+    rec("agents/conductor.md: Phase 7 runs the Release Candidate Gate, mandatory for STANDARD/MAJOR",
+        "Release Candidate Gate (MANDATORY for STANDARD/MAJOR" in phase7 and "scripts/rc-gate.py" in phase7, "")
+    rec("commands/conduct.md: documents the gate and routes `/conduct rc` to the script",
+        "## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)" in conduct
+        and '### If `$ARGUMENTS` starts with "rc":' in conduct and conduct.count("scripts/rc-gate.py") >= 3, "")
+    rec("commands/conduct.md: a refusal never becomes a question or a pass",
+        "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
+    print(f"\nRESULT: {PASS} passed, {FAIL} failed")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
