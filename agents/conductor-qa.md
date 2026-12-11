@@ -570,6 +570,7 @@ Any scan triggered via API (curl, MCP tool, REST client) MUST authenticate as th
    ```
 
 4. **If no auth config is found**, STOP and ask the operator. Do NOT fall back to unauthenticated calls — the scan results will be orphaned and invisible.
+   **Unattended run** (your dispatch prompt starts with `RUN_MODE: unattended`): do not run the scan and do not ask. Report the scan as NOT RUN with the reason `no scanner auth config`, never as a pass, so the gate it feeds stays unsatisfied.
 
 **Anti-pattern (FORBIDDEN):**
 ```bash

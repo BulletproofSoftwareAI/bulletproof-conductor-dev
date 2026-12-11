@@ -1,0 +1,121 @@
+# Unattended runs
+
+The conductor can run with nobody at the keyboard: `claude -p "/conductor-dev:conduct new ..."`, CI, or a scheduled driver that loops `/conduct resume`. In that mode a question cannot be answered, so the conductor never asks one. It takes a documented default at each point where it would have asked, and it stops only before a risky action. A human signs off the result at the end.
+
+Interactive runs (a person in a terminal session) behave exactly as before.
+
+## Run mode
+
+`/conduct new` and `/conduct resume` decide the mode first and record it in `conductor-state.json` under `run_mode`. `scripts/run-mode.sh` prints the decision as one line of JSON, for example `{"mode":"unattended","source":"env CLAUDE_CODE_SESSION_ATTENDED=0"}`. The first signal present wins:
+
+| Order | Signal | Mode |
+|---|---|---|
+| 1 | `--unattended` or `--interactive` on the command, for example `/conduct --unattended new ...` | as given |
+| 2 | `CONDUCTOR_UNATTENDED` in the environment or the `env` block of `settings.json`: `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` | as given |
+| 3 | `CLAUDE_CODE_SESSION_ATTENDED`, which Claude Code sets to `0` under `claude -p` and `1` in a terminal session | `0` unattended, `1` interactive |
+| 4 | `CLAUDE_CODE_ENTRYPOINT=sdk-cli` (Claude Code's print mode) | unattended |
+| 5 | nothing set | interactive |
+
+If the script cannot run (for example, the operator's permissions refuse it), the conductor uses the flag if one was given. Otherwise it treats a session without the AskUserQuestion tool as unattended, because Claude Code does not offer that tool under `claude -p`.
+
+The mode is decided again on every `resume`, so a workflow started in a terminal can be finished headless. `run_mode.decisions` is kept across resumes.
+
+To let an unattended run execute the two scripts without a permission prompt, allow them in your own `settings.json`, as with the other conductor scripts (`commands/conduct.md`, Tool Pre-Approval).
+
+## Missing Section 3.6 (Intent Engineering)
+
+Phase 1 step 4b runs `scripts/intent-intake.py --prd <BRD> --mode <mode>`:
+
+| Section 3.6 | Interactive | Unattended |
+|---|---|---|
+| present and complete | `parse`: read it | `parse`: read it |
+| missing, or some of objectives, trade-offs, delegation boundaries and hard limits not filled | `ask`: ask the operator for the missing parts (unchanged behaviour) | `derive`: never ask; use `derived_intent` |
+
+The derived block comes from the PRD itself, and the same PRD always gives the same block:
+
+- `objectives` come from the sections headed objectives or goals, then success criteria or KPIs, then the purpose or overview. Each is ranked in document order, and a table's metric or target column becomes its `signals`.
+- `users` come from the personas, users and stakeholders sections.
+- `hard_limits` come from the constraints, security, compliance and privacy sections, plus three baseline limits: no hardcoded secrets, no force push to main, and no placeholder implementations.
+- `prohibited_behaviors` come from the out-of-scope section ("Building out-of-scope item: ...").
+- `trade_offs` and `delegation_boundaries` are conservative defaults: security beats speed, thoroughness beats velocity on authentication, authorization and data handling, and nothing is added beyond the PRD's scope. These defaults are listed in `derived_from`.
+
+The block is marked `derived: true` and carries `derived_from` (the PRD headings used), `derived_fields`, `sign_off_required: true` and `derivation_notes` (for example, that the PRD names no users). When Section 3.6 is only partly filled, the parts it does fill are kept, and only the missing parts are derived. The PRD is read as text only: nothing from it is executed or put on a command line, and each copied item is cut to 300 characters.
+
+## Ask points
+
+Each place in the prompts where the conductor or an agent would ask, confirm with, escalate to or wait for a person is listed in a table. For conductor-dev the table is `data/unattended-ask-points.json`; the kernel's own points are in conductor-kernel `lib/unattended-ask-points.json`. Each entry has one of three behaviours:
+
+- **default**: the run continues with the documented default. The conductor appends `{ask_point, behaviour, decision, at, phase}` to `run_mode.decisions`.
+- **hard_stop**: used only for a risky action. Allowed risks are `destructive`, `security`, `hard_limit`, `human_only`, `spend`, `operator_only_command`, and `no_input` (nothing to build). The action is not taken. The conductor sets `run_mode.stopped` to `{ask_point, reason, at}`, commits the state, writes the final report and stops.
+- **not_an_ask**: the wording matched, but nothing waits on a person. Examples are a tool grant, a rule that restates the unattended behaviour, and a prompt sent to a model.
+
+If the conductor meets an ask point the table does not list, it takes the most conservative option that stays inside the PRD's scope and hard limits, records it as `unclassified`, and continues.
+
+Failure is never turned into success. A step that runs out of remediation attempts, a validation error and a scan that could not run all leave their gate unsatisfied, and the final report names them.
+
+Two mechanisms enforce this:
+
+- `tests/test-unattended-ask-points.py` scans `agents/`, `commands/`, `lib/`, `skills/` and `workflows/` for asking language. It fails on any line no entry covers, so a new ask point fails CI until someone classifies it. It also fails on a stale entry, on a hard stop without an allowed risk and a reason, and on an id missing from this page.
+- `hooks/scripts/ask-guard.sh`, a `PreToolUse` hook on AskUserQuestion, refuses the tool in unattended mode. The refusal reason points the agent at this table.
+
+## Final report and sign-off
+
+An unattended run always ends with a report that lists, for human sign-off:
+
+- a derived intent block, with its `derived_from` sections and `derived_fields`;
+- every entry in `run_mode.decisions`;
+- `run_mode.stopped`, if the run stopped.
+
+This sign-off happens after the work. It is the only human step an unattended run expects.
+
+## The table
+
+| Ask point | Where | What it waits for | Unattended | What happens |
+|---|---|---|---|---|
+| `conductor-tool-grant` | `agents/conductor.md` | Grants the AskUserQuestion tool to the conductor. | not_an_ask | A tool grant. Each use is governed by the other entries; hooks/scripts/ask-guard.sh refuses the tool in unattended mode. |
+| `run-mode-rules` | `agents/conductor.md` | Nothing: the RUN MODE section uses the tool's absence as a signal. | not_an_ask | Describes run-mode detection; it waits on nobody. |
+| `run-mode-never-ask` | `agents/conductor.md` | Nothing: the rule that forbids asking in unattended mode. | not_an_ask | Restates the unattended rule; it waits on nobody. |
+| `run-mode-dispatch-banner` | `agents/conductor.md` | Nothing: the dispatch banner and the hook backstop. | not_an_ask | Restates the unattended rule; it waits on nobody. |
+| `delegation-human-in-loop` | `agents/conductor.md` | Confirmation before dispatching a task the intent lists as human_in_loop (for example dependency additions, API contract changes, database migrations). | default | Proceed. The task still passes every gate and review; record it in run_mode.decisions so the final report lists it for sign-off. |
+| `delegation-human-only` | `agents/conductor.md` | A person to do a task the intent reserves as human_only (for example production deployments, security policy changes, license decisions). | hard_stop (human_only) | Never dispatched. Mark the task blocked, finish the work that does not depend on it, then stop with the reason and list the task in the final report. Reason: `UNATTENDED-HUMAN-ONLY`. |
+| `delegation-hard-limit` | `agents/conductor.md` | Explicit approval for a task that touches an intent hard limit. | hard_stop (hard_limit) | Not executed. Mark the task blocked with the hard limit it touches, finish independent work, then stop with the reason. Reason: `UNATTENDED-HARD-LIMIT`. |
+| `adoption-tier-raise` | `agents/conductor.md` | Whether to raise an adoption request above the MINOR default. | default | Keep MINOR, the documented adoption default, with tier_override false; record the scored tier it would have had. |
+| `confidence-clarify` | `agents/conductor.md` | Clarification when decision confidence is 0.50-0.69 (below 0.50 the rule is to gather more information). | default | Do not pause. Gather what is missing from the PRD, the codebase or a research/analysis agent, then take the most conservative reading inside the PRD's scope and record it as an assumption. |
+| `loop-check-escalate` | `agents/conductor.md` | A decision once a step has used up its remediation loops. | default | Stop looping on that step: mark it failed with its finding history (failed_tasks), continue independent work, and report it. The failed gate keeps the release candidate from passing; nothing is marked as passed. |
+| `intent-missing` | `agents/conductor.md` | Objectives, trade-offs, delegation boundaries and hard limits when BRD Section 3.6 is missing or incomplete. | default | Derive the intent with scripts/intent-intake.py (action derive) from the PRD's own goals, users and constraints; record it with derived: true, derived_from, derived_fields and sign_off_required: true; flag it in the final report for human sign-off. |
+| `hard-limit-violation` | `agents/conductor.md` | A person after the critic finds a hard-limit violation. | hard_stop (hard_limit) | Halt the workflow with the evidence; nothing further runs until a person resumes it. Reason: `UNATTENDED-HARD-LIMIT-VIOLATION`. |
+| `prohibited-behaviour-violation` | `agents/conductor.md` | A person after the critic finds a prohibited behaviour. | hard_stop (security) | Revert the changes, halt the workflow with the evidence, and stop. Reason: `UNATTENDED-PROHIBITED-BEHAVIOUR`. |
+| `suspended-agent` | `agents/conductor.md` | Whether to reassign or unsuspend an agent the operator suspended. | default | Never unsuspend. Route the task to another agent the capability matrix lists for it; if none, mark the task blocked, continue independent work, and report it. |
+| `prohibited-behaviour-kill` | `agents/conductor.md` | A person after an agent is killed for a prohibited behaviour. | hard_stop (security) | Kill the agent, log the event, halt the workflow and stop. Reason: `UNATTENDED-PROHIBITED-BEHAVIOUR`. |
+| `budget-exceeded` | `agents/conductor.md` | Approval to keep spending after budget_limit_usd is exceeded. | hard_stop (spend) | Never approve continuation. Halt dispatches, commit the state and stop. Reason: `UNATTENDED-BUDGET`. |
+| `brd-or-description` | `agents/conductor.md` | The BRD path or a project description at the start of an orchestration. | default | Take the PRD path or the description from $ARGUMENTS. With neither, the empty-arguments hard stop (conduct-no-input) applies. |
+| `conduct-tool-grant` | `commands/conduct.md` | Pre-approves the AskUserQuestion tool for /conduct. | not_an_ask | A tool grant. Each use is governed by the other entries; hooks/scripts/ask-guard.sh refuses the tool in unattended mode. |
+| `conduct-empty-with-state` | `commands/conduct.md` | What to do when /conduct runs with no arguments and a workflow exists. | default | Resume the workflow (never reset). |
+| `conduct-no-input` | `commands/conduct.md` | A project description when /conduct runs with no arguments and no workflow exists. | hard_stop (no_input) | Nothing to build: stop with the reason before any state is written. Reason: `UNATTENDED-NO-INPUT`. |
+| `conduct-new-no-description` | `commands/conduct.md` | A description after `/conduct new`. | hard_stop (no_input) | Nothing to build: stop with the reason before any state is written. Reason: `UNATTENDED-NO-INPUT`. |
+| `conduct-reset-confirm` | `commands/conduct.md` | Confirmation before deleting conductor-state.json. | hard_stop (destructive) | Do not delete anything; stop with the reason. Reason: `UNATTENDED-DESTRUCTIVE`. |
+| `skill-publish-slug` | `commands/conduct.md` | A slug for `/conduct skill publish`. | hard_stop (operator_only_command) | Do not publish; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `promote-skill-patch-approve` | `commands/conduct.md` | The operator's APPROVE or REJECT for a skill patch, typed at a terminal. | hard_stop (operator_only_command) | Never applied unattended. Without a terminal on stdin the kernel script exits 1 without deciding; report that and stop. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `promote-skill-patch-never-auto` | `commands/conduct.md` | Same decision as promote-skill-patch-approve. | hard_stop (operator_only_command) | Never applied unattended; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `promote-skill-slug` | `commands/conduct.md` | A slug for `/conduct promote-skill`. | hard_stop (operator_only_command) | Do not promote; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `promote-skill-approve` | `commands/conduct.md` | The operator's APPROVE or REJECT for a skill promotion, typed at a terminal. | hard_stop (operator_only_command) | Never promoted unattended. Without a terminal on stdin the kernel script exits 1 without deciding; report that and stop. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `promote-skill-never-auto` | `commands/conduct.md` | Same decision as promote-skill-approve. | hard_stop (operator_only_command) | Never promoted unattended; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
+| `spec-alignment-ambiguous` | `commands/conduct.md` | Answers to the spec-alignment reviewer's AMBIGUOUS items (canonical kernel block). | default | Re-dispatch the architect once with the ambiguous items and the instruction to resolve each from the BRD, or else take the most conservative reading inside the PRD's scope; record the resolutions in spec_alignment.issues and run_mode.decisions. |
+| `readback-questions` | `commands/conduct.md` | Answers to the implementer's readback questions (canonical kernel block). | default | Answer each question from the BRD, architecture and specs; where they are silent, give the most conservative answer inside the PRD's scope and record it in builder_readback and run_mode.decisions. |
+| `gemini-verdict-escalate` | `commands/conduct.md` | A decision after a second Gemini FAIL (canonical kernel block). | default | Mark the step failed with all findings, continue independent work and report it. The failed validation keeps the gate unsatisfied; it is never recorded as a pass. |
+| `gemini-error-pause` | `commands/conduct.md` | A decision when Gemini validation errors (STANDARD pauses, MAJOR/CRITICAL blocks). | default | Do not pause. Record the verdict as ERROR (never a pass). STANDARD continues with the error listed in the final report; at MAJOR/CRITICAL the step stays blocked and is reported like a failed gate. |
+| `remediation-attempt-3` | `commands/conduct.md` | A decision after a third failed remediation attempt (canonical kernel block). | default | Mark the step failed with the full finding history, continue independent work and report it; the gate stays unsatisfied. |
+| `remediation-loops-exhausted` | `commands/conduct.md` | A decision after two remediation loops leave findings open (canonical kernel block). | default | Mark the step failed with the unresolved findings, continue independent work and report it; the gate stays unsatisfied. |
+| `max-retries` | `commands/conduct.md` | A decision after two retries (canonical kernel block). | default | Move the task to failed_tasks with its history (the retry policy's dead-letter path), continue independent work and report it. |
+| `adversarial-review-prompt` | `workflows/adversarial-review.js` | Nothing: text of a prompt sent to a review model. | not_an_ask | Asks a model, not a person; it waits on nobody. |
+| `builder-tool-grant` | `agents/conductor-builder.md` | Grants the AskUserQuestion tool to the builder. | not_an_ask | A tool grant. Each use is governed by the builder entries; hooks/scripts/ask-guard.sh refuses the tool in unattended mode. |
+| `builder-low-confidence` | `agents/conductor-builder.md` | Clarification for a low-confidence plan step. | default | Resolve it from the BRD, architecture and specs, else take the most conservative option inside the PRD's scope and list it under Assumptions. |
+| `builder-uncertain` | `agents/conductor-builder.md` | Clarification before an uncertain plan step can run. | default | Resolve it from the BRD, architecture and specs; if it still cannot be resolved, the step is not implemented and is reported as blocked, and the plan continues with the steps that do not depend on it. |
+| `builder-plan-approval` | `agents/conductor-builder.md` | Approve, modify, reject or clarify the builder's plan (plan-only mode), including approval gates on security-critical steps. | default | The plan counts as approved after the builder resolves its questions as assumptions; approval gates on security-critical steps are listed for the final sign-off instead of waiting. |
+| `frontend-style-choice` | `agents/conductor-frontend-designer.md` | The choice of visual direction (options A-C). | default | Pick the option that best fits the PRD's users, brand and UI/UX sections, say which cues decided it, and proceed; the choice is listed for sign-off. |
+| `setup-tool-grant` | `agents/conductor-project-setup.md` | Grants the AskUserQuestion tool to project setup. | not_an_ask | A tool grant. Each use is governed by the setup entries; hooks/scripts/ask-guard.sh refuses the tool in unattended mode. |
+| `setup-checklist` | `agents/conductor-project-setup.md` | Project name, type, stack, UI, compliance needs and BRD location. | default | Take each answer from the PRD or the description; record every answer it does not give as an assumption. |
+| `setup-intent-questionnaire` | `agents/conductor-project-setup.md` | The intent questionnaire (objectives, trade-offs, delegation boundaries, hard limits). | default | Same as intent-missing: scripts/intent-intake.py derives the block from the PRD (derived: true, derived_from, sign_off_required: true); without a BRD file the 3.5.3 defaults are used and marked derived. |
+| `qa-review-critical-single` | `agents/conductor-qa-review.md` | Whether a CRITICAL finding raised by one of three reviewers is real. | default | Treat it as MUST FIX. If it cannot be fixed within the remediation limits, the gate stays unsatisfied and the finding is listed for sign-off. |
+| `qa-review-high-security-single` | `agents/conductor-qa-review.md` | Whether a HIGH security finding raised by one of three reviewers is real. | default | Treat it as MUST FIX. If it cannot be fixed within the remediation limits, the gate stays unsatisfied and the finding is listed for sign-off. |
+| `qa-scan-auth-missing` | `agents/conductor-qa.md` | Scanner authentication config when none is found. | default | Do not scan without identity and do not ask. Report the scan as NOT RUN (reason: no scanner auth config), never as a pass, so the gate it feeds stays unsatisfied and the final report names it. |

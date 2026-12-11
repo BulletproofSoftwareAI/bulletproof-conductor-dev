@@ -22,6 +22,12 @@ CODEHARDENER_CODE_DIR=$HOME/Code
 # Any non-empty value silences the preflight when you do not run Code Hardener.
 # CONDUCTOR_SKIP_HARDENING=1
 
+# --- Run mode -----------------------------------------------------------------
+# 1 = unattended: the conductor never asks; each ask point takes its documented
+# default, and it stops only for risky actions (docs/UNATTENDED.md). 0 = always
+# interactive. Unset: `claude -p` runs unattended, a terminal session interactive.
+# CONDUCTOR_UNATTENDED=1
+
 # --- Optional integrations ---------------------------------------------------
 # Executable run with a generated compliance document path (e.g. a vault sync).
 # CONDUCTOR_DOC_SYNC_HOOK=/path/to/your/sync-script

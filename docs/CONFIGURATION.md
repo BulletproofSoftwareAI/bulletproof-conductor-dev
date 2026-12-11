@@ -59,6 +59,7 @@ not run it.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
+| `CONDUCTOR_UNATTENDED` | unset | `scripts/run-mode.sh`, `hooks/scripts/ask-guard.sh`: `1`/`true`/`yes`/`on` runs the conductor unattended (it never asks; each ask point takes its documented default or stops for a risky action), `0`/`false`/`no`/`off` forces interactive. Unset: `claude -p` is detected as unattended, a terminal session as interactive. A `--unattended` or `--interactive` flag on `/conduct` wins over this setting. See [UNATTENDED.md](UNATTENDED.md). |
 | `CONDUCTOR_KERNEL_ROOT` | unset | Absolute path to the installed `conductor-kernel` plugin directory (or a checkout). Required by `/conduct refresh-skill-index`, `skill publish`, `promote-skill` and `promote-skill-patch` and by the code-mode dispatch path, which run kernel scripts from `$CONDUCTOR_KERNEL_ROOT/scripts/` and stop with an error naming the variable when it is unset. Also read by `scripts/check-gate-contract.sh` (cross-repo assertions). |
 | `CONDUCTOR_AGY_REVIEW` | unset (off) | Set to `1` to enable the Gemini (agy) leg of the adversarial review and the third-party Gemini review steps. Off by default because the prompt is the untrusted diff. Even when enabled, every call goes through `scripts/gemini-review.sh`, which never passes `--dangerously-skip-permissions`. |
 | `AGY_BIN` | `agy` on `PATH`, then `~/.local/bin/agy` | `scripts/gemini-review.sh`: path to the agy binary. |

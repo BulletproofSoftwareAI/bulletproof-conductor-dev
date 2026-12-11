@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# PreToolUse hook (matcher: AskUserQuestion): in an unattended conductor run, refuse
+# the question and tell the agent what to do instead.
+#
+# Unattended means either of:
+#   - scripts/run-mode.sh, reading only the environment, says unattended
+#     (CONDUCTOR_UNATTENDED=1, CLAUDE_CODE_SESSION_ATTENDED=0, or claude -p);
+#   - the nearest conductor-state.json records run_mode.mode == "unattended"
+#     (the operator passed --unattended to /conduct).
+#
+# Nobody is there to answer, so a question would stall the run. The deny reason
+# points the agent at the ask-point table (docs/UNATTENDED.md): apply the
+# documented default and record it in run_mode.decisions, or, for a hard-stop
+# point, stop with the reason. In interactive mode the hook prints nothing and
+# the question goes to the operator as before.
+#
+# Fail-open by design, like the other conductor hooks: if the mode cannot be
+# read, the question is allowed (the interactive behaviour).
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck disable=SC1091  # sourced file is sibling, not in shellcheck CWD
+source "$SCRIPT_DIR/lib/state-utils.sh"
+
+# Drain the hook payload; the decision does not depend on the question's text.
+cat >/dev/null 2>&1 || true
+
+source_desc=""
+env_mode="$(bash "$PLUGIN_ROOT/scripts/run-mode.sh" 2>/dev/null)" || env_mode=""
+case "$env_mode" in
+    *'"mode":"unattended"'*)
+        source_desc="$(printf '%s' "$env_mode" | sed -n 's/.*"source":"\([^"]*\)".*/\1/p')"
+        ;;
+esac
+
+if [ -z "$source_desc" ]; then
+    state_mode="$(read_state_field '.run_mode.mode' 2>/dev/null)" || state_mode=""
+    if [ "$state_mode" = "unattended" ]; then
+        source_desc="conductor-state.json run_mode.mode=unattended"
+    fi
+fi
+
+[ -n "$source_desc" ] || exit 0
+
+reason="Unattended conductor run (${source_desc}): no one can answer AskUserQuestion. Do not ask. Find this ask point in docs/UNATTENDED.md (data/unattended-ask-points.json) and apply its unattended behaviour: for a default, take the documented default and append it to conductor-state.json run_mode.decisions; for a hard stop, record run_mode.stopped with the reason and stop. Everything recorded is listed in the final report for human sign-off."
+
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$reason"
+exit 0
