@@ -245,6 +245,8 @@ jobs:
         run: python3 tests/test-unattended-mode.py
       - name: Every ask point in the prompts has a classified unattended behaviour
         run: python3 tests/test-unattended-ask-points.py
+      - name: Review budget state is schema-valid, a stopped gate blocks the phase exit, cap hits are audit events
+        run: python3 tests/test-review-budget-state.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools

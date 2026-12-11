@@ -298,6 +298,7 @@ run_suite "tests/test-sanitize.py (quoted-secret redaction)" python3 tests/test-
 run_suite "tests/test-session-start-preflight.sh (Code Hardener preflight)" bash tests/test-session-start-preflight.sh
 run_suite "tests/test-adoption-default.py (adoption work defaults to tier MINOR)" python3 tests/test-adoption-default.py
 run_suite "tests/test-prd-intake.py (/conduct new --prd: section check, refused inputs, hook)" python3 tests/test-prd-intake.py
+run_suite "tests/test-review-budget-state.py (review budget state, gate mapping, cap-hit events)" python3 tests/test-review-budget-state.py
 run_suite "tests/test-memory-mcp-manifest.py (memory tool references exist in the pinned bulletproof-memory manifest)" python3 tests/test-memory-mcp-manifest.py
 run_suite "tests/test-unattended-mode.py (unattended runs derive a missing intent; interactive still asks)" python3 tests/test-unattended-mode.py
 run_suite "tests/test-unattended-ask-points.py (every ask point has an unattended behaviour)" python3 tests/test-unattended-ask-points.py
