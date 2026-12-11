@@ -745,9 +745,11 @@ CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
 PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
   '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH", "consent": "denied"}' | jq -r '.data.id // empty')
 
-# Start comprehensive scan
+# Start comprehensive scan, tied to the commit it scans (the Release Candidate Gate counts a
+# Code Hardener scan only for the commit it tags)
+COMMIT=$(git rev-parse HEAD)
 SCAN_ID=$(bash "$CH" POST /api/v1/scans \
-  "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\"}" | jq -r '.data.id')
+  "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
 ```
 
 2. **Poll until complete** (max 600s):
@@ -988,11 +990,11 @@ python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json   # e
 
 | Item (`missing[].item`) | Present when |
 |---|---|
-| `git`, `clean_tree` | the project is the top of a git repository with a commit, and nothing outside `.conductor/`, `.conductor-cache/`, `compliance-evidence/attestations/` and the state files is uncommitted |
+| `git`, `clean_tree` | the project is the top of a git repository with a commit, and nothing outside `.conductor/rc/`, `.conductor/change-log.jsonl`, `.conductor-cache/`, `compliance-evidence/attestations/` and the state files is uncommitted (so `.conductor/rc-gate.json` must be committed) |
 | `version` | `[project].version` in `pyproject.toml`, `version` in `package.json`, or `--version`, as `X.Y.Z`, and `vX.Y.Z` is not already tagged |
-| `tests` | the suite ran and passed: pytest under coverage.py for a Python project, `npm test` for a `package.json` test script, or the `test_command` in `.conductor/rc-gate.json` |
+| `tests` | the suite ran and passed: pytest under coverage.py for a Python project (at least one test passed, not all skipped), `npm test` for a `package.json` test script, or the `test_command` in `.conductor/rc-gate.json` |
 | `coverage` | that run recorded a coverage figure (coverage.py JSON, Istanbul JSON, LCOV or Cobertura), at least `min_coverage` when `.conductor/rc-gate.json` sets one |
-| `scan_sast`, `scan_secrets`, `scan_dependencies` | a scan of that category ran and its report is attached: Code Hardener's recorded scan (`CODEHARDENER_URL` set and `hardening.lastScanId` in state) for the categories its scanners covered, then local `semgrep`, `gitleaks` and `trivy` for the rest. A scanner that is not installed or fails is a gap, named with the reason; it is never a pass |
+| `scan_sast`, `scan_secrets`, `scan_dependencies` | a scan of that category ran and its report is attached. Code Hardener's recorded scan (`CODEHARDENER_URL` set, `hardening.lastScanId` in state) counts for the categories its scanners covered, but only when it is completed and records the commit being tagged (`commitSha`, which the hardening loop sends; re-run the loop after the last code change). Local `semgrep`, `gitleaks` and `trivy` cover the rest. A scanner that is not installed or fails is a gap, named with the reason; it is never a pass |
 | `readme`, `api_docs` | a README with real content; API docs (an OpenAPI document or `docs/API.md`) when the project is an API (`project_characteristics.has_api`, `api` in `.conductor/rc-gate.json`, or an API framework dependency) |
 | `compliance_report` | `bpc report` (bulletproof-compliance) ran and wrote its report. Without `bpc` on `PATH` (or `BPC_BIN`) this is a gap |
 

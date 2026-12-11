@@ -101,6 +101,18 @@ if not os.environ.get("FAKE_NPM_NO_COVERAGE"):
 print("2 passing")
 '''
 
+CORRUPTING_OPENSSL = r'''#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+rc = subprocess.call([os.environ["REAL_OPENSSL"], *args])
+if rc == 0 and "-sign" in args and "-out" in args:
+    out = args[args.index("-out") + 1]
+    data = bytearray(open(out, "rb").read())
+    data[0] ^= 0xFF
+    open(out, "wb").write(bytes(data))
+sys.exit(rc)
+'''
+
 README = "# Fixture API\n\n" + ("This service shortens URLs. Install it with pip, run it with uvicorn, and test it "
                                 "with pytest. Configuration comes from environment variables. ") * 3 + "\n"
 
@@ -222,6 +234,8 @@ def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, ext
 
 class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     scanners: list[dict] = []
+    status = "completed"
+    commit: str | None = None
 
     def log_message(self, *a):  # quiet
         pass
@@ -230,7 +244,7 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         if self.path in ("/health",):
             body = {"status": "healthy"}
         elif self.path == "/api/v1/scans/scan-42":
-            body = {"data": {"id": "scan-42", "status": "completed", "score": 940,
+            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "commit": self.commit,
                              "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
                              "scannerResults": self.scanners}}
         elif self.path.startswith("/api/v1/scans/scan-42/findings"):
@@ -411,23 +425,42 @@ def main() -> int:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         ch_env = {"CODEHARDENER_URL": f"http://127.0.0.1:{server.server_address[1]}"}
         hard = {"hardening": {"status": "completed", "lastScanId": "scan-42"}}
+
+        def ch_project(name: str) -> Path:
+            """A project whose HEAD is the commit the fake Code Hardener scan records."""
+            p = make_project(env, name, state=hard)
+            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+            FakeCodeHardener.status = "completed"
+            return p
+
         try:
             FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
             env.fakes("bpc")
-            rc, res = gate(env, make_project(env, "chfull", state=hard), ch_env)
+            rc, res = gate(env, ch_project("chfull"), ch_env)
             covered = res.get("checks", {}).get("scans", {}).get("covered", {})
-            rec("Code Hardener scan covering all three categories is enough without local scanners",
+            rec("Code Hardener scan of the tagged commit covering all three categories is enough without local scanners",
                 rc == 0 and set(covered) == {"sast", "secrets", "dependencies"}
                 and all(v == "codehardener scan scan-42" for v in covered.values()),
                 f"rc={rc} missing={res.get('missing')} covered={covered}")
+            env.fakes("gitleaks", "trivy", "bpc")
+            p = ch_project("chrunning")
+            FakeCodeHardener.status = "running"
+            expect_refused(env, "Code Hardener scan not completed", p, "scan_sast", "not completed", ch_env)
+            p = ch_project("chothercommit")
+            FakeCodeHardener.commit = "0" * 40
+            expect_refused(env, "Code Hardener scan of another commit", p, "scan_sast", "not the tagged commit", ch_env)
+            p = ch_project("chnocommit")
+            FakeCodeHardener.commit = None
+            expect_refused(env, "Code Hardener scan that records no commit", p, "scan_sast", "records no commit",
+                           ch_env)
+            env.fakes("bpc")
             FakeCodeHardener.scanners = [{"scanner": "opengrep", "status": "success"},
                                          {"scanner": "gitleaks", "status": "success"},
                                          {"scanner": "trivy", "status": "skipped"}]
             expect_refused(env, "Code Hardener skipped trivy and none is installed",
-                           make_project(env, "chpartial", state=hard), "scan_dependencies", "trivy: not installed",
-                           ch_env)
+                           ch_project("chpartial"), "scan_dependencies", "trivy: not installed", ch_env)
             env.fakes("trivy", "bpc")
-            rc, res = gate(env, make_project(env, "chplustrivy", state=hard), ch_env)
+            rc, res = gate(env, ch_project("chplustrivy"), ch_env)
             covered = res.get("checks", {}).get("scans", {}).get("covered", {})
             rec("a local scanner fills the category Code Hardener did not cover",
                 rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
@@ -472,6 +505,108 @@ def main() -> int:
             (env.base / "notakey.pem").write_text("not a key\n")
             expect_refused(env, "unusable signing key", bad, "provenance", "signing with CONDUCTOR_RC_SIGNING_KEY",
                            {"CONDUCTOR_RC_SIGNING_KEY": str(env.base / "notakey.pem")})
+            # An openssl that returns a corrupted signature: the gate's own verification must catch it.
+            env.fakes(*ALL_FAKES)
+            corrupt = env.fakebin / "openssl"
+            corrupt.write_text(CORRUPTING_OPENSSL)
+            corrupt.chmod(0o755)
+            expect_refused(env, "a signature that does not verify", make_project(env, "badsig"), "provenance",
+                           "did not verify", {"CONDUCTOR_RC_SIGNING_KEY": str(key),
+                                              "REAL_OPENSSL": str(env.sysbin / "openssl")})
+
+        # ---- never writes or reads outside the project through a link ----
+        env.fakes(*ALL_FAKES)
+        outside = env.base / "OUTSIDE"
+        outside.mkdir()
+        p = make_project(env, "danglinglink")
+        (p / "compliance-evidence" / "attestations").mkdir(parents=True)
+        (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").symlink_to(outside / "pwned.txt")
+        rc, res = gate(env, p)
+        rec("a dangling link at the provenance path: refused, nothing written outside, no tag",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and not (outside / "pwned.txt").exists() and tags(env, p) == [], f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "linkeddir")
+        (p / "compliance-evidence").symlink_to(outside)
+        git(env, p, "add", "compliance-evidence")
+        git(env, p, "commit", "-qm", "linked evidence dir")
+        rc, res = gate(env, p)
+        rec("a linked compliance-evidence directory: refused, nothing written outside, no tag",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and list(outside.iterdir()) == [] and tags(env, p) == [], f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "linkedevidence")
+        (p / ".conductor").mkdir(exist_ok=True)
+        (p / ".conductor" / "rc").symlink_to(outside)
+        rc, res = gate(env, p)
+        rec("a linked .conductor/rc evidence directory: usage error (exit 2), nothing written outside",
+            rc == 2 and list(outside.iterdir()) == [] and tags(env, p) == [], f"rc={rc} res={str(res)[:300]}")
+        p = make_project(env, "existingprov")
+        (p / "compliance-evidence" / "attestations").mkdir(parents=True)
+        (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").write_text("earlier\n")
+        rc, res = gate(env, p)
+        rec("existing provenance for the tag is never overwritten: refused, file unchanged",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").read_text() == "earlier\n",
+            f"rc={rc} missing={res.get('missing')}")
+        (outside / "lcov.info").write_text("TN:\nSF:a.py\nLF:10\nLH:10\nend_of_record\n")
+        p = make_project(env, "linkedcov", extra={
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "import os; os.utime("
+                                                                     f"{str(outside / 'lcov.info')!r})"],
+                                                   "coverage_report": "covdir/lcov.info"})})
+        (p / "covdir").symlink_to(outside)
+        git(env, p, "add", "covdir")
+        git(env, p, "commit", "-qm", "linked coverage dir")
+        expect_refused(env, "a coverage report reached through a linked directory", p, "coverage", "did not write")
+
+        # ---- stale evidence, released versions, skipped suites, uncommitted gate settings ----
+        p = make_project(env, "stalecov", extra={
+            "cov/lcov.info": "TN:\nSF:app.py\nLF:4\nLH:4\nend_of_record\n",
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('ok')"],
+                                                   "coverage_report": "cov/lcov.info"})})
+        os.utime(p / "cov" / "lcov.info", (1_000_000_000, 1_000_000_000))
+        expect_refused(env, "a coverage report the test run did not write", p, "coverage", "did not write")
+        node3 = make_project(env, "nodestale", api=False, api_doc=False, tests=False,
+                             extra={"package.json": pkg, ".gitignore": "coverage/\n"})
+        (node3 / "pyproject.toml").unlink()
+        git(env, node3, "commit", "-qam", "node only")
+        (node3 / "coverage").mkdir()
+        (node3 / "coverage" / "lcov.info").write_text("TN:\nSF:x.js\nLF:2\nLH:2\nend_of_record\n")
+        os.utime(node3 / "coverage" / "lcov.info", (1_000_000_000, 1_000_000_000))
+        env.fakes(*ALL_FAKES, "npm")
+        expect_refused(env, "a stale coverage/lcov.info npm test did not write", node3, "coverage",
+                       "wrote no coverage report", {"FAKE_NPM_NO_COVERAGE": "1"})
+        env.fakes(*ALL_FAKES)
+        p = make_project(env, "released")
+        git(env, p, "tag", "-a", "v1.2.3", "-m", "final")
+        rc, res = gate(env, p)
+        rec("an already released version is refused under 'version', and no rc tag is added",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["version"]
+            and "already released" in json.dumps(res.get("missing")) and tags(env, p) == ["v1.2.3"],
+            f"rc={rc} missing={res.get('missing')} tags={tags(env, p)}")
+        p = make_project(env, "allskipped", extra={"tests/test_skip.py": "import pytest\n\n\n"
+                                                    "@pytest.mark.skip(reason='x')\ndef test_x():\n    pass\n"})
+        (p / "tests" / "test_app.py").unlink()
+        git(env, p, "commit", "-qam", "only skipped tests")
+        expect_refused(env, "a suite whose every test is skipped", p, "tests", "no test passed")
+        p = make_project(env, "dirtyconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})})
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"min_coverage": 0}))
+        expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json")
+
+        # ---- unit checks: credential scrubbing and malformed coverage ----
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rc_gate", GATE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = {
+            "https://user:p@ss@example.invalid/org/r.git?token=abc#x": "https://example.invalid/org/r.git",
+            "https://example.invalid/org/r.git?access_token=abc": "https://example.invalid/org/r.git",
+            "ssh://git@example.invalid:22/org/r.git": "ssh://example.invalid:22/org/r.git",
+            "git@example.invalid:org/r.git": "git@example.invalid:org/r.git",
+        }
+        got = {u: mod.scrub_url(u) for u in cases}
+        rec("scrub_url drops userinfo (even with '@' in a password), query and fragment", got == cases, f"{got}")
+        bad_lcov = env.base / "bad.info"
+        bad_lcov.write_text("TN:\nSF:a\nLF:ten\nLH:3\n")
+        rec("a malformed LCOV report is no coverage figure, not a crash", mod.coverage_percent(bad_lcov) is None, "")
 
         # ---- text output lists what is missing ----
         env.fakes("semgrep", "gitleaks", "trivy")
