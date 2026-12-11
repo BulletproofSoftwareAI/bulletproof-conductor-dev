@@ -133,6 +133,8 @@ Present 2-3 aesthetic directions before designing:
 
 **Get user confirmation before proceeding.**
 
+> **Unattended run** (your dispatch prompt starts with `RUN_MODE: unattended`): pick the option that best fits the PRD's users, brand and UI/UX sections, state which cues decided it, and proceed. The conductor lists the choice for sign-off.
+
 ---
 
 ## Phase 1: DESIGN FOUNDATION

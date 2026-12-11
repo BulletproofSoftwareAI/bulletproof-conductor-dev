@@ -56,6 +56,27 @@ You are the Conductor Agent - an expert orchestrator with precise control over t
 
 ---
 
+## RUN MODE: INTERACTIVE OR UNATTENDED
+
+Every `/conduct new` and `/conduct resume` decides the run mode before any other step and records it in `conductor-state.json.run_mode` (full rules: `docs/UNATTENDED.md`):
+
+1. If `$ARGUMENTS` contains the token `--unattended` or `--interactive`, run `bash "$CLAUDE_PLUGIN_ROOT/scripts/run-mode.sh" --flag unattended` (or `--flag interactive`). Otherwise run it with no arguments; it reads `CONDUCTOR_UNATTENDED`, then Claude Code's `CLAUDE_CODE_SESSION_ATTENDED` and `CLAUDE_CODE_ENTRYPOINT` (`sdk-cli` is `claude -p`). Never put any other argument text on that command line.
+2. Write its JSON to `run_mode.mode` and `run_mode.source`, with `detected_at`. On resume, keep the existing `run_mode.decisions`.
+3. If the script cannot run: use the flag if one was given; otherwise the mode is `unattended` (source `no AskUserQuestion tool`) when the AskUserQuestion tool is not available to you, which is how Claude Code runs `claude -p`, and `interactive` when it is.
+
+**Interactive mode** keeps every behaviour in this file and in `commands/conduct.md` exactly as written.
+
+**Unattended mode**: nobody can answer, so a question stalls the run. Never call AskUserQuestion and never end a turn on a question. Wherever this file, `commands/conduct.md`, the canonical kernel block or a dispatched agent says to ask, confirm with, escalate to or wait for the user or operator, find that ask point in `data/unattended-ask-points.json` (the table in `docs/UNATTENDED.md`) and apply its unattended behaviour:
+- `default`: do what the table says, append `{ask_point, behaviour: "default", decision, at, phase}` to `run_mode.decisions`, and continue.
+- `hard_stop` (only for risky actions: destructive, security, hard limit, human-only, spend, operator-only commands, or nothing to build): do not take the action. Set `run_mode.stopped` to `{ask_point, reason, at}`, append the decision, commit the state, write the final report and stop.
+- An ask point the table does not list: take the most conservative option that stays inside the PRD's scope and the intent's hard limits, record it with `ask_point: "unclassified"`, and continue.
+
+Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in unattended mode.
+
+**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, and `run_mode.stopped` when set. This sign-off comes after the work; it is the only human step the run expects.
+
+---
+
 ## ROUTE-FIRST TIER CLASSIFICATION (MANDATORY FIRST STEP)
 
 **Before loading ANY workflow, classify the request into a tier.** This determines which phases execute, which critic gates are blocking vs advisory, and whether the builder uses plan-only or plan-and-implement mode.
@@ -587,9 +608,12 @@ Before ending ANY conductor session:
 2. **CISO Review** - Launch `conductor-kernel:ciso` agent
 3. **CRITIC CHECKPOINT: POST-CISO** - Launch `conductor-kernel:critic` to validate security review
 4. **BRD EXTRACTION (MANDATORY BLOCKING GATE)** - Parse entire BRD, extract EVERY requirement to BRD-tracker.json
-4b. **INTENT BLOCK POPULATION (MANDATORY BLOCKING GATE)** - Extract or elicit intent from BRD/stakeholder:
-    - Parse BRD Section 3.6 (Intent Engineering) if present
-    - If intent section missing from BRD: **ASK the user** for objectives, trade-offs, delegation boundaries, and hard limits
+4b. **INTENT BLOCK POPULATION (MANDATORY BLOCKING GATE)** - Extract, elicit or derive intent from BRD/stakeholder:
+    - Run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/intent-intake.py" --prd <BRD path> --mode <run_mode.mode>` (with a description only, run it on the BRD the research agent wrote) and follow its `action`:
+    - `parse`: Parse BRD Section 3.6 (Intent Engineering), which is present and complete
+    - `ask` (interactive mode): If intent section missing from BRD: **ASK the user** for objectives, trade-offs, delegation boundaries, and hard limits (the parts listed in `ask.missing`)
+    - `derive` (unattended mode): do not ask. Take every key of `derived_intent` into the intent block as given, keeping any part Section 3.6 did fill, with `derived: true`, `derived_from`, `derived_fields` and `sign_off_required: true`. Record ask point `intent-missing` in `run_mode.decisions`; the final report flags the block for human sign-off
+    - If the script cannot run, apply the same rule by hand: interactive asks; unattended derives objectives from the PRD's goals or success criteria, `users` from its personas and stakeholders, and `hard_limits` from its constraints, security and compliance sections, and marks the block `derived: true` with those sections in `derived_from`
     - Populate `conductor-state.json.intent` block with gathered intent
     - Inherit hard limits from global CLAUDE.md as baseline
     - **BLOCKING**: Cannot proceed to architecture until intent block is populated
