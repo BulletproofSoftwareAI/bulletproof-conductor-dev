@@ -2,6 +2,16 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **Review loops are capped and external validations are time-boxed.** On the measured 2026-12-11 PRD-to-delivery run the 90-minute cap ended in Phase 2: review rounds had no cap, and one Gemini validation held the run for 595 s although Gemini answered in about 45 s.
+  - `agents/conductor.md` gains a mandatory REVIEW BUDGET section: every review round goes through conductor-kernel's `scripts/review-budget.py round`, whose PASS / REVISE / CARRY_FORWARD / STOP decision overrides every "retry" or "escalate after N attempts" rule. At the cap, blocking findings become open items (`docs/OPEN-ITEMS.md`, the final summary) and the gate is `advisory_pass_with_findings`; a security-critical finding sets the gate to `fail` and ends the run with the reason.
+  - `scripts/gemini-review.sh` takes its limits from `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (default 300 s; was 23 min), enforces them with its own watchdog when `timeout`/`gtimeout` is missing (killing agy's descendants too, without needing `pkill`), and ends a timeout with a `BUDGET:` line. The conductor believes a validator's `REVIEW-BUDGET:` line only when `review_budget.cap_hits` records the timeout.
+  - `review_budget` is in `schemas/conductor-state.schema.json`; `audit_emitter.py` (byte-identical with the kernel) emits each new `review_budget.cap_hits` entry as `review_cap_hit` or `review_cap_stop`.
+  - New settings: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (`docs/CONFIGURATION.md`). Tests: `tests/test-gemini-review.sh` (budget cases), `tests/test-review-budget-state.py`.
+
 ## 1.2.15 — 2026-12-11
 
 No behaviour change. One new CI check: every memory tool reference is tested against the pinned

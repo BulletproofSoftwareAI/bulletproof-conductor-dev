@@ -297,6 +297,7 @@ run_suite() {
 run_suite "tests/test-sanitize.py (quoted-secret redaction)" python3 tests/test-sanitize.py
 run_suite "tests/test-session-start-preflight.sh (Code Hardener preflight)" bash tests/test-session-start-preflight.sh
 run_suite "tests/test-adoption-default.py (adoption work defaults to tier MINOR)" python3 tests/test-adoption-default.py
+run_suite "tests/test-review-budget-state.py (review budget state, gate mapping, cap-hit events)" python3 tests/test-review-budget-state.py
 run_suite "tests/test-memory-mcp-manifest.py (memory tool references exist in the pinned bulletproof-memory manifest)" python3 tests/test-memory-mcp-manifest.py
 if command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     run_suite "tests/test-codehardener-client.sh (Code Hardener API-key auth, no key in output)" bash tests/test-codehardener-client.sh

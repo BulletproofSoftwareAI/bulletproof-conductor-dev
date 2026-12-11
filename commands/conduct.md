@@ -16,7 +16,7 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 
 - `Write` and `Edit` are required: the conductor persists `conductor-state.json` and `BRD-tracker.json` with them, and the phase-gate hook (`hooks/scripts/post-state-write.sh`) fires only on those two tools.
 - `Bash` is pre-approved for these command prefixes only: `git status`, `git diff`, `git log`, `git rev-parse` (evidence and the review diff), `git add` and `git commit` (the git ratchet), `jq`, `mktemp`, and `openssl rand` (the review nonce).
-- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
+- Everything else this file asks for is NOT pre-approved and prompts unless the operator has allowed it: `curl` to Code Hardener, the kernel scripts (`build-skill-index.sh`, `skill-publish.sh`, `skill-promote.sh`, `skill-promote-patch.sh`, and `review-budget.py`, which bounds every review loop: see `agents/conductor.md`, REVIEW BUDGET), `scripts/gemini-review.sh`, `bash -c`, and any command with a redirection or command substitution. To run unattended, allow those specific commands in your own `settings.json`; do not add bare `Bash` back here.
 
 ## Argument Routing
 
@@ -865,7 +865,8 @@ The first stdout line is `GEMINI-STATUS: <status>`:
 
 SKIPPED, UNAVAILABLE and ERROR are NEVER a Gemini pass. The review continues as a single-reviewer review: every Claude finding goes to Step 4, where an independent Claude subagent is the challenger, and the review document states that Gemini did not run and why.
 
-Timeout: 300s for the Claude review; the wrapper caps agy at `AGY_PRINT_TIMEOUT` (default 22m).
+Timeout: 300s for the Claude review. The wrapper ends agy at the validation budget, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (default 300 s; it was 23 min before the 2026-12-11 measurements in conductor-kernel `lib/budget-defaults.yaml`), and reports a budget timeout as `GEMINI-STATUS: ERROR` followed by a `BUDGET:` line. To record that cap hit, run the wrapper through conductor-kernel's runner, which also enforces the budget itself:
+`python3 "$KERNEL/scripts/review-budget.py" run --state conductor-state.json --phase "<phase>" --gate adversarial_review --label gemini-review -- bash "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.sh" "$TMPFILE"` (`$KERNEL` as resolved in `agents/conductor.md`, REVIEW BUDGET). The must-fix findings of each review pass are one review round of the `adversarial_review` gate in that budget.
 
 ### Step 3: Merge & Classify
 

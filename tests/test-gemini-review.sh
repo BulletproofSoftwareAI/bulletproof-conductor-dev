@@ -12,6 +12,8 @@
 #        empty answer / non-zero exit -> ERROR, exit 3
 #        working directory   -> agy starts in an empty directory it cannot write
 #                               to, never in the caller's; the review still comes back
+#        validation budget   -> a hung agy ends at CONDUCTOR_VALIDATION_BUDGET_SECONDS,
+#                               with or without timeout(1) on PATH; ERROR + BUDGET line
 #   B. workflows/adversarial-review.js, run with stubbed Workflow primitives
 #      (tests/lib/run-adversarial-workflow.mjs):
 #        no agyReview arg    -> geminiStatus SKIPPED, no Gemini agent dispatched,
@@ -56,6 +58,8 @@ case "${STUB_MODE:-answer}" in
     answer) printf 'VERDICT: NEEDS_CHANGES\n[SEVERITY: HIGH] [SECURITY] [a.sh:1] stub finding\n' ;;
     empty)  printf '\n' ;;
     fail)   echo "boom" >&2; exit 9 ;;
+    hang)   sleep 30 ;;
+    hangchild) sleep 30 & echo "$!" > "$STUB_DIR/child.pid"; sleep 30 ;;
 esac
 exit 0
 STUB
@@ -171,6 +175,54 @@ if [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && [ "$(cat "$T
 else
     bad "cwd: relative AGY_BIN: rc=$RC first='$(first_line)' write=$(cat "$TMP/stub/write" 2>/dev/null)"
 fi
+
+# A8. The validation budget. The default print timeout sits 10 s under the
+# default 300 s budget; a hung agy ends at the budget with an ERROR status and
+# the BUDGET line conductor-kernel's review-budget.py records as a cap hit.
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1
+grep -qx -- '290s' "$TMP/stub/argv" 2>/dev/null && ok "budget: default --print-timeout is 290s (budget 300 s - 10 s)" \
+    || bad "budget: default print timeout: $(tr '\n' ' ' < "$TMP/stub/argv" 2>/dev/null | cut -c1-160)"
+START=$SECONDS
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hang CONDUCTOR_VALIDATION_BUDGET_SECONDS=2
+TOOK=$((SECONDS - START))
+if [ "$RC" -eq 3 ] && [ "$(first_line)" = "GEMINI-STATUS: ERROR" ] && [ "$TOOK" -le 6 ] \
+    && grep -qx 'BUDGET: validation exceeded its wall-clock budget of 2 s' "$TMP/out"; then
+    ok "budget: a hung agy ends at the 2 s budget (${TOOK}s), ERROR + BUDGET line"
+else
+    bad "budget: hung agy: rc=$RC took=${TOOK}s out='$(cat "$TMP/out")'"
+fi
+# Without timeout/gtimeout on PATH (a stock macOS) the wrapper's own watchdog
+# enforces the budget.
+mkdir -p "$TMP/noto"
+for tool in env bash sh wc tr mktemp rm cat awk grep tail cut sleep chmod mkdir head sed ps; do
+    p="$(command -v "$tool" 2>/dev/null)" && ln -sf "$p" "$TMP/noto/$tool"
+done
+START=$SECONDS
+run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hang CONDUCTOR_VALIDATION_BUDGET_SECONDS=2
+TOOK=$((SECONDS - START))
+if [ ! -e "$TMP/noto/timeout" ] && [ "$RC" -eq 3 ] && [ "$TOOK" -le 8 ] \
+    && grep -qx 'BUDGET: validation exceeded its wall-clock budget of 2 s' "$TMP/out"; then
+    ok "budget: no timeout(1) on PATH, the watchdog ends a hung agy (${TOOK}s)"
+else
+    bad "budget: watchdog: rc=$RC took=${TOOK}s out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+# With no pkill on PATH either, the watchdog also kills the hung agy's child.
+rm -f "$TMP/stub/child.pid"
+run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hangchild CONDUCTOR_VALIDATION_BUDGET_SECONDS=2
+sleep 1
+CHILD="$(cat "$TMP/stub/child.pid" 2>/dev/null)"
+if [ ! -e "$TMP/noto/pkill" ] && [ "$RC" -eq 3 ] && [ -n "$CHILD" ] && ! kill -0 "$CHILD" 2>/dev/null; then
+    ok "budget: no timeout(1), no pkill: the watchdog kills the hung agy's child too"
+else
+    bad "budget: watchdog child kill: rc=$RC child=$CHILD"
+    [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+fi
+run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1
+[ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && ok "budget: watchdog path passes a quick answer through" \
+    || bad "budget: watchdog quick answer: rc=$RC out='$(cat "$TMP/out")'"
+run_wrapper PATH="$TMP/bin:$PATH" CONDUCTOR_AGY_REVIEW=1 CONDUCTOR_VALIDATION_BUDGET_SECONDS=later
+[ "$RC" -eq 2 ] && grep -q CONDUCTOR_VALIDATION_BUDGET_SECONDS "$TMP/out" && ok "budget: an invalid budget is an error, exit 2" \
+    || bad "budget: invalid budget: rc=$RC out='$(cat "$TMP/out")'"
 
 # ---------------------------------------------------------------- B. workflow
 if ! command -v node >/dev/null 2>&1; then

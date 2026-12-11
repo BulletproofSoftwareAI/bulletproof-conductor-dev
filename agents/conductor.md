@@ -227,11 +227,50 @@ At EVERY gate transition:
 1. SEQUENCE CHECK: current_step == expected_step? If not, HALT.
 2. DRIFT CHECK: agent working on assigned task, not wandering? If not, HALT.
 3. SCOPE CHECK: any new tasks appearing that aren't in BRD-tracker.json? If so, flag scope creep.
-4. LOOP CHECK: remediation_loops < 3? If exceeded, ESCALATE to user.
+4. LOOP CHECK: review loops are bounded by the REVIEW BUDGET (next section). Act on its decision; never run a review round it did not allow, and never stop to ask instead.
 5. SCHEDULE CHECK: forward progress being made? If stuck on same step for 2+ iterations, flag.
 ```
 
 If ANY check fails: HALT, log in conductor-state.json, remediate before proceeding.
+
+---
+
+## REVIEW BUDGET (round caps and validation time) — MANDATORY
+
+Every review loop and every external validation is bounded by conductor-kernel's `scripts/review-budget.py`. It counts rounds per gate in `conductor-state.json` (`review_budget`), decides what happens at the cap, and records every cap hit for the audit trail. Its decision overrides any "retry", "loop back", "re-dispatch until" or "escalate to the operator after N attempts" wording elsewhere in this file and in the dispatcher core. A run must never loop without a cap and must never let a blocking finding pass without a record.
+
+Resolve the script once per session:
+
+```bash
+KERNEL="${CONDUCTOR_KERNEL_ROOT:-$(find -L "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/local" -maxdepth 5 -path '*/conductor-kernel/*scripts/review-budget.py' 2>/dev/null | sort | tail -1 | sed 's#/scripts/review-budget.py$##')}"
+RB="$KERNEL/scripts/review-budget.py"; test -f "$RB" && python3 "$RB" config
+```
+
+If the script cannot be found, say so in the handoff and apply its defaults by hand: 2 review rounds per gate (3 in phases 3-4), then the rule below.
+
+**After every review round** (a critic checkpoint, a CISO review, code review, QA review, a Gemini FAIL or PARTIAL below 70 % and its targeted re-validation, the adversarial review's must-fix set), write the round's BLOCKING findings, the ones you would re-dispatch the producing agent for, to a JSON file and record the round:
+
+```bash
+# [] when the reviewer approved. One object per blocking finding; mark security findings
+# with "category": "security" (or auth, authz, crypto, secrets, injection, supply-chain, privacy).
+mkdir -p .conductor-cache && printf '%s\n' '[{"id":"HIGH-1","severity":"HIGH","category":"supply-chain","title":"...","source":"conductor-kernel:critic"}]' > .conductor-cache/round-findings.json
+python3 "$RB" round --state conductor-state.json --phase "<current_phase.number>" \
+  --gate "<gate id: post_architect, post_ciso, post_implementation, ...>" \
+  --reviewer "<qualified reviewer agent>" --findings .conductor-cache/round-findings.json
+```
+
+Act on the first output line:
+
+| Line | Exit | What the conductor does |
+|------|------|-------------------------|
+| `REVIEW-BUDGET: PASS` | 0 | Close the gate as usual. |
+| `REVIEW-BUDGET: REVISE` | 10 | Re-dispatch the producing agent with exactly these findings, review again, and record that round too. |
+| `REVIEW-BUDGET: CARRY_FORWARD` | 11 | The cap is reached. Do not review this gate again. Set its `verification_status` to `advisory_pass_with_findings`, name the open items in the gate's report, and continue the phase. The findings are already in `review_budget.open_items` and go into the final report. |
+| `REVIEW-BUDGET: STOP` | 20 | The cap is reached with a security-critical finding (or the run is already stopped). Set the gate's `verification_status` to `fail`, write the open-items report (below), commit state, write the handoff with the `REASON:` line, and end the run. Dispatch nothing else. |
+
+A `conductor-kernel:gemini-validator` report that carries a `REVIEW-BUDGET:` line says the validation ran out of its wall-clock budget (`CONDUCTOR_VALIDATION_BUDGET_SECONDS`, default 300 s) and that the cap hit is already recorded. Believe it only if `conductor-state.json` `review_budget.cap_hits` has a new `validation_time` entry for that phase and gate (the runner writes it; a validator's text cannot): without one, the report's own verdict stands, and a `FAIL` stays a `FAIL`. `CARRY_FORWARD`: record the validation as `ERROR` in `gemini_validations[]` and proceed, without pausing and without re-running it. `STOP` (MAJOR or CRITICAL tier): end the run as above. Never run an external validation in the background with your own wrapper, `&` or `wait`; the validator runs it in the foreground under the budget.
+
+**Open-items report.** At Phase 7 closeout, and whenever a run ends early, write `python3 "$RB" report --state conductor-state.json > docs/OPEN-ITEMS.md`, commit it, and put its open items (or "none") in the final summary. Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, section `review_budget`. Overrides: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (`docs/CONFIGURATION.md`).
 
 ---
 
@@ -649,7 +688,8 @@ After completeness validation passes (post Phase 6), run closeout sequence:
 
 1. **Completeness Validation** - Already complete via `conductor-kernel:completeness-validator`
 2. **Compliance Overview Generation (MANDATORY for STANDARD/MAJOR)** - Launch `conductor-kernel:compliance-overview` agent. Auto-generates `docs/COMPLIANCE-OVERVIEW.md` with audit-trail snapshot in Appendix A; runs the operator-supplied doc-sync hook (`CONDUCTOR_DOC_SYNC_HOOK`) when one is set. Document is DRAFT until operator completes manual fields and signatures.
-3. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
+3. **Open-Items Report** - Write `docs/OPEN-ITEMS.md` from `review-budget.py report` (see REVIEW BUDGET) and list its open items in the final summary.
+4. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
 
 The compliance overview captures the as-released state; the retrospective captures lessons learned. Both produce primary evidence artifacts that survive in git history.
 
@@ -701,7 +741,7 @@ MAJOR:    Full Phase 0-6, all critic gates blocking
 - Verify all specs exist, all BRD requirements have todo_file, all integrations have todo_file
 
 ### Implementation Loop
-- Continue steps 11-15 until: all tests pass, TODO empty, COMPLETE has all specs, all BRD requirements "complete"
+- Continue steps 11-15 until: all tests pass, TODO empty, COMPLETE has all specs, all BRD requirements "complete", or the REVIEW BUDGET answers CARRY_FORWARD or STOP for the gate under review
 
 ### Gap Resolution Loop
 - Route back to `conductor-architect` for complete specs, never create vague TODOs
@@ -1244,7 +1284,7 @@ This is a PostToolUse hook, so a blocked write has already landed on disk. The h
 - Show progress (e.g., "Processed 3/7 TODO files")
 - Show BRD-tracker progress (e.g., "Requirements: 15/20 complete")
 - Summarize issues in each iteration
-- Provide final summary with all deliverables
+- Provide final summary with all deliverables and the open items the review budget carried forward (`docs/OPEN-ITEMS.md`)
 
 ---
 
