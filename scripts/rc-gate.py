@@ -38,7 +38,8 @@ needs the provenance to be generated and signed by a hosted build platform,
 which a key held by the operator is not, so the gate never claims L2.
 
 Sources of scan results, in order: Code Hardener, when CODEHARDENER_URL is set
-and conductor-state.json records the hardening loop's scan (hardening.lastScanId);
+and conductor-state.json records the hardening loop's scan (hardening.lastScanId), counted
+only when that scan is completed and records the commit being tagged;
 then, for each category that scan did not cover, the local scanner: semgrep
 (SAST), gitleaks (secrets), trivy (dependencies).
 
@@ -85,9 +86,10 @@ ATTESTATIONS = "compliance-evidence/attestations"
 
 # Paths the clean-tree check ignores: the gate's own output and the files the
 # conductor rewrites while it works (the same set the phase-gate ratchet ignores,
-# plus the attestation directory this gate writes into).
-IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt"}
-IGNORED_DIRS = (".conductor/", ".conductor-cache/", ATTESTATIONS + "/")
+# plus the two directories this gate writes into). Nothing else under .conductor/
+# is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
+IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
+IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
          "scan_dependencies", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag")
@@ -182,10 +184,15 @@ def read_json(path: Path) -> Any:
 
 
 def scrub_url(url: str) -> str:
-    """A remote URL without credentials: userinfo in scheme URLs is dropped."""
+    """A remote URL without credentials: the userinfo (everything before the last '@' of the authority),
+    the query string and the fragment of a scheme URL are dropped. scp-style `user@host:path` remotes
+    carry no secret and are returned as they are."""
     url = url.strip()
-    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@]*@)?(.*)$", url)
-    return m.group(1) + m.group(3) if m else url
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://([^/?#]*)([^?#]*)", url)
+    if not m:
+        return url.split("?", 1)[0].split("#", 1)[0]
+    scheme, authority, path = m.groups()
+    return f"{scheme}://{authority.rsplit('@', 1)[-1]}{path}"
 
 
 def rel(root: Path, path: Path) -> str:
@@ -193,6 +200,32 @@ def rel(root: Path, path: Path) -> str:
         return path.relative_to(root).as_posix()
     except ValueError:
         return str(path)
+
+
+def inside(root: Path, path: Path) -> bool:
+    """True when path is under root and no component between root and path is a symbolic link, so
+    reading or writing it can never reach outside the project. The path itself need not exist."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    cur = root
+    for part in parts:
+        if part in ("..", ""):
+            return False
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return True
+
+
+def write_new(root: Path, path: Path, data: bytes) -> None:
+    """Create path (it must not exist) under root without following a link anywhere on the way."""
+    if not inside(root, path):
+        raise OSError(f"{rel(root, path)} is not a plain path inside the project")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
 
 
 class Gate:
@@ -401,7 +434,10 @@ class Gate:
         res["log"] = rel(self.root, log)
         res["exit_code"] = rc
         res["counts"] = pytest_counts(out)
-        if rc == 0:
+        if rc == 0 and res["counts"].get("passed", 0) == 0:
+            # Every test skipped (or deselected) is exit 0 to pytest, but nothing was shown to work.
+            res.update(passed=False, detail=f"no test passed ({summarise_counts(res['counts']) or 'none ran'})")
+        elif rc == 0:
             res.update(passed=True, detail=summarise_counts(res["counts"]) or "passed")
         elif rc == 5:
             res.update(passed=False, detail="pytest collected no tests")
@@ -450,7 +486,7 @@ class Gate:
         for cand in ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
                      "coverage/cobertura-coverage.xml"):
             p = self.root / cand
-            if p.is_file() and not p.is_symlink() and p.stat().st_mtime >= start - 1:
+            if inside(self.root, p) and p.is_file() and p.stat().st_mtime >= start - 1:
                 found = p
                 break
         if found is None:
@@ -481,7 +517,7 @@ class Gate:
             res["coverage_detail"] = f"{CONFIG_FILE} names no coverage_report"
             return res
         p = self.root / report
-        if not p.is_file() or p.is_symlink() or p.stat().st_mtime < start - 1:
+        if not inside(self.root, p) or not p.is_file() or p.stat().st_mtime < start - 1:
             res["coverage_detail"] = f"the test run did not write {report}"
             return res
         self._take_coverage(res, p, "coverage-configured")
@@ -555,6 +591,15 @@ class Gate:
         if scan.get("status") != "completed":
             return {"used": False, "scan_id": scan_id,
                     "reason": f"scan {scan_id} is {str(scan.get('status'))[:40]!r}, not completed"}
+        # A scan counts only for the commit being tagged: an older scan, or one of another project, says
+        # nothing about this code. Re-run the hardening loop after the last code change to use it.
+        scan_commit = scan.get("commit")
+        if not isinstance(scan_commit, str) or not scan_commit:
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} records no commit, so it cannot be tied to the tagged commit"}
+        if scan_commit != self.commit:
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} is of commit {scan_commit[:40]}, not the tagged commit {self.commit}"}
         scan_file = scan_dir / "codehardener-scan.json"
         scan_file.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(scan_file)
@@ -573,9 +618,6 @@ class Gate:
         ran = {str(s.get("scanner")) for s in scan.get("scannerResults") or []
                if isinstance(s, dict) and s.get("status") == "success"}
         cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names)
-        if scan.get("commit") and self.commit and scan["commit"] != self.commit:
-            self.notes.append(f"Code Hardener scan {scan_id} recorded commit {str(scan['commit'])[:40]}; the tagged "
-                              f"commit is {self.commit}")
         return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran),
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
                 "reason": None if cats else "its scan ran no SAST, secrets or dependency scanner successfully",
@@ -616,7 +658,8 @@ class Gate:
     # ---------- docs ----------
 
     def check_docs(self) -> None:
-        readme = next((self.root / n for n in README_NAMES if (self.root / n).is_file()), None)
+        readme = next((self.root / n for n in README_NAMES
+                       if inside(self.root, self.root / n) and (self.root / n).is_file()), None)
         docs: dict[str, Any] = {}
         if readme is None:
             self.miss("readme", "no README at the project root")
@@ -672,7 +715,7 @@ class Gate:
         seen: set[tuple[int, int]] = set()
 
         def take(p: Path) -> None:
-            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0:
+            if inside(self.root, p) and p.is_file() and p.stat().st_size > 0:
                 st = p.stat()
                 if (st.st_dev, st.st_ino) not in seen:
                     seen.add((st.st_dev, st.st_ino))
@@ -732,6 +775,10 @@ class Gate:
         summary = model.get("summary") if isinstance(model.get("summary"), dict) else {}
         yard = [{"framework": y.get("framework"), "verdict": y.get("verdict")}
                 for y in model.get("yardstick") or [] if isinstance(y, dict)]
+        if any(str(y["framework"]).startswith("slsa") and y["verdict"] == "pass" for y in yard):
+            self.notes.append("bpc's SLSA verdict is a pass because a signed provenance envelope exists; bpc does "
+                              "not verify the signature or the builder. The level this build reached is SLSA "
+                              "Build L1.")
         self.checks["compliance_report"] = {
             "bpc": bpc, "report": rel(self.root, report_json),
             "markdown": rel(self.root, report_md) if report_md.is_file() else None,
@@ -761,8 +808,8 @@ class Gate:
                 self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
                 return
         for pattern in self.config.get("artifacts") or []:
-            matches = sorted(Path(p) for p in glob.glob(str(self.root / pattern)) if Path(p).is_file()
-                             and not Path(p).is_symlink())
+            matches = sorted(Path(p) for p in glob.glob(str(self.root / pattern))
+                             if inside(self.root, Path(p)) and Path(p).is_file())
             if not matches:
                 self.miss("artifacts", f"artifact pattern {pattern!r} matched no file")
             self.artifacts.extend(matches)
@@ -967,14 +1014,17 @@ def coverage_percent(path: Path) -> float | None:
     if path.suffix == ".info" or raw.startswith(("TN:", "SF:")):
         found = hit = 0
         for line in raw.splitlines():
-            if line.startswith("LF:"):
-                found += int(line[3:] or 0)
-            elif line.startswith("LH:"):
-                hit += int(line[3:] or 0)
-        return round(100.0 * hit / found, 2) if found else None
+            m = re.fullmatch(r"(LF|LH):(\d{1,12})\s*", line)
+            if line.startswith(("LF:", "LH:")) and not m:
+                return None  # a malformed LCOV report is no coverage figure
+            if m and m.group(1) == "LF":
+                found += int(m.group(2))
+            elif m:
+                hit += int(m.group(2))
+        return round(100.0 * hit / found, 2) if found and hit <= found else None
     if path.suffix == ".xml" or raw.lstrip().startswith("<"):
-        m = re.search(r"<coverage\b[^>]*\bline-rate=\"([0-9.]+)\"", raw)
-        return round(float(m.group(1)) * 100, 2) if m else None
+        m = re.search(r"<coverage\b[^>]*\bline-rate=\"([0-9]+(?:\.[0-9]+)?)\"", raw)
+        return round(float(m.group(1)) * 100, 2) if m and float(m.group(1)) <= 1 else None
     try:
         data = json.loads(raw)
     except ValueError:
@@ -1042,16 +1092,20 @@ def execute(gate: Gate) -> dict[str, Any]:
     envelope = {"payloadType": IN_TOTO_PAYLOAD, "payload": base64.b64encode(payload).decode("ascii"),
                 "signatures": signatures}
     att_dir = gate.root / ATTESTATIONS
-    for part in ("compliance-evidence", ATTESTATIONS):
-        if (gate.root / part).is_symlink():
-            gate.miss("provenance", f"{part} is a symbolic link; the gate writes only to real directories")
-            return finish(gate, "refused")
-    att_dir.mkdir(parents=True, exist_ok=True)
     att = att_dir / f"{gate.tag}.intoto.jsonl"
-    if att.exists():
+    if not inside(gate.root, att):
+        gate.miss("provenance", f"{ATTESTATIONS}/ or a directory above it is a symbolic link; the gate writes "
+                                "only to real directories inside the project")
+        return finish(gate, "refused")
+    if att.exists() or att.is_symlink():
         gate.miss("provenance", f"{rel(gate.root, att)} already exists; the gate never overwrites provenance")
         return finish(gate, "refused")
-    att.write_text(json.dumps(envelope, sort_keys=True) + "\n", encoding="utf-8")
+    att_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        write_new(gate.root, att, (json.dumps(envelope, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as exc:
+        gate.miss("provenance", f"could not create {rel(gate.root, att)}: {exc}")
+        return finish(gate, "refused")
     slsa_note = slsa_level_note(keyid)
     gate.checks["provenance"] = {"path": rel(gate.root, att), "sha256": sha256_file(att), "signed": bool(keyid),
                                  "keyid": keyid, "slsa_build_level": 1, "slsa_note": slsa_note,
@@ -1108,8 +1162,11 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
     comp = gate.checks.get("compliance_report") or {}
-    verdicts = ", ".join(f"{y['framework']} {y['verdict']}" for y in comp.get("yardstick") or [])
-    lines.append(f"compliance: {comp.get('report')}" + (f" ({verdicts})" if verdicts else ""))
+    # bpc's SLSA verdict only says that a signed envelope exists; label it so it is never read as a level.
+    verdicts = ", ".join(f"{y['framework']} {y['verdict']}"
+                         + (" [envelope present; signer not verified]" if str(y['framework']).startswith("slsa") else "")
+                         for y in comp.get("yardstick") or [])
+    lines.append(f"compliance (bpc verdicts): {comp.get('report')}" + (f" ({verdicts})" if verdicts else ""))
     prov = gate.checks.get("provenance") or {}
     lines.append(f"provenance: {prov.get('path')} sha256 {prov.get('sha256')}, "
                  f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
