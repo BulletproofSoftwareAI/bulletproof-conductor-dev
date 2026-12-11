@@ -2,7 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.2.15 — 2026-12-11
+
+No behaviour change. One new CI check: every memory tool reference is tested against the pinned
+bulletproof-memory MCP tool manifest (#21). This plugin's own marketplace still pins
+conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) moves its pin from
+`conductor-dev--v1.2.14` to this tag in its own change.
 
 ### Added
 
