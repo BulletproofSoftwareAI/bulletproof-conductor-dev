@@ -243,7 +243,11 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - the compliance report from `bpc report` (bulletproof-compliance).
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
-installed is a listed gap, never a pass.
+installed is a listed gap, never a pass. The tests and scanners run in the working tree, so the
+gate also refuses uncommitted changes and ignored files other than installed dependencies,
+virtual environments, tool caches and local env files. The project's tests, build and scanners
+never see the gate's own credentials (`CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE`,
+`CODEHARDENER_API_KEY`).
 
 On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
 digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an

@@ -591,6 +591,25 @@ def main() -> int:
         (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"min_coverage": 0}))
         expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json")
 
+        # An ignored conftest.py that patches the code under test makes a failing commit pass; refused.
+        p = make_project(env, "ignoredpatch", failing=True, extra={".gitignore": "conftest.py\n"})
+        (p / "conftest.py").write_text("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\n"
+                                       "import app\napp.shorten = lambda url: 'nope'\n")
+        expect_refused(env, "an ignored conftest.py the tests would load", p, "clean_tree", "conftest.py")
+        # Installed dependencies, caches and local .env configuration are accepted when ignored.
+        p = make_project(env, "ignoredok", extra={".gitignore": "node_modules/\n__pycache__/\n.env\n*.egg-info/\n"})
+        (p / "node_modules" / "left-pad").mkdir(parents=True)
+        (p / "node_modules" / "left-pad" / "index.js").write_text("module.exports = 1;\n")
+        (p / ".env").write_text("APP_MODE=local\n")
+        (p / "demo.egg-info").mkdir()
+        (p / "demo.egg-info" / "PKG-INFO").write_text("Name: demo\n")
+        rc, res = gate(env, p)
+        rec("ignored node_modules/, .env and *.egg-info/ do not block the tag",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        # conductor-state.json is exempt from the clean-tree check, so it cannot waive the API docs.
+        p = make_project(env, "stateapioff", api_doc=False, state={"project_characteristics": {"has_api": False}})
+        expect_refused(env, "has_api=false in conductor-state.json on a FastAPI project", p, "api_docs", "fastapi")
+
         # ---- unit checks: credential scrubbing and malformed coverage ----
         import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
@@ -607,6 +626,22 @@ def main() -> int:
         bad_lcov = env.base / "bad.info"
         bad_lcov.write_text("TN:\nSF:a\nLF:ten\nLH:3\n")
         rec("a malformed LCOV report is no coverage figure, not a crash", mod.coverage_percent(bad_lcov) is None, "")
+        probe = [sys.executable, "-c", "import os; print(sorted(k for k in os.environ if k in "
+                 "('CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE', 'CODEHARDENER_API_KEY')))"]
+        saved = {k: os.environ.get(k) for k in mod.GATE_SECRETS}
+        try:
+            for k in mod.GATE_SECRETS:
+                os.environ[k] = "probe-value"
+            _, hidden = mod.run(probe, env.base)
+            _, shown = mod.run(probe, env.base, secrets=True)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        rec("the project's tests, build and scanners never see the gate's credentials",
+            hidden.strip() == "[]" and shown.strip() == str(sorted(mod.GATE_SECRETS)), f"{hidden!r} {shown!r}")
 
         # ---- text output lists what is missing ----
         env.fakes("semgrep", "gitleaks", "trivy")
