@@ -17,7 +17,8 @@ all of these are present:
   compliance_report  `bpc report` (bulletproof-compliance) produced its report.
 
 Before any of that it needs a git repository with a commit, a clean working
-tree (the gate's own output and the conductor's state files excepted) and a
+tree (the gate's own output and the conductor's state files excepted; ignored
+files count too, except dependencies, caches and local env files) and a
 version (`[project].version` in pyproject.toml, `version` in package.json, or
 --version). When anything is missing the gate refuses: no tag, no provenance,
 exit 1, and every missing item is listed by the ids above. A scanner that is
@@ -91,6 +92,22 @@ ATTESTATIONS = "compliance-evidence/attestations"
 IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
 IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
 
+# Ignored (.gitignore) paths the gate accepts in the working tree. The tests, the
+# scanners and the build run in the working tree, so any other ignored file (a
+# conftest.py, a patched module, a stale dist/) could change what they see without
+# being in the tagged commit; the gate refuses those. Accepted: installed
+# dependencies and virtual environments (trusted as installed; the dependency scan
+# covers their manifests), tool caches, editor folders, coverage output, and local
+# .env configuration (read only if committed code chooses to read it).
+IGNORED_OK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+                   ".hypothesis", ".tox", ".nox", ".nyc_output", "htmlcov", "coverage", ".idea", ".vscode",
+                   ".conductor-cache"}
+IGNORED_OK_FILE = re.compile(r"^(\.DS_Store|Thumbs\.db|.*\.py[cod]|\.coverage(\..*)?|\.env(\..*)?)$")
+IGNORED_OK_DIR_SUFFIX = (".egg-info",)
+# Credentials the gate itself uses. They are removed from the environment of the
+# project's tests, build and scanners, which run the project's own code.
+GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
+
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
          "scan_dependencies", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag")
 
@@ -139,10 +156,12 @@ def sha256_file(path: Path) -> str:
 
 
 def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str] | None = None,
-        timeout: int = DEFAULT_TIMEOUT, stdin: bytes | None = None) -> tuple[int | None, str]:
+        timeout: int = DEFAULT_TIMEOUT, stdin: bytes | None = None,
+        secrets: bool = False) -> tuple[int | None, str]:
     """Run argv (never through a shell). Returns (exit code or None on timeout/not found, combined output).
-    The output is also written to `log` when given."""
-    full_env = dict(os.environ)
+    The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
+    only when `secrets` is true, so the project's tests, build and scanners never see them."""
+    full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
     full_env.update(env or {})
     full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
     try:
@@ -200,6 +219,19 @@ def rel(root: Path, path: Path) -> str:
         return path.relative_to(root).as_posix()
     except ValueError:
         return str(path)
+
+
+def ignored_ok(path: str) -> bool:
+    """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that the gate
+    accepts in the working tree: see IGNORED_OK_DIRS."""
+    if path in IGNORED_FILES or any(path.startswith(d) for d in IGNORED_DIRS):
+        return True
+    is_dir = path.endswith("/")
+    parts = path.rstrip("/").split("/")
+    dirs = parts if is_dir else parts[:-1]
+    if any(d in IGNORED_OK_DIRS or d.endswith(IGNORED_OK_DIR_SUFFIX) for d in dirs):
+        return True
+    return not is_dir and bool(IGNORED_OK_FILE.match(parts[-1]))
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -287,6 +319,15 @@ class Gate:
         if dirty:
             shown = ", ".join(dirty[:10]) + (f" (+{len(dirty) - 10} more)" if len(dirty) > 10 else "")
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown}; commit them")
+        ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+        if ignored is None:
+            self.miss("git", "git ls-files (ignored files) failed")
+            return False
+        stray = [p for p in ignored.split("\0") if p and not ignored_ok(p)]
+        if stray:
+            shown = ", ".join(stray[:10]) + (f" (+{len(stray) - 10} more)" if len(stray) > 10 else "")
+            self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
+                                    f"commit: {shown}; remove them (or commit them)")
         return True
 
     def load_config(self) -> None:
@@ -572,7 +613,7 @@ class Gate:
         helper = PLUGIN_ROOT / "scripts" / "codehardener-curl.sh"
         if not helper.is_file():
             return {"used": False, "reason": f"the request helper {helper.name} is missing from the plugin"}
-        rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60)
+        rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60, secrets=True)
         if rc != 0:
             return {"used": False, "reason": f"unreachable at {scrub_url(url)}"}
         hardening = (self.state or {}).get("hardening") if self.state else None
@@ -683,9 +724,11 @@ class Gate:
     def _is_api(self) -> tuple[bool, str]:
         if isinstance(self.config.get("api"), bool):
             return self.config["api"], f"{CONFIG_FILE} api"
+        # conductor-state.json is rewritten while the conductor works and is not part of the clean-tree
+        # check, so it can only add the requirement; turning it off takes the committed config.
         chars = (self.state or {}).get("project_characteristics")
-        if isinstance(chars, dict) and isinstance(chars.get("has_api"), bool):
-            return chars["has_api"], f"{STATE_FILE} project_characteristics.has_api"
+        if isinstance(chars, dict) and chars.get("has_api") is True:
+            return True, f"{STATE_FILE} project_characteristics.has_api"
         py_text = ""
         for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
             if (self.root / name).is_file():
@@ -881,7 +924,7 @@ class Gate:
             (t / "pae").write_bytes(pae)
             pub = self.out / "provenance-signing-key.pub.pem"
             rc, out = run([openssl, "pkey", "-in", key, "-passin", passin, "-pubout", "-out", str(pub)], self.root,
-                          timeout=60)
+                          timeout=60, secrets=True)
             if rc != 0:
                 raise SigningError(f"openssl could not read the key (exit {rc})")
             rc, text = run([openssl, "pkey", "-pubin", "-in", str(pub), "-noout", "-text"], self.root, timeout=60)
@@ -899,7 +942,7 @@ class Gate:
                           str(t / "pae")]
             else:
                 raise SigningError("the key is neither Ed25519 nor ECDSA; use one of those")
-            rc, _ = run(sign, self.root, timeout=60)
+            rc, _ = run(sign, self.root, timeout=60, secrets=True)
             if rc != 0 or not (t / "sig").is_file():
                 raise SigningError(f"openssl could not sign (exit {rc})")
             rc, _ = run(verify, self.root, timeout=60)
