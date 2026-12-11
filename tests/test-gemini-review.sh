@@ -59,6 +59,7 @@ case "${STUB_MODE:-answer}" in
     empty)  printf '\n' ;;
     fail)   echo "boom" >&2; exit 9 ;;
     hang)   sleep 30 ;;
+    hangchild) sleep 30 & echo "$!" > "$STUB_DIR/child.pid"; sleep 30 ;;
 esac
 exit 0
 STUB
@@ -193,7 +194,7 @@ fi
 # Without timeout/gtimeout on PATH (a stock macOS) the wrapper's own watchdog
 # enforces the budget.
 mkdir -p "$TMP/noto"
-for tool in env bash sh wc tr mktemp rm cat awk grep tail cut sleep chmod mkdir head sed pkill ps; do
+for tool in env bash sh wc tr mktemp rm cat awk grep tail cut sleep chmod mkdir head sed ps; do
     p="$(command -v "$tool" 2>/dev/null)" && ln -sf "$p" "$TMP/noto/$tool"
 done
 START=$SECONDS
@@ -204,6 +205,17 @@ if [ ! -e "$TMP/noto/timeout" ] && [ "$RC" -eq 3 ] && [ "$TOOK" -le 8 ] \
     ok "budget: no timeout(1) on PATH, the watchdog ends a hung agy (${TOOK}s)"
 else
     bad "budget: watchdog: rc=$RC took=${TOOK}s out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+# With no pkill on PATH either, the watchdog also kills the hung agy's child.
+rm -f "$TMP/stub/child.pid"
+run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hangchild CONDUCTOR_VALIDATION_BUDGET_SECONDS=2
+sleep 1
+CHILD="$(cat "$TMP/stub/child.pid" 2>/dev/null)"
+if [ ! -e "$TMP/noto/pkill" ] && [ "$RC" -eq 3 ] && [ -n "$CHILD" ] && ! kill -0 "$CHILD" 2>/dev/null; then
+    ok "budget: no timeout(1), no pkill: the watchdog kills the hung agy's child too"
+else
+    bad "budget: watchdog child kill: rc=$RC child=$CHILD"
+    [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
 fi
 run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1
 [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && ok "budget: watchdog path passes a quick answer through" \

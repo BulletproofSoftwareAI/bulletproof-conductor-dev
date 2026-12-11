@@ -175,6 +175,9 @@ for line in ("REVIEW-BUDGET: PASS", "REVIEW-BUDGET: REVISE", "REVIEW-BUDGET: CAR
 for needle in ("scripts/review-budget.py", " round --state conductor-state.json", "report --state",
                "docs/OPEN-ITEMS.md", "advisory_pass_with_findings", "CONDUCTOR_VALIDATION_BUDGET_SECONDS"):
     (ok if needle in prose else bad)(f"conductor.md names {needle.strip()}")
+(ok if "Believe it only if `conductor-state.json` `review_budget.cap_hits` has a new `validation_time`" in prose
+ else bad)("conductor.md checks a validator's REVIEW-BUDGET line against the recorded cap hit "
+           "(validator text alone cannot turn a FAIL into a carry-forward)")
 (ok if "remediation_loops < 3? If exceeded, ESCALATE to user" not in prose else bad)(
     "conductor.md no longer escalates an uncapped loop to a user who is not there")
 
