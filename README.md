@@ -117,6 +117,9 @@ is missing report SKIP rather than failing.
 # Initialize a new workflow
 /conduct new Build a task management API with user authentication
 
+# Initialize from a PRD; it must have every required section of the BRD template first
+/conduct new --prd PRD.md
+
 # Resume after a session break
 /conduct resume
 
@@ -129,6 +132,16 @@ is missing report SKIP rather than failing.
 # Reset (deletes conductor-state.json — irreversible)
 /conduct reset
 ```
+
+### Start from a PRD
+
+`/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
+
+```bash
+python3 scripts/prd-intake.py check --prd PRD.md --json
+```
+
+Details: [docs/HOW-TO-USE.md](docs/HOW-TO-USE.md#start-from-a-prd).
 
 ## Tier Classification
 
@@ -179,6 +192,9 @@ As of v1.1.0, conductor-dev exports **no skills directly**. All 14 skills (conte
 
 ### `SessionStart`
 Detects active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent if no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
+
+### `UserPromptSubmit`
+Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. Every other prompt passes through unchanged.
 
 ### `PostToolUse` (Write/Edit)
 On every write to `conductor-state.json`:
@@ -243,6 +259,7 @@ Such rules need the hookify plugin; disable them per rule via `/hookify configur
 Covers:
 
 - Tier classification + signals + override tracking
+- PRD intake: the PRD path, SHA-256 and template a `--prd` workflow started from (`prd_intake`)
 - NHI (Non-Human Identity) registry — every agent dispatch tracked with spawn/terminate times, parent lineage, tool usage, token consumption
 - Handoff history — source/target/expected/received deliverables/checkpoint IDs/rollback status
 - Gemini validations — verdicts, completion %, per-finding RESOLVED/UNRESOLVED/REGRESSED status, attempt counts, aggregate stats

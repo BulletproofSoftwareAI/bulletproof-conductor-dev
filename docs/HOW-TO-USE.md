@@ -8,6 +8,9 @@ Everything runs through the `/conduct` slash command. The Conductor owns `conduc
 # Start a new workflow — classifies the request into a tier and begins the pipeline
 /conduct new Build a task management API with user authentication
 
+# Start from a PRD file in the project; it is checked section by section first
+/conduct new --prd PRD.md
+
 # Resume after a session break (reads conductor-state.json and continues)
 /conduct resume
 
@@ -22,6 +25,37 @@ Everything runs through the `/conduct` slash command. The Conductor owns `conduc
 ```
 
 If you run `/conduct` with **no arguments**, it detects whether a workflow is active: if so it prints a brief status and asks what to do; if not it asks for a project description.
+
+## Start from a PRD
+
+Put the PRD in the project as Markdown and name it with `--prd`:
+
+```bash
+/conduct new --prd PRD.md
+/conduct new --prd docs/prd.md Build the API described in the PRD   # optional description; --prd must come right after new
+```
+
+Before anything starts, `scripts/prd-intake.py` checks the PRD against the 66 required sections of the BRD template built into `conductor-kernel:research` (listed in `schemas/prd-v1.sections.json`; print them with `python3 scripts/prd-intake.py sections`). Headings are Markdown `#` headings. Underlined (setext) headings, headings inside block quotes, and headings inside code blocks or HTML comments do not count. A section counts when a heading has the template's number and title (or the title alone, unnumbered) and has content under it. Case, punctuation, parenthetical notes such as `(MANDATORY)` and the heading level do not matter. A subsection belongs to the section whose number it extends: a deeper numbered heading that does not (`#### 3.6` right after `### 3.5`) ends the section above it, so an empty `3.5` is still reported.
+
+If a section is missing or empty, the command stops before any tier classification, state file or agent, and lists each one:
+
+```
+PRD-MISSING-SECTION 3.6.2 Trade-Off Rules: add a heading `#### 3.6.2 Trade-Off Rules` with its content
+PRD-EMPTY-SECTION 7.3 UAT Plan (line 187): the heading is there but has no content
+PRD-CHECK FAIL PRD.md (prd/v1): 2 of 66 required sections missing or empty (1 missing, 1 empty). Nothing was started. Fix the PRD and run the command again.
+```
+
+A section counts as empty when it holds only comments, rules, bare list markers, placeholders (`TBD`, `TODO`, `[...]`) or table rows made of them. The check is structural: it proves every section is there and says something. It does not judge whether the content is real. A PRD that still carries the template's sample rows passes it, and the requirement and critic phases are where content gets judged. The PRD must be a `.md` or `.markdown` file inside the project directory, at most 4 MiB and 50,000 lines of UTF-8 text. A path that leaves the project (`..`, an absolute path elsewhere, or a symlink that points outside) is refused, as are missing, empty, binary, PDF and Word files. Convert a PDF or Word PRD to Markdown first, for example `pandoc prd.docx -t gfm -o PRD.md`.
+
+A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_intake`, and the PRD becomes the BRD for Phase 0 and Phase 1.
+
+**Headless and CI.** The check is a standalone script with exit codes a pipeline can act on: `0` pass, `1` sections missing or empty, `2` input refused or bad arguments, `3` internal error. Add `--json` for a machine-readable result.
+
+```bash
+python3 scripts/prd-intake.py check --prd PRD.md --project-root . --json
+```
+
+Under `claude -p "/conductor-dev:conduct new --prd PRD.md"` the hook blocks a failing PRD before any model turn and prints the `PRD-*` lines, but `claude -p` still exits 0, so gate the pipeline on the script's exit code.
 
 ## What happens on `new`
 

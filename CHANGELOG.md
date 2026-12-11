@@ -2,6 +2,16 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **`/conduct new --prd <path>` starts a workflow from a PRD file, after a deterministic section check.** `scripts/prd-intake.py` compares the PRD's headings with the 66 required sections of the BRD template built into `conductor-kernel:research` (every `##` section and every numbered subsection, bracketed placeholders excluded), listed in `schemas/prd-v1.sections.json` with the SHA-256 of the template block they came from.
+  - A missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line, and nothing starts: no tier, no state file, no agent. A new `UserPromptSubmit` hook runs the check on the prompt as typed and blocks it before any model turn. If the hook cannot run (no `python3`), `commands/conduct.md` has the conductor run the same check and stop.
+  - Only Markdown inside the project is read. Paths that leave the project (`..`, absolute paths elsewhere, symlinks), missing, empty, binary, non-UTF-8, PDF, Word, over-4 MiB and over-50,000-line files are refused. The parser runs in linear time. Every crafted input tried at the size limits finished in under 0.6 s on Python 3.9, far inside the hook's 15-second timeout. The file is opened one path component at a time with `O_NOFOLLOW`, so a symlink swapped in after the path was resolved is refused too.
+  - Headless: `python3 scripts/prd-intake.py check --prd PRD.md [--json]` exits `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error.
+  - A passing PRD is recorded in `conductor-state.json` as `prd_intake` (path, SHA-256, template id and hash), and is the BRD for Phases 0 and 1. `tests/test-prd-intake.py` covers it; when a kernel checkout is available it also checks the section list against the kernel template.
+
 ## 1.2.15 — 2026-12-11
 
 No behaviour change. One new CI check: every memory tool reference is tested against the pinned
