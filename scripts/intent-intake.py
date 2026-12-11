@@ -16,6 +16,12 @@ object on stdout:
                    it came from), derived_fields and sign_off_required: true, so the
                    final report flags it for human sign-off.
 
+When Section 3.6 carries the research agent's marker line
+  > Derived in an unattended run from sections <list>; needs human sign-off.
+it was written by an agent, not a person. "derived_marker" then gives the flags to
+record with the parsed intent (derived: true, derived_from, sign_off_required: true),
+so the final report still lists it for sign-off.
+
 The derivation is deterministic: the same PRD always gives the same block. The PRD is
 untrusted input. It is only read as text, never executed or interpolated into a command,
 and every item copied from it is truncated to ITEM_MAX characters.
@@ -436,6 +442,26 @@ def derive(root, intent_sec, prd_name):
     return intent, derived_from, notes
 
 
+DERIVED_MARKER = re.compile(
+    r"^[ \t]*>[ \t]*Derived in an unattended run from sections?[ \t]+([^;\n]{1,%d});[ \t]*needs human sign-off"
+    % ITEM_MAX, re.I | re.M)
+
+
+def derived_marker(sec):
+    """The research agent's 'derived in an unattended run' marker in Section 3.6, if any."""
+    m = DERIVED_MARKER.search("\n".join(sec.body)[:20000])
+    if not m:
+        return None
+    sources = [clean(x) for x in re.split(r",|\band\b", m.group(1)) if clean(x)][:MAX_LIST]
+    return {
+        "derived": True,
+        "derived_from": sources or ["Section 3.6 (written by the research agent in an unattended run)"],
+        "sign_off_required": True,
+        "derivation_notes": ["Section 3.6 was written by the research agent in an unattended run, "
+                             "not by a stakeholder."],
+    }
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--prd", required=True, help="path to the PRD/BRD Markdown file")
@@ -462,6 +488,9 @@ def main(argv):
         "section_3_6": {"present": sec is not None, "heading": sec.label() if sec else None,
                         "found": found, "missing": missing},
     }
+    marker = derived_marker(sec) if sec else None
+    if marker:
+        out["derived_marker"] = marker
     if not missing:
         out["action"] = "parse"
     elif args.mode == "interactive":

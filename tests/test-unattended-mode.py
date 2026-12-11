@@ -69,7 +69,12 @@ cases = [
     ("terminal entrypoint -> interactive", [], {"CLAUDE_CODE_ENTRYPOINT": "cli"}, "interactive", "default"),
     ("SESSION_ATTENDED=0 -> unattended", [], {"CLAUDE_CODE_SESSION_ATTENDED": "0"}, "unattended",
      "env CLAUDE_CODE_SESSION_ATTENDED=0"),
-    ("SESSION_ATTENDED=1 beats sdk entrypoint", [], {"CLAUDE_CODE_SESSION_ATTENDED": "1",
+    ("claude -p: SESSION_ATTENDED=0 with entrypoint sdk-cli -> unattended", [],
+     {"CLAUDE_CODE_SESSION_ATTENDED": "0", "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, "unattended",
+     "env CLAUDE_CODE_SESSION_ATTENDED=0"),
+    ("IDE host over stream-json: SESSION_ATTENDED=0 with another entrypoint stays interactive", [],
+     {"CLAUDE_CODE_SESSION_ATTENDED": "0", "CLAUDE_CODE_ENTRYPOINT": "claude-vscode"}, "interactive", "default"),
+    ("SESSION_ATTENDED=1 beats sdk entrypoint",[], {"CLAUDE_CODE_SESSION_ATTENDED": "1",
                                                      "CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, "interactive",
      "env CLAUDE_CODE_SESSION_ATTENDED=1"),
     ("setting CONDUCTOR_UNATTENDED=1 -> unattended", [], {"CONDUCTOR_UNATTENDED": "1"}, "unattended",
@@ -167,6 +172,25 @@ check(out.get("action") == "derive" and out["section_3_6"]["found"] == ["objecti
       and "objectives" not in d.get("derived_fields", []),
       "partial Section 3.6 (placeholders only in three parts): only the missing parts are derived",
       json.dumps(out)[:400])
+rc, out = intake(FIX / "prd-with-intent.md", "unattended")
+check("derived_marker" not in out, "a Section 3.6 a person wrote carries no derived marker")
+with tempfile.TemporaryDirectory() as td:
+    marked = Path(td) / "marked.md"
+    text = (FIX / "prd-with-intent.md").read_text()
+    head, sep, rest = text.partition("Intent Engineering")
+    assert sep, "fixture has no Intent Engineering heading"
+    line_end = rest.index("\n")
+    marked.write_text(head + sep + rest[:line_end + 1]
+                      + "\n> Derived in an unattended run from sections 2.2 Business Objectives, 3.4 Constraints;"
+                        " needs human sign-off.\n" + rest[line_end + 1:])
+    for mode in ("unattended", "interactive"):
+        rc, out = intake(marked, mode)
+        m = out.get("derived_marker", {})
+        check(rc == 0 and out.get("action") == "parse" and m.get("derived") is True
+              and m.get("sign_off_required") is True
+              and m.get("derived_from") == ["2.2 Business Objectives", "3.4 Constraints"],
+              f"a Section 3.6 the research agent derived keeps derived: true and its sources ({mode})",
+              json.dumps(out)[:400])
 rc, out = intake(FIX / "prd-partial-intent.md", "interactive")
 check(out.get("action") == "ask" and out["ask"]["missing"] == ["trade_offs", "delegation_boundaries", "hard_limits"],
       "partial Section 3.6, interactive: asks for exactly the missing parts", json.dumps(out)[:300])
@@ -259,6 +283,9 @@ rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="0"), workflow)
 check(rc == 0 and denies(out), "ask-guard: headless session in a workflow -> refused with a pointer to the table", out)
 rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"), {"run_mode": {"mode": "interactive", "source": "default"}})
 check(rc == 0 and denies(out), "ask-guard: CONDUCTOR_UNATTENDED=1 in a workflow -> refused", out)
+rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="0", CLAUDE_CODE_ENTRYPOINT="claude-vscode"), workflow)
+check(rc == 0 and out.strip() == "",
+      "ask-guard: an IDE host reporting SESSION_ATTENDED=0 under another entrypoint -> question goes through", out)
 for env in ({"CONDUCTOR_UNATTENDED": "1"}, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}):
     rc, out = guard(clean_env(**env))
     check(rc == 0 and out.strip() == "",
