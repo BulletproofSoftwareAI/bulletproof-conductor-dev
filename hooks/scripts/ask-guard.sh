@@ -2,13 +2,19 @@
 # PreToolUse hook (matcher: AskUserQuestion): in an unattended conductor run, refuse
 # the question and tell the agent what to do instead.
 #
-# Unattended means either of:
+# It acts only inside a conductor workflow: with no conductor-state.json at or
+# above the working directory it prints nothing, so CONDUCTOR_UNATTENDED=1 in
+# settings never blocks questions in unrelated sessions. Inside a workflow the
+# question is refused when either:
 #   - scripts/run-mode.sh, reading only the environment, says unattended
-#     (CONDUCTOR_UNATTENDED=1, CLAUDE_CODE_SESSION_ATTENDED=0, or claude -p);
-#   - the nearest conductor-state.json records run_mode.mode == "unattended"
-#     AND its run_mode.session_id is this session's id (the operator passed
-#     --unattended to /conduct in this session). A state file left by another
-#     session never blocks a question here, whatever its mode.
+#     (CONDUCTOR_UNATTENDED=1, CLAUDE_CODE_SESSION_ATTENDED=0, or claude -p); or
+#   - the state says the operator passed --unattended to /conduct IN THIS
+#     SESSION: run_mode.mode == "unattended", run_mode.source == "flag
+#     --unattended" and run_mode.session_id == the payload's session_id, and
+#     the operator has not set CONDUCTOR_UNATTENDED=0.
+# A state written by a headless run (source "env ...") never blocks a question
+# in an interactive session, including a --continue/--resume of that same
+# session id; nor does a state from another session.
 #
 # Nobody is there to answer, so a question would stall the run. The deny reason
 # points the agent at the ask-point table (docs/UNATTENDED.md): apply the
@@ -40,6 +46,9 @@ except Exception:
     pass' 2>/dev/null)" || hook_session=""
 fi
 
+# Outside a conductor workflow the hook never interferes.
+find_state_file >/dev/null 2>&1 || exit 0
+
 source_desc=""
 env_mode="$(bash "$PLUGIN_ROOT/scripts/run-mode.sh" 2>/dev/null)" || env_mode=""
 case "$env_mode" in
@@ -48,11 +57,17 @@ case "$env_mode" in
         ;;
 esac
 
+case "$env_mode" in
+    *'"source":"env CONDUCTOR_UNATTENDED=0"'*) exit 0 ;;  # the operator forced interactive
+esac
+
 if [ -z "$source_desc" ] && [ -n "$hook_session" ]; then
     state_mode="$(read_state_field '.run_mode.mode' 2>/dev/null)" || state_mode=""
+    state_source="$(read_state_field '.run_mode.source' 2>/dev/null)" || state_source=""
     state_session="$(read_state_field '.run_mode.session_id' 2>/dev/null)" || state_session=""
-    if [ "$state_mode" = "unattended" ] && [ "$state_session" = "$hook_session" ]; then
-        source_desc="conductor-state.json run_mode.mode=unattended for this session"
+    if [ "$state_mode" = "unattended" ] && [ "$state_source" = "flag --unattended" ] \
+            && [ "$state_session" = "$hook_session" ]; then
+        source_desc="/conduct --unattended in this session"
     fi
 fi
 

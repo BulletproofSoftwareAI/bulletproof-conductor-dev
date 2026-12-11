@@ -10,7 +10,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   - `scripts/run-mode.sh` decides the mode: a `--unattended`/`--interactive` flag on `/conduct`, then `CONDUCTOR_UNATTENDED`, then Claude Code's `CLAUDE_CODE_SESSION_ATTENDED=0` or `CLAUDE_CODE_ENTRYPOINT=sdk-cli` (`claude -p`). It is recorded in the new `run_mode` state block on every `new` and `resume`. Interactive stays the default and behaves as before.
   - `scripts/intent-intake.py` reads the PRD. With Section 3.6 complete it says parse; interactive with it missing, ask (as before); unattended, derive: the intent block is built from the PRD's own goals, users and constraints, marked `derived: true` with `derived_from` sections and `sign_off_required: true`, and the final report flags it for sign-off.
   - Every ask point in the prompts is classified in `data/unattended-ask-points.json`: a documented default, or a hard stop with a reason for risky actions only (destructive, security, hard limit, human-only, spend, operator-only commands, nothing to build). `tests/test-unattended-ask-points.py` fails on any ask point the table does not classify.
-  - A `PreToolUse` hook, `hooks/scripts/ask-guard.sh`, refuses AskUserQuestion in unattended mode.
+  - A `PreToolUse` hook, `hooks/scripts/ask-guard.sh`, refuses AskUserQuestion in an unattended conductor workflow (only when a `conductor-state.json` exists; a `--unattended` state counts only in the session that set it).
 
 ## 1.2.15 — 2026-12-11
 
