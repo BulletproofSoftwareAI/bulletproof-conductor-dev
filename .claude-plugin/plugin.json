@@ -2,7 +2,7 @@
   "name": "conductor-dev",
   "displayName": "Conductor (dev domain)",
   "description": "Dev-domain orchestrator plugin built on conductor-kernel. Supplies architect, builder, QA, devops, and other software-development agents; delegates tier classification, validation, and gate enforcement to conductor-kernel.",
-  "version": "1.2.14",
+  "version": "1.2.15",
   "author": { "name": "bulletproofsoftware-ai" },
   "homepage": "https://github.com/BulletproofSoftwareAI/bulletproof-conductor-dev",
   "repository": "https://github.com/BulletproofSoftwareAI/bulletproof-conductor-dev",
