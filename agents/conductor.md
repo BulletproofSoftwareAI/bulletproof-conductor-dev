@@ -649,9 +649,10 @@ After completeness validation passes (post Phase 6), run closeout sequence:
 
 1. **Completeness Validation** - Already complete via `conductor-kernel:completeness-validator`
 2. **Compliance Overview Generation (MANDATORY for STANDARD/MAJOR)** - Launch `conductor-kernel:compliance-overview` agent. Auto-generates `docs/COMPLIANCE-OVERVIEW.md` with audit-trail snapshot in Appendix A; runs the operator-supplied doc-sync hook (`CONDUCTOR_DOC_SYNC_HOOK`) when one is set. Document is DRAFT until operator completes manual fields and signatures.
-3. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
+3. **Release Candidate Gate (MANDATORY for STANDARD/MAJOR, on by default)** - Run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json` in the built project. It tags `vX.Y.Z-rc.N` (local, annotated, never pushed) and writes SLSA provenance only when tests pass with coverage recorded, the SAST, secrets and dependency scans ran with their reports attached, the README (and API docs for an API) exist, and `bpc report` produced the compliance report; otherwise it refuses and lists every missing item. Record its `state_patch.release_candidate` with Write/Edit, remediate and re-run on refusal (at most two rounds), and never mark the workflow complete while it is refused. Full rules: `commands/conduct.md`, "Release Candidate Gate".
+4. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
 
-The compliance overview captures the as-released state; the retrospective captures lessons learned. Both produce primary evidence artifacts that survive in git history.
+The compliance overview captures the as-released state; the release candidate tag and its provenance pin the exact commit that state describes; the retrospective captures lessons learned. All of them produce primary evidence artifacts that survive in git history.
 
 ### Phase 5.5: Workflow Automation (Optional)
 
@@ -660,6 +661,8 @@ The compliance overview captures the as-released state; the retrospective captur
 ### Phase 6: Deployment & Release (Optional)
 
 18-22. **Deployment** via `conductor-devops` + `conductor-observability` agents
+
+Deployment stays optional. Tagging is not part of it: the release candidate tag and its provenance come from the Release Candidate Gate in Phase 7, which runs whether or not Phase 6 does.
 
 ---
 
@@ -670,8 +673,8 @@ For complete workflow templates per tier, consult the `conductor-workflow-refere
 ```
 TRIVIAL:  conductor-kernel:analyze-codebase → conductor-builder(plan-and-implement) → verify
 MINOR:    conductor-kernel:analyze-codebase → conductor-builder(plan) → conductor-builder(implement) → conductor-kernel:ciso(advisory) → conductor-kernel:critic(advisory) → verify
-STANDARD: Full Phase 0-6, critic gates advisory except PRE-RELEASE + POST-PENTEST blocking
-MAJOR:    Full Phase 0-6, all critic gates blocking
+STANDARD: Full Phase 0-7, critic gates advisory except PRE-RELEASE + POST-PENTEST blocking, ends at the release candidate gate
+MAJOR:    Full Phase 0-7, all critic gates blocking, ends at the release candidate gate
 ```
 
 ### Inline Discipline Checkpoints (Conductor-Managed)

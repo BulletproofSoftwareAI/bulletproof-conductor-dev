@@ -11,6 +11,16 @@ conductor-kernel `0.2.11`. The aggregate marketplace (bulletproof-marketplace) m
 
 ### Added
 
+- **A STANDARD or MAJOR build ends at a tagged release candidate with provenance.** Phase 7 now runs the Release Candidate Gate, `scripts/rc-gate.py`, which is on by default. It creates a local annotated tag `vX.Y.Z-rc.N` in the built project only when all of these are present:
+  - the tests pass with coverage recorded;
+  - a SAST, a secrets and a dependency scan ran and their reports are attached, from Code Hardener's recorded scan, then local `semgrep`, `gitleaks` and `trivy`;
+  - a README, plus API docs for an API;
+  - the `bpc report` compliance report.
+
+  Otherwise it refuses with exit 1 and lists every missing item by id. A missing scanner or `bpc` is a listed gap, never a pass.
+  - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
+  - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
+  - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.
 - **Memory tool references are checked against the memory server's published manifest.** `contracts/bulletproof-memory/mcp-tools-v1.json` is a copy of bulletproof-memory's generated `contracts/mcp-tools-v1.json`. `pin.json` pins it by SHA-256 and records the source commit.
   - `tests/test-memory-mcp-manifest.py` extracts every `mcp__bulletproof-memory__<tool>` and `mcp__claude-memory__<tool>` in a tracked file. It fails if one names a tool the manifest does not list, if the copy does not match its pin, or if the manifest's server is no longer `bulletproof-memory`.
   - It runs in CI (`agent-tools`) and in `tests/validate-plugin.sh`. All 45 references found today resolve.

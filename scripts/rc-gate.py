@@ -1,0 +1,1187 @@
+#!/usr/bin/env python3
+"""rc-gate.py — the release-candidate gate at the end of a conductor build.
+
+    python3 rc-gate.py [--project DIR] [--version X.Y.Z] [--format text|json]
+
+Run in (or pointed at) the project the conductor built. The gate tags the
+project's HEAD as `vX.Y.Z-rc.N` (a local annotated tag, never pushed) only when
+all of these are present:
+
+  tests              the test suite ran and passed;
+  coverage           a coverage figure was recorded by that run;
+  scan_sast          a SAST scan ran and its results are attached;
+  scan_secrets       a secrets scan ran and its results are attached;
+  scan_dependencies  a dependency scan ran and its results are attached;
+  readme             a README with real content;
+  api_docs           API docs, when the project is an API;
+  compliance_report  `bpc report` (bulletproof-compliance) produced its report.
+
+Before any of that it needs a git repository with a commit, a clean working
+tree (the gate's own output and the conductor's state files excepted) and a
+version (`[project].version` in pyproject.toml, `version` in package.json, or
+--version). When anything is missing the gate refuses: no tag, no provenance,
+exit 1, and every missing item is listed by the ids above. A scanner that is
+not installed, a Code Hardener that is not configured and a missing `bpc` are
+recorded as gaps; none of them is ever a silent pass.
+
+When nothing is missing the gate writes an in-toto statement with a SLSA v1
+provenance predicate (the commit, the build inputs and the digest of every
+artifact) as a DSSE envelope to compliance-evidence/attestations/<tag>.intoto.jsonl,
+runs `bpc report` so the compliance report sees that provenance, writes
+rc-manifest.json listing every evidence file with its sha256, and creates the
+annotated tag, whose message carries the summary and the manifest digest.
+
+SLSA level, stated honestly: this gate reaches SLSA Build L1 (provenance exists
+and describes the build). The envelope is signed when CONDUCTOR_RC_SIGNING_KEY
+names an Ed25519 or ECDSA private key (PEM); otherwise it is unsigned. Build L2
+needs the provenance to be generated and signed by a hosted build platform,
+which a key held by the operator is not, so the gate never claims L2.
+
+Sources of scan results, in order: Code Hardener, when CODEHARDENER_URL is set
+and conductor-state.json records the hardening loop's scan (hardening.lastScanId);
+then, for each category that scan did not cover, the local scanner: semgrep
+(SAST), gitleaks (secrets), trivy (dependencies).
+
+Optional project settings, .conductor/rc-gate.json:
+  {"test_command": ["argv", ...], "coverage_report": "relative/path",
+   "min_coverage": 80, "api": true, "build_command": ["argv", ...],
+   "artifacts": ["dist/*.whl", ...]}
+Without test_command the gate runs pytest under coverage.py for a Python
+project and `npm test` for a package.json project with a test script.
+
+Evidence goes to .conductor/rc/<tag>/ in the project; gate-result.json there is
+the machine-readable outcome, and `--format json` prints the same document.
+Exit codes: 0 tagged, 1 refused, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+RESULT_SCHEMA = "conductor-dev.rc-gate-result/v1"
+MANIFEST_SCHEMA = "conductor-dev.rc-manifest/v1"
+BUILD_TYPE = "https://bulletproofsoftware.ai/conductor-dev/rc-gate/v1"
+IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
+STATE_FILE = "conductor-state.json"
+CONFIG_FILE = ".conductor/rc-gate.json"
+EVIDENCE_ROOT = ".conductor/rc"
+ATTESTATIONS = "compliance-evidence/attestations"
+
+# Paths the clean-tree check ignores: the gate's own output and the files the
+# conductor rewrites while it works (the same set the phase-gate ratchet ignores,
+# plus the attestation directory this gate writes into).
+IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt"}
+IGNORED_DIRS = (".conductor/", ".conductor-cache/", ATTESTATIONS + "/")
+
+ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
+         "scan_dependencies", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag")
+
+CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
+LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
+# Code Hardener scanner names (its scan's scannerResults[].scanner) by category.
+CH_CATEGORY = {
+    "sast": {"opengrep", "semgrep", "bandit", "gosec", "eslint-security", "pmd", "codeql", "njsscan", "brakeman"},
+    "secrets": {"gitleaks", "trufflehog", "detect-secrets"},
+    "dependencies": {"trivy", "grype", "osv-scanner", "npm-audit", "pip-audit", "cargo-audit",
+                     "dependency-check"},
+}
+
+PY_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini")
+LOCKFILES = ("pyproject.toml", "uv.lock", "poetry.lock", "Pipfile.lock", "package.json", "package-lock.json",
+             "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb")
+PY_API_FRAMEWORKS = ("fastapi", "flask", "django", "starlette", "aiohttp", "falcon", "sanic", "litestar",
+                     "quart", "tornado", "pyramid", "bottle", "connexion")
+JS_API_FRAMEWORKS = ("express", "fastify", "koa", "@nestjs/core", "@hapi/hapi", "hapi", "hono", "restify",
+                     "@trpc/server", "apollo-server", "@apollo/server", "@adonisjs/core", "loopback")
+API_SPEC_NAMES = ("openapi.json", "openapi.yaml", "openapi.yml", "swagger.json", "swagger.yaml", "swagger.yml")
+API_SPEC_DIRS = ("", "docs/", "doc/", "api/", "docs/api/", "spec/")
+API_DOC_FILES = ("API.md", "docs/API.md", "docs/api.md", "docs/api-reference.md", "docs/API-REFERENCE.md",
+                 "docs/reference/api.md", "doc/api.md")
+README_NAMES = ("README.md", "README.rst", "README.txt", "README", "readme.md", "Readme.md")
+README_MIN_CHARS = 200
+SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+SCAN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+DEFAULT_TIMEOUT = 1800
+
+
+class Usage(Exception):
+    """A usage error: exit 2."""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str] | None = None,
+        timeout: int = DEFAULT_TIMEOUT, stdin: bytes | None = None) -> tuple[int | None, str]:
+    """Run argv (never through a shell). Returns (exit code or None on timeout/not found, combined output).
+    The output is also written to `log` when given."""
+    full_env = dict(os.environ)
+    full_env.update(env or {})
+    full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd), env=full_env, input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        rc: int | None = proc.returncode
+        out = proc.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as exc:
+        rc, out = None, (exc.stdout or b"").decode("utf-8", "replace") + f"\n[rc-gate] timed out after {timeout}s\n"
+    except OSError as exc:
+        rc, out = None, f"[rc-gate] could not run {argv[0]}: {exc}\n"
+    if log is not None:
+        log.write_text(f"$ {' '.join(argv)}\n{out}", encoding="utf-8")
+    return rc, out
+
+
+def git(root: Path, *args: str) -> tuple[int | None, str]:
+    rc, out = run(["git", "-c", "core.quotepath=off", *args], root, timeout=300)
+    return rc, out
+
+
+def git_out(root: Path, *args: str) -> str | None:
+    """stdout of a git command, without stderr noise, or None on failure."""
+    try:
+        proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(root), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def scrub_url(url: str) -> str:
+    """A remote URL without credentials: userinfo in scheme URLs is dropped."""
+    url = url.strip()
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@]*@)?(.*)$", url)
+    return m.group(1) + m.group(3) if m else url
+
+
+def rel(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+class Gate:
+    def __init__(self, root: Path, version_arg: str | None):
+        self.root = root
+        self.version_arg = version_arg
+        self.missing: list[dict[str, str]] = []
+        self.notes: list[str] = []
+        self.checks: dict[str, Any] = {}
+        self.byproducts: list[Path] = []
+        self.artifacts: list[Path] = []
+        self.commit: str | None = None
+        self.version: str | None = None
+        self.tag: str | None = None
+        self.out: Path | None = None
+        self.started = now()
+        self.state = read_json(root / STATE_FILE) if (root / STATE_FILE).is_file() else None
+        if not isinstance(self.state, dict):
+            self.state = None
+        self.config: dict[str, Any] = {}
+
+    def miss(self, item: str, detail: str) -> None:
+        assert item in ITEMS, item
+        self.missing.append({"item": item, "detail": detail})
+
+    # ---------- repository, version, evidence directory ----------
+
+    def check_repo(self) -> bool:
+        top = git_out(self.root, "rev-parse", "--show-toplevel")
+        if top is None:
+            self.miss("git", f"{self.root} is not a git repository")
+            return False
+        if Path(top.strip()).resolve() != self.root:
+            self.miss("git", f"{self.root} is not the top of its git repository ({top.strip()} is)")
+            return False
+        head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
+        if head is None:
+            self.miss("git", "the repository has no commit to tag")
+            return False
+        self.commit = head.strip()
+        status = git_out(self.root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        if status is None:
+            self.miss("git", "git status failed")
+            return False
+        dirty: list[str] = []
+        entries = status.split("\0")
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            code, path = entry[:2], entry[3:]
+            if code[0] in "RC":
+                i += 1  # the rename/copy source follows as its own entry
+            if path in IGNORED_FILES or any(path.startswith(d) for d in IGNORED_DIRS):
+                continue
+            dirty.append(path)
+        if dirty:
+            shown = ", ".join(dirty[:10]) + (f" (+{len(dirty) - 10} more)" if len(dirty) > 10 else "")
+            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown}; commit them")
+        return True
+
+    def load_config(self) -> None:
+        path = self.root / CONFIG_FILE
+        if not path.is_file():
+            return
+        data = read_json(path)
+        if not isinstance(data, dict):
+            self.miss("config", f"{CONFIG_FILE} is not a JSON object")
+            return
+        problems = []
+        for key in ("test_command", "build_command"):
+            v = data.get(key)
+            if v is not None and not (isinstance(v, list) and v and all(isinstance(a, str) and a for a in v)):
+                problems.append(f"{key} must be a non-empty list of strings (an argv, run without a shell)")
+        for key in ("coverage_report",):
+            v = data.get(key)
+            if v is not None and not self._inside(v):
+                problems.append(f"{key} must be a relative path inside the project")
+        arts = data.get("artifacts")
+        if arts is not None and not (isinstance(arts, list) and arts and all(self._inside(a) for a in arts)):
+            problems.append("artifacts must be a non-empty list of relative paths or globs inside the project")
+        mc = data.get("min_coverage")
+        if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
+            problems.append("min_coverage must be a number from 0 to 100")
+        if data.get("api") is not None and not isinstance(data.get("api"), bool):
+            problems.append("api must be true or false")
+        if problems:
+            self.miss("config", f"{CONFIG_FILE}: " + "; ".join(problems))
+            return
+        self.config = data
+
+    @staticmethod
+    def _inside(value: Any) -> bool:
+        return isinstance(value, str) and bool(value) and not value.startswith(("/", "\\")) \
+            and ".." not in Path(value).parts and ":" not in value
+
+    def determine_version(self) -> None:
+        source = None
+        version = None
+        if self.version_arg:
+            version, source = self.version_arg.lstrip("v"), "--version"
+        else:
+            pyproject = self.root / "pyproject.toml"
+            if pyproject.is_file():
+                version = pyproject_version(pyproject.read_text(encoding="utf-8", errors="replace"))
+                source = "pyproject.toml" if version else None
+            if version is None and (self.root / "package.json").is_file():
+                pkg = read_json(self.root / "package.json")
+                if isinstance(pkg, dict) and isinstance(pkg.get("version"), str):
+                    version, source = pkg["version"], "package.json"
+        if version is None:
+            self.miss("version", "no version: set [project].version in pyproject.toml or version in package.json, "
+                                 "or pass --version X.Y.Z")
+            return
+        if not SEMVER.match(version):
+            self.miss("version", f"version {version!r} from {source} is not X.Y.Z")
+            return
+        self.version = version
+        self.checks["version"] = {"version": version, "source": source}
+        if self.commit is None:
+            return
+        if git_out(self.root, "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}") is not None:
+            self.miss("version", f"v{version} is already released (tag v{version} exists); raise the version")
+            return
+        tags = git_out(self.root, "tag", "--list", f"v{version}-rc.*") or ""
+        numbers = [int(m.group(1)) for t in tags.split()
+                   if (m := re.fullmatch(re.escape(f"v{version}-rc.") + r"([1-9]\d{0,5})", t))]
+        self.tag = f"v{version}-rc.{max(numbers, default=0) + 1}"
+
+    def prepare_evidence_dir(self) -> None:
+        name = self.tag or "unversioned"
+        base = self.root
+        for part in (".conductor", "rc", name):
+            base = base / part
+            if base.is_symlink():
+                raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
+                            f"directories inside the project")
+        if base.is_dir():
+            shutil.rmtree(base)  # this tag's previous, refused attempt: never part of a tag
+        base.mkdir(parents=True)
+        self.out = base
+
+    # ---------- tests and coverage ----------
+
+    def check_tests(self) -> None:
+        assert self.out is not None
+        suites: list[dict[str, Any]] = []
+        if self.config.get("test_command"):
+            suites.append(self._run_configured())
+        else:
+            if self._is_python():
+                suites.append(self._run_python())
+            pkg = read_json(self.root / "package.json") if (self.root / "package.json").is_file() else None
+            test_script = (pkg.get("scripts") or {}).get("test") if isinstance(pkg, dict) and \
+                isinstance(pkg.get("scripts"), dict) else None
+            if isinstance(test_script, str) and "no test specified" not in test_script:
+                suites.append(self._run_node(pkg))
+        if not suites:
+            self.miss("tests", "no test suite found: no Python project (pyproject.toml, setup.py, ...), no "
+                               f"package.json test script and no test_command in {CONFIG_FILE}")
+            self.checks["tests"] = []
+            return
+        self.checks["tests"] = suites
+        min_cov = self.config.get("min_coverage")
+        for s in suites:
+            if not s["passed"]:
+                self.miss("tests", f"{s['suite']}: {s['detail']}" + (f"; log {s['log']}" if s.get("log") else ""))
+            elif s.get("coverage_percent") is None:
+                self.miss("coverage", f"{s['suite']}: {s.get('coverage_detail') or 'no coverage recorded'}")
+            elif min_cov is not None and s["coverage_percent"] < min_cov:
+                self.miss("coverage", f"{s['suite']}: coverage {s['coverage_percent']:.2f}% is below min_coverage "
+                                      f"{min_cov}")
+
+    def _is_python(self) -> bool:
+        if any((self.root / m).is_file() for m in PY_MARKERS):
+            return True
+        if any(self.root.glob("requirements*.txt")):
+            return True
+        tracked = git_out(self.root, "ls-files", "-z", "--", "*.py") or ""
+        return any(re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", p) for p in tracked.split("\0") if p)
+
+    def _python(self) -> str:
+        for cand in (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe"):
+            p = self.root / cand
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        return sys.executable or "python3"
+
+    def _run_python(self) -> dict[str, Any]:
+        assert self.out is not None
+        py = self._python()
+        res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py", "python": rel(self.root, Path(py))}
+        rc, _ = run([py, "-c", "import pytest, coverage"], self.root, timeout=120)
+        if rc != 0:
+            res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
+                                            "them in the project's environment")
+            return res
+        log = self.out / "tests-python.log"
+        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
+        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
+        rc, out = run([py, "-m", "coverage", "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
+                      log=log, env=env, timeout=timeout)
+        self.byproducts.append(log)
+        res["log"] = rel(self.root, log)
+        res["exit_code"] = rc
+        res["counts"] = pytest_counts(out)
+        if rc == 0:
+            res.update(passed=True, detail=summarise_counts(res["counts"]) or "passed")
+        elif rc == 5:
+            res.update(passed=False, detail="pytest collected no tests")
+        elif rc is None:
+            res.update(passed=False, detail="the test run timed out or could not start")
+        else:
+            res.update(passed=False, detail=(summarise_counts(res["counts"]) or "failed") + f" (pytest exit {rc})")
+        if rc not in (0, 1):
+            return res
+        cov_json = self.out / "coverage-python.json"
+        crc, cout = run([py, "-m", "coverage", "json", "-o", str(cov_json)], self.root, env=env, timeout=300)
+        pct = coverage_percent(cov_json) if cov_json.is_file() else None
+        if pct is None:
+            res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {cout.strip()[-200:]}"
+        else:
+            res["coverage_percent"] = pct
+            res["coverage_report"] = rel(self.root, cov_json)
+            self.byproducts.append(cov_json)
+        return res
+
+    def _run_node(self, pkg: dict[str, Any]) -> dict[str, Any]:
+        assert self.out is not None
+        res: dict[str, Any] = {"suite": "node", "runner": "npm test"}
+        npm = shutil.which("npm")
+        if npm is None:
+            res.update(passed=False, detail="npm is not installed")
+            return res
+        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})} \
+            if isinstance(pkg.get("dependencies") or {}, dict) and isinstance(pkg.get("devDependencies") or {}, dict) \
+            else {}
+        if deps and not (self.root / "node_modules").is_dir():
+            res.update(passed=False, detail="dependencies are not installed (no node_modules); run npm ci")
+            return res
+        log = self.out / "tests-node.log"
+        start = time.time()
+        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
+        rc, _ = run([npm, "test"], self.root, log=log, env={"CI": "true"}, timeout=timeout)
+        self.byproducts.append(log)
+        res.update(log=rel(self.root, log), exit_code=rc)
+        if rc != 0:
+            res.update(passed=False, detail="the test run timed out or could not start" if rc is None
+                       else f"npm test failed (exit {rc})")
+            return res
+        res.update(passed=True, detail="npm test passed")
+        found = None
+        for cand in ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
+                     "coverage/cobertura-coverage.xml"):
+            p = self.root / cand
+            if p.is_file() and not p.is_symlink() and p.stat().st_mtime >= start - 1:
+                found = p
+                break
+        if found is None:
+            res["coverage_detail"] = ("npm test wrote no coverage report (coverage/coverage-summary.json, "
+                                      "coverage/lcov.info, coverage/coverage-final.json or "
+                                      "coverage/cobertura-coverage.xml); make the test script collect coverage")
+            return res
+        self._take_coverage(res, found, "coverage-node")
+        return res
+
+    def _run_configured(self) -> dict[str, Any]:
+        assert self.out is not None
+        argv = list(self.config["test_command"])
+        res: dict[str, Any] = {"suite": "configured", "runner": " ".join(argv)}
+        log = self.out / "tests-configured.log"
+        start = time.time()
+        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
+        rc, _ = run(argv, self.root, log=log, timeout=timeout)
+        self.byproducts.append(log)
+        res.update(log=rel(self.root, log), exit_code=rc)
+        if rc != 0:
+            res.update(passed=False, detail="the test run timed out or could not start" if rc is None
+                       else f"test_command failed (exit {rc})")
+            return res
+        res.update(passed=True, detail="test_command passed")
+        report = self.config.get("coverage_report")
+        if not report:
+            res["coverage_detail"] = f"{CONFIG_FILE} names no coverage_report"
+            return res
+        p = self.root / report
+        if not p.is_file() or p.is_symlink() or p.stat().st_mtime < start - 1:
+            res["coverage_detail"] = f"the test run did not write {report}"
+            return res
+        self._take_coverage(res, p, "coverage-configured")
+        return res
+
+    def _take_coverage(self, res: dict[str, Any], path: Path, stem: str) -> None:
+        assert self.out is not None
+        pct = coverage_percent(path)
+        if pct is None:
+            res["coverage_detail"] = f"{rel(self.root, path)} is not a coverage report this gate can read " \
+                                     "(coverage.py JSON, Istanbul JSON, LCOV or Cobertura XML)"
+            return
+        copy = self.out / (stem + "".join(path.suffixes[-1:]))
+        shutil.copyfile(path, copy)
+        self.byproducts.append(copy)
+        res["coverage_percent"] = pct
+        res["coverage_report"] = rel(self.root, copy)
+
+    # ---------- security scans ----------
+
+    def check_scans(self) -> None:
+        assert self.out is not None
+        scan_dir = self.out / "scans"
+        scan_dir.mkdir()
+        covered: dict[str, str] = {}
+        why_not: dict[str, list[str]] = {c: [] for c in CH_CATEGORY}
+        ch = self._codehardener(scan_dir)
+        for cat in CH_CATEGORY:
+            if cat in ch.get("categories", []):
+                covered[cat] = f"codehardener scan {ch['scan_id']}"
+            else:
+                why_not[cat].append(f"Code Hardener: {ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
+        local: dict[str, Any] = {}
+        for cat, tool in LOCAL_SCANNER.items():
+            if cat in covered:
+                continue
+            result = self._local_scan(cat, tool, scan_dir)
+            local[tool] = result
+            if result["ran"]:
+                covered[cat] = tool
+            else:
+                why_not[cat].append(f"{tool}: {result['reason']}")
+        self.checks["scans"] = {"codehardener": ch, "local": local, "covered": covered}
+        for cat in CH_CATEGORY:
+            if cat not in covered:
+                self.miss(f"scan_{cat}", f"no {CATEGORY_LABEL[cat]} scan ran ({'; '.join(why_not[cat])})")
+
+    def _codehardener(self, scan_dir: Path) -> dict[str, Any]:
+        url = os.environ.get("CODEHARDENER_URL", "")
+        if not url:
+            return {"used": False, "reason": "CODEHARDENER_URL is unset"}
+        helper = PLUGIN_ROOT / "scripts" / "codehardener-curl.sh"
+        if not helper.is_file():
+            return {"used": False, "reason": f"the request helper {helper.name} is missing from the plugin"}
+        rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60)
+        if rc != 0:
+            return {"used": False, "reason": f"unreachable at {scrub_url(url)}"}
+        hardening = (self.state or {}).get("hardening") if self.state else None
+        scan_id = hardening.get("lastScanId") if isinstance(hardening, dict) else None
+        if not isinstance(scan_id, str) or not SCAN_ID.match(scan_id):
+            return {"used": False, "reason": f"no scan recorded in {STATE_FILE} hardening.lastScanId"}
+        # stdout only: the helper writes its warnings (for example "no API key") to stderr.
+        rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}"], self.root, timeout=120)
+        body = raw.decode("utf-8", "replace")
+        try:
+            scan = json.loads(body).get("data") if rc == 0 else None
+        except (ValueError, AttributeError):
+            scan = None
+        if not isinstance(scan, dict):
+            return {"used": False, "scan_id": scan_id, "reason": f"scan {scan_id} could not be read (exit {rc})"}
+        if scan.get("status") != "completed":
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} is {str(scan.get('status'))[:40]!r}, not completed"}
+        scan_file = scan_dir / "codehardener-scan.json"
+        scan_file.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
+        self.byproducts.append(scan_file)
+        rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}/findings?status=open"],
+                            self.root, timeout=120)
+        body = raw.decode("utf-8", "replace")
+        try:
+            findings = json.loads(body).get("data") if rc == 0 else None
+        except (ValueError, AttributeError):
+            findings = None
+        if findings is None:
+            return {"used": False, "scan_id": scan_id, "reason": f"the findings of scan {scan_id} could not be read"}
+        find_file = scan_dir / "codehardener-findings.json"
+        find_file.write_text(json.dumps(findings, indent=2, sort_keys=True), encoding="utf-8")
+        self.byproducts.append(find_file)
+        ran = {str(s.get("scanner")) for s in scan.get("scannerResults") or []
+               if isinstance(s, dict) and s.get("status") == "success"}
+        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names)
+        if scan.get("commit") and self.commit and scan["commit"] != self.commit:
+            self.notes.append(f"Code Hardener scan {scan_id} recorded commit {str(scan['commit'])[:40]}; the tagged "
+                              f"commit is {self.commit}")
+        return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran),
+                "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
+                "reason": None if cats else "its scan ran no SAST, secrets or dependency scanner successfully",
+                "files": [rel(self.root, scan_file), rel(self.root, find_file)]}
+
+    def _local_scan(self, cat: str, tool: str, scan_dir: Path) -> dict[str, Any]:
+        exe = shutil.which(tool)
+        if exe is None:
+            return {"ran": False, "reason": "not installed"}
+        sarif = scan_dir / f"{tool}.sarif"
+        log = scan_dir / f"{tool}.log"
+        timeout = int(os.environ.get("CONDUCTOR_RC_SCAN_TIMEOUT", DEFAULT_TIMEOUT))
+        if tool == "semgrep":
+            config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
+            argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif), "--metrics", "off",
+                    "--quiet", "--disable-version-check", "."]
+        elif tool == "gitleaks":
+            argv = [exe, "git", "--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif",
+                    "--report-path", str(sarif), "."]
+        else:
+            argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
+                    "--exit-code", "0", "."]
+        rc, out = run(argv, self.root, log=log, timeout=timeout)
+        if tool == "gitleaks" and rc != 0 and "unknown command" in out:
+            argv = [exe, "detect", "--source", ".", "--no-banner", "--redact", "--exit-code", "0",
+                    "--report-format", "sarif", "--report-path", str(sarif)]
+            rc, out = run(argv, self.root, log=log, timeout=timeout)
+        self.byproducts.append(log)
+        if rc != 0:
+            return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
+        summary = sarif_summary(sarif)
+        if summary is None:
+            return {"ran": False, "reason": f"wrote no readable SARIF report; log {rel(self.root, log)}"}
+        self.byproducts.append(sarif)
+        return {"ran": True, "category": cat, "report": rel(self.root, sarif), "log": rel(self.root, log),
+                "findings": summary}
+
+    # ---------- docs ----------
+
+    def check_docs(self) -> None:
+        readme = next((self.root / n for n in README_NAMES if (self.root / n).is_file()), None)
+        docs: dict[str, Any] = {}
+        if readme is None:
+            self.miss("readme", "no README at the project root")
+        else:
+            text = readme.read_text(encoding="utf-8", errors="replace")
+            chars = len(re.sub(r"\s+", "", text))
+            docs["readme"] = {"path": readme.name, "characters": chars}
+            if chars < README_MIN_CHARS:
+                self.miss("readme", f"{readme.name} has {chars} characters of text; a user README needs at least "
+                                    f"{README_MIN_CHARS} (what it is, how to install, run and test it)")
+        is_api, why = self._is_api()
+        docs["api"] = {"is_api": is_api, "because": why}
+        if is_api:
+            found = self._api_docs()
+            docs["api"]["docs"] = found
+            if not found:
+                self.miss("api_docs", f"the project is an API ({why}) but has no API docs: add an OpenAPI document "
+                                      "(openapi.json/yaml at the root or in docs/) or docs/API.md")
+        self.checks["docs"] = docs
+
+    def _is_api(self) -> tuple[bool, str]:
+        if isinstance(self.config.get("api"), bool):
+            return self.config["api"], f"{CONFIG_FILE} api"
+        chars = (self.state or {}).get("project_characteristics")
+        if isinstance(chars, dict) and isinstance(chars.get("has_api"), bool):
+            return chars["has_api"], f"{STATE_FILE} project_characteristics.has_api"
+        py_text = ""
+        for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
+            if (self.root / name).is_file():
+                py_text += (self.root / name).read_text(encoding="utf-8", errors="replace").lower()
+        for req in self.root.glob("requirements*.txt"):
+            py_text += req.read_text(encoding="utf-8", errors="replace").lower()
+        for fw in PY_API_FRAMEWORKS:
+            if re.search(rf"(^|[\s\"'\[,(]){re.escape(fw)}([\s\"'\]=<>~!;,\[)]|$)", py_text, re.M):
+                return True, f"depends on {fw}"
+        pkg = read_json(self.root / "package.json") if (self.root / "package.json").is_file() else None
+        if isinstance(pkg, dict):
+            deps = {}
+            for key in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(key), dict):
+                    deps.update(pkg[key])
+            for fw in JS_API_FRAMEWORKS:
+                if fw in deps:
+                    return True, f"depends on {fw}"
+        if self._api_docs():
+            return True, "it ships an API document"
+        return False, "no API framework dependency found"
+
+    def _api_docs(self) -> list[str]:
+        """API docs present in the project. Paths are compared by file identity, so a case-insensitive
+        file system does not list docs/API.md twice as docs/api.md."""
+        found: list[str] = []
+        seen: set[tuple[int, int]] = set()
+
+        def take(p: Path) -> None:
+            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0:
+                st = p.stat()
+                if (st.st_dev, st.st_ino) not in seen:
+                    seen.add((st.st_dev, st.st_ino))
+                    found.append(rel(self.root, p))
+
+        for d in API_SPEC_DIRS:
+            for n in API_SPEC_NAMES:
+                take(self.root / (d + n))
+        for n in API_DOC_FILES:
+            take(self.root / n)
+        api_dir = self.root / "docs" / "api"
+        if api_dir.is_dir() and not api_dir.is_symlink():
+            for p in sorted(api_dir.iterdir()):
+                if p.suffix in (".md", ".html", ".json", ".yaml", ".yml"):
+                    take(p)
+        return found
+
+    # ---------- compliance report ----------
+
+    def bpc_path(self) -> str | None:
+        explicit = os.environ.get("BPC_BIN")
+        if explicit:
+            return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
+        return shutil.which("bpc")
+
+    def check_bpc_available(self) -> str | None:
+        bpc = self.bpc_path()
+        if bpc is None:
+            where = f"BPC_BIN={os.environ['BPC_BIN']} is not an executable file" if os.environ.get("BPC_BIN") \
+                else "bpc is not on PATH"
+            self.miss("compliance_report", f"bpc is not available ({where}); install the bulletproof-compliance "
+                                           "plugin, which provides bpc")
+        return bpc
+
+    def run_bpc(self, bpc: str) -> bool:
+        assert self.out is not None
+        report_json = self.out / "compliance-report.json"
+        report_md = self.out / "compliance-report.md"
+        timeout = int(os.environ.get("CONDUCTOR_RC_BPC_TIMEOUT", "900"))
+        log = self.out / "compliance-report.log"
+        rc, out = run([bpc, "report", "--path", str(self.root), "--format", "json", "--out", str(report_json)],
+                      self.root, log=log, timeout=timeout)
+        self.byproducts.append(log)
+        model = read_json(report_json) if rc == 0 and report_json.is_file() else None
+        if not isinstance(model, dict):
+            tail = out.strip().splitlines()[-6:]
+            why = "found no build evidence" if rc == 3 else f"failed (exit {rc})"
+            self.miss("compliance_report", f"bpc report {why}: {' | '.join(tail)[:600]}; log {rel(self.root, log)}")
+            return False
+        rc2, out2 = run([bpc, "report", "--path", str(self.root), "--format", "markdown", "--out", str(report_md)],
+                        self.root, timeout=timeout)
+        self.byproducts.append(report_json)
+        if rc2 == 0 and report_md.is_file():
+            self.byproducts.append(report_md)
+        else:
+            self.notes.append(f"bpc report --format markdown failed (exit {rc2}); the JSON report is attached")
+        summary = model.get("summary") if isinstance(model.get("summary"), dict) else {}
+        yard = [{"framework": y.get("framework"), "verdict": y.get("verdict")}
+                for y in model.get("yardstick") or [] if isinstance(y, dict)]
+        self.checks["compliance_report"] = {
+            "bpc": bpc, "report": rel(self.root, report_json),
+            "markdown": rel(self.root, report_md) if report_md.is_file() else None,
+            "summary": {k: summary.get(k) for k in ("pass", "fail", "no_evidence")}, "yardstick": yard}
+        return True
+
+    # ---------- artifacts, provenance, tag ----------
+
+    def build_artifacts(self) -> None:
+        assert self.out is not None and self.commit is not None and self.tag is not None
+        name = re.sub(r"[^A-Za-z0-9._-]+", "-", str((self.state or {}).get("project_name") or self.root.name)) \
+            .strip("-") or "project"
+        src = self.out / f"{name}-{self.tag}.src.tar"
+        rc, out = run(["git", "archive", "--format=tar", f"--prefix={name}-{self.tag}/", "-o", str(src),
+                       self.commit], self.root, timeout=600)
+        if rc != 0 or not src.is_file():
+            self.miss("artifacts", f"git archive of {self.commit} failed (exit {rc}): {out.strip()[-200:]}")
+            return
+        self.artifacts.append(src)
+        build = self.config.get("build_command")
+        if build:
+            log = self.out / "build.log"
+            rc, _ = run(list(build), self.root, log=log,
+                        timeout=int(os.environ.get("CONDUCTOR_RC_BUILD_TIMEOUT", DEFAULT_TIMEOUT)))
+            self.byproducts.append(log)
+            if rc != 0:
+                self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
+                return
+        for pattern in self.config.get("artifacts") or []:
+            matches = sorted(Path(p) for p in glob.glob(str(self.root / pattern)) if Path(p).is_file()
+                             and not Path(p).is_symlink())
+            if not matches:
+                self.miss("artifacts", f"artifact pattern {pattern!r} matched no file")
+            self.artifacts.extend(matches)
+
+    def provenance(self) -> tuple[dict[str, Any], bytes]:
+        assert self.commit is not None and self.tag is not None
+        remote = git_out(self.root, "remote", "get-url", "origin")
+        repo = scrub_url(remote) if remote else None
+        source: dict[str, Any] = {"name": "source", "digest": {"gitCommit": self.commit}}
+        if repo:
+            source["uri"] = f"git+{repo}@refs/tags/{self.tag}"
+        deps = [source]
+        for name in LOCKFILES:
+            p = self.root / name
+            if p.is_file() and not p.is_symlink():
+                deps.append({"name": name, "digest": {"sha256": sha256_file(p)}})
+        for p in sorted(self.root.glob("requirements*.txt")):
+            if p.is_file() and not p.is_symlink():
+                deps.append({"name": p.name, "digest": {"sha256": sha256_file(p)}})
+        hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+        if hosted and os.environ.get("GITHUB_WORKFLOW_REF"):
+            builder_id = f"https://github.com/{os.environ['GITHUB_WORKFLOW_REF']}"
+        else:
+            builder_id = BUILD_TYPE.rsplit("/", 1)[0] + "@local"
+        tests = [{"suite": s.get("suite"), "runner": s.get("runner")} for s in self.checks.get("tests") or []]
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": p.name, "digest": {"sha256": sha256_file(p)}} for p in self.artifacts],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": BUILD_TYPE,
+                    "externalParameters": {"repository": repo, "ref": f"refs/tags/{self.tag}",
+                                           "commit": self.commit, "version": self.version},
+                    "internalParameters": {"tests": tests,
+                                           "build_command": self.config.get("build_command"),
+                                           "scanners": sorted((self.checks.get("scans") or {})
+                                                              .get("covered", {}).values())},
+                    "resolvedDependencies": deps,
+                },
+                "runDetails": {
+                    "builder": {"id": builder_id, "version": {"conductor-dev": plugin_version()}},
+                    "metadata": {"invocationId": build_id(self.state) or str(uuid.uuid4()),
+                                 "startedOn": self.started, "finishedOn": now()},
+                    "byproducts": [{"name": rel(self.root, p), "digest": {"sha256": sha256_file(p)}}
+                                   for p in self.byproducts if p.is_file()],
+                },
+            },
+        }
+        payload = json.dumps(statement, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return statement, payload
+
+    def sign(self, payload: bytes) -> tuple[list[dict[str, str]], str | None]:
+        """DSSE signatures over the payload with CONDUCTOR_RC_SIGNING_KEY, or ([], None) when unset."""
+        assert self.out is not None
+        key = os.environ.get("CONDUCTOR_RC_SIGNING_KEY")
+        if not key:
+            return [], None
+        if not os.path.isfile(key):
+            raise SigningError("CONDUCTOR_RC_SIGNING_KEY does not name a file")
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            raise SigningError("openssl is not installed")
+        passin = "env:CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE" if os.environ.get("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE") \
+            else "pass:"
+        pae = dsse_pae(IN_TOTO_PAYLOAD, payload)
+        with tempfile.TemporaryDirectory(dir=str(self.out)) as tmp:
+            t = Path(tmp)
+            (t / "pae").write_bytes(pae)
+            pub = self.out / "provenance-signing-key.pub.pem"
+            rc, out = run([openssl, "pkey", "-in", key, "-passin", passin, "-pubout", "-out", str(pub)], self.root,
+                          timeout=60)
+            if rc != 0:
+                raise SigningError(f"openssl could not read the key (exit {rc})")
+            rc, text = run([openssl, "pkey", "-pubin", "-in", str(pub), "-noout", "-text"], self.root, timeout=60)
+            if rc != 0:
+                raise SigningError("openssl could not read the public key")
+            if text.lstrip().startswith("ED25519"):
+                sign = [openssl, "pkeyutl", "-sign", "-inkey", key, "-passin", passin, "-rawin",
+                        "-in", str(t / "pae"), "-out", str(t / "sig")]
+                verify = [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin",
+                          "-in", str(t / "pae"), "-sigfile", str(t / "sig")]
+            elif "ASN1 OID" in text:
+                sign = [openssl, "dgst", "-sha256", "-sign", key, "-passin", passin, "-out", str(t / "sig"),
+                        str(t / "pae")]
+                verify = [openssl, "dgst", "-sha256", "-verify", str(pub), "-signature", str(t / "sig"),
+                          str(t / "pae")]
+            else:
+                raise SigningError("the key is neither Ed25519 nor ECDSA; use one of those")
+            rc, _ = run(sign, self.root, timeout=60)
+            if rc != 0 or not (t / "sig").is_file():
+                raise SigningError(f"openssl could not sign (exit {rc})")
+            rc, _ = run(verify, self.root, timeout=60)
+            if rc != 0:
+                raise SigningError("the signature did not verify against the key's public half")
+            rc, der = run_bytes([openssl, "pkey", "-pubin", "-in", str(pub), "-outform", "DER"], self.root)
+            if rc != 0:
+                raise SigningError("openssl could not export the public key")
+            keyid = hashlib.sha256(der).hexdigest()
+            sig = base64.b64encode((t / "sig").read_bytes()).decode("ascii")
+        self.byproducts.append(pub)
+        return [{"keyid": keyid, "sig": sig}], keyid
+
+    def create_tag(self, message: str) -> bool:
+        assert self.tag is not None and self.commit is not None
+        rc, out = git(self.root, "tag", "-a", self.tag, "-m", message, self.commit)
+        if rc != 0:
+            self.miss("tag", f"git tag failed (exit {rc}): {out.strip()[-300:]}")
+            return False
+        kind = git_out(self.root, "cat-file", "-t", f"refs/tags/{self.tag}")
+        target = git_out(self.root, "rev-parse", f"refs/tags/{self.tag}^{{commit}}")
+        if (kind or "").strip() != "tag" or (target or "").strip() != self.commit:
+            self.miss("tag", f"{self.tag} is not an annotated tag of {self.commit}")
+            return False
+        return True
+
+
+class SigningError(Exception):
+    pass
+
+
+def run_bytes(argv: list[str], cwd: Path, timeout: int = 60) -> tuple[int | None, bytes]:
+    """Run argv (never through a shell) and return (exit code, stdout); stderr is discarded."""
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, b""
+    return proc.returncode, proc.stdout
+
+
+def dsse_pae(payload_type: str, payload: bytes) -> bytes:
+    t = payload_type.encode("utf-8")
+    return b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload)
+
+
+def plugin_version() -> str | None:
+    data = read_json(PLUGIN_ROOT / ".claude-plugin" / "plugin.json")
+    return data.get("version") if isinstance(data, dict) else None
+
+
+def build_id(state: dict[str, Any] | None) -> str | None:
+    """The conductor's id for this build (audit_emitter.py `_session_id`; bpc report uses the same)."""
+    if not state:
+        return None
+    gov = state.get("governance")
+    sid = gov.get("audit_session_id") if isinstance(gov, dict) else None
+    if isinstance(sid, str) and sid:
+        return sid
+    seed = f"{state.get('project_name', '')}{state.get('initiated_at', '')}"
+    return hashlib.sha256(seed.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def pyproject_version(text: str) -> str | None:
+    """[project].version, else [tool.poetry].version, from pyproject.toml text."""
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(text)
+        for v in ((data.get("project") or {}).get("version"),
+                  ((data.get("tool") or {}).get("poetry") or {}).get("version")):
+            if isinstance(v, str):
+                return v
+        return None
+    except ImportError:
+        pass
+    except ValueError:
+        return None
+    found: dict[str, str] = {}
+    section = None
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r"^\[([^\[\]]+)\]$", s)
+        if m:
+            section = m.group(1).strip()
+            continue
+        m = re.match(r'^version\s*=\s*["\']([^"\']+)["\']', s)
+        if m and section in ("project", "tool.poetry") and section not in found:
+            found[section] = m.group(1)
+    return found.get("project") or found.get("tool.poetry")
+
+
+def pytest_counts(output: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    lines = [ln for ln in output.splitlines() if re.search(r"\bin [\d.]+s\b", ln)]
+    if lines:
+        for n, word in re.findall(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)",
+                                  lines[-1]):
+            counts[word.rstrip("s") if word in ("errors", "warnings") else word] = int(n)
+    return counts
+
+
+def summarise_counts(counts: dict[str, int]) -> str:
+    return ", ".join(f"{n} {w}" for w, n in counts.items() if w != "warning")
+
+
+def coverage_percent(path: Path) -> float | None:
+    """Total line coverage from a coverage.py JSON, Istanbul summary/final JSON, LCOV or Cobertura XML report."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if path.suffix == ".info" or raw.startswith(("TN:", "SF:")):
+        found = hit = 0
+        for line in raw.splitlines():
+            if line.startswith("LF:"):
+                found += int(line[3:] or 0)
+            elif line.startswith("LH:"):
+                hit += int(line[3:] or 0)
+        return round(100.0 * hit / found, 2) if found else None
+    if path.suffix == ".xml" or raw.lstrip().startswith("<"):
+        m = re.search(r"<coverage\b[^>]*\bline-rate=\"([0-9.]+)\"", raw)
+        return round(float(m.group(1)) * 100, 2) if m else None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    totals = data.get("totals")
+    if isinstance(totals, dict) and isinstance(totals.get("percent_covered"), (int, float)):
+        return round(float(totals["percent_covered"]), 2)
+    total = data.get("total")
+    if isinstance(total, dict) and isinstance(total.get("lines"), dict) \
+            and isinstance(total["lines"].get("pct"), (int, float)):
+        return round(float(total["lines"]["pct"]), 2)
+    stmts = covered = 0
+    for f in data.values():
+        if isinstance(f, dict) and isinstance(f.get("s"), dict):
+            for v in f["s"].values():
+                stmts += 1
+                covered += 1 if isinstance(v, int) and v > 0 else 0
+    return round(100.0 * covered / stmts, 2) if stmts else None
+
+
+def sarif_summary(path: Path) -> dict[str, Any] | None:
+    data = read_json(path) if path.is_file() else None
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        return None
+    levels: dict[str, int] = {}
+    tools = []
+    for r in data["runs"]:
+        if not isinstance(r, dict):
+            continue
+        name = ((r.get("tool") or {}).get("driver") or {}).get("name")
+        if isinstance(name, str):
+            tools.append(name)
+        for res in r.get("results") or []:
+            lvl = res.get("level", "warning") if isinstance(res, dict) else "warning"
+            levels[str(lvl)] = levels.get(str(lvl), 0) + 1
+    return {"total": sum(levels.values()), "by_level": levels, "tools": tools}
+
+
+# ---------- orchestration ----------
+
+def execute(gate: Gate) -> dict[str, Any]:
+    if not gate.check_repo():
+        return finish(gate, "refused")
+    gate.load_config()
+    gate.determine_version()
+    gate.prepare_evidence_dir()
+    gate.check_tests()
+    gate.check_scans()
+    gate.check_docs()
+    bpc = gate.check_bpc_available()
+    if gate.missing:
+        return finish(gate, "refused")
+    gate.build_artifacts()
+    if gate.missing:
+        return finish(gate, "refused")
+    assert gate.out is not None and gate.tag is not None
+    statement, payload = gate.provenance()
+    try:
+        signatures, keyid = gate.sign(payload)
+    except SigningError as exc:
+        gate.miss("provenance", f"signing with CONDUCTOR_RC_SIGNING_KEY failed: {exc}")
+        return finish(gate, "refused")
+    envelope = {"payloadType": IN_TOTO_PAYLOAD, "payload": base64.b64encode(payload).decode("ascii"),
+                "signatures": signatures}
+    att_dir = gate.root / ATTESTATIONS
+    for part in ("compliance-evidence", ATTESTATIONS):
+        if (gate.root / part).is_symlink():
+            gate.miss("provenance", f"{part} is a symbolic link; the gate writes only to real directories")
+            return finish(gate, "refused")
+    att_dir.mkdir(parents=True, exist_ok=True)
+    att = att_dir / f"{gate.tag}.intoto.jsonl"
+    if att.exists():
+        gate.miss("provenance", f"{rel(gate.root, att)} already exists; the gate never overwrites provenance")
+        return finish(gate, "refused")
+    att.write_text(json.dumps(envelope, sort_keys=True) + "\n", encoding="utf-8")
+    slsa_note = slsa_level_note(keyid)
+    gate.checks["provenance"] = {"path": rel(gate.root, att), "sha256": sha256_file(att), "signed": bool(keyid),
+                                 "keyid": keyid, "slsa_build_level": 1, "slsa_note": slsa_note,
+                                 "subjects": statement["subject"]}
+    if not gate.run_bpc(bpc or ""):
+        att.unlink()  # no tag, so no provenance for it
+        gate.checks.pop("provenance", None)
+        return finish(gate, "refused")
+    manifest = write_manifest(gate, att)
+    message = tag_message(gate, manifest)
+    if not gate.create_tag(message):
+        att.unlink()
+        gate.checks.pop("provenance", None)
+        return finish(gate, "refused")
+    gate.checks["manifest"] = manifest
+    return finish(gate, "tagged")
+
+
+def slsa_level_note(keyid: str | None) -> str:
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    where = "a hosted runner" if hosted else "this machine"
+    if keyid:
+        return (f"SLSA Build L1: provenance exists and is signed with an operator key ({keyid[:16]}...). Build L2 "
+                f"needs provenance generated and signed by a hosted build platform with its own identity; a key "
+                f"held on {where} is not that, so L2 is not claimed.")
+    return ("SLSA Build L1: provenance exists but is unsigned. Build L2 needs provenance generated and signed by a "
+            "hosted build platform (for example GitHub artifact attestations on a hosted runner); set "
+            "CONDUCTOR_RC_SIGNING_KEY to at least sign it.")
+
+
+def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
+    assert gate.out is not None
+    files = []
+    for p in [*gate.artifacts, *gate.byproducts, att]:
+        if p.is_file() and rel(gate.root, p) not in {f["path"] for f in files}:
+            files.append({"path": rel(gate.root, p), "sha256": sha256_file(p), "bytes": p.stat().st_size})
+    doc = {"schema": MANIFEST_SCHEMA, "tag": gate.tag, "version": gate.version, "commit": gate.commit,
+           "created_at": now(), "slsa_build_level": 1, "files": files}
+    path = gate.out / "rc-manifest.json"
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {"path": rel(gate.root, path), "sha256": sha256_file(path), "files": len(files)}
+
+
+def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
+    lines = [f"Release candidate {gate.tag}", "", f"commit: {gate.commit}"]
+    for s in gate.checks.get("tests") or []:
+        lines.append(f"tests ({s['suite']}): {s['detail']}; coverage {s.get('coverage_percent')}%")
+    scans = gate.checks.get("scans") or {}
+    for cat, src in sorted((scans.get("covered") or {}).items()):
+        f = (scans.get("local") or {}).get(src, {}).get("findings") if src in (scans.get("local") or {}) else None
+        extra = f"; {f['total']} findings" if f else ""
+        lines.append(f"scan ({CATEGORY_LABEL[cat]}): {src}{extra}")
+    docs = gate.checks.get("docs") or {}
+    lines.append(f"docs: {docs.get('readme', {}).get('path')}"
+                 + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
+    comp = gate.checks.get("compliance_report") or {}
+    verdicts = ", ".join(f"{y['framework']} {y['verdict']}" for y in comp.get("yardstick") or [])
+    lines.append(f"compliance: {comp.get('report')}" + (f" ({verdicts})" if verdicts else ""))
+    prov = gate.checks.get("provenance") or {}
+    lines.append(f"provenance: {prov.get('path')} sha256 {prov.get('sha256')}, "
+                 f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
+    lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
+    return "\n".join(lines) + "\n"
+
+
+def finish(gate: Gate, status: str) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "schema": RESULT_SCHEMA, "status": status, "project": str(gate.root), "tag": gate.tag if status == "tagged"
+        else None, "candidate_tag": gate.tag, "version": gate.version, "commit": gate.commit,
+        "missing": gate.missing, "checks": gate.checks, "notes": gate.notes, "started_at": gate.started,
+        "finished_at": now(),
+        "evidence_dir": rel(gate.root, gate.out) if gate.out else None,
+    }
+    prov = gate.checks.get("provenance") or {}
+    result["state_patch"] = {"release_candidate": {
+        "status": status, "tag": result["tag"], "candidate_tag": gate.tag, "version": gate.version,
+        "commit": gate.commit, "evidence_dir": result["evidence_dir"],
+        "provenance": prov.get("path"), "slsa_build_level": prov.get("slsa_build_level"),
+        "manifest_sha256": (gate.checks.get("manifest") or {}).get("sha256"),
+        "missing": [m["item"] for m in gate.missing], "checked_at": result["finished_at"]}}
+    if gate.out is not None:
+        (gate.out / "gate-result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
+                                                   encoding="utf-8")
+    return result
+
+
+def render_text(result: dict[str, Any]) -> str:
+    if result["status"] == "tagged":
+        prov = result["checks"].get("provenance") or {}
+        lines = [f"TAGGED: {result['tag']} on {result['commit']}",
+                 f"  evidence:   {result['evidence_dir']}",
+                 f"  provenance: {prov.get('path')} ({'signed' if prov.get('signed') else 'unsigned'})",
+                 f"  manifest:   {(result['checks'].get('manifest') or {}).get('path')} "
+                 f"sha256 {(result['checks'].get('manifest') or {}).get('sha256')}",
+                 f"  {prov.get('slsa_note')}"]
+    else:
+        what = f"release candidate {result['candidate_tag']}" if result.get("candidate_tag") else "release candidate"
+        lines = [f"REFUSED: {what} not tagged. Missing ({len(result['missing'])}):"]
+        lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
+        if result.get("evidence_dir"):
+            lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
+    lines += [f"  note: {n}" for n in result.get("notes") or []]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Release-candidate gate: tag vX.Y.Z-rc.N only when tests, coverage, "
+                                             "scans, docs and the compliance report are all present.")
+    ap.add_argument("--project", default=".", help="the built project's directory (default: here)")
+    ap.add_argument("--version", help="X.Y.Z, overriding pyproject.toml / package.json")
+    ap.add_argument("--format", choices=("text", "json"), default="text")
+    args = ap.parse_args(argv)
+    root = Path(args.project).resolve()
+    if not root.is_dir():
+        print(f"rc-gate: {args.project} is not a directory", file=sys.stderr)
+        return 2
+    if args.version and not SEMVER.match(args.version.lstrip("v")):
+        print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
+        return 2
+    try:
+        result = execute(Gate(root, args.version))
+    except Usage as exc:
+        print(f"rc-gate: {exc}", file=sys.stderr)
+        return 2
+    if args.format == "json":
+        sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(render_text(result))
+    return 0 if result["status"] == "tagged" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

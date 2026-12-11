@@ -2543,6 +2543,28 @@
       },
       "additionalProperties": true
     },
+    "release_candidate": {
+      "type": "object",
+      "description": "Outcome of the Release Candidate Gate (scripts/rc-gate.py; commands/conduct.md 'Release Candidate Gate'), copied from the script's state_patch. Only status 'tagged' means a release candidate exists; 'refused' lists the missing item ids.",
+      "properties": {
+        "status": {"enum": ["tagged", "refused"]},
+        "tag": {"type": ["string", "null"], "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)-rc\\.[1-9][0-9]*$"},
+        "candidate_tag": {"type": ["string", "null"]},
+        "version": {"type": ["string", "null"]},
+        "commit": {"type": ["string", "null"]},
+        "evidence_dir": {"type": ["string", "null"]},
+        "provenance": {"type": ["string", "null"]},
+        "slsa_build_level": {"type": ["integer", "null"], "minimum": 0, "maximum": 3},
+        "manifest_sha256": {"type": ["string", "null"]},
+        "missing": {
+          "type": "array",
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+        },
+        "checked_at": {"type": ["string", "null"]}
+      },
+      "required": ["status"],
+      "additionalProperties": true
+    },
     "adversarialReview": {
       "type": "object",
       "description": "Dual-AI adversarial review result (phase-workflows.md:16, Phase 3 step 13b). Gates the exit of phase 3 on the dev domain.",
