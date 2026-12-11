@@ -232,6 +232,16 @@
       "behaviour": "Never applied unattended; stop with the reason."
     },
     {
+      "id": "promote-skill-patch-background",
+      "file": "commands/conduct.md",
+      "anchor": "This subcommand reviews and applies that patch with operator approval.",
+      "asks": "The operator's approval of a skill patch (background paragraph).",
+      "unattended": "hard_stop",
+      "risk": "operator_only_command",
+      "reason": "UNATTENDED-OPERATOR-COMMAND: applying a skill patch needs the operator's APPROVE at a terminal.",
+      "behaviour": "Never applied unattended; stop with the reason."
+    },
+    {
       "id": "promote-skill-slug",
       "file": "commands/conduct.md",
       "anchor": "If empty, ask the operator. The slug shape must be",
@@ -256,6 +266,16 @@
       "file": "commands/conduct.md",
       "anchor": "NEVER auto-promotes — operator must type literal `APPROVE` at a terminal.",
       "asks": "Same decision as promote-skill-approve.",
+      "unattended": "hard_stop",
+      "risk": "operator_only_command",
+      "reason": "UNATTENDED-OPERATOR-COMMAND: promoting a skill needs the operator's APPROVE at a terminal.",
+      "behaviour": "Never promoted unattended; stop with the reason."
+    },
+    {
+      "id": "promote-skill-background",
+      "file": "commands/conduct.md",
+      "anchor": "REQ-CDV-HERMES-009/010",
+      "asks": "The operator's approval of a skill promotion (background paragraph).",
       "unattended": "hard_stop",
       "risk": "operator_only_command",
       "reason": "UNATTENDED-OPERATOR-COMMAND: promoting a skill needs the operator's APPROVE at a terminal.",
@@ -358,12 +378,76 @@
       "behaviour": "The plan counts as approved after the builder resolves its questions as assumptions; approval gates on security-critical steps are listed for the final sign-off instead of waiting."
     },
     {
+      "id": "builder-plan-clarify-action",
+      "file": "agents/conductor-builder.md",
+      "anchor": "- `clarify` - Ask questions before deciding",
+      "asks": "The clarify action offered with the builder's plan.",
+      "unattended": "default",
+      "behaviour": "Not offered: the builder resolves its questions as assumptions (builder-plan-approval) and the plan counts as approved."
+    },
+    {
       "id": "frontend-style-choice",
       "file": "agents/conductor-frontend-designer.md",
       "anchor": "**Get user confirmation before proceeding.**",
       "asks": "The choice of visual direction (options A-C).",
       "unattended": "default",
       "behaviour": "Pick the option that best fits the PRD's users, brand and UI/UX sections, say which cues decided it, and proceed; the choice is listed for sign-off."
+    },
+    {
+      "id": "architect-clarifying-questions",
+      "file": "agents/conductor-architect.md",
+      "anchor": "Ask targeted questions to understand:",
+      "asks": "Purpose, users, pages, flows, data, interactions and edge cases of a feature.",
+      "unattended": "default",
+      "behaviour": "Answer each from the BRD/PRD; list every answer the BRD does not give under Assumptions."
+    },
+    {
+      "id": "architect-scope-confirm",
+      "file": "agents/conductor-architect.md",
+      "anchor": "Explicitly confirm scope with the user:",
+      "asks": "Confirmation of the feature scope.",
+      "unattended": "default",
+      "behaviour": "Scope counts as confirmed exactly as the BRD states it; nothing the BRD does not ask for is added."
+    },
+    {
+      "id": "architect-scope-add-remove",
+      "file": "agents/conductor-architect.md",
+      "anchor": "Do you want to add or remove anything?",
+      "asks": "Additions or removals to the confirmed scope.",
+      "unattended": "default",
+      "behaviour": "None: the scope stays as the BRD states it."
+    },
+    {
+      "id": "architect-unattended-rule",
+      "file": "agents/conductor-architect.md",
+      "anchor": "treat the scope above as confirmed exactly as the BRD states it",
+      "asks": "Nothing: the architect's unattended rule.",
+      "unattended": "not_an_ask",
+      "behaviour": "Restates the unattended behaviour; it waits on nobody."
+    },
+    {
+      "id": "code-reviewer-template-injection",
+      "file": "agents/conductor-code-reviewer.md",
+      "anchor": "Review template rendering with user-controlled data",
+      "asks": "Nothing: a security check on user-controlled data.",
+      "unattended": "not_an_ask",
+      "behaviour": "A review checklist item; it waits on nobody."
+    },
+    {
+      "id": "doc-gen-api-handoff",
+      "file": "agents/conductor-doc-gen.md",
+      "anchor": "Would you like me to hand off to that agent?",
+      "asks": "Whether to hand API documentation to conductor-api-docs.",
+      "unattended": "default",
+      "behaviour": "Yes: report the recommendation; the conductor dispatches conductor-api-docs for the API endpoints."
+    },
+    {
+      "id": "refactor-what-to-refactor",
+      "file": "agents/conductor-refactor.md",
+      "anchor": "What would you like to refactor?",
+      "asks": "What code to refactor.",
+      "unattended": "default",
+      "behaviour": "Refactor exactly the scope the dispatch prompt names; with no scope named, report that and change nothing."
     },
     {
       "id": "setup-tool-grant",
@@ -404,6 +488,14 @@
       "asks": "Whether a HIGH security finding raised by one of three reviewers is real.",
       "unattended": "default",
       "behaviour": "Treat it as MUST FIX. If it cannot be fixed within the remediation limits, the gate stays unsatisfied and the finding is listed for sign-off."
+    },
+    {
+      "id": "qa-review-escalated-section",
+      "file": "agents/conductor-qa-review.md",
+      "anchor": "[Findings requiring user decision",
+      "asks": "A decision on escalated single-reviewer CRITICAL findings (report section).",
+      "unattended": "default",
+      "behaviour": "Same as qa-review-critical-single: MUST FIX; if unfixed within the limits the gate stays unsatisfied and the finding is listed for sign-off."
     },
     {
       "id": "qa-scan-auth-missing",

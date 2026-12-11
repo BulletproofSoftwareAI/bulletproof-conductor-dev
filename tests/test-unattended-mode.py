@@ -12,8 +12,9 @@ Covers (docs/UNATTENDED.md):
      - interactive + no Section 3.6 -> action "ask" listing all four parts (current behaviour);
      - complete Section 3.6 -> "parse" in both modes; partial -> only the missing parts derived;
      - deterministic, and PRD text is never executed.
-  3. hooks/scripts/ask-guard.sh refuses AskUserQuestion when unattended (environment or
-     state run_mode) and stays silent (the question goes through) when interactive.
+  3. hooks/scripts/ask-guard.sh, inside a conductor workflow only, refuses AskUserQuestion when
+     the environment says unattended or this session passed --unattended, and stays silent (the
+     question goes through) when interactive or outside a workflow.
   4. The prompts keep the interactive question and carry the unattended rules.
 Exit 0 = all pass, 1 = any failure.
 """
@@ -186,6 +187,18 @@ with tempfile.TemporaryDirectory() as td:
     took = time.monotonic() - t0
     check(rc == 0 and took < 10, "a crafted heading line cannot stall the intake (no regex backtracking)",
           f"rc={rc} took={took:.1f}s")
+    for label, text in (("an unclosed <!-- flood", "# A\n\n## Goals\n- Ship it\n" + "<!-- x\n" * 100000),
+                        ("a heading of 80000 '['", "# A\n\n## " + "[" * 80000 + "\n- Ship it\n")):
+        flood = Path(td) / "flood.md"
+        flood.write_text(text)
+        t0 = time.monotonic()
+        rc, out = intake(flood, "unattended")
+        took = time.monotonic() - t0
+        check(rc == 0 and took < 10, f"{label} cannot stall the intake", f"rc={rc} took={took:.1f}s")
+    big = Path(td) / "big.md"
+    big.write_text("# A\n\n## Goals\n- Ship it\n" + "x" * 2_100_000 + "\n")
+    rc, out = intake(big, "unattended")
+    check(rc == 2, "a PRD over 2 MB exits 2 instead of being parsed")
     rc, out = intake(Path(td) / "missing.md", "unattended")
     check(rc == 2, "an unreadable PRD exits 2")
 
@@ -239,15 +252,26 @@ rc, out = guard(clean_env())
 check(rc == 0 and out.strip() == "", "ask-guard: interactive, no workflow -> question goes through", out)
 rc, out = guard(clean_env(), {"run_mode": {"mode": "interactive", "source": "default"}})
 check(rc == 0 and out.strip() == "", "ask-guard: interactive workflow -> question goes through", out)
-rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="0", CLAUDE_CODE_SESSION_ATTENDED="0"))
+workflow = {"run_mode": {"mode": "unattended", "source": "env CLAUDE_CODE_SESSION_ATTENDED=0", "session_id": SESSION}}
+rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="0", CLAUDE_CODE_SESSION_ATTENDED="0"), workflow)
 check(rc == 0 and out.strip() == "", "ask-guard: operator forced interactive -> question goes through", out)
-rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="0"))
-check(rc == 0 and denies(out), "ask-guard: headless session -> refused with a pointer to the table", out)
-rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"))
-check(rc == 0 and denies(out), "ask-guard: CONDUCTOR_UNATTENDED=1 -> refused", out)
+rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="0"), workflow)
+check(rc == 0 and denies(out), "ask-guard: headless session in a workflow -> refused with a pointer to the table", out)
+rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"), {"run_mode": {"mode": "interactive", "source": "default"}})
+check(rc == 0 and denies(out), "ask-guard: CONDUCTOR_UNATTENDED=1 in a workflow -> refused", out)
+for env in ({"CONDUCTOR_UNATTENDED": "1"}, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}):
+    rc, out = guard(clean_env(**env))
+    check(rc == 0 and out.strip() == "",
+          f"ask-guard: outside a conductor workflow it never interferes, even when unattended ({env})", out)
 flag_state = {"run_mode": {"mode": "unattended", "source": "flag --unattended", "session_id": SESSION}}
 rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="1"), flag_state)
 check(rc == 0 and denies(out), "ask-guard: --unattended given in this session -> refused", out)
+rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="0"), flag_state)
+check(rc == 0 and out.strip() == "", "ask-guard: CONDUCTOR_UNATTENDED=0 overrides a --unattended state", out)
+rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="1"), workflow)
+check(rc == 0 and out.strip() == "",
+      "ask-guard: resuming a headless run's session interactively (same session id, env source) -> question "
+      "goes through", out)
 stale = {"run_mode": {"mode": "unattended", "source": "env CLAUDE_CODE_SESSION_ATTENDED=0",
                       "session_id": "99999999-0000-0000-0000-000000000000"}}
 for env in ({"CONDUCTOR_UNATTENDED": "0"}, {"CLAUDE_CODE_SESSION_ATTENDED": "1"}, {"CLAUDE_CODE_ENTRYPOINT": "cli"}, {}):

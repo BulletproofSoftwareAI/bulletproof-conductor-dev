@@ -71,7 +71,7 @@ Every `/conduct new` and `/conduct resume` decides the run mode before any other
 - `hard_stop` (only for risky actions: destructive, security, hard limit, human-only, spend, operator-only commands, or nothing to build): do not take the action. Set `run_mode.stopped` to `{ask_point, reason, at}`, append the decision, commit the state, write the final report and stop.
 - An ask point the table does not list: take the most conservative option that stays inside the PRD's scope and the intent's hard limits, record it with `ask_point: "unclassified"`, and continue.
 
-Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in unattended mode.
+Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in an unattended workflow.
 
 **Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, and `run_mode.stopped` when set. This sign-off comes after the work; it is the only human step the run expects.
 

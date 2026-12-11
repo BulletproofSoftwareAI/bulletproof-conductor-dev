@@ -29,6 +29,8 @@ import sys
 from pathlib import Path
 
 ITEM_MAX = 300
+HEADING_MAX = 500          # a heading line longer than this is cut before any regex sees it
+PRD_MAX_BYTES = 2_000_000  # a PRD larger than this is refused (exit 2) rather than parsed
 MAX_OBJECTIVES = 10
 MAX_LIST = 20
 PARTS = ("objectives", "trade_offs", "delegation_boundaries", "hard_limits")
@@ -104,17 +106,34 @@ class Section:
         return "\n".join("\n".join(s.body) for s in self.subtree())
 
 
+def strip_comments(text):
+    """Remove <!-- ... --> in one linear pass. An unclosed comment runs to the end, as in Markdown.
+    (A lazy regex for this was quadratic on many unclosed openers: 200 KB took ~25 s.)"""
+    out, pos = [], 0
+    while True:
+        start = text.find("<!--", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        pos = end + 3
+    return "".join(out)
+
+
 def parse_sections(text):
     root = Section(0, "", 0)
     stack = [root]
     in_fence = False
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = strip_comments(text)
     for n, line in enumerate(text.splitlines(), 1):
         if FENCE.match(line):
             in_fence = not in_fence
             stack[-1].body.append(line)
             continue
-        m = None if in_fence else HEADING.match(line)
+        m = None if in_fence else HEADING.match(line[:HEADING_MAX])
         if not m:
             stack[-1].body.append(line)
             continue
@@ -425,6 +444,9 @@ def main(argv):
 
     path = Path(args.prd)
     try:
+        if path.stat().st_size > PRD_MAX_BYTES:
+            print(f"intent-intake.py: PRD {path} is larger than {PRD_MAX_BYTES} bytes", file=sys.stderr)
+            return 2
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         print(f"intent-intake.py: cannot read PRD {path}: {e.strerror}", file=sys.stderr)
