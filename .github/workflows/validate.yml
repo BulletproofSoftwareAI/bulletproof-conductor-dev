@@ -133,6 +133,10 @@ jobs:
         run: bash scripts/verify-agent-tools.sh agents
       - name: Memory tools are granted under both registration names (claude-memory, bulletproof-memory)
         run: python3 tests/test-memory-tool-prefixes.py
+      # contracts/bulletproof-memory/ is a sha256-pinned copy of bulletproof-memory's generated
+      # tool manifest; every mcp__<memory-server>__<tool> in the repo must name a tool in it.
+      - name: Memory tool references exist in the pinned bulletproof-memory manifest
+        run: python3 tests/test-memory-mcp-manifest.py
 
   secrets-scan:
     name: Secrets scan (gitleaks)
