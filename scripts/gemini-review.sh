@@ -160,6 +160,24 @@ run_agy() {
             --output-format text \
             -p "$PROMPT"
 }
+# Every descendant of a pid (children, grandchildren ...), from one ps snapshot.
+# ps -A -o pid= -o ppid= works on macOS, the BSDs and procps, so the watchdog
+# does not depend on pkill.
+descendants_of() {
+    ps -A -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
+        { parent[$1] = $2; pids[NR] = $1 }
+        END {
+            want[root] = 1
+            do {
+                added = 0
+                for (i = 1; i <= NR; i++) {
+                    p = pids[i]
+                    if (!(p in want) && (parent[p] in want)) { want[p] = 1; added = 1 }
+                }
+            } while (added)
+            for (p in want) if (p != root) print p
+        }'
+}
 if [ "${#TIMEOUT_CMD[@]}" -gt 0 ]; then
     ( run_agy ) </dev/null >"$OUT" 2>"$ERR"
     RC=$?
@@ -172,10 +190,13 @@ else
     while kill -0 "$AGY_PID" 2>/dev/null; do
         if [ $((SECONDS - STARTED)) -ge "$OUTER_TIMEOUT" ]; then
             KILLED=1
-            command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$AGY_PID" 2>/dev/null
-            kill -TERM "$AGY_PID" 2>/dev/null
+            KIDS="$(descendants_of "$AGY_PID")"
+            # shellcheck disable=SC2086  # word splitting of the pid list is intended
+            kill -TERM "$AGY_PID" $KIDS 2>/dev/null
             sleep 2
-            kill -KILL "$AGY_PID" 2>/dev/null
+            KIDS="$KIDS $(descendants_of "$AGY_PID")"
+            # shellcheck disable=SC2086
+            kill -KILL "$AGY_PID" $KIDS 2>/dev/null
             break
         fi
         sleep 1
