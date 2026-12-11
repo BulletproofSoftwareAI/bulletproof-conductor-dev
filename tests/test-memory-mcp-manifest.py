@@ -89,8 +89,9 @@ def load_pinned():
 
 def reference_pattern(servers):
     alt = "|".join(re.escape(s) for s in sorted(servers))
-    # The tool segment: what Claude Code allows in a tool name, plus `*` for grant globs.
-    return re.compile(r"mcp__(" + alt + r")__([A-Za-z0-9_*]+)")
+    # The tool segment: what an MCP tool name may hold (letters, digits, `_`, `-`), plus `*` for
+    # grant globs. A trailing `-` is prose punctuation, not part of the name.
+    return re.compile(r"mcp__(" + alt + r")__([A-Za-z0-9_*](?:[A-Za-z0-9_*-]*[A-Za-z0-9_*])?)")
 
 
 def find_references(files, pattern):
@@ -133,7 +134,7 @@ def tracked_files():
 pin, manifest, problems = load_pinned()
 rec("the vendored manifest matches its sha256 pin and is well-formed", not problems, "; ".join(problems))
 if problems:
-    print(f"\n{PASS} passed, {FAIL} failed (stopped: the references cannot be checked against an unpinned manifest)")
+    print(f"\nRESULT: {PASS} passed, {FAIL} failed (stopped: the references cannot be checked against an unpinned manifest)")
     sys.exit(1)
 rec(f"the manifest names the server {EXPECTED_SERVER}", manifest.get("server") == EXPECTED_SERVER,
     f"server is {manifest.get('server')!r}; a renamed server changes every mcp__ prefix here")
@@ -172,6 +173,10 @@ with tempfile.TemporaryDirectory() as td:
     for server in sorted(servers):
         rec(f"control: a non-existent tool under {server} is reported",
             scan(f'tools: ["mcp__{server}__{ghost}"]') == [f"probe.md:1: mcp__{server}__{ghost} is not a {EXPECTED_SERVER} tool"])
+    rec("control: a hyphenated name is read whole, not cut at the hyphen",
+        scan(f"mcp__{EXPECTED_SERVER}__memory_store-v2") == [f"probe.md:1: mcp__{EXPECTED_SERVER}__memory_store-v2 is not a {EXPECTED_SERVER} tool"])
+    rec("control: a trailing hyphen is punctuation",
+        scan(f"mcp__{EXPECTED_SERVER}__memory_store- based") == [])
     rec("control: a glob that matches nothing is reported",
         len(scan("mcp__" + EXPECTED_SERVER + "__zz_" + "*")) == 1)
     rec("control: a bare * and a matching glob pass",
@@ -179,5 +184,5 @@ with tempfile.TemporaryDirectory() as td:
     rec("control: another server's tool is not a memory tool",
         scan("mcp__n8n-mcp__" + ghost + " mcp__memory-lookalike__" + ghost) == [])
 
-print(f"\n{PASS} passed, {FAIL} failed")
+print(f"\nRESULT: {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
