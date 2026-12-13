@@ -56,7 +56,7 @@ Skills moved to `conductor-kernel` (14 skills: context-management, retry-policy,
 
 ### Hooks
 - **SessionStart**: recomputes the Live Notes capacity header, writes a status summary to `conductor-last-status.txt` when a `conductor-state.json` is active (it does not print the status), and runs the Code Hardener preflight for STANDARD/MAJOR workflows, whose notice is its only output
-- **UserPromptSubmit**: `scripts/prd-intake.py hook` checks the PRD of `/conduct new --prd <path>` against `schemas/prd-v1.sections.json` and blocks the prompt (exit 2) when a required section is missing or empty or the path is refused; other prompts pass through
+- **UserPromptSubmit**: `scripts/prd-intake.py hook` checks the PRD of `/conduct new --prd <path>` against `schemas/prd-v1.sections.json` and blocks the prompt (exit 2) when a required section is missing or empty or the path is refused (a missing or empty Section 3.6 only warns, in both run modes); other prompts pass through
 - **PreToolUse** (AskUserQuestion): `ask-guard.sh` refuses the question in an unattended run and points at the ask-point table (`docs/UNATTENDED.md`)
 - **PostToolUse** (Write/Edit): `post-state-write.sh` validates the state file against the schema (warning only), enforces phase gates and the git ratchet (a block exits 2 with the reason on stderr; the write has already landed), and runs the audit emitter
 - **PostToolUse** (Write/Edit/NotebookEdit): `change-tracker.sh` appends to `.conductor/change-log.jsonl` in the project, with or without an active workflow
