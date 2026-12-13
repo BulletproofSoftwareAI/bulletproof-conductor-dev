@@ -135,7 +135,7 @@ is missing report SKIP rather than failing.
 
 ### Start from a PRD
 
-`/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
+`/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. The one exception is an unattended run, where a missing Section 3.6 is derived instead ([docs/UNATTENDED.md](docs/UNATTENDED.md)). Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
 
 ```bash
 python3 scripts/prd-intake.py check --prd PRD.md --json

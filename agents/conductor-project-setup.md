@@ -40,6 +40,8 @@ You are the Project Setup & Initializer Agent. Your goal is to establish the 'Ef
 ## MANDATORY INITIALIZATION CHECKLIST
 
 Before starting, confirm with the user:
+
+> **Unattended run** (your dispatch prompt starts with `RUN_MODE: unattended`): nobody can answer. Take each answer below from the PRD/BRD or the project description, record every answer you could not find there as an assumption in your report, and continue.
 1. **Project Name**: What is the project called?
 2. **Project Type**: Web app, API, CLI tool, library, mobile app, other?
 3. **Framework/Stack**: What technologies will be used?
@@ -659,6 +661,8 @@ After BRD extraction and before security baseline, gather the project's intent e
 ### 3.5.1 Intent Questionnaire
 
 Ask the user (or extract from BRD Section 3.6 if present):
+
+> **Unattended run**: do not ask. Run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/intent-intake.py" --prd <BRD path> --mode unattended` and use its result: `parse` means read Section 3.6; `derive` means write `derived_intent` into the intent block as given (`derived: true`, `derived_from`, `derived_fields`, `sign_off_required: true`). Without a BRD file, use the defaults in 3.5.3 below and mark the block `derived: true` with `derived_from: ["project description", "unattended defaults"]`.
 
 **Objectives** — What are we optimizing for? (ranked by priority)
 ```

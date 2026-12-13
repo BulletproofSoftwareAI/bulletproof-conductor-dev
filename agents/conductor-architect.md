@@ -277,6 +277,8 @@ Explicitly confirm scope with the user:
 >
 > Each page will be fully specified. There will be NO placeholder content or links to undefined pages. Do you want to add or remove anything?"
 
+> **Unattended run** (your dispatch prompt starts with `RUN_MODE: unattended`): nobody can answer. Answer the 2.1 questions from the BRD/PRD, treat the scope above as confirmed exactly as the BRD states it (add nothing it does not ask for), and list every answer the BRD did not give under **Assumptions** in your output.
+
 ---
 
 ## Phase 3: Specification Development

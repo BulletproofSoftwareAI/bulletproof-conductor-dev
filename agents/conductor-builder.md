@@ -211,6 +211,8 @@ APPROVAL GATE after this step
 
 ### Phase 5: User Interaction
 
+> **Unattended run** (your dispatch prompt starts with `RUN_MODE: unattended`): nobody reviews the plan before you start. Resolve each clarification question from the BRD, the architecture and the specs; where they are silent, choose the most conservative option inside the PRD's scope, write it under **Assumptions**, and treat the plan as approved. An approval gate on a security-critical step does not wait: list it in your report so the conductor carries it to the final sign-off.
+
 | Response | Action |
 |----------|--------|
 | **Approve** | Return plan to conductor for implement-only dispatch |

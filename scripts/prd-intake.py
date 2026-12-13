@@ -9,13 +9,22 @@ template), and refuses the PRD before any tier classification or state write whe
 section is missing or empty.
 
 Subcommands
-  check --prd <path> [--project-root DIR] [--json]
+  check --prd <path> [--project-root DIR] [--mode interactive|unattended] [--json]
         Check one PRD. The path is resolved inside the project root (default: the current
         directory) and may not leave it, through `..`, an absolute path or a symlink.
+        --mode is the run mode (docs/UNATTENDED.md; default interactive). In unattended mode a
+        missing or empty Section 3.6 (3.6 and 3.6.1-3.6.4) does not fail the check: each part is
+        named on a PRD-INTENT-TO-DERIVE line and listed in `intent_to_derive`, and the conductor
+        derives it at Phase 1 step 4b with scripts/intent-intake.py (marked derived: true, for
+        human sign-off). Every other section is required in both modes.
   hook  Run as a Claude Code UserPromptSubmit hook. Reads the hook JSON on stdin. Acts only on
-        `/conductor-dev:conduct new --prd <path> ...` (or `/conduct new --prd ...`): a passing
-        PRD adds its check result to the context; a failing or refused one blocks the prompt
-        (exit 2) so no model turn and no Phase 0 runs. Every other prompt passes through.
+        `/conductor-dev:conduct new --prd <path> ...` (or `/conduct new --prd ...`), with or
+        without an `--unattended` / `--interactive` word anywhere in the arguments (removed
+        before matching, as commands/conduct.md does): a passing PRD adds its check result to
+        the context; a failing or refused one blocks the prompt (exit 2) so no model turn and
+        no Phase 0 runs. Every other prompt passes through. The run mode comes from
+        scripts/run-mode.sh, given the flag word when one was typed (both typed: interactive);
+        if it cannot run, the mode is interactive.
   sections [--json]
         Print the required sections.
   extract --template <research.md>
@@ -23,7 +32,8 @@ Subcommands
         `schemas/prd-v1.sections.json`. The test suite uses it to detect drift.
 
 Exit codes (check)
-  0  the PRD has every required section, each with content
+  0  the PRD has every required section, each with content (in unattended mode, Section 3.6
+     may instead be listed for derivation)
   1  one or more required sections are missing or empty (each is named on its own line)
   2  the input was refused or the call was malformed: no such file, outside the project,
      symlink escape, not a regular file, empty, binary or not UTF-8, over 4 MiB or 50,000 lines,
@@ -42,10 +52,14 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECTIONS_FILE = os.path.join(PLUGIN_ROOT, "schemas", "prd-v1.sections.json")
+RUN_MODE = os.path.join(PLUGIN_ROOT, "scripts", "run-mode.sh")
+MODES = ("interactive", "unattended")
+INTENT_NUMBER = "3.6"  # Section 3.6 Intent Engineering and its parts 3.6.1-3.6.4
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_LINES = 50_000  # a real PRD is hundreds of lines; this bounds the check to well under a second
@@ -438,11 +452,20 @@ def decode_prd(display: str, data: bytes) -> str:
     return text
 
 
-def run_check(path_arg: str, project_root: str, sections_doc):
-    """Full intake. Returns (exit_code, result dict)."""
+def _is_intent(sec) -> bool:
+    number = sec.get("number") or ""
+    return number == INTENT_NUMBER or number.startswith(INTENT_NUMBER + ".")
+
+
+def run_check(path_arg: str, project_root: str, sections_doc, mode: str = "interactive"):
+    """Full intake. Returns (exit_code, result dict).
+
+    In unattended mode a missing or empty Section 3.6 part is moved from `missing`/`empty` to
+    `intent_to_derive`: no one can write it, and scripts/intent-intake.py derives it at step 4b.
+    """
     sections = sections_doc["sections"]
     base = {"template_id": sections_doc["template_id"], "prd_path": path_arg,
-            "required_sections": len(sections)}
+            "required_sections": len(sections), "run_mode": mode}
     try:
         display, data = read_prd(path_arg, project_root)
         base["prd_path"] = display
@@ -451,12 +474,25 @@ def run_check(path_arg: str, project_root: str, sections_doc):
     except Refused as r:
         return EXIT_REFUSED, dict(base, result="refused", code=r.code, message=r.message)
     missing, empty = check_sections(text, sections)
+    derive = []
+    if mode == "unattended":
+        state = {}
+        for sec in missing:
+            if _is_intent(sec):
+                state[sec["number"]] = "missing"
+        for sec in empty:
+            if _is_intent(sec):
+                state[sec["number"]] = "empty"
+        derive = [{"number": sec["number"], "title": sec["title"], "state": state[sec["number"]]}
+                  for sec in sections if _is_intent(sec) and sec["number"] in state]
+        missing = [m for m in missing if not _is_intent(m)]
+        empty = [e for e in empty if not _is_intent(e)]
     title = next((h["raw"] for h in parse_headings(text.split("\n")) if h["level"] == 1), None)
-    res = dict(base, title=title, missing=missing, empty=empty,
+    res = dict(base, title=title, missing=missing, empty=empty, intent_to_derive=derive,
                template_sha256=sections_doc.get("source", {}).get("template_sha256"))
     if missing or empty:
         return EXIT_FAIL, dict(res, result="fail", code="PRD-INCOMPLETE")
-    return EXIT_PASS, dict(res, result="pass", code="PRD-OK")
+    return EXIT_PASS, dict(res, result="pass", code="PRD-OK-INTENT-TO-DERIVE" if derive else "PRD-OK")
 
 
 def _expected_heading(sec) -> str:
@@ -467,10 +503,16 @@ def format_text(res) -> str:
     tid, path = res["template_id"], res["prd_path"]
     if res["result"] == "refused":
         return f"{res['code']} {res['message']}\nPRD-CHECK REFUSED {path} ({tid}): nothing was started."
+    derive = res.get("intent_to_derive") or []
+    out = [f"PRD-INTENT-TO-DERIVE {section_label(d)} ({d['state']}): unattended run; Phase 1 step 4b derives it "
+           "with scripts/intent-intake.py, marked derived: true for human sign-off" for d in derive]
     if res["result"] == "pass":
         n = res["required_sections"]
-        return f"PRD-CHECK PASS {path} ({tid}): {n}/{n} required sections present with content, sha256={res['sha256']}"
-    out = []
+        if not derive:
+            return f"PRD-CHECK PASS {path} ({tid}): {n}/{n} required sections present with content, sha256={res['sha256']}"
+        out.append(f"PRD-CHECK PASS {path} ({tid}): {n - len(derive)}/{n} required sections present with content, "
+                   f"{len(derive)} Section 3.6 part(s) to derive (unattended), sha256={res['sha256']}")
+        return "\n".join(out)
     for m in res["missing"]:
         line = f"PRD-MISSING-SECTION {section_label(m)}: add a heading `{_expected_heading(m)}` with its content"
         if "found" in m:
@@ -492,6 +534,37 @@ _PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*
 # `new ... --prd` with the flag anywhere later: refused, so it can never start unchecked.
 _PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd", re.S | re.I)
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
+_CONDUCT_CMD = re.compile(r"\s*/(?:conductor-dev:)?conduct(?=\s|\Z)", re.I)
+_MODE_FLAG = re.compile(r"(?<!\S)--(unattended|interactive)(?!\S)", re.I)
+
+
+def split_mode_flag(prompt: str):
+    """Remove `--unattended` / `--interactive` words from a /conduct prompt, as commands/conduct.md
+    does before routing, so `/conduct --unattended new --prd X` is checked like `/conduct new --prd X`.
+    Returns (prompt, flag): flag is 'unattended', 'interactive' (also when both were typed) or ''."""
+    m = _CONDUCT_CMD.match(prompt)
+    if not m:
+        return prompt, ""
+    rest = prompt[m.end():]
+    flags = {f.lower() for f in _MODE_FLAG.findall(rest)}
+    if not flags:
+        return prompt, ""
+    return prompt[:m.end()] + _MODE_FLAG.sub(" ", rest), "interactive" if "interactive" in flags else "unattended"
+
+
+def detect_mode(flag: str) -> str:
+    """The run mode from scripts/run-mode.sh (flag, then the environment). Only the fixed flag word is
+    passed to it. If it cannot run or prints anything unexpected, the mode is interactive, so a PRD
+    without Section 3.6 is refused as before rather than waved through."""
+    cmd = ["bash", RUN_MODE] + (["--flag", flag] if flag in MODES else [])
+    try:
+        if not os.path.isfile(RUN_MODE):
+            return "interactive"
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        mode = json.loads(p.stdout).get("mode") if p.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        return "interactive"
+    return mode if mode in MODES else "interactive"
 
 
 def parse_prd_prompt(prompt: str):
@@ -520,6 +593,7 @@ def hook_main() -> int:
     prompt = payload.get("prompt") if isinstance(payload, dict) else None
     if not isinstance(prompt, str):
         return 0
+    prompt, flag = split_mode_flag(prompt)
     path_arg = parse_prd_prompt(prompt)
     if path_arg is None:
         return 0
@@ -530,7 +604,7 @@ def hook_main() -> int:
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
     try:
         doc = load_sections()
-        code, res = run_check(path_arg, cwd, doc)
+        code, res = run_check(path_arg, cwd, doc, detect_mode(flag))
     except Exception as exc:  # a --prd intake never proceeds on a check that did not run
         sys.stderr.write(f"PRD-INTERNAL-ERROR the PRD check could not run: {exc}\n")
         return 2
@@ -543,9 +617,12 @@ def hook_main() -> int:
 
 def _state_block(res):
     """The `prd_intake` object the conductor records in conductor-state.json."""
-    return {"path": res["prd_path"], "sha256": res["sha256"], "template_id": res["template_id"],
-            "template_sha256": res.get("template_sha256"), "required_sections": res["required_sections"],
-            "result": res["result"]}
+    block = {"path": res["prd_path"], "sha256": res["sha256"], "template_id": res["template_id"],
+             "template_sha256": res.get("template_sha256"), "required_sections": res["required_sections"],
+             "result": res["result"]}
+    if res.get("intent_to_derive"):
+        block["intent_to_derive"] = [d["number"] for d in res["intent_to_derive"]]
+    return block
 
 
 # ---------------------------------------------------------------- CLI
@@ -556,6 +633,8 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="check one PRD")
     c.add_argument("--prd", required=True, help="path to the PRD, inside the project")
     c.add_argument("--project-root", default=None, help="project directory (default: current directory)")
+    c.add_argument("--mode", choices=MODES, default="interactive",
+                   help="run mode (default interactive); unattended lists a missing Section 3.6 for derivation")
     c.add_argument("--json", action="store_true", help="print the result as JSON")
     sub.add_parser("hook", help="run as a UserPromptSubmit hook (reads hook JSON on stdin)")
     s = sub.add_parser("sections", help="print the required sections")
@@ -595,7 +674,7 @@ def main(argv=None) -> int:
             for sec in doc["sections"]:
                 sys.stdout.write(_expected_heading(sec) + "\n")
         return EXIT_PASS
-    code, res = run_check(args.prd, args.project_root or os.getcwd(), doc)
+    code, res = run_check(args.prd, args.project_root or os.getcwd(), doc, args.mode)
     if args.json:
         sys.stdout.write(json.dumps(res, indent=2, sort_keys=True) + "\n")
     else:
