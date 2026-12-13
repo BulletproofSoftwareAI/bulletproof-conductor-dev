@@ -267,21 +267,61 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
 shows at least one passing test. The tests, scans and build run in a fresh checkout of the
-commit being tagged, outside the project. Every file is compared byte for byte with the commit,
-and the checkout is removed afterwards. Only the root `.venv/`, `venv/` and `node_modules/` are
-linked in, and the run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot add
-`node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working tree.
-A checkout filter such as Git LFS or a line-ending conversion that rewrites files is refused. The
-gate also refuses index entries flagged skip-worktree or assume-unchanged, which hide local edits
-from `git status`. It also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
+commit being tagged, outside the project, removed afterwards (also when the gate is stopped by
+SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object and hashed
+against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
+with their committed modes and links, `core.autocrlf` changes nothing, and a Git LFS file stays
+its pointer. A commit with submodules is refused, because their content is not in the commit.
+Only the root `.venv/`, `venv/` and `node_modules/` are linked in, and a root `.venv/` or `venv/`
+holding an editable install of the project (a `.pth`, `__editable__` finder, `.egg-link` or
+editable `direct_url.json` pointing into the working tree) is refused, because the tests would
+import the working tree. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
+add `node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working
+tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
+an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
+that apply to tracked files. It also refuses index entries flagged skip-worktree or
+assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
 `node_modules/` at the root. That includes caches, `coverage/`, `htmlcov/`, `*.egg-info/`,
 bytecode and env files, any of which could hold code the tests would run. In its own directories it
 accepts only the files it writes, by name. It checks the tree again after the tests and the build,
-and refuses if they changed a tracked file or left a file it does not accept. The project's tests,
+and refuses if they changed a tracked file or left a file it does not accept, in the project or in
+the checkout (there, a new file is accepted only when the commit's `.gitignore` ignores it or it is
+the coverage report or an artifact the gate reads). The project's tests,
 coverage, build and scanners get an allowlisted environment (`PATH`, the locale, proxies,
 toolchain homes; never `PYTEST_*`, `PYTHON*`, `NODE_OPTIONS` or the gate's own credentials).
 coverage.py and pytest are imported before the project directory is on `sys.path`, so no project
 file can stand in for them.
+
+Committed scanner suppressions are not honoured. The local scans run with the gate's own settings:
+`gitleaks` with its default rules (`[extend] useDefault = true`), `--ignore-gitleaks-allow`, and no
+`.gitleaks.toml` or `.gitleaksignore` (it scans the history from an empty directory); `semgrep` with
+`--disable-nosem` and `--x-ignore-semgrepignore-files`; `trivy` with an empty `--config` and
+`--ignorefile`. The suppressions found in the commit are listed in a note and in
+`checks.suppressions`. Code Hardener's scanners run elsewhere and may honour them, so its scan
+counts for a category only when every suppression of that category (`suppression:<path>` or
+`suppression:<path>:<line>`) is listed as an exception; otherwise the local scanner runs for it.
+Code Hardener findings of every status count: `ignored`, `false_positive`, `deferred` and `fixed`
+are dispositions kept outside the tracked config, so only an exception waives one. A finding
+without an id refuses, and one without a severity counts as CRITICAL. A review-budget open item is
+closed only when its gate's findings history marks it resolved, which is what the review budget
+writes; any status other than `open` or `blocks_run` is refused.
+
+The empty `HOME` means tools find none of the operator's per-user state. rustup's `cargo` needs
+`RUSTUP_HOME` and `CARGO_HOME` exported (both are passed through), as Go needs `GOPATH`,
+`GOMODCACHE` and `GOCACHE` for its caches (`GOPROXY` and `GOPRIVATE` are not passed). A semgrep
+login is not visible, so Pro rules are not used: `CONDUCTOR_RC_SEMGREP_CONFIG` (default
+`p/default`) names the rules that run. trivy keeps its database in `$XDG_CACHE_HOME/trivy` or
+`~/.cache/trivy` of the operator, through `--cache-dir`. Tests that need the working tree's own
+`.git` metadata get the fresh checkout's, which is a detached worktree of the commit.
+
+**Threat model.** In scope: what is committed (the gate tests and scans exactly the tagged
+commit's bytes and refuses on its findings, its suppressions included), agent mistakes (stray,
+ignored or uncommitted files, edits hidden by index flags, editable installs), environment leakage
+(inherited variables, `HOME` config, user site-packages) and scanner suppressions. Out of scope: a
+person who can edit `.git/config`, the refs or the trusted dependency directories locally, who can
+run `git tag` directly anyway. The cheap mitigations that still apply to them are the replace-ref,
+graft, filter-driver and editable-install refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object
+checkout and the recheck after the run.
 
 On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
 digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an

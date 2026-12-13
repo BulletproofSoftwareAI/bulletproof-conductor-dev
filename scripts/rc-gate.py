@@ -22,8 +22,9 @@ all of these are present:
 Before any of that it needs a git repository with a commit, a clean working
 tree (the gate's own output and the conductor's state files excepted; ignored
 files count too, except .venv/, venv/ and node_modules/ at the root; no index
-entry may be flagged skip-worktree or assume-unchanged), checked again after the
-tests and the build, and a
+entry may be flagged skip-worktree or assume-unchanged; no replace ref, graft,
+local filter or textconv driver, submodule, or editable install of the project
+in the root virtualenv), checked again after the tests and the build, and a
 version (`[project].version` in pyproject.toml, `version` in package.json, or
 --version). When anything is missing the gate refuses: no tag, no provenance,
 exit 1, and every missing item is listed by the ids above. A scanner that is
@@ -54,10 +55,19 @@ Optional project settings, .conductor/rc-gate.json:
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
    "artifacts": ["dist/*.whl", ...]}
 The tests, the scans and the build run in a fresh checkout of the commit being
-tagged (git worktree, outside the project, byte-compared with the commit and
-removed afterwards), with only the root .venv/, venv/ and node_modules/ linked
-in, an empty HOME and empty npm config. The settings file is read from that
-commit (git show), never from the working tree.
+tagged (a git worktree outside the project, every file written from the raw
+committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
+SIGHUP), with only the root .venv/, venv/ and node_modules/ linked in, an empty
+HOME and empty npm config. The settings file is read from that commit (git
+show), never from the working tree. Committed scanner suppressions are not
+honoured (SUPPRESSION_FILES).
+
+Threat model: in scope are committed content, agent mistakes, environment
+leakage and scanner suppressions. Out of scope is a person who can edit
+.git/config, the refs or the trusted dependency directories locally (they can
+run `git tag` themselves); the cheap mitigations still apply to them: replace
+refs, grafts, local filter/textconv drivers and editable installs are refused,
+and git runs with GIT_NO_REPLACE_OBJECTS=1.
 Without test_command the gate runs pytest under coverage.py for a Python
 project and `npm test` for a package.json project with a test script. A run
 that exits 0 counts as passed only when its output shows at least one passing
@@ -78,6 +88,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -86,6 +97,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 RESULT_SCHEMA = "conductor-dev.rc-gate-result/v1"
@@ -149,6 +161,13 @@ PY_BOOT = ("import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', 
 # Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
 # reach the tests, coverage, build or scanners.
 PROJECT_HOME: dict[str, str] = {}
+# Set for every git command the gate runs and every project process: replace refs (git replace) never swap
+# the commit, tree or blobs the gate reads, checks out or scans for others.
+GIT_SAFE = {"GIT_NO_REPLACE_OBJECTS": "1"}
+# Local git config that changes what git shows of the tracked files: a filter's clean side can make git status
+# report a locally edited file as unchanged, and a diff textconv rewrites what `git log -p` (the secrets scan of
+# the history) sees. Refused when it applies to a tracked path.
+LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # git config takes an ERE
 # Credentials the gate itself uses. They are removed from the environment of the
 # project's tests, build and scanners, which run the project's own code.
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
@@ -167,15 +186,31 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #   open_item:<id>  a review-budget open item in conductor-state.json.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one); one that matches none is a note.
-EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$")
+#   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
+#       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
+EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$")
+# Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
+# them: gitleaks runs with the gate's own config (the default rules), --ignore-gitleaks-allow and no
+# .gitleaksignore; semgrep with --disable-nosem and --x-ignore-semgrepignore-files; trivy with an empty config
+# and an empty ignore file. Code Hardener's scanners run elsewhere and may honour them, so a category Code
+# Hardener covers counts only when every suppression of that category is listed as an exception; otherwise
+# the local scanner runs for it.
+SUPPRESSION_FILES = {"secrets": (".gitleaks.toml", ".gitleaksignore"), "sast": (".semgrepignore",),
+                     "dependencies": (".trivyignore", ".trivyignore.yaml", "trivy.yaml")}
+SUPPRESSION_MARKS = {"secrets": re.compile(rb"gitleaks:allow"),
+                     "sast": re.compile(rb"\bnosem(?:grep)?\b", re.IGNORECASE)}
+# The gate's gitleaks config: gitleaks' default rules and nothing from the repository.
+GITLEAKS_CONFIG = 'title = "rc-gate: gitleaks default rules, no repository allowlist"\n\n[extend]\nuseDefault = true\n'
 # A SARIF result is CRITICAL when its security-severity (result properties, else its rule's; the CVSS-style
 # score GitHub code scanning reads) is 9.0 or more, when a `severity` property or a tag says CRITICAL, or when
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
 # never decides: "error" is not a severity. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
 CRITICAL_SECURITY_SEVERITY = 9.0
-# review_budget.open_items statuses that close an item; any other status (open, blocks_run) is open.
-OPEN_ITEM_CLOSED = {"resolved", "closed", "fixed", "done"}
+# The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py).
+# Neither closes an item: an item is closed only when its gate's per-finding history (review_budget.gates
+# ["<phase>:<gate>"].findings) lists it resolved. Any other status is refused as off-schema.
+OPEN_ITEM_STATUSES = ("open", "blocks_run")
 # The review budget's severities (conductor-kernel scripts/review-budget.py); any other value counts as CRITICAL.
 REVIEW_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE", "WARNING", "ERROR"}
@@ -220,6 +255,18 @@ class Usage(Exception):
     """A usage error: exit 2."""
 
 
+class Interrupted(BaseException):
+    """A termination signal arrived: exit 128 + its number, after the cleanup."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _interrupted(signum: int, _frame: Any) -> None:
+    raise Interrupted(signum)
+
+
 def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -247,6 +294,7 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
         full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
     full_env.update(env or {})
     full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    full_env.update(GIT_SAFE)
     try:
         proc = subprocess.run(argv, cwd=str(cwd), env=full_env, input=stdin,
                               stdin=None if stdin is not None else subprocess.DEVNULL,
@@ -269,13 +317,21 @@ def git(root: Path, *args: str) -> tuple[int | None, str]:
 
 def git_out(root: Path, *args: str) -> str | None:
     """stdout of a git command, without stderr noise, or None on failure."""
+    rc, out = git_io(root, *args)
+    return out if rc == 0 else None
+
+
+def git_io(root: Path, *args: str, stdin: bytes | None = None, errors: str = "replace") -> tuple[int | None, str]:
+    """(exit code or None when git could not run, stdout) of a git command, with `stdin` as its input.
+    `errors="surrogateescape"` keeps paths that are not UTF-8 byte-exact (os.fsencode undoes it)."""
     try:
-        proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(root), stdin=subprocess.DEVNULL,
+        proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(root), input=stdin,
+                              stdin=subprocess.DEVNULL if stdin is None else None,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300,
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else None
+        return None, ""
+    return proc.returncode, proc.stdout.decode("utf-8", errors)
 
 
 def read_json(path: Path) -> Any:
@@ -372,6 +428,15 @@ class Gate:
         # The fresh checkout of the commit being tagged, where the tests, scans and build run (make_checkout).
         self.work = root
         self.checkout_tmp: Path | None = None
+        # path -> (mode, object id) of every file written into the checkout, for recheck_tree.
+        self.materialised: dict[str, tuple[str, str]] = {}
+        self.object_format = "sha1"
+        # Paths in the checkout the run is expected to write: the coverage report the gate reads, the artifacts.
+        self.expected_outputs: list[str] = []
+        # Committed scanner suppressions by category (SUPPRESSION_FILES, SUPPRESSION_MARKS): exception keys.
+        self.suppressions: dict[str, list[str]] = {c: [] for c in SUPPRESSION_FILES}
+        self.suppression_findings: list[dict[str, Any]] = []
+        self.git_common: Path | None = None
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
@@ -402,6 +467,13 @@ class Gate:
             self.miss("clean_tree", f"index entries flagged skip-worktree or assume-unchanged hide local edits from "
                                     f"git status: {shown(hidden)}; clear the flags (git update-index "
                                     "--no-skip-worktree --no-assume-unchanged <file>) and commit or drop the edits")
+        if not self.check_local_git():
+            return False
+        editable = self.editable_installs()
+        if editable:
+            self.miss("clean_tree", f"an editable install in the root virtualenv makes Python import the project's "
+                                    f"working tree, not the tagged commit: {shown(editable)}; reinstall the project "
+                                    "non-editable (pip install .) or remove it from the virtualenv")
         tree = self._tree()
         if tree is None:
             self.miss("git", "git status or git ls-files failed")
@@ -415,6 +487,103 @@ class Gate:
             self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
                                     f"commit: {shown(stray)}; delete them (or commit them)")
         return True
+
+    def check_local_git(self) -> bool:
+        """Refuse replace refs and grafts (they swap the history git shows), and filter or textconv drivers in
+        the repository's own config (.git/config, config.worktree) that apply to a tracked path. False when git
+        cannot answer."""
+        rc, refs = git_io(self.root, "for-each-ref", "--format=%(refname)", "refs/replace/")
+        common = git_out(self.root, "rev-parse", "--git-common-dir")
+        if rc != 0 or common is None:
+            self.miss("git", "git for-each-ref or git rev-parse failed")
+            return False
+        replaced = refs.split()
+        if replaced:
+            self.miss("git", f"replace refs swap objects for others ({shown(replaced)}); the gate reads the real "
+                             "objects, but refuses while they exist: delete them (git replace -d <object>)")
+        self.git_common = (self.root / common.strip()).resolve()
+        if (self.git_common / "info" / "grafts").exists():
+            self.miss("git", "the repository has an info/grafts file, which rewrites the history git shows; "
+                             "remove it")
+        drivers: dict[tuple[str, str], str] = {}
+        for scope in ("--local", "--worktree"):
+            rc, out = git_io(self.root, "config", "--includes", scope, "--get-regexp", LOCAL_DRIVERS)
+            if rc not in (0, 1):
+                if scope == "--worktree":
+                    continue  # older git without --worktree: --local already covered the file it reads
+                self.miss("git", f"git config {scope} failed (exit {rc})")
+                return False
+            for line in out.splitlines():
+                key = line.split(None, 1)[0]
+                kind, rest = key.split(".", 1)
+                drivers[(kind, rest.rsplit(".", 1)[0])] = key
+        if not drivers:
+            return True
+        rc, tracked = git_io(self.root, "ls-files", "-z", errors="surrogateescape")
+        rc2, attrs = git_io(self.root, "check-attr", "-z", "--stdin", "filter", "diff",
+                            stdin=os.fsencode(tracked) if rc == 0 else b"", errors="surrogateescape")
+        if rc != 0 or rc2 != 0:
+            self.miss("git", "git ls-files or git check-attr failed")
+            return False
+        fields = attrs.split("\0")
+        used: dict[str, list[str]] = {}
+        for i in range(0, len(fields) - 2, 3):
+            path, attr, value = fields[i:i + 3]
+            if (attr, value) in drivers:
+                used.setdefault(drivers[(attr, value)], []).append(path)
+        if used:
+            self.miss("git", "the repository's own git config sets drivers that change what git shows of tracked "
+                             "files (a clean filter can hide local edits from git status; a diff textconv hides "
+                             "content from the secrets scan of the history): "
+                             + "; ".join(f"{k} for {shown(v)}" for k, v in sorted(used.items()))
+                             + "; remove them from .git/config (git config --local --remove-section <section>)")
+        return True
+
+    def editable_installs(self) -> list[str]:
+        """Files in the root .venv/ or venv/ site-packages that point Python at the project's working tree (an
+        editable install: a .pth path, an __editable__ finder's mapping, an .egg-link, an editable
+        direct_url.json). The tests would import the working tree instead of the checked-out commit."""
+        hits: list[str] = []
+        quoted = re.compile(r"""['"]([^'"\n]+)['"]""")
+        for d in ("venv", ".venv"):
+            base = self.root / d
+            if not base.is_dir() or base.is_symlink():
+                continue
+            sites = sorted(p for pat in ("lib/python*/site-packages", "lib64/python*/site-packages",
+                                         "Lib/site-packages") for p in base.glob(pat) if p.is_dir())
+            for site in sites:
+                for f in sorted(site.iterdir()):
+                    name, cands = f.name, []
+                    try:
+                        if f.is_file() and name.endswith((".pth", ".egg-link")):
+                            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                                s = line.strip()
+                                if s and not s.startswith("#"):
+                                    cands += quoted.findall(s) if s.startswith(("import ", "import\t")) else [s]
+                        elif f.is_file() and name.startswith("__editable__") and name.endswith(".py"):
+                            cands = quoted.findall(f.read_text(encoding="utf-8", errors="replace"))
+                        elif f.is_dir() and name.endswith(".dist-info"):
+                            du = read_json(f / "direct_url.json")
+                            info = du.get("dir_info") if isinstance(du, dict) else None
+                            url = du.get("url") if isinstance(du, dict) else None
+                            if isinstance(info, dict) and info.get("editable") is True and isinstance(url, str) \
+                                    and url.startswith("file:"):
+                                cands = [unquote(urlparse(url).path)]
+                    except OSError:
+                        continue
+                    if any(self._points_into_tree(site, c) for c in cands):
+                        hits.append(rel(self.root, f))
+        return hits
+
+    def _points_into_tree(self, site: Path, cand: str) -> bool:
+        """True when cand (relative to site) is the project's working tree or a path in it, outside the
+        dependency directories."""
+        p = Path(cand)
+        try:
+            parts = (p if p.is_absolute() else site / p).resolve().relative_to(self.root).parts
+        except (ValueError, OSError, RuntimeError):
+            return False
+        return not parts or parts[0] not in tuple(d.rstrip("/") for d in DEPENDENCY_DIRS)
 
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
@@ -447,9 +616,10 @@ class Gate:
         return dirty, [p for p in listed if not ignored_ok(p)]
 
     def recheck_tree(self, after: str) -> None:
-        """Refuse when the run so far moved HEAD, changed a tracked file of the project or of the checkout, or
-        left a new file in the project that the gate does not accept: its evidence would not be of the
-        tagged commit."""
+        """Refuse when the run so far moved HEAD, changed a tracked file of the project, changed or removed a
+        file of the checkout, or left a new file in the project that the gate does not accept, or in the
+        checkout that the commit's .gitignore does not ignore and the gate did not ask for: its evidence would
+        not be of the tagged commit."""
         head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
         if head is None or head.strip() != self.commit:
             self.miss("clean_tree", f"HEAD moved during the {after}; it is no longer {self.commit}")
@@ -459,26 +629,76 @@ class Gate:
             self.miss("git", f"git status or git ls-files failed after the {after}")
             return
         if self.work != self.root:
-            changed = git_out(self.work, "status", "--porcelain=v1", "-z", "--untracked-files=no")
-            if changed is None:
-                self.miss("git", f"git status of the checkout failed after the {after}")
+            changes = self._checkout_changes()
+            if changes is None:
+                self.miss("git", f"git check-ignore failed while checking the checkout after the {after}")
                 return
-            edited = [e[3:] for e in changed.split("\0") if len(e) > 3]
+            edited, untracked = changes
             if edited:
-                self.miss("clean_tree", f"the {after} changed tracked files of the checked-out commit, so the rest of "
-                                        f"its evidence is not of that commit: {shown(edited)}")
+                self.miss("clean_tree", f"the {after} changed or removed files of the checked-out commit, so the rest "
+                                        f"of its evidence is not of that commit: {shown(edited)}")
+            if untracked:
+                self.miss("clean_tree", f"the {after} left files in the checkout that are not in the commit and that "
+                                        f"its .gitignore does not ignore, so the rest of its evidence is not of that "
+                                        f"commit: {shown(untracked)}")
         new = [p for p in tree[0] + tree[1] if p not in self.tree_before]
         if new:
             self.miss("clean_tree", f"the {after} changed the working tree, so its evidence is not of the tagged "
                                     f"commit: {shown(new)}")
 
+    def _checkout_changes(self) -> tuple[list[str], list[str]] | None:
+        """(files written into the checkout that no longer hold the committed bytes, new files that are neither
+        ignored by the commit's .gitignore files nor expected outputs), or None when git fails."""
+        edited = [path for path, (mode, oid) in sorted(self.materialised.items())
+                  if self._blob_id(self.work / path, mode) != oid]
+        skip = {".git", *(d.rstrip("/") for d in DEPENDENCY_DIRS if (self.work / d.rstrip("/")).is_symlink()
+                          and d.rstrip("/") not in self.materialised)}
+        new: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.work):
+            here = Path(dirpath)
+            top = here == self.work
+            for name in filenames + [d for d in dirnames if (here / d).is_symlink()]:
+                path = (here / name).relative_to(self.work).as_posix()
+                if not (top and name in skip) and path not in self.materialised:
+                    new.append(path)
+            dirnames[:] = [d for d in dirnames if not (top and d in skip) and not (here / d).is_symlink()]
+        new = [p for p in new if not any(p == e or p.startswith(e.rstrip("/") + "/") for e in self.expected_outputs)]
+        if not new:
+            return edited, []
+        # The commit's ignore rules: the project's .gitignore files (the clean tree holds the committed ones),
+        # not the checkout's, which the run could have added to; no user-wide excludes file.
+        rc, out = git_io(self.root, "-c", f"core.excludesFile={self.checkout_tmp / 'no-hooks' / 'none'}",
+                         "check-ignore", "--no-index", "-z", "--stdin",
+                         stdin=b"".join(os.fsencode(p) + b"\0" for p in new), errors="surrogateescape")
+        if rc not in (0, 1):
+            return None
+        ignored = set(out.split("\0"))
+        return edited, [p for p in new if p not in ignored]
+
+    def _blob_id(self, p: Path, mode: str) -> str | None:
+        """The git object id of the file at p as a blob (a link: its target), or None when it is gone or is not
+        the kind of file the mode says."""
+        try:
+            if mode == "120000":
+                data = os.fsencode(os.readlink(p))
+            elif p.is_symlink() or not p.is_file():
+                return None
+            else:
+                data = p.read_bytes()
+        except OSError:
+            return None
+        return hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest()
+
     def make_checkout(self) -> bool:
-        """Check the commit being tagged out into a fresh worktree outside the project, where the tests, scans
-        and build run: no local edit, index flag, ignored or untracked file of the project's working tree can
-        reach them. Repository hooks are off for the checkout, and every file is compared with the commit's
-        blob byte for byte, so a checkout filter or line-ending conversion cannot change what runs either. The
-        root dependency directories (DEPENDENCY_DIRS) are linked in, trusted as installed. Also creates the
-        empty HOME of PROJECT_HOME."""
+        """Write the commit being tagged into a fresh worktree outside the project, where the tests, scans and
+        build run: no local edit, index flag, ignored or untracked file of the project's working tree can reach
+        them. The worktree is added without a checkout (repository hooks off), its index is read from the
+        commit, and every file is written from the raw committed object (git cat-file), each hashed against its
+        id: no smudge, clean or process filter, line-ending conversion or attribute runs, so the files are
+        exactly the committed bytes, with their committed modes and links (a Git LFS file stays its pointer).
+        A commit with submodules is refused: their content is not in the commit. The root dependency
+        directories (DEPENDENCY_DIRS) are linked in, trusted as installed. Also creates the empty HOME of
+        PROJECT_HOME."""
         assert self.commit is not None
         tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-")).resolve()
         self.checkout_tmp = tmp
@@ -490,45 +710,117 @@ class Gate:
         PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
                              "npm_config_userconfig": str(home / "npmrc"),
                              "npm_config_globalconfig": str(home / "npmrc"), "PYTHONNOUSERSITE": "1"})
-        work = tmp / "src"
-        rc, out = run(["git", "-c", f"core.hooksPath={tmp / 'no-hooks'}", "-c", "core.fsmonitor=false", "worktree",
-                       "add", "--detach", "--force", str(work), self.commit], self.root, timeout=600)
-        if rc != 0:
-            self.miss("git", f"could not check {self.commit} out into a fresh worktree (exit {rc}): "
-                             f"{out.strip()[-200:]}")
-            return False
-        self.work = work
-        listing = git_out(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit)
+        rc, listing = git_io(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit, errors="surrogateescape")
         fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
-        if listing is None or fmt not in ("sha1", "sha256"):
+        if rc != 0 or fmt not in ("sha1", "sha256"):
             self.miss("git", f"git ls-tree of {self.commit} failed")
             return False
-        differ = []
+        self.object_format = fmt
+        entries: list[tuple[str, str, str]] = []
+        gitlinks: list[str] = []
         for entry in listing.split("\0"):
             if not entry:
                 continue
             meta, path = entry.split("\t", 1)
             mode, kind, oid = meta.split()
-            if kind != "blob":
-                continue  # a submodule (gitlink) is not checked out with the commit
-            p = work / path
-            try:
-                data = os.readlink(p).encode("utf-8", "surrogateescape") if mode == "120000" else p.read_bytes()
-            except OSError:
-                differ.append(path)
-                continue
-            if hashlib.new(fmt, b"blob %d\0" % len(data) + data).hexdigest() != oid:
-                differ.append(path)
-        if differ:
-            self.miss("git", f"the fresh checkout of {self.commit} differs from the commit's content (a checkout "
-                             f"filter, such as Git LFS, or a line-ending conversion rewrote it): {shown(differ)}")
+            if kind == "commit":
+                gitlinks.append(path)
+            elif kind == "blob":
+                entries.append((mode, oid, path))
+        if gitlinks or any(path == ".gitmodules" for _, _, path in entries):
+            self.miss("git", f"the commit has git submodules ({shown(gitlinks or ['.gitmodules'])}): their content is "
+                             "not in the commit, so the gate could neither test nor scan it; it refuses rather than "
+                             "skip them. Vendor the code into the repository, or remove the submodules")
+            return False
+        work = tmp / "src"
+        hooks = f"core.hooksPath={tmp / 'no-hooks'}"
+        rc, out = run(["git", "-c", hooks, "-c", "core.fsmonitor=false", "worktree", "add", "--no-checkout",
+                       "--detach", "--force", str(work), self.commit], self.root, timeout=600)
+        if rc != 0:
+            self.miss("git", f"could not add a fresh worktree for {self.commit} (exit {rc}): {out.strip()[-200:]}")
+            return False
+        self.work = work
+        rc, out = run(["git", "-c", hooks, "read-tree", self.commit], work, timeout=600)
+        if rc != 0:
+            self.miss("git", f"could not read {self.commit} into the fresh worktree's index (exit {rc}): "
+                             f"{out.strip()[-200:]}")
+            return False
+        bad = self._materialise(work, entries)
+        if bad is None or bad:
+            self.miss("git", f"the committed objects of {self.commit} could not all be written into the fresh "
+                             f"checkout" + (f": {shown(bad)}" if bad else " (git cat-file failed)"))
             return False
         for d in DEPENDENCY_DIRS:
             src = self.root / d.rstrip("/")
             if src.is_dir() and not src.is_symlink() and not os.path.lexists(work / d.rstrip("/")):
                 (work / d.rstrip("/")).symlink_to(src, target_is_directory=True)
-        self.checks["checkout"] = {"commit": self.commit, "files_verified": "byte-identical to the commit"}
+        found = {c: v for c, v in self.suppressions.items() if v}
+        self.checks["checkout"] = {"commit": self.commit, "files": len(entries),
+                                   "files_verified": "written from the committed objects, each hashed to its id"}
+        self.checks["suppressions"] = {"honoured_by_local_scans": False, "found": found}
+        if found:
+            self.notes.append("committed scanner suppressions are not honoured by the gate's scans: "
+                              + "; ".join(f"{CATEGORY_LABEL[c]}: {shown(v)}" for c, v in found.items()))
         return True
+
+    def _materialise(self, work: Path, entries: list[tuple[str, str, str]]) -> list[str] | None:
+        """Write each (mode, object id, path) from its raw object, read with one `git cat-file --batch`, and
+        record the committed scanner suppressions found on the way. Returns the paths that could not be
+        written or whose object did not hash to its id, or None when git cat-file failed."""
+        assert self.checkout_tmp is not None
+        ids = self.checkout_tmp / "objects.txt"
+        ids.write_text("".join(oid + "\n" for _, oid, _ in entries), encoding="ascii")
+        bad: list[str] = []
+        with open(ids, "rb") as fin:
+            proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(self.root), stdin=fin,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
+            assert proc.stdout is not None
+            try:
+                for mode, oid, path in entries:
+                    head = proc.stdout.readline().split()
+                    if len(head) == 2 and head[1] == b"missing":
+                        bad.append(path)
+                        continue
+                    if len(head) != 3 or head[0].decode("ascii", "replace") != oid or head[1] != b"blob":
+                        return None
+                    data = proc.stdout.read(int(head[2]))
+                    proc.stdout.read(1)
+                    if hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest() != oid:
+                        bad.append(path)
+                        continue
+                    p = work / path
+                    try:
+                        if not inside(work, p) or os.path.lexists(p):
+                            raise OSError("not a new plain path in the checkout")
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        if mode == "120000":
+                            os.symlink(os.fsdecode(data), p)
+                        else:
+                            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                         0o777 if mode == "100755" else 0o666)
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(data)
+                    except (OSError, ValueError):
+                        bad.append(path)
+                        continue
+                    self.materialised[path] = (mode, oid)
+                    if mode != "120000":
+                        self._note_suppressions(path, data)
+            finally:
+                proc.stdout.close()
+                rc = proc.wait()
+        return bad if rc == 0 else None
+
+    def _note_suppressions(self, path: str, data: bytes) -> None:
+        name = path.rsplit("/", 1)[-1]
+        for cat, names in SUPPRESSION_FILES.items():
+            if name in names:
+                self.suppressions[cat].append(f"suppression:{path}")
+        for cat, mark in SUPPRESSION_MARKS.items():
+            if mark.search(data):
+                lines = sorted({data.count(b"\n", 0, m.start()) + 1 for m in mark.finditer(data)})
+                self.suppressions[cat] += [f"suppression:{path}:{n}" for n in lines]
 
     def remove_checkout(self) -> None:
         """Remove the fresh checkout and its worktree registration (links are removed, never followed)."""
@@ -767,6 +1059,7 @@ class Gate:
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         rc, out = run([npm, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout,
                       project=True)
+        self.expected_outputs.append("coverage/")  # where the gate looks for its coverage report
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -801,6 +1094,8 @@ class Gate:
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         rc, out = run(argv, self.work, log=log, env=NO_BYTECODE, timeout=timeout, project=True)
+        if report:
+            self.expected_outputs.append(report)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -861,8 +1156,18 @@ class Gate:
         covered: dict[str, str] = {}
         why_not: dict[str, list[str]] = {c: [] for c in CH_CATEGORY}
         ch = self._codehardener(scan_dir)
+        excepted = {e["finding"] for e in self.config.get("exceptions") or []}
         for cat in CH_CATEGORY:
-            if cat in ch.get("categories", []):
+            # Code Hardener's scanners may honour the commit's suppressions; its scan counts for a category only
+            # when each of them is excepted, else the local scanner (which honours none) runs for it.
+            unexcepted = [k for k in self.suppressions.get(cat, []) if k not in excepted]
+            if cat in ch.get("categories", []) and self.suppressions.get(cat):
+                self.suppression_findings += [{"key": k, "critical": False, "suppression": True}
+                                              for k in sorted(set(self.suppressions[cat]))]
+            if cat in ch.get("categories", []) and unexcepted:
+                why_not[cat].append(f"Code Hardener: its scanners may honour the commit's {CATEGORY_LABEL[cat]} "
+                                    f"suppressions, which no exception lists: {shown(unexcepted)}")
+            elif cat in ch.get("categories", []):
                 covered[cat] = f"codehardener scan {ch['scan_id']}"
             else:
                 why_not[cat].append(f"Code Hardener: {ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
@@ -935,14 +1240,16 @@ class Gate:
                 "files": [rel(self.root, scan_file), rel(self.root, find_file)]}
 
     def _codehardener_findings(self, helper: Path, scan_id: str) -> tuple[list[Any] | None, str | None]:
-        """Every open finding of a Code Hardener scan, page by page (limit/page; meta.total on every page), or
-        (None, why) when a page cannot be read, does not state the total, the total changes between pages, or
-        the pages do not add up to exactly that many distinct findings."""
+        """Every finding of a Code Hardener scan, whatever its status, page by page (limit/page; meta.total on
+        every page), or (None, why) when a page cannot be read, does not state the total, the total changes
+        between pages, a finding has no id, or the pages do not add up to exactly that many distinct findings.
+        A status of ignored, false_positive, deferred or fixed is Code Hardener's disposition, kept outside the
+        tracked config, so it waives nothing: only an exception does."""
         items: list[Any] = []
         total: int | None = None
         page = 1
         while True:
-            rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}/findings?status=open"
+            rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}/findings?status=all"
                                  f"&limit={CH_PAGE_SIZE}&page={page}"], self.root, timeout=120)
             try:
                 doc = json.loads(raw.decode("utf-8", "replace")) if rc == 0 else None
@@ -963,7 +1270,11 @@ class Gate:
             page += 1
             if page > 10000:
                 return None, "more than 10000 pages"
-        ids = {str(f.get("id")) for f in items if isinstance(f, dict)}
+        no_id = sum(1 for f in items if not isinstance(f, dict) or isinstance(f.get("id"), bool)
+                    or not isinstance(f.get("id"), (str, int)) or str(f.get("id")) == "")
+        if no_id:
+            return None, f"{no_id} finding(s) have no id, so they could not be told apart or excepted"
+        ids = {str(f["id"]) for f in items}
         if len(items) != total or len(ids) != len(items):
             return None, f"the pages hold {len(items)} findings ({len(ids)} distinct), not the stated total {total}"
         return items, None
@@ -975,24 +1286,38 @@ class Gate:
         sarif = scan_dir / f"{tool}.sarif"
         log = scan_dir / f"{tool}.log"
         timeout = self.timeouts["CONDUCTOR_RC_SCAN_TIMEOUT"]
+        # The gate's own scanner settings (SUPPRESSION_FILES): nothing the repository commits can hide a finding.
+        assert self.checkout_tmp is not None
+        own = self.checkout_tmp / "scanner-settings"
+        own.mkdir(exist_ok=True)
+        cwd, env = self.work, None
         if tool == "semgrep":
             config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
             argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif),
                     f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--quiet",
-                    "--disable-version-check", "."]
+                    "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files", "."]
         elif tool == "gitleaks":
-            argv = [exe, "git", "--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif",
-                    "--report-path", str(sarif), "."]
+            # gitleaks reads .gitleaks.toml and .gitleaksignore from the directory it scans, whatever its flags
+            # say, so it scans the repository's history (GIT_DIR) from an empty directory of the gate's own.
+            (own / "gitleaks.toml").write_text(GITLEAKS_CONFIG, encoding="utf-8")
+            (own / "gitleaks-source").mkdir(exist_ok=True)
+            cwd, env = own / "gitleaks-source", {"GIT_DIR": str(self.git_common)}
+            flags = ["--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
+                     str(sarif), "--config", str(own / "gitleaks.toml"), "--ignore-gitleaks-allow",
+                     "--gitleaks-ignore-path", str(own / "gitleaks-source")]
+            argv = [exe, "git", *flags, "."]
         else:
             # Its vulnerability database stays in the operator's cache: the scan's HOME is empty.
             cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+            (own / "trivy.yaml").write_text("", encoding="utf-8")
+            (own / "trivyignore").write_text("", encoding="utf-8")
             argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
-                    "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "."]
-        rc, out = run(argv, self.work, log=log, timeout=timeout, project=True)
+                    "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "--config",
+                    str(own / "trivy.yaml"), "--ignorefile", str(own / "trivyignore"), "."]
+        rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
         if tool == "gitleaks" and rc != 0 and "unknown command" in out:
-            argv = [exe, "detect", "--source", ".", "--no-banner", "--redact", "--exit-code", "0",
-                    "--report-format", "sarif", "--report-path", str(sarif)]
-            rc, out = run(argv, self.work, log=log, timeout=timeout, project=True)
+            argv = [exe, "detect", "--source", ".", *flags]
+            rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         if rc != 0:
             return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
@@ -1035,7 +1360,7 @@ class Gate:
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
                                            "a secret or CRITICAL")
         items, problems = review_budget_items(self.state)
-        found += items
+        found += items + self.suppression_findings
         critical = [f for f in found if f["critical"]]
         exceptions = self.config.get("exceptions") or []
         applied: list[dict[str, str]] = []
@@ -1053,14 +1378,16 @@ class Gate:
             else:
                 f = matches[0]
                 waived.add(id(f))
-                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets))
+                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets),
+                                                    ("suppression", self.suppression_findings))
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
 
         def label(f: dict[str, Any]) -> str:
-            return f["key"] + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "")
+            return f["key"] + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
+                + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
 
-        left_secrets = [f["key"] for f in secrets if id(f) not in waived]
+        left_secrets = [label(f) for f in secrets if id(f) not in waived]
         left_critical = sorted({label(f) for f in critical if id(f) not in waived})
         self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched}
         self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical)}
@@ -1237,6 +1564,7 @@ class Gate:
             if not matches:
                 self.miss("artifacts", f"artifact pattern {pattern!r} matched no file")
             for m in matches:
+                self.expected_outputs.append(m.relative_to(self.work).as_posix())
                 art_dir.mkdir(exist_ok=True)
                 copy = art_dir / m.name
                 if copy.exists() or not re.fullmatch(r"[A-Za-z0-9._+-]+", m.name):
@@ -1576,13 +1904,16 @@ def semgrep_severities(path: Path) -> dict[tuple[str, str, int], str]:
 
 
 def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
-    """Code Hardener's open findings: key codehardener:<id>; CRITICAL by its severity; a secrets finding when
-    its scanner is a secrets scanner."""
+    """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL by its severity, or when the
+    severity is missing or not a severity word; a secrets finding when its scanner is a secrets scanner. A
+    finding without an id is refused before this (Gate._codehardener_findings)."""
     out = []
     for f in findings:
         if isinstance(f, dict) and f.get("id") is not None:
-            out.append({"key": f"codehardener:{f['id']}",
-                        "critical": str(f.get("severity", "")).upper() == "CRITICAL",
+            sev = str(f.get("severity") or "").strip().upper()
+            unknown = sev not in SEVERITY_WORDS
+            out.append({"key": f"codehardener:{f['id']}", "critical": sev == "CRITICAL" or unknown,
+                        "unknown": unknown, "status": str(f.get("status") or "open")[:40],
                         "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
     return out
 
@@ -1590,10 +1921,13 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
     """The review budget's open items (conductor-state.json review_budget, written by conductor-kernel
     scripts/review-budget.py; its cap_hits name the same items by finding_ids) as findings keyed
-    open_item:<id>, plus the problems that refuse on their own: a review_budget, open_items or cap_hits of the
-    wrong type, an item without id or severity, a stopped run, an item that blocks the run. Severity is
-    stripped and case-folded; a value outside REVIEW_SEVERITIES counts as CRITICAL. A closed status drops an
-    item. No state file, or none of these keys, is no problem."""
+    open_item:<id>, plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
+    of the wrong type, an item without id or severity, a status the review budget never writes, a stopped run,
+    an item that blocks the run. Severity is stripped and case-folded; a value outside REVIEW_SEVERITIES counts
+    as CRITICAL. An item is closed, and dropped, only when its gate's per-finding history
+    (gates["<phase>:<gate>"].findings) has entries with its id and severity and every one is resolved, which
+    is how the review budget records a later round listing the id under "resolved". No state file, or none of
+    these keys, is no problem."""
     if not state or state.get("review_budget") is None:
         return [], []
     rb = state["review_budget"]
@@ -1606,6 +1940,12 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         items = []
     if not isinstance(rb.get("cap_hits", []), list):
         problems.append("review_budget.cap_hits is not a list")
+    gates = rb.get("gates", {})
+    if not isinstance(gates, dict) or not all(
+            isinstance(g, dict) and isinstance(g.get("findings", []), list)
+            and all(isinstance(e, dict) for e in g.get("findings", [])) for g in gates.values()):
+        problems.append("review_budget.gates is not an object of gates with a list of findings")
+        gates = {}
     stopped = rb.get("stopped")
     if stopped not in (None, False):
         why = stopped.get("reason") if isinstance(stopped, dict) else stopped
@@ -1615,11 +1955,17 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         if not isinstance(it, dict) or it.get("id") in (None, "") or "severity" not in it:
             problems.append(f"review_budget.open_items[{i}] has no id or no severity")
             continue
-        status = str(it.get("status") or "open").strip().lower()
-        if status in OPEN_ITEM_CLOSED:
-            continue
+        status = it.get("status", "open")
+        if status not in OPEN_ITEM_STATUSES:
+            problems.append(f"open item {str(it['id'])[:80]} has status {str(status)[:40]!r}, which the review "
+                            f"budget never writes ({' or '.join(OPEN_ITEM_STATUSES)}); an item is closed only when "
+                            "a later review round lists its id under \"resolved\"")
         sev = str(it["severity"]).strip().upper()
         sev = sev if sev in REVIEW_SEVERITIES else "CRITICAL"
+        history = [e for e in (gates.get(f"{it.get('phase')}:{it.get('gate')}") or {}).get("findings", [])
+                   if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
+        if history and all(e.get("resolved") is True for e in history) and status in OPEN_ITEM_STATUSES:
+            continue
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
         out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
@@ -1864,12 +2210,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
         return 2
     gate = Gate(root, args.version)
+    # SIGTERM, SIGINT and SIGHUP end the run through the finally below, so the fresh checkout and its worktree
+    # registration are removed (a running child is killed by subprocess first); nothing is tagged.
+    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    for s in caught:
+        signal.signal(s, _interrupted)
     try:
         result = execute(gate)
     except Usage as exc:
         print(f"rc-gate: {exc}", file=sys.stderr)
         return 2
+    except Interrupted as exc:
+        print(f"rc-gate: stopped by signal {exc.signum}; nothing was tagged", file=sys.stderr)
+        return 128 + exc.signum
     finally:
+        for s in caught:
+            signal.signal(s, signal.SIG_IGN)  # a second signal must not cut the cleanup short
         gate.remove_checkout()
     if args.format == "json":
         sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")

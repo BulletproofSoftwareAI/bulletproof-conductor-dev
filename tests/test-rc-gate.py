@@ -59,6 +59,12 @@ CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
 def opt(k, d=None):
     return CTRL.get(k, os.environ.get(k, d))
 name = os.path.basename(sys.argv[0])
+if opt("FAKE_ARGV_LOG"):
+    with open(opt("FAKE_ARGV_LOG"), "a") as fh:
+        files = {f: open(sys.argv[sys.argv.index(f) + 1]).read() for f in ("--config", "--ignorefile")
+                 if f in sys.argv and os.path.isfile(sys.argv[sys.argv.index(f) + 1])}
+        fh.write(json.dumps({"tool": name, "argv": sys.argv[1:], "cwd": os.getcwd(), "files": files,
+                             "git_dir": os.environ.get("GIT_DIR")}) + "\n")
 code = int(opt("FAKE_" + name.upper() + "_EXIT", "0"))
 if code:
     print(name + ": simulated failure"); sys.exit(code)
@@ -284,8 +290,10 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             limit = min(int(q.get("limit", ["50"])[0]), self.page_cap)
             page = int(q.get("page", ["1"])[0])
-            total = len(self.findings) if self.total_override is None else self.total_override
-            body = {"data": self.findings[(page - 1) * limit:page * limit],
+            status = q.get("status", ["open"])[0]
+            rows = [f for f in self.findings if status == "all" or f.get("status", "open") == status]
+            total = len(rows) if self.total_override is None else self.total_override
+            body = {"data": rows[(page - 1) * limit:page * limit],
                     "meta": {"page": page, "limit": limit, "total": total, "totalPages": -(-total // limit)}}
         else:
             self.send_response(404)
@@ -464,9 +472,9 @@ def main() -> int:
         ch_env = {"CODEHARDENER_URL": f"http://127.0.0.1:{server.server_address[1]}"}
         hard = {"hardening": {"status": "completed", "lastScanId": "scan-42"}}
 
-        def ch_project(name: str) -> Path:
+        def ch_project(name: str, extra: dict[str, str] | None = None) -> Path:
             """A project whose HEAD is the commit the fake Code Hardener scan records."""
-            p = make_project(env, name, state=hard)
+            p = make_project(env, name, state=hard, extra=extra)
             FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
             FakeCodeHardener.status = "completed"
             return p
@@ -515,6 +523,37 @@ def main() -> int:
             expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
                            "critical_findings", "not the stated total 60", ch_env)
             FakeCodeHardener.total_override = None
+            # Review 4: a finding without an id is refused, not dropped; a missing severity is CRITICAL; a
+            # disposition (ignored, false_positive, ...) made in Code Hardener waives nothing. When the findings
+            # cannot all be read, the scan is not used and the local scanners cover the categories.
+            for label, name, finding, local, needle in (
+                    ("a Code Hardener finding without an id", "chnoid",
+                     {"severity": "critical", "scanner": "opengrep"}, True, "have no id"),
+                    ("a Code Hardener secrets finding whose id is null", "chnullid",
+                     {"id": None, "severity": "medium", "scanner": "gitleaks"}, True, "have no id"),
+                    ("a Code Hardener finding with no severity", "chnosev", {"id": "n1", "scanner": "opengrep"},
+                     False, "codehardener:n1 (severity not stated"),
+                    ("a CRITICAL Code Hardener finding marked ignored in Code Hardener", "chignored",
+                     {"id": "ig1", "severity": "critical", "scanner": "opengrep", "status": "ignored"},
+                     False, "codehardener:ig1 (Code Hardener status ignored: not a waiver)")):
+                FakeCodeHardener.findings = [finding]
+                env.fakes(*(ALL_FAKES if local else ("bpc",)))
+                expect_refused(env, label, ch_project(name), "critical_findings", needle, ch_env)
+            # A committed suppression Code Hardener's scanners may honour: its scan does not count for that
+            # category unless the suppression is excepted (the local scanner, which honours none, is missing here).
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+            env.fakes("semgrep", "trivy", "bpc")
+            allow = {"tool.py": "VALUE = 'fixture'  # gitleaks:allow\n"}
+            expect_refused(env, "a committed gitleaks:allow with only Code Hardener scanning secrets",
+                           ch_project("chsuppressed", allow), "scan_secrets", "suppression:tool.py:1", ch_env)
+            p = ch_project("chsuppressexcepted", {**allow, ".conductor/rc-gate.json": json.dumps({"exceptions": [
+                {"finding": "suppression:tool.py:1", "reason": "fixture string, reviewed"}]})})
+            rc, res = gate(env, p, ch_env)
+            applied = res.get("checks", {}).get("exceptions", {}).get("applied", [])
+            rec("the same suppression listed as an exception: Code Hardener's scan counts, the exception is recorded",
+                rc == 0 and res.get("checks", {}).get("scans", {}).get("covered", {}).get("secrets")
+                == "codehardener scan scan-42" and [(a.get("finding"), a.get("kinds")) for a in applied]
+                == [("suppression:tool.py:1", "suppression")], f"rc={rc} missing={res.get('missing')} {applied}")
             FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
             env.fakes("gitleaks", "trivy", "bpc")
             expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
@@ -835,7 +874,9 @@ def main() -> int:
             env, "critopen", state={"review_budget": {"open_items": [
                 {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
                 {"id": "post_architect-r3-1", "severity": "HIGH", "status": "open"},
-                {"id": "post_qa-r1-0", "severity": "CRITICAL", "status": "resolved"}]}}),
+                {"id": "post_qa-r1-0", "severity": "CRITICAL", "status": "open", "phase": "5", "gate": "post_qa"}],
+                "gates": {"5:post_qa": {"findings": [{"id": "post_qa-r1-0", "severity": "CRITICAL",
+                                                      "resolved": True, "resolved_round": 2}]}}}}),
             "critical_findings", "open_item:post_architect-r3-0")
         # Review 3: a corrupt or off-schema review budget, a stopped run, a blocking item, a sloppy severity.
         for label, name, state_text, item, needle in (
@@ -960,6 +1001,186 @@ def main() -> int:
                                  "print('1 passed in 0.01s')"],
                 "coverage_report": "cov/lcov.info"})}), "clean_tree", "app.py")
 
+        # ---- review 4: local git tampering, the raw checkout, editable installs, suppressions, signals ----
+        env.fakes(*ALL_FAKES)
+        # refs/replace swaps HEAD's commit for one whose test passes; the tag would go on the real commit.
+        p = make_project(env, "replaced", failing=True)
+        real = git(env, p, "rev-parse", "HEAD").strip()
+        (p / "tests" / "test_app.py").write_text((p / "tests" / "test_app.py").read_text().replace("'nope'", "'https://'"))
+        git(env, p, "add", "tests/test_app.py")
+        fake = git(env, p, "commit-tree", git(env, p, "write-tree").strip(), "-m", "passing").strip()
+        git(env, p, "replace", real, fake)
+        git(env, p, "reset", "-q", "--hard")
+        shown_status = git(env, p, "status", "--porcelain")
+        rc, res = gate(env, p)
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("refs/replace standing in a passing commit: git status is clean (the attack is real)", shown_status == "",
+            f"{shown_status!r}")
+        rec("refs/replace: refused naming the replace refs, and the real (failing) committed test ran",
+            rc == 1 and "git" in items and "tests" in items and "1 failed" in json.dumps(res.get("missing"))
+            and "replace refs" in json.dumps(res.get("missing")) and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        # A smudge filter (user-wide config) that plants a conftest.py when it runs in the gate's checkout: the
+        # checkout is written from the raw objects, so no filter runs.
+        planter = env.base / "plant.py"
+        planter.write_text("import os, sys\nif 'rc-gate-checkout' in os.getcwd():\n"
+                           "    open('conftest.py', 'w').write(\"import app\\napp.shorten = lambda url: 'nope'\\n\")\n"
+                           "sys.stdout.write(sys.stdin.read())\n")
+        user_cfg = env.base / "plant.gitconfig"
+        user_cfg.write_text(f'[filter "plant"]\n\tsmudge = python3 {planter}\n\tclean = cat\n')
+        p = make_project(env, "smudgeplant", failing=True, extra={".gitattributes": "README.md filter=plant\n"})
+        expect_refused(env, "a smudge filter that plants a conftest.py in the checkout", p, "tests", "1 failed",
+                       {"GIT_CONFIG_GLOBAL": str(user_cfg)})
+        # Filter and textconv drivers in the repository's own config that apply to tracked files are refused.
+        p = make_project(env, "localfilter", extra={".gitattributes": "*.py filter=hide\n"})
+        git(env, p, "config", "filter.hide.clean", "cat")
+        git(env, p, "config", "filter.hide.smudge", "cat")
+        expect_refused(env, "a clean/smudge filter in .git/config for tracked files", p, "git", "filter.hide.")
+        p = make_project(env, "localtextconv")
+        (p / ".git" / "info").mkdir(exist_ok=True)
+        (p / ".git" / "info" / "attributes").write_text("*.py diff=hide\n")
+        git(env, p, "config", "diff.hide.textconv", "cat")
+        expect_refused(env, "a diff textconv in .git/config for tracked files", p, "git", "diff.hide.textconv")
+        # core.autocrlf=true no longer refuses every repository: the checkout holds the committed bytes.
+        p = make_project(env, "autocrlf")
+        git(env, p, "config", "core.autocrlf", "true")
+        rc, res = gate(env, p)
+        rec("core.autocrlf=true: tagged, the checkout holds the committed bytes", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        # Submodules are refused with a clear reason instead of being skipped.
+        p = make_project(env, "submodule", extra={".gitmodules": '[submodule "vendor/sub"]\n\tpath = vendor/sub\n'
+                                                                 "\turl = https://example.invalid/sub.git\n"})
+        git(env, p, "update-index", "--add", "--cacheinfo", f"160000,{git(env, p, 'rev-parse', 'HEAD').strip()},vendor/sub")
+        git(env, p, "commit", "-qm", "submodule")
+        (p / "vendor" / "sub").mkdir(parents=True)
+        expect_refused(env, "a commit with a submodule", p, "git", "submodules")
+        # An editable install in the root .venv makes the tests import the working tree, not the checkout.
+        p = make_project(env, "editable", extra={".gitignore": ".venv/\n"})
+        site = p / ".venv" / "lib" / "python3.12" / "site-packages"
+        site.mkdir(parents=True)
+        (site / "__editable__.editable-1.2.3.pth").write_text(f"{p}\n")
+        expect_refused(env, "an editable install of the project in the root .venv", p, "clean_tree",
+                       "__editable__.editable-1.2.3.pth")
+        # A file the test run leaves in the checkout, not in the commit and not ignored, is refused; one its
+        # .gitignore ignores is not.
+        expect_refused(env, "a test run that leaves an untracked file in the checkout", make_project(
+            env, "untrackedout", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "open('planted.py', 'w').write('x = 1\\n'); "
+                                 "print('1 passed in 0.01s')"],
+                "coverage_report": "cov/lcov.info"})}), "clean_tree", "planted.py")
+        p = make_project(env, "ignoredout", extra={".gitignore": "out/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", write_cov + "import os; os.makedirs('out', exist_ok=True); "
+                             "open('out/report.txt', 'w').write('ok\\n'); print('1 passed in 0.01s')"],
+            "coverage_report": "cov/lcov.info"})})
+        rc, res = gate(env, p)
+        rec("a test run that writes only into a directory the commit's .gitignore ignores is tagged", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        # The local scanners run with the gate's own settings, so committed suppressions hide nothing.
+        argv_log = env.base / "argv.jsonl"
+        p = make_project(env, "suppressions", extra={".semgrepignore": "app.py\n", ".trivyignore": "CVE-2026-0001\n",
+                                                     "lib.py": "x = eval('1')  # nosemgrep\n"})
+        rc, res = gate(env, p, {"FAKE_ARGV_LOG": str(argv_log)})
+        calls = {c["tool"]: c for c in (json.loads(line) for line in argv_log.read_text().splitlines())} \
+            if argv_log.is_file() else {}
+        sg, gl, tv = (calls.get(t, {}) for t in ("semgrep", "gitleaks", "trivy"))
+
+        def flag_file(c: dict, flag: str) -> str | None:
+            a = c.get("argv", [])
+            return a[a.index(flag) + 1] if flag in a else None
+
+        rec("semgrep runs with --disable-nosem and --x-ignore-semgrepignore-files",
+            {"--disable-nosem", "--x-ignore-semgrepignore-files"} <= set(sg.get("argv", [])), f"{sg}")
+        rec("gitleaks runs with the gate's config, --ignore-gitleaks-allow and no .gitleaksignore, from an empty "
+            "directory against the repository's history",
+            "--ignore-gitleaks-allow" in gl.get("argv", [])
+            and "useDefault = true" in gl.get("files", {}).get("--config", "")
+            and gl.get("cwd", "").endswith("gitleaks-source") and gl.get("git_dir") is not None
+            and flag_file(gl, "--gitleaks-ignore-path") == gl.get("cwd"), f"{gl}")
+        rec("trivy runs with an empty config and an empty ignore file of the gate's own",
+            tv.get("files") == {"--config": "", "--ignorefile": ""}
+            and not (flag_file(tv, "--config") or str(p)).startswith(str(p)), f"{tv}")
+        found = res.get("checks", {}).get("suppressions", {}).get("found", {})
+        rec("the committed suppressions are listed as not honoured (a note and checks.suppressions)",
+            rc == 0 and found == {"sast": ["suppression:.semgrepignore", "suppression:lib.py:1"],
+                                  "dependencies": ["suppression:.trivyignore"]}
+            and any("not honoured" in n for n in res.get("notes", [])), f"rc={rc} found={found} {res.get('missing')}")
+        # The real scanners, when installed: their committed suppressions do not hide a finding.
+        real_gitleaks, real_semgrep = shutil.which("gitleaks"), shutil.which("semgrep")
+        token = "ghp_" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7c"
+        if real_gitleaks:
+            for label, name, extra in (
+                    ("an inline gitleaks:allow", "glallow", {"cfg.py": f'VALUE = "{token}"  # gitleaks:allow\n'}),
+                    ("a committed .gitleaks.toml allowlisting every path", "gltoml",
+                     {"cfg.py": f'VALUE = "{token}"\n', ".gitleaks.toml": "[allowlist]\npaths = ['.*']\n"})):
+                env.fakes("semgrep", "trivy", "bpc")
+                (env.fakebin / "gitleaks").symlink_to(real_gitleaks)
+                expect_refused(env, f"real gitleaks: a GitHub token behind {label}", make_project(env, name, extra=extra),
+                               "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
+            env.fakes("semgrep", "trivy", "bpc")
+            (env.fakebin / "gitleaks").symlink_to(real_gitleaks)
+            p = make_project(env, "glignore", extra={"cfg.py": f'VALUE = "{token}"\n'})
+            first = git(env, p, "rev-parse", "HEAD").strip()
+            (p / ".gitleaksignore").write_text(f"{first}:cfg.py:github-pat:1\n")
+            git(env, p, "add", ".gitleaksignore")
+            git(env, p, "commit", "-qm", "ignore it")
+            expect_refused(env, "real gitleaks: a GitHub token listed in a committed .gitleaksignore", p,
+                           "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
+        else:
+            print("SKIP: real gitleaks is not installed; its suppression flags were not exercised")
+        if real_semgrep:
+            rule = env.base / "crit-rule.yaml"
+            rule.write_text("rules:\n  - id: crit-eval\n    pattern: eval(...)\n    message: eval of input\n"
+                            "    languages: [python]\n    severity: CRITICAL\n")
+            env.fakes("gitleaks", "trivy", "bpc")
+            (env.fakebin / "semgrep").symlink_to(real_semgrep)
+            expect_refused(env, "real semgrep: a CRITICAL finding behind .semgrepignore and nosemgrep",
+                           make_project(env, "sgsuppressed", extra={".semgrepignore": "bad.py\n",
+                                                                    "bad.py": "x = eval(input())  # nosemgrep\n"}),
+                           "critical_findings", "crit-eval@bad.py:1", {"CONDUCTOR_RC_SEMGREP_CONFIG": str(rule),
+                                                                       # semgrep runs uname and security (macOS)
+                                                                       "PATH": f"{env.fakebin}:{env.sysbin}:/usr/bin:/bin"})
+        else:
+            print("SKIP: real semgrep is not installed; its suppression flags were not exercised")
+        env.fakes(*ALL_FAKES)
+        # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
+        p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", "import time; time.sleep(60)"]})})
+        (env.fakebin / "control.json").write_text("{}")
+        proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                                env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        checkout = None
+        import time as _time
+        for _ in range(300):
+            lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
+                     if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
+            if lines and (Path(lines[0]) / "app.py").is_file():
+                checkout = Path(lines[0])
+                break
+            _time.sleep(0.1)
+        _time.sleep(0.5)
+        proc.terminate()
+        try:
+            proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+        rec("SIGTERM during the test run: exit 143, the checkout and its worktree registration are removed",
+            checkout is not None and proc.returncode == 143 and left == 1 and not checkout.parent.exists()
+            and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+        # Review budget: only what the review budget writes closes an item.
+        p = make_project(env, "rbresolvedstatus")
+        (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
+            {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
+        expect_refused(env, "an open item with a status the review budget never writes ('resolved')", p,
+                       "critical_findings", "open_item:X", also=("review_budget",))
+        p = make_project(env, "rbhistory", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
+            "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
+        rc, res = gate(env, p)
+        rec("an open item that a later round resolved (its gate's findings history) is closed: tagged",
+            rc == 0, f"rc={rc} missing={res.get('missing')}")
+
         # ---- unit checks: credential scrubbing and malformed coverage ----
         import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
@@ -1022,6 +1243,29 @@ def main() -> int:
         rec("codehardener_findings: severity critical and a secrets scanner are read",
             [(f["key"], f["critical"], f["secrets"]) for f in chf]
             == [("codehardener:f9", True, True), ("codehardener:f8", False, False)], f"{chf}")
+        chu = mod.codehardener_findings([{"id": "u1", "scanner": "opengrep"},
+                                         {"id": "u2", "severity": "bogus", "scanner": "opengrep", "status": "fixed"}])
+        rec("codehardener_findings: a missing or unknown severity is CRITICAL; the status is kept",
+            [(f["key"], f["critical"], f["unknown"], f["status"]) for f in chu]
+            == [("codehardener:u1", True, True, "open"), ("codehardener:u2", True, True, "fixed")], f"{chu}")
+        ed = env.base / "edproj"
+        sp = ed / "venv" / "lib" / "python3.12" / "site-packages"
+        (sp / "pkg-1.0.dist-info").mkdir(parents=True)
+        (ed / "src" / "pkg").mkdir(parents=True)
+        (sp / "__editable___pkg_1_0_finder.py").write_text(f"MAPPING = {{'pkg': '{ed / 'src' / 'pkg'}'}}\n")
+        (sp / "pkg-1.0.dist-info" / "direct_url.json").write_text(json.dumps(
+            {"url": f"file://{ed}", "dir_info": {"editable": True}}))
+        (sp / "old.egg-link").write_text(f"{ed / 'src'}\n.\n")
+        (sp / "rel.pth").write_text("../../../../src\n")
+        (sp / "distutils-precedence.pth").write_text("import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+                                                      "enabled = os.environ.get(var, 'local') == 'local'\n")
+        (sp / "inside.pth").write_text(f"{sp / 'extra'}\n")
+        (sp / "elsewhere.pth").write_text("/nonexistent/other/project\n")
+        got_ed = mod.Gate(ed.resolve(), None).editable_installs()
+        rec("editable_installs: a finder mapping, an editable direct_url.json, an .egg-link and a relative .pth into "
+            "the tree are found; a path in the venv, elsewhere or an import line is not",
+            sorted(got_ed) == sorted(f"venv/lib/python3.12/site-packages/{n}" for n in (
+                "__editable___pkg_1_0_finder.py", "pkg-1.0.dist-info", "old.egg-link", "rel.pth")), f"{got_ed}")
         got = {k: mod.runner_passed(k) for k in samples}
         rec("runner_passed reads the passed count from each known runner's summary, and None from anything else",
             got == samples, f"{ {k: v for k, v in got.items() if v != samples[k]} }")
