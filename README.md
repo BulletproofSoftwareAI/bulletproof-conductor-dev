@@ -257,9 +257,12 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   `gitleaks` and `trivy`;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
-- no secrets finding and no open CRITICAL finding (from the attached scans, Code Hardener, or
-  the review budget's open items in `conductor-state.json`), unless `.conductor/rc-gate.json`
-  lists an exception for that exact finding with a reason.
+- no secrets finding and no open CRITICAL finding (from the attached scans, every page of Code
+  Hardener's findings, or the review budget's open items in `conductor-state.json`), unless the
+  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
+  An exception that would match more than one finding is refused. A scan result whose severity
+  nothing states counts as CRITICAL;
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output

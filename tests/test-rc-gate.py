@@ -72,6 +72,14 @@ if opt("FAKE_" + name.upper() + "_RESULTS"):
     results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
 with open(out, "w") as fh:
     json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
+side = [a.split("=", 1)[1] for a in args if a.startswith("--json-output=")]
+if side:
+    def where(r):
+        ph = ((r.get("locations") or [{}])[0] or {}).get("physicalLocation") or {}
+        return str((ph.get("artifactLocation") or {}).get("uri") or ""), (ph.get("region") or {}).get("startLine") or 0
+    with open(side[0], "w") as fh:
+        json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
+                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results]}, fh)
 '''
 
 FAKE_BPC = r'''#!/usr/bin/env python3
@@ -257,6 +265,9 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     scanners: list[dict] = []
     status = "completed"
     commit: str | None = None
+    findings: list[dict] = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+    page_cap = 50          # the most findings one page returns, whatever limit asks
+    total_override: int | None = None
 
     def log_message(self, *a):  # quiet
         pass
@@ -269,7 +280,13 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
                              "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
                              "scannerResults": self.scanners}}
         elif self.path.startswith("/api/v1/scans/scan-42/findings"):
-            body = {"data": [{"id": "f1", "severity": "medium", "title": "demo"}]}
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            limit = min(int(q.get("limit", ["50"])[0]), self.page_cap)
+            page = int(q.get("page", ["1"])[0])
+            total = len(self.findings) if self.total_override is None else self.total_override
+            body = {"data": self.findings[(page - 1) * limit:page * limit],
+                    "meta": {"page": page, "limit": limit, "total": total, "totalPages": -(-total // limit)}}
         else:
             self.send_response(404)
             self.end_headers()
@@ -486,6 +503,19 @@ def main() -> int:
             rec("a local scanner fills the category Code Hardener did not cover",
                 rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
                 f"rc={rc} covered={covered} missing={res.get('missing')}")
+            env.fakes("gitleaks", "trivy", "bpc")
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "high", "scanner": "trivy"} for i in range(55)] \
+                + [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
+                           "secret_findings", "codehardener:s1", ch_env)
+            FakeCodeHardener.total_override = 60
+            env.fakes(*ALL_FAKES)  # its scan is then not used: the local scanners cover the categories
+            expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
+                           "critical_findings", "not the stated total 60", ch_env)
+            FakeCodeHardener.total_override = None
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
             env.fakes("gitleaks", "trivy", "bpc")
             expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
                            "hardening.lastScanId", ch_env)
@@ -803,10 +833,34 @@ def main() -> int:
                        {"FAKE_TRIVY_RESULTS": vuln})
         expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
             env, "critopen", state={"review_budget": {"open_items": [
-                {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "blocks_run"},
+                {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
                 {"id": "post_architect-r3-1", "severity": "HIGH", "status": "open"},
                 {"id": "post_qa-r1-0", "severity": "CRITICAL", "status": "resolved"}]}}),
             "critical_findings", "open_item:post_architect-r3-0")
+        # Review 3: a corrupt or off-schema review budget, a stopped run, a blocking item, a sloppy severity.
+        for label, name, state_text, item, needle in (
+                ("a truncated conductor-state.json", "rbtrunc", "{", "review_budget", "not a readable JSON object"),
+                ("review_budget.open_items as an object", "rbobj",
+                 {"review_budget": {"open_items": {"a": {"id": "X", "severity": "CRITICAL"}}}}, "review_budget",
+                 "open_items is not a list"),
+                ("review_budget as a string", "rbstr", {"review_budget": "CRITICAL"}, "review_budget",
+                 "is not an object"),
+                ("an open item without a severity", "rbnosev", {"review_budget": {"open_items": [{"id": "X"}]}},
+                 "review_budget", "no id or no severity"),
+                ("a severity of 'CRITICAL\\n'", "rbnl",
+                 {"review_budget": {"open_items": [{"id": "X", "severity": "CRITICAL\n"}]}}, "critical_findings",
+                 "open_item:X"),
+                ("an unrecognised severity", "rbodd",
+                 {"review_budget": {"open_items": [{"id": "X", "severity": "urgent"}]}}, "critical_findings",
+                 "open_item:X"),
+                ("a stopped run with a HIGH item that blocks it", "rbstop",
+                 {"review_budget": {"stopped": {"reason": "security-critical finding"}, "open_items": [
+                     {"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}, "review_budget",
+                 "stopped the run")):
+            p = make_project(env, name)
+            (p / "conductor-state.json").write_text(state_text if isinstance(state_text, str)
+                                                    else json.dumps(state_text))
+            expect_refused(env, label, p, item, needle)
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})
@@ -816,6 +870,36 @@ def main() -> int:
             rc == 1 and "exceptions[0]" in cfg and "exceptions[1]" in cfg
             and "secret_findings" in [m.get("item") for m in res.get("missing", [])] and tags(env, p) == [],
             f"rc={rc} missing={res.get('missing')}")
+        pfp = {"author": "Alice", "email": "alice@example.invalid"}
+        two = json.dumps([{"ruleId": "github-pat", "message": {"text": "s"}, "locations": loc("app.py", 1),
+                           "partialFingerprints": pfp},
+                          {"ruleId": "aws-key", "message": {"text": "s"}, "locations": loc("README.md", 3),
+                           "partialFingerprints": pfp}])
+        p = make_project(env, "fpexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "fingerprint:Alice", "reason": "all of Alice's"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": two})
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("a fingerprint exception (author 'Alice') is bad config and waives nothing",
+            rc == 1 and "config" in items and "secret_findings" in items and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        dup = json.dumps([{"ruleId": "generic-api-key", "message": {"text": "s"}, "locations": loc("app.py", 2)},
+                          {"ruleId": "generic-api-key", "message": {"text": "t"}, "locations": loc("app.py", 2)}])
+        p = make_project(env, "dupexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "one of them"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
+        cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
+        rec("an exception whose key matches two findings is refused as config and waives neither",
+            rc == 1 and "matches 2 findings" in cfg
+            and "secret_findings" in [m.get("item") for m in res.get("missing", [])], f"rc={rc} {res.get('missing')}")
+        sast = json.dumps([{"ruleId": "demo.os-system", "level": "error", "message": {"text": "x"},
+                            "locations": loc("app.py", 2)}])
+        expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",
+                       make_project(env, "sgcrit"), "critical_findings", "sarif:semgrep:demo.os-system@app.py:2",
+                       {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": "CRITICAL"})
+        expect_refused(env, "a trivy finding with no stated severity (counted as CRITICAL)",
+                       make_project(env, "trivyunknown"), "critical_findings", "severity not stated",
+                       {"FAKE_TRIVY_RESULTS": json.dumps([{"ruleId": "CVE-X", "message": {"text": "x"},
+                                                           "locations": loc("pyproject.toml", 1)}])})
         p = make_project(env, "staleexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:generic-api-key@old.py:9", "reason": "removed last release"}]})})
         rc, res = gate(env, p)
@@ -922,8 +1006,17 @@ def main() -> int:
                         {"ruleIndex": 1, "level": "error"}]}]}))
         got_f = mod.sarif_findings(crit, "trivy")
         rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 does not",
-            [(f["key"], f["critical"], f["fingerprints"]) for f in got_f]
-            == [("sarif:trivy:R1@a:3", True, ["fingerprint:abc123"]), ("sarif:trivy:R2@:0", False, [])], f"{got_f}")
+            [(f["key"], f["critical"]) for f in got_f]
+            == [("sarif:trivy:R1@a:3", True), ("sarif:trivy:R2@:0", False)], f"{got_f}")
+        bare = env.base / "bare.sarif"
+        bare.write_text(json.dumps({"runs": [{"results": [
+            {"ruleId": "R3", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "b"},
+                                                                  "region": {"startLine": 4, "startColumn": 7}}}],
+             "partialFingerprints": {"commitSha": "c0ffee"}}]}]}))
+        got_b = mod.sarif_findings(bare, "gitleaks", unknown_is_critical=False) + mod.sarif_findings(bare, "trivy")
+        rec("sarif_findings: column and commit join the key; unknown severity is CRITICAL unless a secrets scan",
+            [(f["key"], f["critical"]) for f in got_b]
+            == [("sarif:gitleaks:R3@b:4:7@c0ffee", False), ("sarif:trivy:R3@b:4:7@c0ffee", True)], f"{got_b}")
         chf = mod.codehardener_findings([{"id": "f9", "severity": "critical", "scanner": "gitleaks"},
                                          {"id": "f8", "severity": "high", "scanner": "opengrep"}])
         rec("codehardener_findings: severity critical and a secrets scanner are read",
