@@ -55,7 +55,7 @@ A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_
 python3 scripts/prd-intake.py check --prd PRD.md --project-root . --json
 ```
 
-Under `claude -p "/conductor-dev:conduct new --prd PRD.md"` the hook blocks a failing PRD before any model turn and prints the `PRD-*` lines, but `claude -p` still exits 0, so gate the pipeline on the script's exit code.
+Under `claude -p "/conductor-dev:conduct new --prd PRD.md"` the hook blocks a failing PRD before any model turn and prints the `PRD-*` lines, but `claude -p` still exits 0, so gate the pipeline on the script's exit code. A `claude -p` run is unattended ([UNATTENDED.md](UNATTENDED.md)), and in unattended mode a missing or empty Section 3.6 (`3.6`, `3.6.1`–`3.6.4`) does not fail the check: each part is listed on a `PRD-INTENT-TO-DERIVE` line and the conductor derives it from the rest of the PRD for sign-off. Pass `--mode unattended` to the script so the pipeline gate agrees; the default, `--mode interactive`, still fails on it.
 
 ## What happens on `new`
 

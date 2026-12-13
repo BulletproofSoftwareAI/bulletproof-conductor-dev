@@ -69,15 +69,26 @@ pi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pi)
 
 
-def run(args, cwd, stdin=None, timeout=20):
+RUN_MODE_VARS = ("CONDUCTOR_UNATTENDED", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT",
+                 "CLAUDE_CODE_SESSION_ID")
+
+
+def clean_env(**extra):
+    """The test's environment with no run-mode signal (the hook reads the run mode), plus extra."""
+    env = {k: v for k, v in os.environ.items() if k not in RUN_MODE_VARS}
+    env.update(extra)
+    return env
+
+
+def run(args, cwd, stdin=None, timeout=20, env=None):
     p = subprocess.run([sys.executable, str(SCRIPT)] + args, cwd=str(cwd), input=stdin,
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, timeout=timeout, env=env or clean_env())
     return p.returncode, p.stdout, p.stderr
 
 
-def hook(prompt, cwd, run_cwd=None):
+def hook(prompt, cwd, run_cwd=None, env=None):
     payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": str(cwd)})
-    return run(["hook"], run_cwd or cwd, stdin=payload)
+    return run(["hook"], run_cwd or cwd, stdin=payload, env=env)
 
 
 sections_doc = json.loads(SECTIONS.read_text())
@@ -381,6 +392,95 @@ try:
     p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input="not json", capture_output=True, text=True)
     rec("hook: unreadable hook input passes through (the command re-runs the check)", p.returncode == 0 and not p.stdout)
 
+    # ------------------------------------------------------------ unattended: Section 3.6 is derived
+    # PR #23 refused a PRD without Section 3.6 in every mode, so an unattended --prd run never
+    # reached the derivation in scripts/intent-intake.py. In unattended mode only, a missing or
+    # empty 3.6 / 3.6.1-3.6.4 is reported as PRD-INTENT-TO-DERIVE and the check still passes.
+    intent_labels = [l for l in labels if l.split(" ", 1)[0] == "3.6" or l.startswith("3.6.")]
+    no_intent = "\n".join(l for i, l in enumerate(lines) if not 68 <= i < 88)
+    rec("fixture: the no-intent PRD lacks exactly 3.6 and 3.6.1-3.6.4",
+        sorted(pi.section_label(m) for m in pi.check_sections(no_intent, sections)[0]) == sorted(intent_labels)
+        and len(intent_labels) == 5, repr(intent_labels))
+    (proj / "no-intent.md").write_text(no_intent)
+    code, out, err = run(["check", "--prd", "no-intent.md"], proj)
+    rec("interactive (default): a PRD without Section 3.6 still fails with exit 1, unchanged",
+        code == 1 and err.count("PRD-MISSING-SECTION 3.6") == 5 and "PRD-INTENT-TO-DERIVE" not in err, f"rc={code} {err[:300]}")
+    code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "interactive"], proj)
+    rec("--mode interactive: a PRD without Section 3.6 fails with exit 1", code == 1 and "PRD-MISSING-SECTION 3.6" in err,
+        f"rc={code} {err[:300]}")
+    code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "unattended"], proj)
+    rec("--mode unattended: a PRD without Section 3.6 passes, each part named PRD-INTENT-TO-DERIVE",
+        code == 0 and out.count("PRD-INTENT-TO-DERIVE 3.6") == 5 and "PRD-CHECK PASS no-intent.md" in out
+        and "61/66" in out and "PRD-MISSING-SECTION" not in out + err, f"rc={code} {out}{err}")
+    code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "unattended", "--json"], proj)
+    res = json.loads(out) if out.strip().startswith("{") else {}
+    rec("--mode unattended --json: result pass, missing [], intent_to_derive lists 3.6 and its four parts",
+        code == 0 and res.get("result") == "pass" and res.get("missing") == []
+        and [d.get("number") for d in res.get("intent_to_derive", [])] == ["3.6", "3.6.1", "3.6.2", "3.6.3", "3.6.4"],
+        out[:300])
+    code, out, err = run(["check", "--prd", "partial.md", "--mode", "unattended"], proj)
+    rec("--mode unattended: other missing sections still fail; only 3.6.2 moves to PRD-INTENT-TO-DERIVE",
+        code == 1 and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
+        and "PRD-INTENT-TO-DERIVE 3.6.2" in err and "3 of 66 required sections missing or empty" in err, f"rc={code} {err[:400]}")
+    tbd_intent = complete.replace(
+        "Notes API, trade-off rules: the service stores short text notes per user behind an authenticated JSON API.", "TBD")
+    (proj / "tbd-intent.md").write_text(tbd_intent)
+    code, out, err = run(["check", "--prd", "tbd-intent.md", "--mode", "unattended", "--json"], proj)
+    res = json.loads(out) if out.strip().startswith("{") else {}
+    rec("--mode unattended: an empty (TBD) 3.6.2 is derived too, recorded as empty",
+        tbd_intent != complete and code == 0 and res.get("empty") == []
+        and res.get("intent_to_derive") == [{"number": "3.6.2", "title": "Trade-Off Rules", "state": "empty"}], out[:300])
+    code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "headless"], proj)
+    rec("--mode accepts only interactive or unattended", code == 2, f"rc={code}")
+    INTAKE = ROOT / "scripts" / "intent-intake.py"
+    p3 = subprocess.run([sys.executable, str(INTAKE), "--prd", str(proj / "no-intent.md"), "--mode", "unattended"],
+                        capture_output=True, text=True, env=clean_env())
+    handoff = json.loads(p3.stdout) if p3.stdout.strip().startswith("{") else {}
+    rec("hand-off: scripts/intent-intake.py derives the intent for the PRD that passed unattended intake",
+        p3.returncode == 0 and handoff.get("action") == "derive"
+        and handoff.get("derived_intent", {}).get("sign_off_required") is True, p3.stdout[:300] + p3.stderr[:200])
+
+    code, out, err = hook("/conductor-dev:conduct --unattended new --prd no-intent.md", proj)
+    blk = json.loads(out.split("prd_intake=", 1)[1]) if "prd_intake=" in out else {}
+    rec("hook: /conduct --unattended new --prd (flag before new) is checked and passes with Section 3.6 to derive",
+        code == 0 and "PRD-CHECK PASS no-intent.md" in out and out.count("PRD-INTENT-TO-DERIVE") == 5
+        and blk.get("intent_to_derive") == ["3.6", "3.6.1", "3.6.2", "3.6.3", "3.6.4"], f"rc={code} {out}{err}")
+    code, out, err = hook("/conduct new --prd no-intent.md Build it --unattended", proj)
+    rec("hook: --unattended after the description works too", code == 0 and "PRD-CHECK PASS" in out, f"rc={code} {err}")
+    code, out, err = hook("/conduct new --prd no-intent.md", proj, env=clean_env(CONDUCTOR_UNATTENDED="1"))
+    rec("hook: CONDUCTOR_UNATTENDED=1 with no flag derives", code == 0 and "PRD-INTENT-TO-DERIVE" in out, f"rc={code} {err}")
+    code, out, err = hook("/conduct new --prd no-intent.md", proj,
+                          env=clean_env(CLAUDE_CODE_ENTRYPOINT="sdk-cli", CLAUDE_CODE_SESSION_ATTENDED="0"))
+    rec("hook: claude -p (sdk-cli, SESSION_ATTENDED=0) derives", code == 0 and "PRD-INTENT-TO-DERIVE" in out, f"rc={code} {err}")
+    code, out, err = hook("/conduct --interactive new --prd no-intent.md", proj, env=clean_env(CONDUCTOR_UNATTENDED="1"))
+    rec("hook: --interactive wins over CONDUCTOR_UNATTENDED=1 and refuses the PRD (exit 2)",
+        code == 2 and err.count("PRD-MISSING-SECTION 3.6") == 5, f"rc={code} {err[:300]}")
+    code, out, err = hook("/conduct --unattended --interactive new --prd no-intent.md", proj)
+    rec("hook: both flags given -> interactive, refused", code == 2 and "PRD-MISSING-SECTION 3.6" in err, f"rc={code}")
+    code, out, err = hook("/conduct new --prd no-intent.md", proj,
+                          env=clean_env(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_CODE_SESSION_ATTENDED="1"))
+    rec("hook: an interactive session still refuses a PRD without Section 3.6 (exit 2)",
+        code == 2 and err.count("PRD-MISSING-SECTION 3.6") == 5 and out == "", f"rc={code} {err[:300]}")
+    code, out, err = hook("/conductor-dev:conduct --unattended new --prd nope.md", proj)
+    rec("hook: the mode flag before new does not let a --prd prompt skip the check", code == 2 and "PRD-NOT-FOUND" in err,
+        f"rc={code} {out}{err}")
+    code, out, err = hook("/conduct --unattended new --prd ../outside/PRD.md", proj)
+    rec("hook: an unattended --prd prompt is still refused outside the project",
+        code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err, f"rc={code} {err}")
+    code, out, err = hook("/conduct --unattended new Build it --prd PRD.md", proj)
+    rec("hook: an unattended prompt with --prd later is still PRD-USAGE", code == 2 and "PRD-USAGE" in err, f"rc={code} {err}")
+    code, out, err = hook("/conduct --unattended new Build a notes API", proj)
+    rec("hook: an unattended plain new still passes through untouched", code == 0 and out == "" and err == "", f"{code} {out}{err}")
+    saved = pi.RUN_MODE
+    try:
+        pi.RUN_MODE = str(work / "no-such-run-mode.sh")
+        rec("hook: when run-mode.sh cannot run, the mode is interactive (the PRD is refused, never waved through)",
+            pi.detect_mode("") == "interactive" and pi.detect_mode("unattended") == "interactive")
+    finally:
+        pi.RUN_MODE = saved
+    rec("detect_mode: the flag word is passed to run-mode.sh", pi.detect_mode("unattended") == "unattended"
+        and pi.detect_mode("interactive") == "interactive")
+
     # ------------------------------------------------------------ internal error
     bad = work / "bad-sections.json"
     bad.write_text(json.dumps({"template_id": "prd/v0", "sections": []}))
@@ -425,6 +525,16 @@ try:
             rec("a failed PRD cannot be recorded as prd_intake", False)
         except jsonschema.ValidationError:
             rec("a failed PRD cannot be recorded as prd_intake", True)
+        try:
+            jsonschema.validate(dict(good, intent_to_derive=["3.6", "3.6.1", "3.6.2", "3.6.3", "3.6.4"]), sub)
+            rec("prd_intake may record the Section 3.6 parts an unattended run derives", True)
+        except jsonschema.ValidationError as exc:
+            rec("prd_intake may record the Section 3.6 parts an unattended run derives", False, exc.message)
+        try:
+            jsonschema.validate(dict(good, intent_to_derive=["7.3"]), sub)
+            rec("intent_to_derive accepts only Section 3.6 parts", False)
+        except jsonschema.ValidationError:
+            rec("intent_to_derive accepts only Section 3.6 parts", True)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

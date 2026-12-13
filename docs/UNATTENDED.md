@@ -43,6 +43,10 @@ The derived block comes from the PRD itself, and the same PRD always gives the s
 
 The block is marked `derived: true` and carries `derived_from` (the PRD headings used), `derived_fields`, `sign_off_required: true` and `derivation_notes` (for example, that the PRD names no users). When Section 3.6 is only partly filled, the parts it does fill are kept, and only the missing parts are derived. The PRD is read as text only: nothing from it is executed or put on a command line, and each copied item is cut to 300 characters.
 
+### Starting from a PRD file (`/conduct new --prd`)
+
+`scripts/prd-intake.py` checks a `--prd` file's sections before anything starts (`commands/conduct.md`). In interactive mode a missing or empty `3.6`, `3.6.1`, `3.6.2`, `3.6.3` or `3.6.4` fails that check, as before. In unattended mode those five parts are the one exception: each is reported on a `PRD-INTENT-TO-DERIVE` line, the check passes if every other section is there, and `prd_intake.intent_to_derive` lists them. Step 4b then derives them as described above. Every other missing or empty section still fails the check in both modes. The intake hook decides the mode with `scripts/run-mode.sh`, using the `--unattended` or `--interactive` word wherever it appears in the arguments (both given counts as interactive); if the script cannot run, the hook treats the run as interactive. For a CI gate, pass `--mode unattended` to `prd-intake.py check`.
+
 ## Ask points
 
 Each place in the prompts where the conductor or an agent would ask, confirm with, escalate to or wait for a person is listed in a table. For conductor-dev the table is `data/unattended-ask-points.json`; the kernel's own points are in conductor-kernel `lib/unattended-ask-points.json`. Each entry has one of three behaviours:
