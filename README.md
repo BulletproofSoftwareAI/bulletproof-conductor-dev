@@ -262,7 +262,9 @@ Otherwise it refuses and lists each missing item by name. A scanner or `bpc` tha
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
 shows at least one passing test. The tests and scanners run in the working tree, so the
 gate also refuses uncommitted changes and ignored files other than installed dependencies,
-virtual environments, tool caches and local env files. In its own directories it accepts only
+virtual environments, tool caches and local env files. Python bytecode (`__pycache__/`, `*.pyc`)
+outside a virtual environment is refused, because Python can run it instead of the committed
+source. In its own directories it accepts only
 the files it writes, by name, so a planted `conftest.py` there is refused. The project's tests, build and scanners
 never see the gate's own credentials (`CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE`,
 `CODEHARDENER_API_KEY`).

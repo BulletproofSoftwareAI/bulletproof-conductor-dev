@@ -607,6 +607,24 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("ignored node_modules/, .env and *.egg-info/ do not block the tag",
             rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        # An ignored __pycache__ file whose header matches app.py (mtime and size) holds other code: Python
+        # runs it instead of the committed source, so a failing commit would pass. Refused.
+        from importlib._bootstrap_external import _code_to_timestamp_pyc
+        p = make_project(env, "plantedpyc", failing=True, extra={".gitignore": "__pycache__/\n"})
+        st = (p / "app.py").stat()
+        code = compile("def shorten(url):\n    return 'nope'\n", str(p / "app.py"), "exec")
+        # Built by hand: cache_from_source follows a PYTHONPYCACHEPREFIX the gate's subprocesses do not get.
+        pyc = p / "__pycache__" / f"app.{sys.implementation.cache_tag}.pyc"
+        pyc.parent.mkdir()
+        pyc.write_bytes(bytes(_code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)))
+        used = subprocess.run([sys.executable, "-c", "import app; print(app.shorten('https://example.com'))"],
+                              cwd=p, env=env.environ(), capture_output=True, text=True).stdout.strip()
+        rec("planted .pyc: Python runs it instead of app.py (the attack is real)", used == "nope", f"got {used!r}")
+        expect_refused(env, "an ignored __pycache__/ .pyc whose header matches the source", p, "clean_tree",
+                       "__pycache__")
+        p = make_project(env, "sourcelesspyc", extra={".gitignore": "*.pyc\n"})
+        (p / "helper.pyc").write_bytes(bytes(_code_to_timestamp_pyc(compile("X = 1\n", "helper.py", "exec"), 0, 0)))
+        expect_refused(env, "an ignored lone helper.pyc (importable as helper)", p, "clean_tree", "helper.pyc")
         # conductor-state.json is exempt from the clean-tree check, so it cannot waive the API docs.
         p = make_project(env, "stateapioff", api_doc=False, state={"project_characteristics": {"has_api": False}})
         expect_refused(env, "has_api=false in conductor-state.json on a FastAPI project", p, "api_docs", "fastapi")

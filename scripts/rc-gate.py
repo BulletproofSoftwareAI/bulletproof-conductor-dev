@@ -118,10 +118,15 @@ CONDUCTOR_CACHE = re.compile(
 # being in the tagged commit; the gate refuses those. Accepted: installed
 # dependencies and virtual environments (trusted as installed; the dependency scan
 # covers their manifests), tool caches, editor folders, coverage output, and local
-# .env configuration (read only if committed code chooses to read it).
-IGNORED_OK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+# .env configuration (read only if committed code chooses to read it). Python
+# bytecode outside them (__pycache__/, *.pyc, *.pyo, *.pyd) is refused: Python runs a
+# __pycache__ file whose header matches the source instead of the source, and imports
+# a lone foo.pyc as module foo, so either could replace the committed code.
+IGNORED_OK_DIRS = {"node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache",
                    ".hypothesis", ".tox", ".nox", ".nyc_output", "htmlcov", "coverage", ".idea", ".vscode"}
-IGNORED_OK_FILE = re.compile(r"^(\.DS_Store|Thumbs\.db|.*\.py[cod]|\.coverage(\..*)?|\.env(\..*)?)$")
+IGNORED_OK_FILE = re.compile(r"^(\.DS_Store|Thumbs\.db|\.coverage(\..*)?|\.env(\..*)?)$")
+# Set for every project process the gate starts, so a gate run leaves no bytecode for the next run to refuse.
+NO_BYTECODE = {"PYTHONDONTWRITEBYTECODE": "1"}
 IGNORED_OK_DIR_SUFFIX = (".egg-info",)
 # Credentials the gate itself uses. They are removed from the environment of the
 # project's tests, build and scanners, which run the project's own code.
@@ -524,7 +529,7 @@ class Gate:
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-m", "coverage", "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
+        rc, out = run([py, "-B", "-m", "coverage", "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
                       log=log, env=env, timeout=timeout)
         self.byproducts.append(log)
         res["log"] = rel(self.root, log)
@@ -570,7 +575,7 @@ class Gate:
         log = self.out / "tests-node.log"
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true"}, timeout=timeout)
+        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -601,7 +606,7 @@ class Gate:
         log = self.out / "tests-configured.log"
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run(argv, self.root, log=log, timeout=timeout)
+        rc, out = run(argv, self.root, log=log, env=NO_BYTECODE, timeout=timeout)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -919,7 +924,8 @@ class Gate:
         build = self.config.get("build_command")
         if build:
             log = self.out / "build.log"
-            rc, _ = run(list(build), self.root, log=log, timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"])
+            rc, _ = run(list(build), self.root, log=log, env=NO_BYTECODE,
+                        timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"])
             self.byproducts.append(log)
             if rc != 0:
                 self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
