@@ -520,7 +520,7 @@ def format_text(res) -> str:
     out += [f"PRD-INTENT-TO-DERIVE {section_label(d)} ({d['state']}): unattended run; Phase 1 step 4b derives it "
             "with scripts/intent-intake.py, marked derived: true for human sign-off" for d in derive]
     out += [f"PRD-INTENT-MISSING {section_label(a)} ({a['state']}): warning, not a failure; interactive run, "
-            "so the operator will be asked for it at Phase 1 step 4b (scripts/intent-intake.py action ask)" for a in ask]
+            "so the operator will be asked for it at Phase 1 step 4b unless scripts/intent-intake.py can read it from the PRD text" for a in ask]
     if res["result"] == "pass":
         n = res["required_sections"]
         if derive:
