@@ -317,7 +317,10 @@ commit pins and nothing of the working tree.
   the operator's `PATH` skipping every directory inside the working tree, an activated
   environment, or any other virtualenv or conda environment (a `pyvenv.cfg` or `conda-meta` at or
   above it); a tool found only there is refused, naming where it was found. A script that calls
-  another tool by name gets only these. A `test_command` whose executable resolves
+  another tool by name gets only these: list such tools (bare names, e.g. `jq`, `make`,
+  `docker`) in `.conductor/rc-gate.json`'s `extra_tools`, and each is resolved and linked the
+  same way (a name with a path is a config error). A test or build that exits 127 or prints
+  "command not found" is refused naming the missing command and this key. A `test_command` whose executable resolves
   inside the working tree or such an environment, or any of whose arguments (a `sh -c` string
   included) names a path inside an activated environment, is refused. The gate run by a conda
   environment's python (its prefix has `conda-meta`, or is `$CONDA_PREFIX`) is refused: a
@@ -414,7 +417,7 @@ digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the e
 L1**: Build L2 needs provenance signed by a hosted build platform, so the gate does not claim it.
 `/conduct rc` runs the same gate on demand. Rules and the remediation loop are in
 [`commands/conduct.md`](commands/conduct.md), "Release Candidate Gate". Optional per-project
-settings (`test_command`, `coverage_report`, `min_coverage`, `api`, `build_command`, `artifacts`)
+settings (`test_command`, `coverage_report`, `min_coverage`, `api`, `build_command`, `artifacts`, `extra_tools`)
 go in `.conductor/rc-gate.json`.
 
 ## Hookify Enforcement (operator-authored, not shipped)

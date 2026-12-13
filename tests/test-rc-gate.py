@@ -1398,6 +1398,40 @@ def main() -> int:
                        {"PATH": f"{plain}:{env.fakebin}:{env.sysbin}"})
         rec("control: the same test_command from a plain directory on PATH is linked into the tests' PATH: tagged",
             rc == 0, f"rc={rc} {res.get('missing')}")
+        # A tool a script calls by name is on the tests' PATH only when .conductor/rc-gate.json's extra_tools
+        # declares it; it is resolved like the gate's own tools. rcg-jq-zz9 stands in for jq (some systems ship
+        # /usr/bin/jq, which SYSTEM_PATH already allows).
+        jqdir = env.base / "jq-tools"
+        jqdir.mkdir()
+        (jqdir / "rcg-jq-zz9").write_text((outer / "bin" / "rcg-outer-check").read_text())
+        (jqdir / "rcg-jq-zz9").chmod(0o755)
+        jqpath = {"PATH": f"{jqdir}:{env.fakebin}:{env.sysbin}"}
+
+        def jqcfg(extra_tools=None):
+            c = {"test_command": ["sh", "-c", "rcg-jq-zz9"], "coverage_report": "cov/lcov.info"}
+            if extra_tools is not None:
+                c["extra_tools"] = extra_tools
+            return {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps(c)}
+
+        expect_refused(env, "a script that calls jq, not declared in extra_tools", make_project(
+            env, "jqundeclared", tests=False, extra=jqcfg()), "tests", "'rcg-jq-zz9' was not found", jqpath)
+        rc, res = gate(env, make_project(env, "jqundeclared2", tests=False, extra=jqcfg()), jqpath)
+        rec("the refusal for an undeclared tool points to extra_tools",
+            "extra_tools" in " ".join(m.get("detail", "") for m in res.get("missing", [])), f"{res.get('missing')}")
+        rc, res = gate(env, make_project(env, "jqdeclared", tests=False, extra=jqcfg(["rcg-jq-zz9"])), jqpath)
+        rec("jq declared in extra_tools is linked into the tests' PATH: tagged", rc == 0 and res.get("checks", {}).get(
+            "install", {}).get("extra_tools", {}).get("rcg-jq-zz9") == str(jqdir / "rcg-jq-zz9"), f"rc={rc} {res.get('missing')}")
+        expect_refused(env, "an extra_tools entry with a slash", make_project(
+            env, "jqslash", tests=False, extra=jqcfg(["bin/rcg-jq-zz9"])), "config", "extra_tools must be", jqpath,
+            also=("tests",))
+        jqvenv = env.base / "jq-active-venv"
+        (jqvenv / "bin").mkdir(parents=True)
+        (jqvenv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (jqvenv / "bin" / "rcg-jq-zz9").write_text((jqdir / "rcg-jq-zz9").read_text())
+        (jqvenv / "bin" / "rcg-jq-zz9").chmod(0o755)
+        expect_refused(env, "an extra_tools entry found only inside the activated virtualenv", make_project(
+            env, "jqvenvonly", tests=False, extra=jqcfg(["rcg-jq-zz9"])), "tests", "rcg-jq-zz9 was found only at",
+            {"VIRTUAL_ENV": str(jqvenv), "PATH": f"{jqvenv}/bin:{env.fakebin}:{env.sysbin}"})
         # A virtualenv on PATH but not activated (no VIRTUAL_ENV): its executables are refused as a test_command.
         shg = {**bare, ".conductor/rc-gate.json": json.dumps({
             "test_command": [f"{opv}/bin/pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}

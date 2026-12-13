@@ -52,7 +52,7 @@ then, for each category that scan did not cover, the local scanner: semgrep
 Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
-   "artifacts": ["dist/*.whl", ...]}
+   "artifacts": ["dist/*.whl", ...], "extra_tools": ["jq", "make", ...]}
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
@@ -220,6 +220,9 @@ CACHE_ENV = "CONDUCTOR_RC_CACHE_DIR"
 # nothing else of the operator's PATH: the fresh virtualenv's bin, the checkout's node_modules/.bin, the gate's own
 # tool directory (a link to each tool the gate resolved, Gate.find_tool) and SYSTEM_PATH.
 ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
+# A name in .conductor/rc-gate.json's extra_tools: a bare command, no path. Each one is resolved like the gate's
+# own tools (Gate.find_tool) and linked into its tool directory, so a test or build script can call it by name.
+TOOL_NAME = re.compile(r"[A-Za-z0-9._+-]+")
 # The fixed system directories at the end of every project process's PATH.
 SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
                else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
@@ -947,6 +950,11 @@ class Gate:
             problems.append("min_coverage must be a number from 0 to 100")
         if data.get("api") is not None and not isinstance(data.get("api"), bool):
             problems.append("api must be true or false")
+        extra = data.get("extra_tools")
+        if extra is not None and not (isinstance(extra, list) and all(
+                isinstance(t, str) and TOOL_NAME.fullmatch(t) and t.strip(".") for t in extra)):
+            problems.append("extra_tools must be a list of bare command names ([A-Za-z0-9._+-]+, no path or "
+                            "slash), each found on PATH like the gate's own tools")
         if problems:
             self.miss("config", f"{CONFIG_FILE}: " + "; ".join(problems))
             return
@@ -1090,7 +1098,15 @@ class Gate:
         info: dict[str, Any] = {}
         self.checks["install"] = info
         problems: list[str] = []
-        if self._is_python():
+        extra: dict[str, str] = {}
+        for tool in self.config.get("extra_tools") or []:
+            found = self.find_tool(tool)
+            if found is None:
+                problems.append(self.tool_missing(tool, f"{CONFIG_FILE}'s extra_tools names {tool!r}, which is not "
+                                                        "on PATH; install it, or remove it from extra_tools"))
+            else:
+                extra[tool] = found
+        if self._is_python() and not problems:
             problems += self._install_python(info)
         if not problems and (self.work / "package.json").is_file():
             problems += self._install_node(info)
@@ -1105,6 +1121,8 @@ class Gate:
                 self.expected_outputs += new
                 if new:
                     info["outputs"] = new[:50]
+        if extra:
+            info["extra_tools"] = extra
         for p in problems:
             self.miss("tests", p)
         return not problems
@@ -1481,8 +1499,8 @@ class Gate:
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
-            res.update(passed=False, detail="the test run timed out or could not start" if rc is None
-                       else f"{manager} test failed (exit {rc})")
+            res.update(passed=False, detail=("the test run timed out or could not start" if rc is None
+                                             else f"{manager} test failed (exit {rc})") + missing_command_hint(rc, out))
             return res
         if not self._counted(res, out, f"{manager} test"):
             return res
@@ -1509,6 +1527,8 @@ class Gate:
         if found is None:
             if cmd in self.tool_shadowed:
                 return f"test_command's {self.tool_missing(cmd, '')}"
+            if TOOL_NAME.fullmatch(cmd):
+                return f"test_command's {cmd!r} could not start{missing_command_hint(127, f'{cmd}: not found')}"
             return None  # the run fails to start and says so
         res["command"] = found
         real = os.path.realpath(found)
@@ -1647,8 +1667,8 @@ class Gate:
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
-            res.update(passed=False, detail="the test run timed out or could not start" if rc is None
-                       else f"test_command failed (exit {rc})")
+            res.update(passed=False, detail=("the test run timed out or could not start" if rc is None
+                                             else f"test_command failed (exit {rc})") + missing_command_hint(rc, out))
             return res
         if not self._counted(res, out, "test_command"):
             return res
@@ -2130,13 +2150,15 @@ class Gate:
         self.artifacts.append(src)
         build = self.config.get("build_command")
         if build:
-            self.resolve_command(build[0])
+            unresolved = self.resolve_command(build[0]) is None
             log = self.out / "build.log"
-            rc, _ = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env()},
-                        timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
+            rc, bout = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env()},
+                           timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
             self.byproducts.append(log)
             if rc != 0:
-                self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
+                hint = missing_command_hint(127, f"{build[0]}: not found") if rc is None and unresolved \
+                    else missing_command_hint(rc, bout)
+                self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}{hint}")
                 return
         # The build ran in the checkout, which is removed at the end: its artifacts are kept in the evidence.
         art_dir = self.out / "artifacts"
@@ -2381,6 +2403,21 @@ def pyproject_value(text: str, key: str) -> str | None:
         if m and section in ("project", "tool.poetry") and section not in found:
             found[section] = m.group(1)
     return found.get("project") or found.get("tool.poetry")
+
+
+MISSING_COMMAND = re.compile(r"(?:^|[\s:'\"])([A-Za-z0-9._+-]+)'?: (?:command )?not found\b|"
+                             r"env: '?([A-Za-z0-9._+-]+)'?: No such file or directory")
+
+
+def missing_command_hint(rc: int | None, out: str) -> str:
+    """For a run that exited 127 or printed a shell's "command not found", the command it could not find and the
+    extra_tools key that puts such a tool on the project processes' PATH; "" otherwise."""
+    names = list(dict.fromkeys(a or b for a, b in MISSING_COMMAND.findall(out or "")))
+    if rc != 127 and not names:
+        return ""
+    what = ", ".join(repr(n) for n in names[:3]) if names else "a command"
+    return (f" ({what} was not found: project processes get only the tools the gate resolved on PATH; if the "
+            f"project needs it, list it in {CONFIG_FILE}'s extra_tools)")
 
 
 def operator_env_vars() -> list[str]:
