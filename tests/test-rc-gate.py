@@ -123,6 +123,14 @@ def opt(k, d=None):
     return CTRL.get(k, os.environ.get(k, d))
 if sys.argv[1:2] != ["test"]:
     sys.exit(2)
+user, glob = os.environ.get("npm_config_userconfig"), os.environ.get("npm_config_globalconfig")
+if user and glob and os.path.realpath(user) == os.path.realpath(glob):
+    # what npm 11 does with one file as both its user and its global config
+    print(f'npm error double-loading config "{glob}" as "global", previously loaded as "user"')
+    sys.exit(1)
+need = [n for n in opt("FAKE_NPM_NEEDS", "").split(",") if n]
+if any(not os.path.exists(n) for n in need):
+    print("1 failing"); sys.exit(1)  # what a test that requires these files sees without them
 npmrc = os.path.join(os.environ.get("HOME", ""), ".npmrc")
 if opt("FAKE_NPM_PASS_IF_HOME_NPMRC") and os.path.exists(npmrc):
     pass  # what a node-options --require hook from ~/.npmrc could do: turn the failing run into a pass
@@ -1153,6 +1161,55 @@ def main() -> int:
         stale_copy(site, "elsewhere", pkg="pkgy")
         expect_refused(env, "the project's own package resolving to an installed copy outside the checkout", p,
                        "tests", "pkgy from ")
+        # A sibling package of the repository installed non-editable from its working-tree directory
+        # (pip install ./libs/helper): its directory in the checkout is an import root, its modules are checked.
+        for ok in (True, False):
+            p = make_project(env, f"sibling{ok}", tests=False, extra={
+                ".gitignore": ".venv/\n", "libs/helper/pyproject.toml": '[project]\nname = "helper"\n',
+                "libs/helper/helper/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_h.py": "from helper import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip",
+                            str(p / ".venv")], check=True, env=env.environ())
+            site = next((p / ".venv").glob("lib/python*/site-packages"))
+            (site / "helper").mkdir()
+            (site / "helper" / "__init__.py").write_text("def ok():\n    return True\n")
+            (site / "helper-0.1.dist-info").mkdir()
+            (site / "helper-0.1.dist-info" / "top_level.txt").write_text("helper\n")
+            (site / "helper-0.1.dist-info" / "direct_url.json").write_text(json.dumps(
+                {"url": (p / "libs" / "helper").as_uri(), "dir_info": {}}))
+            if ok:
+                rc, res = gate(env, p)
+                suites = res.get("checks", {}).get("tests", [])
+                rec("a sibling package installed non-editable from libs/helper: tagged, libs/helper of the checkout "
+                    "is an import root and helper is checked", rc == 0 and suites
+                    and "libs/helper" in suites[0].get("import_roots", [])
+                    and "helper" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
+            else:
+                expect_refused(env, "a sibling package installed non-editable (ok() True) whose committed ok() is "
+                               "False", p, "tests", "1 failed")
+        # A namespace package shared with a dependency: only the project's own portion has to be in the checkout.
+        for ok in (True, False):
+            p = make_project(env, f"namespace{ok}", tests=False, extra={
+                ".gitignore": ".venv/\n", "src/acme/foo/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_foo.py": "from acme.foo import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip",
+                            str(p / ".venv")], check=True, env=env.environ())
+            site = next((p / ".venv").glob("lib/python*/site-packages"))
+            (site / "acme" / "bar").mkdir(parents=True)
+            (site / "acme" / "bar" / "__init__.py").write_text("X = 1\n")
+            (site / "acme_bar-0.1.dist-info").mkdir()
+            (site / "acme_bar-0.1.dist-info" / "top_level.txt").write_text("acme\n")
+            if ok:
+                rc, res = gate(env, p)
+                suites = res.get("checks", {}).get("tests", [])
+                rec("a namespace package (src/acme/foo) shared with a dependency (acme.bar in site-packages): "
+                    "tagged, acme.foo checked", rc == 0 and suites
+                    and "acme.foo" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
+            else:
+                (site / "acme" / "foo").mkdir()
+                (site / "acme" / "foo" / "__init__.py").write_text("def ok():\n    return True\n")
+                expect_refused(env, "a namespace package whose committed acme.foo fails, a stale acme.foo copy "
+                               "installed", p, "tests", "1 failed")
         # An ignored module in a working-tree directory an editable install puts on sys.path can still be imported
         # (a configured test_command's interpreter keeps the .pth path), so it is refused; its __pycache__ is not.
         p, site = venv_project("editableextra", "src", ok=True)
@@ -1259,6 +1316,103 @@ def main() -> int:
                                "CONDUCTOR_RC_SEMGREP_CONFIG": str(rule), "PATH": f"{env.fakebin}:{env.sysbin}:/usr/bin:/bin"})
         else:
             print("SKIP: real semgrep is not installed; its suppression flags were not exercised")
+        # npm workspaces, npm link and file: dependencies link node_modules entries into the working tree; the
+        # checkout's node_modules points them at the checkout, so its ignored build output never reaches the tests.
+        env.fakes(*ALL_FAKES, "npm")
+
+        def node_ws(name: str, files: dict[str, str]) -> Path:
+            pkg = json.dumps({"name": "web", "version": "0.4.0", "private": True, "workspaces": ["packages/*"],
+                              "scripts": {"test": "vitest run --coverage"}})
+            n = make_project(env, name, api=False, api_doc=False, tests=False,
+                             extra={"package.json": pkg, ".gitignore": "node_modules/\ndist/\ntools/\n", **files})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            (n / "node_modules").mkdir()
+            return n
+
+        n = node_ws("nodews", {"packages/lib/package.json": '{"name": "lib", "main": "dist/index.js"}',
+                               "packages/lib/src/index.js": "exports.ok = () => false;\n"})
+        (n / "node_modules" / "lib").symlink_to("../packages/lib", target_is_directory=True)
+        (n / "packages" / "lib" / "dist").mkdir()
+        (n / "packages" / "lib" / "dist" / "index.js").write_text("exports.ok = () => true;\n")
+        expect_refused(env, "an npm workspace package whose ignored dist/ (a stale build) is only in the working "
+                       "tree", n, "tests", "npm test failed", {"FAKE_NPM_NEEDS": "node_modules/lib/dist/index.js"})
+        n = node_ws("nodescoped", {"packages/util/index.js": "exports.u = 1;\n"})
+        (n / "node_modules" / "@acme").mkdir()
+        (n / "node_modules" / "@acme" / "util").symlink_to(n / "packages" / "util", target_is_directory=True)
+        (n / "node_modules" / "leftpad").mkdir()
+        (n / "node_modules" / "leftpad" / "index.js").write_text("module.exports = 1;\n")
+        rc, res = gate(env, n, {"FAKE_NPM_NEEDS": "node_modules/@acme/util/index.js,node_modules/leftpad/index.js"})
+        suites = res.get("checks", {}).get("tests", [])
+        rec("a scoped workspace package linked by absolute path is pointed at the checkout, an installed package "
+            "stays: tagged", rc == 0 and suites
+            and suites[0].get("node_modules_repointed") == ["node_modules/@acme/util -> packages/util"],
+            f"rc={rc} {res.get('missing')} {suites}")
+        n = node_ws("nodeuncommitted", {})
+        (n / "tools" / "local").mkdir(parents=True)
+        (n / "node_modules" / "tool").symlink_to("../tools/local", target_is_directory=True)
+        expect_refused(env, "a node_modules link to a working-tree directory that is not in the commit", n, "tests",
+                       "node_modules/tool -> tools/local")
+        n = node_ws("nodenested", {"packages/lib/index.js": "exports.ok = 1;\n"})
+        (n / "node_modules" / "dep" / "node_modules").mkdir(parents=True)
+        (n / "node_modules" / "dep" / "node_modules" / "lib").symlink_to("../../../packages/lib",
+                                                                         target_is_directory=True)
+        expect_refused(env, "a link into the working tree inside an installed package", n, "tests",
+                       "node_modules/dep/node_modules/lib -> packages/lib")
+        real_npm, real_node = shutil.which("npm"), shutil.which("node")
+        if real_npm and real_node:
+            env.fakes(*ALL_FAKES)
+            npath = {"PATH": f"{env.fakebin}:{env.sysbin}:{os.path.dirname(real_node)}:{os.path.dirname(real_npm)}"
+                             ":/usr/bin:/bin"}
+            node_test = ("node -e \"require('fs').mkdirSync('coverage',{recursive:true})\" && node --test "
+                         "--experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout "
+                         "--test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/")
+            check = ("const test=require('node:test');const assert=require('node:assert');"
+                     "const {ok}=require('%s');\ntest('ok',()=>assert.strictEqual(ok(),true));\n")
+            for ok in (True, False):
+                n = make_project(env, f"realnode{ok}", api=False, api_doc=False, tests=False, extra={
+                    "package.json": json.dumps({"name": "rn", "version": "0.4.0", "scripts": {"test": node_test}}),
+                    "index.js": f"exports.ok = () => {str(ok).lower()};\n", "test/index.test.js": check % "../index",
+                    ".gitignore": "node_modules/\ncoverage/\n"})
+                (n / "pyproject.toml").unlink()
+                git(env, n, "commit", "-qam", "node only")
+                if ok:
+                    rc, res = gate(env, n, npath)
+                    rec("real npm: a node --test project with correct code is tagged (npm accepts the gate's user "
+                        "and global config)", rc == 0, f"rc={rc} {res.get('missing')}")
+                else:
+                    expect_refused(env, "real npm: a node --test project whose committed code fails", n, "tests",
+                                   "npm test failed", npath)
+            pkg = {"name": "root", "version": "1.2.3", "private": True, "workspaces": ["packages/*"],
+                   "scripts": {"build": "npm run build -w lib", "test": "npm run build && " + node_test}}
+            lib = {"name": "lib", "version": "1.0.0", "main": "dist/index.js", "scripts": {"build": (
+                "node -e \"require('fs').mkdirSync('dist',{recursive:true});"
+                "require('fs').copyFileSync('src/index.js','dist/index.js')\"")}}
+            n = make_project(env, "realws", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps(pkg), "packages/lib/package.json": json.dumps(lib),
+                "packages/lib/src/index.js": "exports.ok = () => true;\n", "test/lib.test.js": check % "lib",
+                ".gitignore": "node_modules/\ndist/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            subprocess.run([real_npm, "install", "--offline", "--no-audit", "--no-fund"], cwd=n,
+                           env=env.environ(npath), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            git(env, n, "add", "package-lock.json")
+            git(env, n, "commit", "-qm", "lock")
+            subprocess.run([real_npm, "test"], cwd=n, env=env.environ(npath), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)  # builds the working tree's packages/lib/dist
+            rc, res = gate(env, n, npath)
+            rec("real npm workspaces: correct code is tagged, the workspace built in the checkout",
+                rc == 0 and (n / "packages" / "lib" / "dist").is_dir(), f"rc={rc} {res.get('missing')}")
+            (n / "packages" / "lib" / "src" / "index.js").write_text("exports.ok = () => false;\n")
+            git(env, n, "commit", "-qam", "regression in lib")
+            rc, res = gate(env, n, npath)
+            logs = [s.get("log") for s in res.get("checks", {}).get("tests", []) if s.get("log")]
+            text = (n / logs[0]).read_text(errors="replace") if logs and (n / logs[0]).is_file() else ""
+            rec("real npm workspaces: a committed regression with the working tree's stale dist/ is refused by the "
+                "failing test", rc == 1 and "fail 1" in text and "double-loading" not in text,
+                f"rc={rc} {res.get('missing')} log={text[-300:]!r}")
+        else:
+            print("SKIP: real npm or node is not installed; the npm config and workspace runs were not exercised")
         env.fakes(*ALL_FAKES)
         # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
         p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({

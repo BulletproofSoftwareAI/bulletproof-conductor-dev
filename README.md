@@ -261,7 +261,10 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Hardener's findings, or the review budget's open items in `conductor-state.json`), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
-  matching when different code is flagged at the same place. An exception that would match more
+  matching when different code is flagged at the same place. The hash covers only the flagged
+  lines (at most 50) and the key holds the line number: a change elsewhere (a taint source above a
+  flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
+  matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
 
@@ -273,14 +276,24 @@ SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object 
 against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
 with their committed modes and links, `core.autocrlf` changes nothing, and a Git LFS file stays
 its pointer. A commit with submodules is refused, because their content is not in the commit.
-Only the root `.venv/`, `venv/` and `node_modules/` are linked in. For a Python project the
-checkout's import roots go first on `sys.path` (`PYTHONPATH`): every working-tree directory an
-editable install points at, mapped to the same path in the checkout, then `src/`, then the
-checkout. Before the tests run, the gate checks where the project's top-level modules resolve,
-in the same environment: if one resolves outside the checkout (a stale `pip install .` copy in
-site-packages, or the working tree through an editable install), it refuses with that path. So
-`pip install -e .`, `uv sync`, PEP 660 finder-style editables and a forgotten reinstall all test
-the commit. The gate's own pytest run also drops every working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
+Only the root `.venv/`, `venv/` and `node_modules/` are brought in. The checkout's
+`node_modules/` holds a link per installed package; a package linked into the working tree (an
+npm, yarn or pnpm workspace, `npm link`, a `file:` dependency) is pointed at the same path in the
+checkout instead, so the tests load the committed package, never the working tree's copy and its
+ignored build output. A workspace package is then only as built as the gate's test or build step
+makes it in the checkout: build workspaces in the `test` script (or before it in the same run). A
+link to a path that is not in the commit, or a link deeper inside an installed package that points
+into the working tree, is refused under `tests`. For a Python project the checkout's import roots
+go first on `sys.path` (`PYTHONPATH`): every working-tree directory an editable install points
+at, and the directory of every distribution installed from the working tree (a monorepo sibling
+installed with `pip install ./libs/helper`), mapped to the same path in the checkout, then
+`src/`, then the checkout. Before the tests run, the gate checks where the project's top-level
+modules resolve, in the same environment: if one resolves outside the checkout (a stale
+`pip install .` copy in site-packages, or the working tree through an editable install), it
+refuses with that path. For a namespace package only the project's own portion must be in the
+checkout; a dependency's portion of the same namespace elsewhere is fine, and the modules of the
+checkout's portion are checked in its place. So `pip install -e .`, `uv sync`, PEP 660
+finder-style editables and a forgotten reinstall all test the commit. The gate's own pytest run also drops every working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
 add `node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working
 tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
 an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
@@ -329,7 +342,8 @@ login is not visible, so Pro rules are not used: `CONDUCTOR_RC_SEMGREP_CONFIG` (
 **Threat model.** In scope: what is committed (the gate tests and scans exactly the tagged
 commit's bytes and refuses on its findings, its suppressions included), agent mistakes (stray,
 ignored or uncommitted files, edits hidden by index flags, an editable install or a stale installed
-copy of the project: the import-origin check makes the tests import the commit or refuses),
+copy of the project or a sibling package: the import-origin check makes the tests import the commit
+or refuses; a `node_modules` link into the working tree is pointed at the checkout or refused),
 environment leakage (inherited variables, `HOME` config, user site-packages) and scanner
 suppressions. Out of scope: a person who can edit `.git/config`, the refs or the trusted dependency
 directories locally, who can run `git tag` directly anyway. The cheap mitigations that still apply

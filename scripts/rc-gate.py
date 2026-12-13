@@ -56,7 +56,8 @@ Optional project settings, .conductor/rc-gate.json:
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
-SIGHUP), with only the root .venv/, venv/ and node_modules/ linked in, an empty
+SIGHUP), with only the root .venv/, venv/ and node_modules/ brought in (a
+node_modules link into the working tree points at the checkout), an empty
 HOME and empty npm config. The settings file is read from that commit (git
 show), never from the working tree. Committed scanner suppressions are not
 honoured (SUPPRESSION_FILES).
@@ -136,7 +137,7 @@ CONDUCTOR_CACHE = re.compile(
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
 # Installed dependencies at the project root, linked into the checkout and trusted as installed (the
-# dependency scan covers their manifests). The tests, scanners and build run in the checkout, so an ignored
+# dependency scan covers their manifests; node_modules/ is linked entry by entry, Gate._link_node_modules). The tests, scanners and build run in the checkout, so an ignored
 # file of the working tree reaches them only through these, through `bpc report` (which reads .conductor/ and
 # compliance-evidence/ of the working tree), or through a working-tree directory that an editable install puts
 # on sys.path: an ignored path there is refused (Gate.reachable_ignored); any other is not.
@@ -179,8 +180,9 @@ sys.path[:0] = R
 from coverage.cmdline import main
 sys.exit(main(sys.argv[1:]))
 """
-# Where each named top-level module resolves, as the tests would import it (sys.path as PY_BOOT leaves it,
-# with the checkout first): {name: [origin and package directories]}, [] when it is not importable.
+# Where each named module resolves, as the tests would import it (sys.path as PY_BOOT leaves it, with the
+# checkout first): {name: {"locs": [origin and package directories], "ns": namespace package}}, locs [] when it
+# is not importable. find_spec runs no project code: a dotted name imports only its parent, a namespace package.
 PY_ORIGIN = PY_PRELUDE + """\
 import importlib.util, json
 sys.path[:] = [p for p in sys.path if p not in R and not live(p)]
@@ -191,8 +193,10 @@ for n in sys.argv[1:]:
         spec = importlib.util.find_spec(n)
     except (ImportError, ValueError):
         spec = None
-    out[n] = [] if spec is None else [x for x in [spec.origin] + list(spec.submodule_search_locations or [])
-                                      if x and x not in ('built-in', 'frozen')]
+    locs = [] if spec is None else [x for x in [spec.origin] + list(spec.submodule_search_locations or [])
+                                    if x and x not in ('built-in', 'frozen', 'namespace')]
+    ns = spec is not None and spec.submodule_search_locations is not None and spec.origin in (None, 'namespace')
+    out[n] = {"locs": locs, "ns": ns}
 print(json.dumps(out))
 """
 # HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
@@ -222,7 +226,9 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       source lines (startLine..endLine, trailing whitespace dropped, stripped) read from the git objects of the
 #       tagged commit (or of <commit>), else of the result's snippet, else of its message. So an exception
 #       reviewed for one finding stops matching when different code or a different secret is flagged at the
-#       same position. Fingerprint values are never used: real scanners fill them with shared values (an
+#       same position. The hash covers only the flagged lines (at most 50): a change elsewhere, such as a taint
+#       source above a flagged sink, keeps the exception; an edit above the finding moves its line and so stops
+#       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
 #   open_item:<id>  a review-budget open item in conductor-state.json.
@@ -480,6 +486,13 @@ class Gate:
         self.git_common: Path | None = None
         # What an install in the root virtualenv points at in the working tree (editable_paths).
         self.editables: list[dict[str, Any]] = []
+        # Distributions installed in the root virtualenv from a directory of the working tree (local_distributions).
+        self.local_dists: list[tuple[Path, Path]] = []
+        # Dependency directories the gate built in the checkout (not linked whole), and what building the
+        # checkout's node_modules/ re-pointed at the checkout or could not (_link_node_modules).
+        self.built_deps: set[str] = set()
+        self.node_remapped: list[str] = []
+        self.node_problems: list[str] = []
         self._blobs: dict[tuple[str, str], list[str] | None] = {}
 
     def miss(self, item: str, detail: str) -> None:
@@ -514,6 +527,7 @@ class Gate:
         if not self.check_local_git():
             return False
         self.editables = self.editable_paths()
+        self.local_dists = self.local_distributions()
         tree = self._tree()
         if tree is None:
             self.miss("git", "git status or git ls-files failed")
@@ -616,6 +630,25 @@ class Gate:
                                       for t in (self._in_tree(site, c) for c in quoted.findall(text)) if t]
                 except OSError:
                     continue
+        return found
+
+    def local_distributions(self) -> list[tuple[Path, Path]]:
+        """(dist-info, source directory) for each distribution in the root virtualenv installed from a directory
+        of the project's working tree (direct_url.json names a file: URL inside it, editable or not), such as a
+        sibling package of a monorepo installed with `pip install ./libs/helper`."""
+        found: list[tuple[Path, Path]] = []
+        for site in self.site_dirs():
+            for d in sorted(site.glob("*.dist-info")):
+                try:
+                    url = json.loads((d / "direct_url.json").read_text(encoding="utf-8")).get("url")
+                except (OSError, ValueError, AttributeError):
+                    continue
+                parsed = urlparse(url) if isinstance(url, str) else None
+                if parsed is None or parsed.scheme != "file":
+                    continue
+                src = self._in_tree(site, unquote(parsed.path))
+                if src is not None and src.is_dir():
+                    found.append((d, src))
         return found
 
     def site_dirs(self) -> list[Path]:
@@ -736,8 +769,9 @@ class Gate:
         ignored by the commit's .gitignore files nor expected outputs), or None when git fails."""
         edited = [path for path, (mode, oid) in sorted(self.materialised.items())
                   if self._blob_id(self.work / path, mode) != oid]
-        skip = {".git", *(d.rstrip("/") for d in DEPENDENCY_DIRS if (self.work / d.rstrip("/")).is_symlink()
-                          and d.rstrip("/") not in self.materialised)}
+        skip = {".git", *self.built_deps,
+                *(d.rstrip("/") for d in DEPENDENCY_DIRS if (self.work / d.rstrip("/")).is_symlink()
+                  and d.rstrip("/") not in self.materialised)}
         new: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.work):
             here = Path(dirpath)
@@ -781,20 +815,22 @@ class Gate:
         commit, and every file is written from the raw committed object (git cat-file), each hashed against its
         id: no smudge, clean or process filter, line-ending conversion or attribute runs, so the files are
         exactly the committed bytes, with their committed modes and links (a Git LFS file stays its pointer).
-        A commit with submodules is refused: their content is not in the commit. The root dependency
-        directories (DEPENDENCY_DIRS) are linked in, trusted as installed. Also creates the empty HOME of
-        PROJECT_HOME."""
+        A commit with submodules is refused: their content is not in the commit. The root .venv/ and venv/ are
+        linked in, trusted as installed; node_modules/ is rebuilt by _link_node_modules, so no module resolves
+        into the working tree. Also creates the empty HOME of PROJECT_HOME."""
         assert self.commit is not None
         tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-")).resolve()
         self.checkout_tmp = tmp
         (tmp / "no-hooks").mkdir()
         home = tmp / "home"
         home.mkdir()
-        (home / "npmrc").write_text("", encoding="utf-8")
+        # Two files: npm refuses to load one file as both its user and its global config.
+        for name in ("npmrc-user", "npmrc-global"):
+            (home / name).write_text("", encoding="utf-8")
         PROJECT_HOME.clear()
         PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-                             "npm_config_userconfig": str(home / "npmrc"),
-                             "npm_config_globalconfig": str(home / "npmrc"), "PYTHONNOUSERSITE": "1"})
+                             "npm_config_userconfig": str(home / "npmrc-user"),
+                             "npm_config_globalconfig": str(home / "npmrc-global"), "PYTHONNOUSERSITE": "1"})
         rc, listing = git_io(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit, errors="surrogateescape")
         fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
         if rc != 0 or fmt not in ("sha1", "sha256"):
@@ -838,7 +874,10 @@ class Gate:
         for d in DEPENDENCY_DIRS:
             src = self.root / d.rstrip("/")
             if src.is_dir() and not src.is_symlink() and not os.path.lexists(work / d.rstrip("/")):
-                (work / d.rstrip("/")).symlink_to(src, target_is_directory=True)
+                if d == "node_modules/":
+                    self._link_node_modules(src, work / "node_modules")
+                else:
+                    (work / d.rstrip("/")).symlink_to(src, target_is_directory=True)
         found = {c: v for c, v in self.suppressions.items() if v}
         self.checks["checkout"] = {"commit": self.commit, "files": len(entries),
                                    "files_verified": "written from the committed objects, each hashed to its id"}
@@ -847,6 +886,61 @@ class Gate:
             self.notes.append("committed scanner suppressions are not honoured by the gate's scans: "
                               + "; ".join(f"{CATEGORY_LABEL[c]}: {shown(v)}" for c, v in found.items()))
         return True
+
+    def _link_node_modules(self, live: Path, dest: Path) -> None:
+        """Build the checkout's node_modules/ as a directory of links to the entries of the project's root
+        node_modules/ (the packages of each @scope/ and the .bin/ commands one by one). An entry whose link
+        resolves into the project's working tree outside its dependency directories (an npm, yarn or pnpm
+        workspace package, `npm link`, a file: dependency) points at the same path in the checkout instead, so
+        the tests load the committed package, never the working tree's copy and its ignored build output. An
+        entry whose path is not in the commit, and a link deeper in node_modules/ that resolves into the working
+        tree (it cannot be re-pointed), go to node_problems and refuse the Node test run."""
+        dest.mkdir()
+        self.built_deps.add(dest.name)
+        root = os.path.realpath(self.root)
+        work = dest.parent
+        deps = tuple(d.rstrip("/") for d in DEPENDENCY_DIRS)
+
+        def in_tree(p: Path) -> str | None:
+            real = os.path.realpath(p)
+            if real != root and not real.startswith(root + os.sep):
+                return None
+            r = Path(os.path.relpath(real, root)).as_posix()
+            return None if r.split("/", 1)[0] in deps else r
+
+        def place(entry: Path, link: Path) -> None:
+            name = entry.relative_to(self.root).as_posix()
+            r = in_tree(entry)
+            if r is None:
+                link.symlink_to(entry, target_is_directory=entry.is_dir())
+                return
+            mapped = work / r
+            if r == "." or not inside(work, mapped) or not os.path.lexists(mapped):
+                self.node_problems.append(f"{name} -> {r} (not in the commit)")
+                return
+            link.symlink_to(mapped, target_is_directory=mapped.is_dir())
+            self.node_remapped.append(f"{name} -> {r}")
+
+        handled = {live}
+        for entry in sorted(live.iterdir()):
+            if (entry.name.startswith("@") or entry.name == ".bin") and entry.is_dir() and not entry.is_symlink():
+                (dest / entry.name).mkdir()
+                handled.add(entry)
+                for sub in sorted(entry.iterdir()):
+                    place(sub, dest / entry.name / sub.name)
+            else:
+                place(entry, dest / entry.name)
+        for dirpath, dirnames, filenames in os.walk(live):
+            here = Path(dirpath)
+            if here in handled:
+                continue
+            for n in dirnames + filenames:
+                p = here / n
+                if p.is_symlink():
+                    r = in_tree(p)
+                    if r is not None:
+                        self.node_problems.append(f"{p.relative_to(self.root).as_posix()} -> {r} (inside an "
+                                                  "installed package)")
 
     def _materialise(self, work: Path, entries: list[tuple[str, str, str]]) -> list[str] | None:
         """Write each (mode, object id, path) from its raw object, read with one `git cat-file --batch`, and
@@ -916,6 +1010,8 @@ class Gate:
             link = work / d.rstrip("/")
             if link.is_symlink():
                 link.unlink()
+            elif d.rstrip("/") in self.built_deps and link.is_dir():
+                shutil.rmtree(link, ignore_errors=True)  # its links are removed, never followed
         if work.exists():
             git_out(self.root, "worktree", "remove", "--force", str(work))
         shutil.rmtree(self.checkout_tmp, ignore_errors=True)
@@ -1132,11 +1228,15 @@ class Gate:
         """The checkout's import roots, first on sys.path for a Python run, so the tests import the checked-out
         commit: every working-tree directory an editable install puts on sys.path (and the parent of each package
         an editable finder maps), at the same relative path in the checkout, then src/ for a src layout, then the
-        checkout itself."""
+        checkout itself. A distribution installed from a directory of the working tree (local_distributions) adds
+        that directory in the checkout (its src/ for a src layout)."""
         roots: list[Path] = []
         for e in self.editables:
             live = e["path"] if e["kind"] == "path" else e["path"].parent
             roots.append(self.work / live.relative_to(self.root))
+        for _, src in self.local_dists:
+            mapped = self.work / src.relative_to(self.root)
+            roots.append(mapped / "src" if (mapped / "src").is_dir() else mapped)
         roots += [self.work / "src", self.work]
         out: list[Path] = []
         for r in roots:
@@ -1156,7 +1256,8 @@ class Gate:
         """The project's top-level module names: the packages and modules in the import roots (in the checkout
         root only packages with __init__.py, and its .py modules), those in the working-tree directories an
         editable install points at, the names an editable finder maps, and the top-level names of the project's
-        own installed distribution ([project].name) in the root virtualenv. Standard-library names are left out."""
+        own installed distribution ([project].name) and of every distribution installed from a directory of the
+        working tree, in the root virtualenv. Standard-library names are left out."""
         names: set[str] = set()
         work = self.work.resolve()
         for r in self.import_roots():
@@ -1175,6 +1276,8 @@ class Gate:
                 for d in sorted(site.glob("*.dist-info")):
                     if re.sub(r"[-_.]+", "-", d.name[:-len(".dist-info")].split("-", 1)[0]).lower() == want:
                         names |= distribution_modules(d)
+        for d, _ in self.local_dists:
+            names |= distribution_modules(d)
         skip = set(getattr(sys, "stdlib_module_names", ())) | {d.rstrip("/") for d in DEPENDENCY_DIRS}
         return sorted(n for n in names if n not in skip and not n.startswith("__editable__"))
 
@@ -1182,31 +1285,52 @@ class Gate:
         """Where the project's top-level modules resolve with `env` (as the tests would import them), checked
         before the tests run: a module that resolves outside the checkout (the working tree through an editable
         install, or an installed copy in site-packages) means the tests would not test the commit. Returns that
-        refusal, or None. Records the import roots and the modules checked in `res`."""
+        refusal, or None. A namespace package may have portions elsewhere (a dependency sharing the namespace):
+        it needs a portion in the checkout, and the modules and packages in its checkout portions are checked in
+        its place, level by level. Records the import roots and the modules checked in `res`."""
         names = self.project_modules()
         res["import_roots"] = [rel(self.work, Path(r)) or "." for r in env["PYTHONPATH"].split(os.pathsep)]
-        res["modules_checked"] = names
-        if not names:
-            return None
-        rc, out = run([py, "-B", "-c", PY_ORIGIN, *names], self.work, env={**NO_BYTECODE, **env}, timeout=120,
-                      project=True)
-        try:
-            data = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            data = None
-        if rc != 0 or not isinstance(data, dict):
-            return f"could not check where the project's modules import from (exit {rc}): {out.strip()[-200:]}"
+        res["modules_checked"] = list(names)
         work = os.path.realpath(self.work)
-        outside = []
-        for n in names:
-            locs = data.get(n) if isinstance(data.get(n), list) else []
-            bad = [x for x in locs if not (os.path.realpath(str(x)) + os.sep).startswith(work + os.sep)]
-            if bad:
-                outside.append(f"{n} from {bad[0]}")
+
+        def in_work(x: str) -> bool:
+            return (os.path.realpath(x) + os.sep).startswith(work + os.sep)
+
+        outside: list[str] = []
+        level = 0
+        while names and level < 8:
+            rc, out = run([py, "-B", "-c", PY_ORIGIN, *names], self.work, env={**NO_BYTECODE, **env}, timeout=120,
+                          project=True)
+            try:
+                data = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                data = None
+            if rc != 0 or not isinstance(data, dict):
+                return f"could not check where the project's modules import from (exit {rc}): {out.strip()[-200:]}"
+            inner: list[str] = []
+            for n in names:
+                got = data.get(n) if isinstance(data.get(n), dict) else {}
+                locs = [str(x) for x in got.get("locs") or []]
+                if not got.get("ns"):
+                    bad = [x for x in locs if not in_work(x)]
+                    if bad:
+                        outside.append(f"{n} from {bad[0]}")
+                    continue
+                own = [x for x in locs if in_work(x)]
+                if not own:
+                    outside.append(f"{n} from {locs[0] if locs else 'nowhere'} (a namespace package with no "
+                                   "portion in the checkout)")
+                for portion in own:
+                    inner += [f"{n}.{m}" for m in sorted(modules_in(Path(portion), require_init=False))
+                              if f"{n}.{m}" not in inner]
+            names = inner
+            res["modules_checked"] += inner
+            level += 1
         if outside:
             return ("the project's own modules would be imported from outside the checked-out commit, so the tests "
                     f"would not test it: {shown(outside)}. Make them importable from the commit (src/ or the "
-                    "project root) or remove the installed copy from the virtualenv")
+                    "project root), or remove the stale installed copy of the project's own package from the "
+                    "virtualenv (a dependency's portion of a shared namespace package is fine)")
         return None
 
     def _run_node(self, pkg: dict[str, Any]) -> dict[str, Any]:
@@ -1221,6 +1345,14 @@ class Gate:
             else {}
         if deps and not (self.root / "node_modules").is_dir():
             res.update(passed=False, detail="dependencies are not installed (no node_modules); run npm ci")
+            return res
+        if self.node_remapped:
+            res["node_modules_repointed"] = self.node_remapped
+        if self.node_problems:
+            res.update(passed=False, detail="node_modules links into the project's working tree where the gate cannot "
+                                            "point it at the checked-out commit, so the tests would load the working "
+                                            f"tree: {shown(self.node_problems)}; commit the linked package or "
+                                            "reinstall without the link")
             return res
         log = self.out / "tests-node.log"
         cands = ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
