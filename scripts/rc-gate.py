@@ -1118,6 +1118,12 @@ class Gate:
         work = self.work
         venv = self.checkout_tmp / "venv"
         base = sys.executable or "python3"
+        conda = conda_prefix()
+        if conda:
+            return [f"the gate runs on the python of a conda environment ({conda}), whose site-packages a fresh "
+                    "virtualenv made from it would inherit, so an activated environment of the operator would reach "
+                    "the tests; run `conda deactivate` until no environment is active, or run the gate with a "
+                    "python3 that is not a conda environment's"]
         name = "python"
         ok, why = self._install_log(name, [base, "-m", "venv", "--system-site-packages", "--without-pip", str(venv)],
                                     {})
@@ -1262,6 +1268,19 @@ class Gate:
         ok, why = self._install_log("node", argv, env)
         if not ok:
             return [f"the dependency install ({' '.join([manager] + argv[1:])}) failed ({why}); see the install log"]
+        if "--frozen-lockfile" in argv and manager == "yarn":
+            # Yarn 1 does not check a workspace's package.json against yarn.lock (yarn#5840), so what it installed
+            # is checked against the lock's entries.
+            try:
+                locked = yarn_lock_versions((self.work / "yarn.lock").read_text(encoding="utf-8"))
+            except OSError:
+                locked = set()
+            unlocked = yarn_unlocked(self.work, locked)
+            if unlocked:
+                return [f"yarn installed {len(unlocked)} package version(s) that yarn.lock does not pin: "
+                        f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
+                        "does not check workspaces' package.json against the lock); run yarn install and commit "
+                        "yarn.lock"]
         info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
         return []
 
@@ -1490,7 +1509,7 @@ class Gate:
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         env = {**NO_BYTECODE, **self.cache_env()}
-        problem = self.command_origin_problem(argv[0], res)
+        problem = self.command_origin_problem(argv[0], res) or active_env_reference(argv)
         if problem:
             res.update(passed=False, detail=problem)
             return res
@@ -2254,6 +2273,82 @@ def clean_path(path: str, excluded: list[str]) -> str:
             continue
         keep.append(entry)
     return os.pathsep.join(keep)
+
+
+def active_env_reference(argv: list[str]) -> str | None:
+    """A refusal when any argument of the test_command (a `sh -c` string included) names a path inside a prefix
+    that ACTIVE_ENV_VARS names, as given or as its real path; None otherwise. A cheap check: a command can still
+    reach such a path indirectly, which the threat model leaves out (it is committed content)."""
+    prefixes: set[str] = set()
+    for v in ACTIVE_ENV_VARS:
+        value = os.environ.get(v, "").strip()
+        if value and os.path.isabs(value):
+            prefixes.update(p.rstrip("/\\") for p in (value, os.path.realpath(value)))
+    for arg in argv:
+        for prefix in sorted(p for p in prefixes if p):
+            if re.search(re.escape(prefix) + r"(?=$|[/\\\s'\";:)])", arg):
+                return (f"test_command names {prefix}, inside the operator's activated environment, so it would "
+                        "not run the checked-out commit in its fresh environment; name a command found on PATH or "
+                        "a path in the checkout")
+    return None
+
+
+def conda_prefix() -> str | None:
+    """The conda environment the gate's interpreter belongs to, or None: a prefix (or, for a virtualenv, its base
+    interpreter's prefix) with a conda-meta directory, or the prefix $CONDA_PREFIX names. Such an interpreter is a
+    full installation, so a virtualenv made from it with --system-site-packages inherits the environment's
+    site-packages."""
+    active = os.environ.get("CONDA_PREFIX", "").strip()
+    for prefix in dict.fromkeys((sys.prefix, sys.base_prefix)):
+        if (Path(prefix) / "conda-meta").is_dir() or (active and os.path.realpath(prefix) == os.path.realpath(active)):
+            return prefix
+    return None
+
+
+def yarn_lock_versions(text: str) -> set[tuple[str, str]]:
+    """(name, version) of every entry of a Yarn 1 yarn.lock: a header of comma-separated specs (`name@range`,
+    the name possibly scoped or an alias) followed by its indented `version "x"` line."""
+    found: set[tuple[str, str]] = set()
+    names: list[str] = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#") and line.rstrip().endswith(":"):
+            names = []
+            for spec in line.rstrip()[:-1].split(","):
+                spec = spec.strip().strip('"')
+                if spec:
+                    names.append(spec[0] + spec[1:].split("@", 1)[0])
+        else:
+            m = re.match(r'\s+version:?\s+"?([^"\s]+)"?\s*$', line)
+            if m and names:
+                found.update((n, m.group(1)) for n in names)
+    return found
+
+
+def yarn_unlocked(work: Path, locked: set[tuple[str, str]]) -> list[str]:
+    """Packages installed in the checkout's node_modules directories (any depth, symlinks such as linked
+    workspaces not followed) whose directory name and version are not an entry of the lock. A package's own
+    bundled dependencies are not in a Yarn 1 lock and are skipped."""
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(work):
+        d = Path(dirpath)
+        dirnames[:] = [n for n in dirnames if n != ".git" and not (d / n).is_symlink()]
+        parent = d.parent
+        in_nm = parent.name == "node_modules" or (parent.name.startswith("@") and parent.parent.name == "node_modules")
+        if not in_nm or "package.json" not in filenames or d.name.startswith("."):
+            continue
+        try:
+            manifest = json.loads((d / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        if manifest.get("bundleDependencies") or manifest.get("bundledDependencies"):
+            dirnames[:] = [n for n in dirnames if n != "node_modules"]
+        name = f"{parent.name}/{d.name}" if parent.name.startswith("@") else d.name
+        version = manifest.get("version")
+        if isinstance(version, str) and (name, version) not in locked:
+            out.append(f"{name}@{version} ({d.relative_to(work).as_posix()})")
+    return sorted(out)
 
 
 def error_tail(out: str) -> str:

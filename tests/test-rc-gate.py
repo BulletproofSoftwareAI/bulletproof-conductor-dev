@@ -289,10 +289,11 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
     return repo
 
 
-def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str) -> tuple[int, dict]:
+def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
+         python: str | None = None) -> tuple[int, dict]:
     (env.fakebin / "control.json").write_text(json.dumps({k: v for k, v in (extra or {}).items()
                                                           if k.startswith("FAKE_")}))
-    proc = subprocess.run([sys.executable, str(GATE), "--project", str(repo), "--format", "json", *args],
+    proc = subprocess.run([python or sys.executable, str(GATE), "--project", str(repo), "--format", "json", *args],
                           env=env.environ(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           timeout=600)
     try:
@@ -1360,6 +1361,35 @@ def main() -> int:
             "test_command": [str(live / ".venv" / "bin" / "pytest")], "coverage_report": "cov/lcov.info"}))
         git(env, live, "commit", "-qam", "test_command into the working tree")
         expect_refused(env, "a test_command whose executable is in the working tree", live, "tests", "resolves to")
+        # A path inside the operator's activated environment anywhere in the command (a `sh -c` string) is refused.
+        shc = {**bare, ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", f"{opv}/bin/pytest -q -p no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a `sh -c` test_command naming the operator's activated virtualenv", make_project(
+            env, "shcactive", tests=False, extra=shc), "tests", "inside the operator's activated environment",
+            {"VIRTUAL_ENV": str(opv), "PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}",
+             "FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
+        # The gate run by a conda environment's python (a full installation: a virtualenv made from it with
+        # --system-site-packages would inherit its site-packages) is refused; the same interpreter without
+        # conda-meta, with $CONDA_PREFIX naming another directory, is not.
+        fconda = env.base / "fake-conda-env"
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(fconda)],
+                       check=True, env=env.environ())
+        (fconda / "conda-meta").mkdir()
+        depok = {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})}
+        p = make_project(env, "condaenv", tests=False, extra=bare)
+        rc, res = gate(env, p, depok, python=str(fconda / "bin" / "python"))
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("the gate run by a conda environment's python (conda-meta in its prefix): refused under tests, naming "
+            "conda deactivate", rc == 1 and [m.get("item") for m in res.get("missing", [])] == ["tests"]
+            and "conda deactivate" in detail and not tags(env, p), f"rc={rc} {res.get('missing')}")
+        (fconda / "conda-meta").rmdir()
+        rc, res = gate(env, p, {**depok, "CONDA_PREFIX": str(fconda)}, python=str(fconda / "bin" / "python"))
+        rec("the gate run by the python of the prefix $CONDA_PREFIX names (no conda-meta): refused",
+            rc == 1 and "conda deactivate" in " ".join(m.get("detail", "") for m in res.get("missing", [])),
+            f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, p, {**depok, "CONDA_PREFIX": str(env.base / "elsewhere")}, python=str(fconda / "bin" / "python"))
+        rec("control: the same interpreter without conda-meta, $CONDA_PREFIX naming another directory: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
         # A file the test run leaves in the checkout, not in the commit and not ignored, is refused; one its
         # .gitignore ignores is not.
         expect_refused(env, "a test run that leaves an untracked file in the checkout", make_project(
@@ -1515,6 +1545,23 @@ def main() -> int:
                 and inst[0]["env"].get(want_cache[0]) == str((cache / want_cache[1]).resolve())
                 and suites and suites[0].get("runner") == f"{manager} test",
                 f"rc={rc} {res.get('missing')} {calls} {suites}")
+        # Yarn 1's --frozen-lockfile does not check a workspace's package.json against yarn.lock: what it
+        # installed is checked against the lock's entries.
+        env.fakes(*ALL_FAKES, "yarn")
+        ylock = ('# yarn lockfile v1\n\n\nms@2.1.2:\n  version "2.1.2"\n  resolved "https://registry.example/ms"\n'
+                 '\n"@s/p@^1.0.0", "@s/p@^1.1.0":\n  version "1.1.0"\n')
+        for label, ms, ok in (("installs a version yarn.lock does not pin (workspace drift)", "2.1.3", False),
+                              ("installs only versions yarn.lock pins", "2.1.2", True)):
+            n = node_ws(f"yarn1{ms.replace('.', '')}", {"yarn.lock": ylock}, deps)
+            files = {"packages/lib/node_modules/ms/package.json": json.dumps({"name": "ms", "version": ms}),
+                     "node_modules/@s/p/package.json": json.dumps({"name": "@s/p", "version": "1.1.0"}),
+                     "node_modules/@s/p/lib/package.json": json.dumps({"type": "module"})}
+            extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps(files)}
+            if ok:
+                rc, res = gate(env, n, extra_y)
+                rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+            else:
+                expect_refused(env, f"yarn 1 {label}", n, "tests", "ms@2.1.3 (packages/lib/node_modules/ms)", extra_y)
         env.fakes(*ALL_FAKES)
         real_npm, real_node = shutil.which("npm"), shutil.which("node")
         if real_npm and real_node:
@@ -1710,6 +1757,23 @@ def main() -> int:
         cp = mod.clean_path(os.pathsep.join(["/opt/venv/bin", "", "rel/bin", "/proj/node_modules/.bin", "/usr/bin"]),
                             ["/opt/venv", "/proj"])
         rec("clean_path drops empty and relative entries and those inside the excluded prefixes", cp == "/usr/bin", cp)
+        yl = mod.yarn_lock_versions('# yarn lockfile v1\n\n"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n\n'
+                                    'ms@2.1.2:\n  version "2.1.2"\n\n"al@npm:real@1.0.0":\n  version "1.0.0"\n')
+        rec("yarn_lock_versions reads scoped, plain and alias entries",
+            yl == {("@b/c", "7.1.0"), ("ms", "2.1.2"), ("al", "1.0.0")}, f"{yl}")
+        old_ve = os.environ.get("VIRTUAL_ENV")
+        os.environ["VIRTUAL_ENV"] = "/opt/opvenv"
+        try:
+            refs = [mod.active_env_reference(a) is not None for a in (
+                ["sh", "-c", "/opt/opvenv/bin/pytest -q"], ["sh", "-c", "cd x && '/opt/opvenv/bin/python' -m t"],
+                ["sh", "-c", "/opt/opvenv2/bin/pytest"], ["pytest", "-q"])]
+        finally:
+            if old_ve is None:
+                os.environ.pop("VIRTUAL_ENV", None)
+            else:
+                os.environ["VIRTUAL_ENV"] = old_ve
+        rec("active_env_reference refuses an activated environment's path anywhere in the command, not a sibling "
+            "prefix", refs == [True, True, False, False], f"{refs}")
         dp = env.base / "declproj"
         dp.mkdir()
         (dp / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = []\n[dependency-groups]\n'

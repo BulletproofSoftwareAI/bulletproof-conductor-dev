@@ -284,7 +284,8 @@ commit pins and nothing of the working tree.
   when there are several): `package-lock.json` or `npm-shrinkwrap.json` runs `npm ci`,
   `pnpm-lock.yaml` runs `pnpm install --frozen-lockfile`, `yarn.lock` runs `yarn install
   --immutable` (Yarn 2 and later, Plug'n'Play included) or `yarn install --frozen-lockfile`
-  (Yarn 1). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
+  (Yarn 1, which does not check a workspace's package.json against the lock, so a package it
+  installs at a version `yarn.lock` does not pin is refused). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
   Workspace packages are linked inside the checkout, so build them in the `test` script (or
   before it in the same run). A package.json with dependencies but no such lockfile is refused.
 - Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
@@ -310,7 +311,11 @@ commit pins and nothing of the working tree.
   build and scan: the fresh virtualenv's bin and the checkout's `node_modules/.bin` first, then
   the operator's `PATH` without empty or relative entries and without every entry inside the
   working tree or the prefixes those variables name. A `test_command` whose executable resolves
-  inside the working tree or such an environment is refused.
+  inside the working tree or such an environment, or any of whose arguments (a `sh -c` string
+  included) names a path inside such an environment, is refused. The gate run by a conda
+  environment's python (its prefix has `conda-meta`, or is `$CONDA_PREFIX`) is refused: a
+  virtualenv made from that full installation would inherit its site-packages. Run `conda
+  deactivate` first, or run the gate with a python3 that is not a conda environment's.
 
 The installs run with the tests' environment (allowlisted variables, the empty `HOME`), may use
 the network, and run the lifecycle and build scripts the commit declares (committed content, the
