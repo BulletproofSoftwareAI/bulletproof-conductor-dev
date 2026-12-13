@@ -1432,6 +1432,73 @@ def main() -> int:
         expect_refused(env, "an extra_tools entry found only inside the activated virtualenv", make_project(
             env, "jqvenvonly", tests=False, extra=jqcfg(["rcg-jq-zz9"])), "tests", "rcg-jq-zz9 was found only at",
             {"VIRTUAL_ENV": str(jqvenv), "PATH": f"{jqvenv}/bin:{env.fakebin}:{env.sysbin}"})
+        # A tool reached through a link in a plain directory whose target is inside a virtualenv that is not
+        # activated (pipx's ~/.local/bin/x -> ~/.local/pipx/venvs/x/bin/x) is never put on the tests' PATH, as a
+        # script's tool or as the test_command itself; a link to a plain file still works.
+        pxvenv = env.base / "pipx" / "venvs" / "rcg-px"
+        (pxvenv / "bin").mkdir(parents=True)
+        (pxvenv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (pxvenv / "bin" / "rcg-px").write_text((jqdir / "rcg-jq-zz9").read_text())
+        (pxvenv / "bin" / "rcg-px").chmod(0o755)
+        localbin = env.base / "localbin"
+        localbin.mkdir()
+        (localbin / "rcg-px").symlink_to(pxvenv / "bin" / "rcg-px")
+        (localbin / "rcg-lnk").symlink_to(jqdir / "rcg-jq-zz9")
+        lpath = {"PATH": f"{localbin}:{env.fakebin}:{env.sysbin}"}
+
+        def pxcfg(cmd, tools):
+            return {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps(
+                {"test_command": cmd, "coverage_report": "cov/lcov.info", "extra_tools": tools})}
+
+        expect_refused(env, "an extra_tools entry linked into a virtualenv that is not activated (pipx layout)",
+                       make_project(env, "pxlink", tests=False, extra=pxcfg(["sh", "-c", "rcg-px"], ["rcg-px"])),
+                       "tests", "rcg-px was found only at", lpath)
+        expect_refused(env, "the same pipx-style tool as the test_command, declared in extra_tools", make_project(
+            env, "pxargv0", tests=False, extra=pxcfg(["rcg-px"], ["rcg-px"])), "tests", "rcg-px was found only at",
+            lpath)
+        rc, res = gate(env, make_project(env, "plainlink", tests=False, extra=pxcfg(["sh", "-c", "rcg-lnk"],
+                                                                                     ["rcg-lnk"])), lpath)
+        rec("control: a tool linked to a plain file outside any environment is linked onto the tests' PATH: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # The gate's own scanner may live in a virtualenv (Homebrew's Python formulae, pipx): it runs, but is not
+        # on the tests' PATH.
+        brew = env.base / "brew"
+        (brew / "Cellar" / "semgrep" / "libexec" / "bin").mkdir(parents=True)
+        (brew / "Cellar" / "semgrep" / "libexec" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        cellar_semgrep = brew / "Cellar" / "semgrep" / "libexec" / "bin" / "semgrep"
+        cellar_semgrep.write_text((env.fakebin / "semgrep").read_text())
+        cellar_semgrep.chmod(0o755)
+        (brew / "bin").mkdir()
+        (brew / "bin" / "semgrep").symlink_to(cellar_semgrep)
+        nosg = env.base / "fakes-no-semgrep"
+        nosg.mkdir()
+        for tool in os.listdir(env.fakebin):
+            if tool != "semgrep":
+                (nosg / tool).symlink_to(env.fakebin / tool)
+        probe = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "if command -v semgrep; then exit 3; fi; rcg-lnk"],
+            "coverage_report": "cov/lcov.info", "extra_tools": ["rcg-lnk"]})}
+        rc, res = gate(env, make_project(env, "brewscanner", tests=False, extra=probe),
+                       {"PATH": f"{brew}/bin:{localbin}:{nosg}:{env.sysbin}"})
+        covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+        rec("a scanner whose real path is inside a virtualenv (Homebrew layout) still runs, and is not on the tests' "
+            "PATH: tagged", rc == 0 and covered.get("sast") == "semgrep", f"rc={rc} {res.get('missing')} {covered}")
+        # A node_modules in a directory above the gate's fresh checkout reaches node and npm scripts: refused.
+        for label, setup in (("a node_modules package", "pkg"), ("a node_modules/.bin/python3 wrapper", "bin")):
+            top = env.base / f"tn-{setup}"
+            (top / "tmp").mkdir(parents=True)
+            if setup == "pkg":
+                (top / "node_modules" / "rcg-anc-zz9").mkdir(parents=True)
+                (top / "node_modules" / "rcg-anc-zz9" / "index.js").write_text("module.exports = true;\n")
+            else:
+                (top / "node_modules" / ".bin").mkdir(parents=True)
+                (top / "node_modules" / ".bin" / "python3").write_text("#!/bin/sh\nexec /usr/bin/env python3 \"$@\"\n")
+                (top / "node_modules" / ".bin" / "python3").chmod(0o755)
+            expect_refused(env, f"{label} in a directory above the checkout (TMPDIR below it)", make_project(
+                env, f"tn{setup}"), "tests", str((top / "node_modules").resolve()), {"TMPDIR": str(top / "tmp")})
+        expect_refused(env, "an extra_tools name starting with '-'", make_project(
+            env, "jqdash", tests=False, extra=jqcfg(["-rf"])), "config", "extra_tools must be", jqpath,
+            also=("tests",))
         # A virtualenv on PATH but not activated (no VIRTUAL_ENV): its executables are refused as a test_command.
         shg = {**bare, ".conductor/rc-gate.json": json.dumps({
             "test_command": [f"{opv}/bin/pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
@@ -1668,7 +1735,7 @@ def main() -> int:
                              ":/usr/bin:/bin"}
             node_test = ("node -e \"require('fs').mkdirSync('coverage',{recursive:true})\" && node --test "
                          "--experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout "
-                         "--test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/")
+                         "--test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.test.js")
             check = ("const test=require('node:test');const assert=require('node:assert');"
                      "const {ok}=require('%s');\ntest('ok',()=>assert.strictEqual(ok(),true));\n")
             for ok in (True, False):

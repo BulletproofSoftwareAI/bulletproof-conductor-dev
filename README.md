@@ -316,7 +316,12 @@ commit pins and nothing of the working tree.
   interpreter running the gate), then `/usr/bin:/bin:/usr/sbin:/sbin`. Each tool is looked up on
   the operator's `PATH` skipping every directory inside the working tree, an activated
   environment, or any other virtualenv or conda environment (a `pyvenv.cfg` or `conda-meta` at or
-  above it); a tool found only there is refused, naming where it was found. A script that calls
+  above it, for the `PATH` entry and for the tool's real path, so a pipx-style link into a
+  virtualenv is skipped too); a tool found only there is refused, naming where it was found. The
+  gate's own scanners, uv and poetry may live in such an environment (Homebrew and pipx install
+  them so): the gate runs them, but does not link them onto the tests' `PATH`. A `node_modules` in
+  any directory above the gate's fresh checkout is refused, naming it: node's `require()` and
+  npm's script `PATH` look in every parent directory (set `TMPDIR` elsewhere if one is there). A script that calls
   another tool by name gets only these: list such tools (bare names, e.g. `jq`, `make`,
   `docker`) in `.conductor/rc-gate.json`'s `extra_tools`, and each is resolved and linked the
   same way (a name with a path is a config error). A test or build that exits 127 or prints
@@ -404,7 +409,7 @@ and the import-origin check refuses a project module that resolves elsewhere), e
 (inherited variables, `HOME` config, user site-packages) and scanner suppressions. The lifecycle
 scripts an install runs are committed content, as is a `test_command` that reaches an
 environment indirectly (a `sh -c` string that builds the path, quotes it apart, encodes it or goes
-through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Out of scope: a person who can edit `.git/config`,
+through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Likewise the operator's own wrapper scripts that start an environment's interpreter (pyenv- or asdf-style shims named in `extra_tools`) are not detected; real binaries inside a virtualenv, conda or pipx environment are refused. Out of scope: a person who can edit `.git/config`,
 the refs, the base interpreter's site-packages or the package managers' cache directory locally,
 who can run `git tag` directly anyway. The cheap mitigations that still apply to them are the
 replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object

@@ -222,7 +222,7 @@ CACHE_ENV = "CONDUCTOR_RC_CACHE_DIR"
 ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
 # A name in .conductor/rc-gate.json's extra_tools: a bare command, no path. Each one is resolved like the gate's
 # own tools (Gate.find_tool) and linked into its tool directory, so a test or build script can call it by name.
-TOOL_NAME = re.compile(r"[A-Za-z0-9._+-]+")
+TOOL_NAME = re.compile(r"[A-Za-z0-9._+][A-Za-z0-9._+-]*")
 # The fixed system directories at the end of every project process's PATH.
 SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
                else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
@@ -859,7 +859,7 @@ class Gate:
                             os.symlink(os.fsdecode(data), p)
                         else:
                             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                                         0o777 if mode == "100755" else 0o666)
+                                         0o755 if mode == "100755" else 0o644)
                             with os.fdopen(fd, "wb") as fh:
                                 fh.write(data)
                     except (OSError, ValueError):
@@ -953,8 +953,8 @@ class Gate:
         extra = data.get("extra_tools")
         if extra is not None and not (isinstance(extra, list) and all(
                 isinstance(t, str) and TOOL_NAME.fullmatch(t) and t.strip(".") for t in extra)):
-            problems.append("extra_tools must be a list of bare command names ([A-Za-z0-9._+-]+, no path or "
-                            "slash), each found on PATH like the gate's own tools")
+            problems.append("extra_tools must be a list of bare command names ([A-Za-z0-9._+-]+, not starting "
+                            "with '-', no path or slash), each found on PATH like the gate's own tools")
         if problems:
             self.miss("config", f"{CONFIG_FILE}: " + "; ".join(problems))
             return
@@ -1098,6 +1098,12 @@ class Gate:
         info: dict[str, Any] = {}
         self.checks["install"] = info
         problems: list[str] = []
+        ancestors = ancestor_node_modules(self.work)
+        if ancestors:
+            problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work}); "
+                            "node's require() and npm's script PATH look in every parent directory's node_modules, so "
+                            "it would reach the tests: remove it, or set TMPDIR to a directory with no node_modules "
+                            "above it")
         extra: dict[str, str] = {}
         for tool in self.config.get("extra_tools") or []:
             found = self.find_tool(tool)
@@ -1177,21 +1183,21 @@ class Gate:
         reqs = sorted(p for p in work.glob("requirements*.txt") if p.is_file())
         installed_project = False
         if lock == "uv.lock":
-            uv = self.find_tool("uv")
+            uv = self.find_tool("uv", internal=True)
             if uv is None:
                 return [self.tool_missing("uv", "uv.lock is committed but uv is not installed; install uv")]
             ok, why = self._install_log(name, [uv, "sync", "--locked", "--python", self.py],
                                         {**env, "UV_PROJECT_ENVIRONMENT": str(venv)})
             installed_project = True
         elif lock == "poetry.lock":
-            poetry = self.find_tool("poetry")
+            poetry = self.find_tool("poetry", internal=True)
             if poetry is None:
                 return [self.tool_missing("poetry", "poetry.lock is committed but poetry is not installed; install "
                                                     "poetry (or commit uv.lock or pinned requirements instead)")]
             ok, why = self._install_log(name, [poetry, "install", "--no-root", "--no-interaction"],
                                         {**env, "POETRY_VIRTUALENVS_CREATE": "false"})
         elif lock == "pylock.toml":
-            uv = self.find_tool("uv")
+            uv = self.find_tool("uv", internal=True)
             if uv is None:
                 return [self.tool_missing("uv", "pylock.toml is committed but uv, which installs it, is not "
                                                 "installed; install uv")]
@@ -1532,10 +1538,12 @@ class Gate:
             return None  # the run fails to start and says so
         res["command"] = found
         real = os.path.realpath(found)
-        # The checkout and the gate's own directory (the fresh virtualenv, whose python links to the base
-        # interpreter, and the tool directory, whose links find_tool vetted) are the gate's.
+        # The checkout and the gate's own fresh virtualenv (whose python links to the base interpreter) are the
+        # gate's. A link in the gate's tool directory is judged by its target, like any other path.
         own = [os.path.realpath(p) for p in (self.work, self.checkout_tmp) if p is not None]
-        if within(os.path.realpath(os.path.dirname(found)), own) or within(real, own):
+        in_toolbin = self.toolbin is not None and \
+            os.path.realpath(os.path.dirname(found)) == os.path.realpath(self.toolbin)
+        if not in_toolbin and (within(os.path.realpath(os.path.dirname(found)), own) or within(real, own)):
             return None
         where = (within(real, [os.path.realpath(self.root)] + operator_env_prefixes())
                  or environment_of(os.path.dirname(found), []) or environment_of(os.path.dirname(real), []))
@@ -1555,12 +1563,17 @@ class Gate:
             return str(self.work / cmd)
         return shutil.which(cmd, path=PROJECT_HOME.get("PATH", "")) or self.find_tool(cmd)
 
-    def find_tool(self, name: str) -> str | None:
+    def find_tool(self, name: str, internal: bool = False) -> str | None:
         """`name` on the operator's PATH, skipping every directory inside the project's working tree, an activated
         environment of the operator (operator_env_prefixes) or any other virtualenv or conda environment
-        (environment_of), and every hit whose real path is inside the first two; a tool found only there is
-        recorded in tool_shadowed and never used. The found tool is linked into the gate's tool directory."""
-        if name in self.tools:
+        (environment_of), every hit whose real path is inside the first two, and every hit whose real path is
+        inside any virtualenv or conda environment (a symlink such as pipx's ~/.local/bin/x into its venv); a tool
+        found only there is recorded in tool_shadowed and never used. The found tool is linked into the gate's tool
+        directory, the only part of the operator's PATH project processes see.
+        `internal`: a tool only the gate runs, by its absolute path, on the checkout (a scanner, uv, poetry). Its
+        real path may be inside a virtualenv (Homebrew's and pipx's Python applications live in one); such a copy
+        is used by the gate but never linked onto the project processes' PATH."""
+        if not internal and name in self.tools:
             return self.tools[name]
         excluded = [os.path.realpath(self.root)] + operator_env_prefixes()
         found = None
@@ -1570,12 +1583,19 @@ class Gate:
             hit = shutil.which(name, path=entry)
             if not hit:
                 continue
-            where = environment_of(entry, excluded) or within(os.path.realpath(hit), excluded)
-            if where:
-                self.tool_shadowed.setdefault(name, (hit, where))
+            real = os.path.realpath(hit)
+            where = environment_of(entry, excluded) or within(real, excluded)
+            venv = environment_of(os.path.dirname(real), [])
+            if where or (venv and not internal):
+                self.tool_shadowed.setdefault(name, (hit, where or venv or ""))
                 continue
             found = hit
             break
+        if internal:
+            if found and not environment_of(os.path.dirname(os.path.realpath(found)), []) and name not in self.tools:
+                self.tools[name] = found
+                self._link_tool(name, found)
+            return found
         self.tools[name] = found
         if found:
             self._link_tool(name, found)
@@ -1848,7 +1868,7 @@ class Gate:
         return items, None
 
     def _local_scan(self, cat: str, tool: str, scan_dir: Path) -> dict[str, Any]:
-        exe = self.find_tool(tool)
+        exe = self.find_tool(tool, internal=True)
         if exe is None:
             return {"ran": False, "reason": self.tool_missing(tool, "not installed")}
         sarif = scan_dir / f"{tool}.sarif"
@@ -2418,6 +2438,12 @@ def missing_command_hint(rc: int | None, out: str) -> str:
     what = ", ".join(repr(n) for n in names[:3]) if names else "a command"
     return (f" ({what} was not found: project processes get only the tools the gate resolved on PATH; if the "
             f"project needs it, list it in {CONFIG_FILE}'s extra_tools)")
+
+
+def ancestor_node_modules(directory: Path) -> list[str]:
+    """Every node_modules entry (a directory, file or link) in a parent directory of `directory`, up to the root."""
+    return [str(anc / "node_modules") for anc in Path(os.path.realpath(directory)).parents
+            if os.path.lexists(anc / "node_modules")]
 
 
 def operator_env_vars() -> list[str]:
