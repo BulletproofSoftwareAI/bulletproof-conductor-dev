@@ -276,37 +276,67 @@ SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object 
 against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
 with their committed modes and links, `core.autocrlf` changes nothing, and a Git LFS file stays
 its pointer. A commit with submodules is refused, because their content is not in the commit.
-Only the root `.venv/`, `venv/` and `node_modules/` are brought in. The checkout's
-`node_modules/` holds a link per installed package; a package linked into the working tree (an
-npm, yarn or pnpm workspace, `npm link`, a `file:` dependency) is pointed at the same path in the
-checkout instead, so the tests load the committed package, never the working tree's copy and its
-ignored build output. A workspace package is then only as built as the gate's test or build step
-makes it in the checkout: build workspaces in the `test` script (or before it in the same run). A
-link to a path that is not in the commit, or a link deeper inside an installed package that points
-into the working tree, is refused under `tests`. For a Python project the checkout's import roots
-go first on `sys.path` (`PYTHONPATH`): every working-tree directory an editable install points
-at, and the directory of every distribution installed from the working tree (a monorepo sibling
-installed with `pip install ./libs/helper`), mapped to the same path in the checkout, then
-`src/`, then the checkout. Before the tests run, the gate checks where the project's top-level
-modules resolve, in the same environment: if one resolves outside the checkout (a stale
-`pip install .` copy in site-packages, or the working tree through an editable install), it
-refuses with that path. For a namespace package only the project's own portion must be in the
-checkout; a dependency's portion of the same namespace elsewhere is fine, and the modules of the
-checkout's portion are checked in its place. So `pip install -e .`, `uv sync`, PEP 660
-finder-style editables and a forgotten reinstall all test the commit. The gate's own pytest run also drops every working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
+The operator's `.venv/`, `venv/` and `node_modules/` are never used: the dependencies are installed
+fresh into the checkout from the committed lockfile, so the tests and the build get exactly what the
+commit pins and nothing of the working tree.
+
+- Node: the committed lockfile picks the package manager (package.json's `packageManager` decides
+  when there are several): `package-lock.json` or `npm-shrinkwrap.json` runs `npm ci`,
+  `pnpm-lock.yaml` runs `pnpm install --frozen-lockfile`, `yarn.lock` runs `yarn install
+  --immutable` (Yarn 2 and later, Plug'n'Play included) or `yarn install --frozen-lockfile`
+  (Yarn 1). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
+  Workspace packages are linked inside the checkout, so build them in the `test` script (or
+  before it in the same run). A package.json with dependencies but no such lockfile is refused.
+- Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
+  `--system-site-packages`, then the lock: `uv.lock` (`uv sync --frozen`), `poetry.lock`
+  (`poetry install --no-root`), `pylock.toml` (`uv pip install`), or `requirements*.txt` files
+  that pin every requirement with `==` (or a hashed URL, or a path in the checkout); then the
+  checkout itself with `pip install --no-deps -e .` when it declares a build system (uv installs
+  it itself). A lock is required only when the project declares dependencies (`[project]`
+  dependencies or optional dependencies, `[dependency-groups]`, Poetry's tables, requirements
+  files, `install_requires`); one that declares none just gets the checkout installed. The
+  base interpreter's site-packages are the toolchain (pytest, coverage, build backends), not part
+  of the clean room: the environment's own site-packages come first (checked on every run), and
+  an import of an undeclared package that the base interpreter happens to provide is the
+  project's own choice. Run the gate with the Python the project targets.
+
+The installs run with the tests' environment (allowlisted variables, the empty `HOME`), may use
+the network, and run the lifecycle and build scripts the commit declares (committed content, the
+project's choice). A missing package manager, a failed install (its error is quoted) or an install
+that changes a committed file is refused under `tests`; the gate never falls back to the
+operator's directories. The package managers' caches are kept between runs in
+`$CONDUCTOR_RC_CACHE_DIR`, else `$XDG_CACHE_HOME/conductor-rc-gate` or
+`~/.cache/conductor-rc-gate`; `CONDUCTOR_RC_CACHE_DIR=none` gives each run an empty cache.
+npm checks every package against the lockfile's integrity hash (a corrupted cache entry is
+fetched again, never installed; `pnpm-lock.yaml` and `yarn.lock` carry integrity hashes too); pip checks downloads against the requirements file's
+`--hash` values, or the index's hash when there are none; uv checks downloads against `uv.lock`
+but trusts what is already unpacked in its cache. Whoever can write the cache directory is
+therefore trusted like the base interpreter. `CONDUCTOR_RC_INSTALL_TIMEOUT` (default 1800
+seconds) bounds each install step. The cost: each run installs the dependencies once (fast
+from a warm cache, slower on the first run or with `none`), and needs the package manager the
+lockfile names.
+
+For a Python project the checkout's import roots (`src/`, then the checkout) go first on
+`sys.path`, and before the tests run the gate checks where the project's modules resolve, in
+the same environment: one that resolves outside the checkout and its fresh environment (a stale
+copy in the base interpreter's site-packages) is refused with its path. For a namespace package
+only the project's own portion must be there; a dependency's portion of the same namespace
+elsewhere is fine, and the modules of the project's portion, and those its installed
+distribution lists, are checked in its place. The gate's own pytest run also drops every
+working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
 add `node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working
 tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
 an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
 that apply to tracked files. It also refuses index entries flagged skip-worktree or
 assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes. An ignored file of the working tree is refused only where it
 can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
-other than the files the gate writes, a root `.venv`, `venv` or `node_modules` that is not a
-directory, and an importable module or package in a working-tree directory that an editable
-install puts on `sys.path`. Other ignored files (`.env`, `__pycache__/`, `.pytest_cache/`, `.idea/`,
-`*.egg-info/`) cannot reach the checkout and are accepted. It checks the tree again after the tests and the build,
+other than the files the gate writes. Other ignored files (`.env`, `.venv/`, `node_modules/`,
+`__pycache__/`, `.pytest_cache/`, `.idea/`, `*.egg-info/`) cannot reach the checkout and are
+accepted. It checks the tree again after the tests and the build,
 and refuses if they changed a tracked file or left a file it does not accept, in the project or in
-the checkout (there, a new file is accepted only when the commit's `.gitignore` ignores it or it is
-the coverage report or an artifact the gate reads). The project's tests,
+the checkout (there, a new file is accepted only when the commit's `.gitignore` ignores it, the
+dependency install wrote it, or it is the coverage report or an artifact the gate reads; the
+installed `node_modules/` directories are not checked). The project's tests,
 coverage, build and scanners get an allowlisted environment (`PATH`, the locale, proxies,
 toolchain homes; never `PYTEST_*`, `PYTHON*`, `NODE_OPTIONS` or the gate's own credentials).
 coverage.py and pytest are imported before the project directory is on `sys.path`, so no project
@@ -341,14 +371,16 @@ login is not visible, so Pro rules are not used: `CONDUCTOR_RC_SEMGREP_CONFIG` (
 
 **Threat model.** In scope: what is committed (the gate tests and scans exactly the tagged
 commit's bytes and refuses on its findings, its suppressions included), agent mistakes (stray,
-ignored or uncommitted files, edits hidden by index flags, an editable install or a stale installed
-copy of the project or a sibling package: the import-origin check makes the tests import the commit
-or refuses; a `node_modules` link into the working tree is pointed at the checkout or refused),
-environment leakage (inherited variables, `HOME` config, user site-packages) and scanner
-suppressions. Out of scope: a person who can edit `.git/config`, the refs or the trusted dependency
-directories locally, who can run `git tag` directly anyway. The cheap mitigations that still apply
-to them are the replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the
-raw-object checkout, the import-origin check and the recheck after the run.
+ignored or uncommitted files, edits hidden by index flags, whatever the operator's `.venv/`,
+`venv/` or `node_modules/` hold: the dependencies are installed fresh from the committed lockfile,
+and the import-origin check refuses a project module that resolves elsewhere), environment leakage
+(inherited variables, `HOME` config, user site-packages) and scanner suppressions. The lifecycle
+scripts an install runs are committed content. Out of scope: a person who can edit `.git/config`,
+the refs, the base interpreter's site-packages or the package managers' cache directory locally,
+who can run `git tag` directly anyway. The cheap mitigations that still apply to them are the
+replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object
+checkout, the integrity checks of npm and pip, the import-origin check and the
+recheck after the run.
 
 On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
 digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an

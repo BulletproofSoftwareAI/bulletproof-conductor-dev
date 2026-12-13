@@ -121,6 +121,24 @@ CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control
 CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
 def opt(k, d=None):
     return CTRL.get(k, os.environ.get(k, d))
+name = os.path.basename(sys.argv[0])  # npm, pnpm or yarn
+if opt("FAKE_INSTALL_LOG"):
+    with open(opt("FAKE_INSTALL_LOG"), "a") as fh:
+        fh.write(json.dumps({"tool": name, "argv": sys.argv[1:], "cwd": os.getcwd(), "env": {
+            k: os.environ.get(k) for k in ("npm_config_cache", "npm_config_store_dir", "YARN_CACHE_FOLDER",
+                                           "COREPACK_HOME", "HOME")}}) + "\n")
+if sys.argv[1:2] == ["--version"]:
+    print(opt("FAKE_YARN_VERSION", "4.5.0")); sys.exit(0)
+if sys.argv[1:2] in (["ci"], ["install"]):
+    if opt("FAKE_PM_INSTALL_FAIL"):
+        print("npm error code E404"); print("npm error 404 Not Found - GET https://registry.example/x"); sys.exit(1)
+    for link, target in json.loads(opt("FAKE_PM_LINKS", "{}")).items():
+        os.makedirs(os.path.dirname(link) or ".", exist_ok=True)
+        os.symlink(target, link)
+    for rel, body in json.loads(opt("FAKE_PM_FILES", "{}")).items():
+        os.makedirs(os.path.dirname(rel) or ".", exist_ok=True)
+        open(rel, "w").write(body)
+    sys.exit(0)
 if sys.argv[1:2] != ["test"]:
     sys.exit(2)
 user, glob = os.environ.get("npm_config_userconfig"), os.environ.get("npm_config_globalconfig")
@@ -141,6 +159,32 @@ if not opt("FAKE_NPM_NO_COVERAGE"):
     with open("coverage/lcov.info", "w") as fh:
         fh.write("TN:\nSF:src/index.js\nLF:10\nLH:8\nend_of_record\n")
 print(opt("FAKE_NPM_SUMMARY", "2 passing"))
+'''
+
+# uv: `uv sync` into UV_PROJECT_ENVIRONMENT (FAKE_UV_FILES are written into its site-packages), `uv pip install`.
+FAKE_UV = r'''#!/usr/bin/env python3
+import glob, json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
+if opt("FAKE_INSTALL_LOG"):
+    with open(opt("FAKE_INSTALL_LOG"), "a") as fh:
+        fh.write(json.dumps({"tool": "uv", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": {
+            k: os.environ.get(k) for k in ("UV_CACHE_DIR", "UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG", "HOME",
+                                           "VIRTUAL_ENV", "PIP_CONFIG_FILE")}}) + "\n")
+if opt("FAKE_UV_FAIL"):
+    print("error: The lockfile at `uv.lock` needs to be updated, but `--frozen` was provided."); sys.exit(2)
+if sys.argv[1:2] == ["sync"]:
+    venv = os.environ.get("UV_PROJECT_ENVIRONMENT")
+    files = json.loads(opt("FAKE_UV_FILES", "{}"))
+    if venv and files:
+        site = glob.glob(os.path.join(venv, "lib", "python*", "site-packages"))[0]
+        for rel, body in files.items():
+            os.makedirs(os.path.dirname(os.path.join(site, rel)), exist_ok=True)
+            open(os.path.join(site, rel), "w").write(body)
+    sys.exit(0)
+sys.exit(0 if sys.argv[1:3] == ["pip", "install"] else 2)
 '''
 
 CORRUPTING_OPENSSL = r'''#!/usr/bin/env python3
@@ -178,10 +222,13 @@ class Env:
         self.home.mkdir()
 
     def fakes(self, *names: str) -> None:
+        """The stand-ins `names`, plus a fake uv (every fixture commits a uv.lock); a test that wants the real
+        uv links it over the fake."""
         for p in self.fakebin.iterdir():
             p.unlink()
-        for n in names:
-            body = {"bpc": FAKE_BPC, "npm": FAKE_NPM}.get(n, FAKE_SCANNER)
+        for n in (*names, *(() if "uv" in names else ("uv",))):
+            body = {"bpc": FAKE_BPC, "npm": FAKE_NPM, "pnpm": FAKE_NPM, "yarn": FAKE_NPM, "uv": FAKE_UV}.get(
+                n, FAKE_SCANNER)
             p = self.fakebin / n
             p.write_text(body)
             p.chmod(0o755)
@@ -231,6 +278,8 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
           "governance": {"audit_session_id": "c0ffee00-0000-4000-8000-00000000b11d"}}
     st.update(state or {})
     (repo / "conductor-state.json").write_text(json.dumps(st, indent=2))
+    # The project declares a dependency, so it commits a lock: the gate installs from it (the fake uv by default).
+    (repo / "uv.lock").write_text('version = 1\nrequires-python = ">=3.9"\n')
     for rel, body in (extra or {}).items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(body)
@@ -1105,11 +1154,11 @@ def main() -> int:
         git(env, p, "commit", "-qm", "submodule")
         (p / "vendor" / "sub").mkdir(parents=True)
         expect_refused(env, "a commit with a submodule", p, "git", "submodules")
-        # Installs of the project in the root .venv: the checkout's import roots go first, and where the project's
-        # modules resolve is checked before the tests run.
+        # The dependencies are installed fresh from the committed lock; the operator's .venv is never used, whatever
+        # it holds: a stale copy, an editable install of the working tree, a sibling package.
         def venv_project(name: str, layout: str, ok: bool) -> tuple[Path, Path]:
-            """A project with a real .venv (system site-packages, so pytest and coverage are there) whose test
-            imports pkgx.mod.ok(); the committed ok() returns `ok`."""
+            """A project with a real .venv of the operator's whose test imports pkgx.mod.ok(); the committed ok()
+            returns `ok`."""
             body = f"def ok():\n    return {ok}\n"
             base = "src/" if layout == "src" else ""
             p = make_project(env, name, tests=False, extra={
@@ -1130,97 +1179,149 @@ def main() -> int:
 
         p, site = venv_project("stalecopy", "src", ok=False)
         stale_copy(site, "stalecopy")
-        expect_refused(env, "a stale non-editable install (ok() True) of a src-layout project whose committed ok() "
-                       "is False: the checkout's src/ wins and the real test fails", p, "tests", "1 failed")
+        expect_refused(env, "a stale install (ok() True) in the operator's .venv of a project whose committed ok() is "
+                       "False: the .venv is not used and the real test fails", p, "tests", "1 failed")
         p, site = venv_project("editablesrc", "src", ok=True)
         (site / "__editable__.editablesrc-1.2.3.pth").write_text(f"{p / 'src'}\n")
         rc, res = gate(env, p)
-        roots = [s.get("import_roots") for s in res.get("checks", {}).get("tests", [])]
-        rec("pip install -e . / uv sync (an __editable__ .pth into src/): tagged, the checkout's src/ first",
-            rc == 0 and roots and roots[0][:1] == ["src"], f"rc={rc} roots={roots} {res.get('missing')}")
-        p, site = venv_project("editableflat", "flat", ok=True)
-        (site / "__editable___editableflat_1_2_3_finder.py").write_text(
-            f"MAPPING = {{'pkgx': {str(p / 'pkgx')!r}}}\n\n\ndef install():\n    pass\n")
-        (site / "__editable__.editableflat-1.2.3.pth").write_text(
-            "import __editable___editableflat_1_2_3_finder; __editable___editableflat_1_2_3_finder.install()\n")
-        rc, res = gate(env, p)
-        rec("a PEP 660 finder-style editable install of a flat layout: tagged, pkgx imports from the checkout",
-            rc == 0, f"rc={rc} missing={res.get('missing')}")
+        suites = res.get("checks", {}).get("tests", [])
+        rec("an editable install in the operator's .venv: tagged from a fresh environment, the checkout's src/ first",
+            rc == 0 and suites and suites[0].get("import_roots", [])[:1] == ["src"]
+            and res.get("checks", {}).get("install", {}).get("python", {}).get("lock") == "uv.lock",
+            f"rc={rc} {res.get('missing')} {suites} {res.get('checks', {}).get('install')}")
         p, site = venv_project("editablestale", "src", ok=False)
         (site / "__editable__.editablestale-1.2.3.pth").write_text(f"{p / 'src'}\n")
-        expect_refused(env, "an editable src install of a project whose committed ok() is False", p, "tests",
-                       "1 failed")
-        # A module only the installed copy provides (the commit keeps it where no import root reaches) is refused
-        # with the path it would come from.
-        p, site = venv_project("elsewhere", "flat", ok=True)
-        (p / "lib").mkdir()
-        (p / "pkgx").rename(p / "lib" / "pkgy")
-        (p / "tests" / "test_ok.py").write_text("from pkgy.mod import ok\n\n\ndef test_ok():\n    assert ok()\n")
-        git(env, p, "add", "-A")
-        git(env, p, "commit", "-qm", "package in lib/")
-        stale_copy(site, "elsewhere", pkg="pkgy")
-        expect_refused(env, "the project's own package resolving to an installed copy outside the checkout", p,
-                       "tests", "pkgy from ")
-        # A sibling package of the repository installed non-editable from its working-tree directory
-        # (pip install ./libs/helper): its directory in the checkout is an import root, its modules are checked.
-        for ok in (True, False):
-            p = make_project(env, f"sibling{ok}", tests=False, extra={
-                ".gitignore": ".venv/\n", "libs/helper/pyproject.toml": '[project]\nname = "helper"\n',
-                "libs/helper/helper/__init__.py": f"def ok():\n    return {ok}\n",
-                "tests/test_h.py": "from helper import ok\n\n\ndef test_ok():\n    assert ok()\n"})
-            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip",
-                            str(p / ".venv")], check=True, env=env.environ())
-            site = next((p / ".venv").glob("lib/python*/site-packages"))
-            (site / "helper").mkdir()
-            (site / "helper" / "__init__.py").write_text("def ok():\n    return True\n")
-            (site / "helper-0.1.dist-info").mkdir()
-            (site / "helper-0.1.dist-info" / "top_level.txt").write_text("helper\n")
-            (site / "helper-0.1.dist-info" / "direct_url.json").write_text(json.dumps(
-                {"url": (p / "libs" / "helper").as_uri(), "dir_info": {}}))
-            if ok:
-                rc, res = gate(env, p)
-                suites = res.get("checks", {}).get("tests", [])
-                rec("a sibling package installed non-editable from libs/helper: tagged, libs/helper of the checkout "
-                    "is an import root and helper is checked", rc == 0 and suites
-                    and "libs/helper" in suites[0].get("import_roots", [])
-                    and "helper" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
-            else:
-                expect_refused(env, "a sibling package installed non-editable (ok() True) whose committed ok() is "
-                               "False", p, "tests", "1 failed")
-        # A namespace package shared with a dependency: only the project's own portion has to be in the checkout.
-        for ok in (True, False):
-            p = make_project(env, f"namespace{ok}", tests=False, extra={
-                ".gitignore": ".venv/\n", "src/acme/foo/__init__.py": f"def ok():\n    return {ok}\n",
-                "tests/test_foo.py": "from acme.foo import ok\n\n\ndef test_ok():\n    assert ok()\n"})
-            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip",
-                            str(p / ".venv")], check=True, env=env.environ())
-            site = next((p / ".venv").glob("lib/python*/site-packages"))
-            (site / "acme" / "bar").mkdir(parents=True)
-            (site / "acme" / "bar" / "__init__.py").write_text("X = 1\n")
-            (site / "acme_bar-0.1.dist-info").mkdir()
-            (site / "acme_bar-0.1.dist-info" / "top_level.txt").write_text("acme\n")
-            if ok:
-                rc, res = gate(env, p)
-                suites = res.get("checks", {}).get("tests", [])
-                rec("a namespace package (src/acme/foo) shared with a dependency (acme.bar in site-packages): "
-                    "tagged, acme.foo checked", rc == 0 and suites
-                    and "acme.foo" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
-            else:
-                (site / "acme" / "foo").mkdir()
-                (site / "acme" / "foo" / "__init__.py").write_text("def ok():\n    return True\n")
-                expect_refused(env, "a namespace package whose committed acme.foo fails, a stale acme.foo copy "
-                               "installed", p, "tests", "1 failed")
-        # An ignored module in a working-tree directory an editable install puts on sys.path can still be imported
-        # (a configured test_command's interpreter keeps the .pth path), so it is refused; its __pycache__ is not.
+        expect_refused(env, "an editable install in the operator's .venv of a project whose committed ok() is False", p,
+                       "tests", "1 failed")
+        # An ignored module under the working tree's src/ cannot reach the run: nothing of the working tree is used.
         p, site = venv_project("editableextra", "src", ok=True)
         (p / ".gitignore").write_text(".venv/\nlocal_*.py\n__pycache__/\n")
         git(env, p, "commit", "-qam", "ignore local modules")
         (site / "__editable__.editableextra-1.2.3.pth").write_text(f"{p / 'src'}\n")
         (p / "src" / "local_helper.py").write_text("X = 1\n")
-        (p / "src" / "pkgx" / "__pycache__").mkdir()
-        (p / "src" / "pkgx" / "__pycache__" / "mod.cpython-39.pyc").write_bytes(b"x")
-        expect_refused(env, "an ignored module in the src/ an editable install puts on sys.path", p, "clean_tree",
-                       "src/local_helper.py")
+        rc, res = gate(env, p)
+        rec("an ignored module in the working tree's src/ (an editable install's directory) does not block the tag",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # A sibling package installed in the operator's .venv is not there for the tests: they fail to import it.
+        p = make_project(env, "sibling", tests=False, extra={
+            ".gitignore": ".venv/\n", "libs/helper/pyproject.toml": '[project]\nname = "helper"\n',
+            "libs/helper/helper/__init__.py": "def ok():\n    return False\n",
+            "tests/test_h.py": "from helper import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(p / ".venv")],
+                       check=True, env=env.environ())
+        site = next((p / ".venv").glob("lib/python*/site-packages"))
+        (site / "helper").mkdir()
+        (site / "helper" / "__init__.py").write_text("def ok():\n    return True\n")
+        expect_refused(env, "a sibling package (ok() True) installed only in the operator's .venv", p, "tests",
+                       "pytest exit")
+        # The project's own module, which its installed distribution provides from outside the checkout and the
+        # fresh environment, is refused with the path it would come from.
+        p = make_project(env, "elsewhere", tests=False, extra={
+            "tests/test_ok.py": "from pkgy.mod import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+        outside = env.base / "outside-pkgy"
+        (outside / "pkgy").mkdir(parents=True)
+        (outside / "pkgy" / "__init__.py").write_text("")
+        (outside / "pkgy" / "mod.py").write_text("def ok():\n    return True\n")
+        expect_refused(env, "the project's own module resolving outside the checkout and its fresh environment", p,
+                       "tests", "pkgy from ", {"FAKE_UV_FILES": json.dumps({
+                           "elsewhere-1.2.3.dist-info/top_level.txt": "pkgy\n", "outside.pth": f"{outside}\n"})})
+        # A namespace package shared with a dependency: only the project's own portion has to be in the checkout.
+        for ok in (True, False):
+            p = make_project(env, f"namespace{ok}", tests=False, extra={
+                "src/acme/foo/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_foo.py": "from acme.foo import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            files = {"acme/bar/__init__.py": "X = 1\n", "acme_bar-0.1.dist-info/top_level.txt": "acme\n"}
+            if ok:
+                rc, res = gate(env, p, {"FAKE_UV_FILES": json.dumps(files)})
+                suites = res.get("checks", {}).get("tests", [])
+                rec("a namespace package (src/acme/foo) shared with a dependency the lock installs (acme.bar): "
+                    "tagged, acme.foo checked", rc == 0 and suites
+                    and "acme.foo" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
+            else:
+                files["acme/foo/__init__.py"] = "def ok():\n    return True\n"
+                expect_refused(env, "a namespace package whose committed acme.foo fails, an acme.foo copy in the fresh "
+                               "environment", p, "tests", "1 failed", {"FAKE_UV_FILES": json.dumps(files)})
+        # The lock: required when the project declares dependencies, installed with the tool it belongs to.
+        p = make_project(env, "nolock")
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "no lock")
+        expect_refused(env, "a project that declares dependencies but commits no lockfile", p, "tests",
+                       "commits no lockfile")
+        p = make_project(env, "unpinned", extra={"requirements.txt": "rich>=13\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "requirements only")
+        expect_refused(env, "requirements.txt that does not pin its requirements", p, "tests",
+                       "do not pin every requirement")
+        import pytest as _pytest
+        p = make_project(env, "pinnedreqs", extra={"requirements.txt": f"pytest=={_pytest.__version__}\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "pinned requirements")
+        rc, res = gate(env, p)
+        rec("pinned requirements are installed with pip into the fresh environment (satisfied by the toolchain): "
+            "tagged", rc == 0 and res.get("checks", {}).get("install", {}).get("python", {}).get("lock")
+            == "requirements.txt", f"rc={rc} {res.get('missing')} {res.get('checks', {}).get('install')}")
+        p = make_project(env, "poetrylock", extra={"poetry.lock": "# poetry lock\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "poetry")
+        expect_refused(env, "poetry.lock without poetry installed", p, "tests", "poetry is not installed")
+        expect_refused(env, "a uv sync --frozen that fails", make_project(env, "uvfails"), "tests",
+                       "needs to be updated", {"FAKE_UV_FAIL": "1"})
+        install_log = env.base / "install.jsonl"
+        cache = env.base / "rc-cache"
+        p = make_project(env, "uvargv")
+        rc, res = gate(env, p, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache)})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        uvc = next((c for c in calls if c["tool"] == "uv"), {})
+        venv = (uvc.get("env") or {}).get("UV_PROJECT_ENVIRONMENT") or ""
+        rec("uv sync --frozen installs into a fresh virtualenv outside the project, with the gate's cache and no uv "
+            "config, in the checkout",
+            rc == 0 and uvc.get("argv", [])[:3] == ["sync", "--frozen", "--python"]
+            and uvc["argv"][3].startswith(venv) and venv and not venv.startswith(str(p))
+            and uvc["env"].get("UV_CACHE_DIR") == str((cache / "uv").resolve()) and uvc["env"].get("UV_NO_CONFIG") == "1"
+            and uvc["env"].get("HOME") != str(env.home) and uvc.get("cwd", "").endswith("/src")
+            and not os.path.exists(venv), f"rc={rc} {res.get('missing')} {calls}")
+        # A project that declares no dependencies needs no lock; the checkout itself is installed (pip -e) when it
+        # declares a build system.
+        for ok in (True, False):
+            p = make_project(env, f"nodeps{ok}", api=False, tests=False, extra={
+                "pyproject.toml": '[build-system]\nrequires = ["setuptools>=64"]\nbuild-backend = "setuptools.build_meta"'
+                                  f'\n[project]\nname = "nodeps{ok}"\nversion = "1.2.3"\ndependencies = []\n',
+                ".gitignore": "*.egg-info/\nbuild/\n", "src/pkgz/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_z.py": "from pkgz import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            git(env, p, "rm", "-q", "uv.lock")
+            git(env, p, "commit", "-qm", "no dependencies")
+            if ok:
+                rc, res = gate(env, p)
+                rec("a project with no dependencies needs no lock: the checkout is installed (pip install --no-deps "
+                    "-e .) into the fresh environment and tagged", rc == 0 and res.get("checks", {}).get(
+                        "install", {}).get("python", {}).get("project") == "pip install --no-deps -e .",
+                    f"rc={rc} {res.get('missing')} {res.get('checks', {}).get('install')}")
+            else:
+                expect_refused(env, "a project with no dependencies whose committed code fails", p, "tests", "1 failed")
+        real_uv = shutil.which("uv")
+        if real_uv:
+            for ok in (True, False):
+                p = make_project(env, f"realuv{ok}", api=False, tests=False, extra={
+                    "pyproject.toml": f'[project]\nname = "realuv{ok}"\nversion = "1.2.3"\nrequires-python = ">=3.9"\n'
+                                      'dependencies = []\n[tool.uv]\npackage = false\n',
+                    "src/pkgu/__init__.py": f"def ok():\n    return {ok}\n",
+                    "tests/test_u.py": "from pkgu import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+                subprocess.run([real_uv, "lock", "--offline", "-q"], cwd=p, check=True,
+                               env=env.environ({"UV_CACHE_DIR": str(env.base / "uv-lock-cache")}))
+                git(env, p, "add", "uv.lock")
+                git(env, p, "commit", "-qm", "real lock")
+                env.fakes(*ALL_FAKES)
+                (env.fakebin / "uv").unlink()
+                (env.fakebin / "uv").symlink_to(real_uv)
+                if ok:
+                    rc, res = gate(env, p)
+                    rec("real uv: uv sync --frozen into the fresh environment, correct code tagged", rc == 0,
+                        f"rc={rc} {res.get('missing')}")
+                else:
+                    expect_refused(env, "real uv: a committed regression", p, "tests", "1 failed")
+            env.fakes(*ALL_FAKES)
+        else:
+            print("SKIP: real uv is not installed; uv sync --frozen was not exercised for real")
         # A file the test run leaves in the checkout, not in the commit and not ignored, is refused; one its
         # .gitignore ignores is not.
         expect_refused(env, "a test run that leaves an untracked file in the checkout", make_project(
@@ -1316,49 +1417,67 @@ def main() -> int:
                                "CONDUCTOR_RC_SEMGREP_CONFIG": str(rule), "PATH": f"{env.fakebin}:{env.sysbin}:/usr/bin:/bin"})
         else:
             print("SKIP: real semgrep is not installed; its suppression flags were not exercised")
-        # npm workspaces, npm link and file: dependencies link node_modules entries into the working tree; the
-        # checkout's node_modules points them at the checkout, so its ignored build output never reaches the tests.
+        # Node: the dependencies are installed fresh into the checkout by the package manager of the committed
+        # lockfile; the operator's node_modules is never used.
         env.fakes(*ALL_FAKES, "npm")
 
-        def node_ws(name: str, files: dict[str, str]) -> Path:
-            pkg = json.dumps({"name": "web", "version": "0.4.0", "private": True, "workspaces": ["packages/*"],
-                              "scripts": {"test": "vitest run --coverage"}})
+        def node_ws(name: str, files: dict[str, str], pkg: dict | None = None) -> Path:
+            pkg = pkg or {"name": "web", "version": "0.4.0", "private": True, "workspaces": ["packages/*"],
+                          "scripts": {"test": "vitest run --coverage"}}
             n = make_project(env, name, api=False, api_doc=False, tests=False,
-                             extra={"package.json": pkg, ".gitignore": "node_modules/\ndist/\ntools/\n", **files})
+                             extra={"package.json": json.dumps(pkg), ".gitignore": "node_modules/\ndist/\n", **files})
             (n / "pyproject.toml").unlink()
-            git(env, n, "commit", "-qam", "node only")
-            (n / "node_modules").mkdir()
+            git(env, n, "rm", "-q", "--cached", "pyproject.toml", "uv.lock")
+            (n / "uv.lock").unlink()
+            git(env, n, "commit", "-qm", "node only")
             return n
 
-        n = node_ws("nodews", {"packages/lib/package.json": '{"name": "lib", "main": "dist/index.js"}',
+        n = node_ws("nodews", {"package-lock.json": "{}\n",
+                               "packages/lib/package.json": '{"name": "lib", "main": "dist/index.js"}',
                                "packages/lib/src/index.js": "exports.ok = () => false;\n"})
+        (n / "node_modules").mkdir()
         (n / "node_modules" / "lib").symlink_to("../packages/lib", target_is_directory=True)
         (n / "packages" / "lib" / "dist").mkdir()
         (n / "packages" / "lib" / "dist" / "index.js").write_text("exports.ok = () => true;\n")
-        expect_refused(env, "an npm workspace package whose ignored dist/ (a stale build) is only in the working "
-                       "tree", n, "tests", "npm test failed", {"FAKE_NPM_NEEDS": "node_modules/lib/dist/index.js"})
-        n = node_ws("nodescoped", {"packages/util/index.js": "exports.u = 1;\n"})
-        (n / "node_modules" / "@acme").mkdir()
-        (n / "node_modules" / "@acme" / "util").symlink_to(n / "packages" / "util", target_is_directory=True)
-        (n / "node_modules" / "leftpad").mkdir()
-        (n / "node_modules" / "leftpad" / "index.js").write_text("module.exports = 1;\n")
-        rc, res = gate(env, n, {"FAKE_NPM_NEEDS": "node_modules/@acme/util/index.js,node_modules/leftpad/index.js"})
-        suites = res.get("checks", {}).get("tests", [])
-        rec("a scoped workspace package linked by absolute path is pointed at the checkout, an installed package "
-            "stays: tagged", rc == 0 and suites
-            and suites[0].get("node_modules_repointed") == ["node_modules/@acme/util -> packages/util"],
-            f"rc={rc} {res.get('missing')} {suites}")
-        n = node_ws("nodeuncommitted", {})
-        (n / "tools" / "local").mkdir(parents=True)
-        (n / "node_modules" / "tool").symlink_to("../tools/local", target_is_directory=True)
-        expect_refused(env, "a node_modules link to a working-tree directory that is not in the commit", n, "tests",
-                       "node_modules/tool -> tools/local")
-        n = node_ws("nodenested", {"packages/lib/index.js": "exports.ok = 1;\n"})
-        (n / "node_modules" / "dep" / "node_modules").mkdir(parents=True)
-        (n / "node_modules" / "dep" / "node_modules" / "lib").symlink_to("../../../packages/lib",
-                                                                         target_is_directory=True)
-        expect_refused(env, "a link into the working tree inside an installed package", n, "tests",
-                       "node_modules/dep/node_modules/lib -> packages/lib")
+        expect_refused(env, "an npm workspace whose ignored dist/ (a stale build) is only in the working tree: npm ci "
+                       "links the checkout's package", n, "tests", "npm test failed",
+                       {"FAKE_NPM_NEEDS": "node_modules/lib/dist/index.js",
+                        "FAKE_PM_LINKS": json.dumps({"node_modules/lib": "../packages/lib"})})
+        n = node_ws("nodelive", {}, {"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run"}})
+        (n / "node_modules" / "x").mkdir(parents=True)
+        (n / "node_modules" / "x" / "index.js").write_text("module.exports = 1;\n")
+        expect_refused(env, "a module only in the operator's node_modules is not there for the tests", n, "tests",
+                       "npm test failed", {"FAKE_NPM_NEEDS": "node_modules/x/index.js"})
+        deps = {"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run --coverage"},
+                "devDependencies": {"vitest": "1.6.0"}}
+        expect_refused(env, "a package.json with dependencies and no lockfile", node_ws("nodenolock", {}, deps),
+                       "tests", "commit package-lock.json")
+        expect_refused(env, "an npm ci that fails", node_ws("nodecifail", {"package-lock.json": "{}\n"}, deps), "tests",
+                       "E404", {"FAKE_PM_INSTALL_FAIL": "1"})
+        expect_refused(env, "two lockfiles and no packageManager", node_ws(
+            "nodetwolocks", {"package-lock.json": "{}\n", "yarn.lock": "\n"}, deps), "tests", "more than one")
+        for manager, lock, version, command in (
+                ("npm", "package-lock.json", None, ["ci", "--no-audit", "--no-fund"]),
+                ("pnpm", "pnpm-lock.yaml", None, ["install", "--frozen-lockfile"]),
+                ("yarn", "yarn.lock", "4.5.0", ["install", "--immutable"]),
+                ("yarn", "yarn.lock", "1.22.22", ["install", "--frozen-lockfile", "--non-interactive"])):
+            env.fakes(*ALL_FAKES, manager)
+            install_log.unlink(missing_ok=True)
+            n = node_ws(f"node{manager}{version or ''}".replace(".", ""), {lock: "\n"}, deps)
+            rc, res = gate(env, n, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache),
+                                    **({"FAKE_YARN_VERSION": version} if version else {})})
+            calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+            inst = [c for c in calls if c["argv"][:1] in (["ci"], ["install"])]
+            suites = res.get("checks", {}).get("tests", [])
+            want_cache = {"npm": ("npm_config_cache", "npm"), "pnpm": ("npm_config_store_dir", "pnpm-store"),
+                          "yarn": ("YARN_CACHE_FOLDER", "yarn")}[manager]
+            rec(f"{lock}{' (yarn ' + version + ')' if version else ''}: {manager} {' '.join(command)} in the checkout "
+                f"with the gate's cache, then {manager} test: tagged",
+                rc == 0 and len(inst) == 1 and inst[0]["argv"] == command and inst[0]["cwd"].endswith("/src")
+                and inst[0]["env"].get(want_cache[0]) == str((cache / want_cache[1]).resolve())
+                and suites and suites[0].get("runner") == f"{manager} test",
+                f"rc={rc} {res.get('missing')} {calls} {suites}")
+        env.fakes(*ALL_FAKES)
         real_npm, real_node = shutil.which("npm"), shutil.which("node")
         if real_npm and real_node:
             env.fakes(*ALL_FAKES)
@@ -1521,28 +1640,35 @@ def main() -> int:
         rec("codehardener_findings: a missing or unknown severity is CRITICAL; the status is kept",
             [(f["key"], f["critical"], f["unknown"], f["status"]) for f in chu]
             == [("codehardener:u1", True, True, "open"), ("codehardener:u2", True, True, "fixed")], f"{chu}")
-        ed = (env.base / "edproj")
-        sp = ed / "venv" / "lib" / "python3.12" / "site-packages"
-        (sp / "pkg-1.0.dist-info").mkdir(parents=True)
-        (ed / "src" / "pkg").mkdir(parents=True)
-        ed = ed.resolve()
-        (sp / "__editable___pkg_1_0_finder.py").write_text(
-            f"import sys\nMAPPING: dict[str, str] = {{'pkg': '{ed / 'src' / 'pkg'}'}}\nNAMESPACES = {{}}\n")
-        (sp / "pkg-1.0.dist-info" / "direct_url.json").write_text(json.dumps(
-            {"url": f"file://{ed}", "dir_info": {"editable": True}}))
-        (sp / "old.egg-link").write_text(f"{ed / 'src'}\n.\n")
-        (sp / "rel.pth").write_text("../../../../src\n")
-        (sp / "distutils-precedence.pth").write_text("import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
-                                                      "enabled = os.environ.get(var, 'local') == 'local'\n")
-        (sp / "inside.pth").write_text(f"{sp / 'extra'}\n")
-        (sp / "elsewhere.pth").write_text("/nonexistent/other/project\n")
-        got_ed = sorted((e["file"].rsplit("/", 1)[-1], e["kind"], e["path"].relative_to(ed).as_posix(), e.get("name"))
-                        for e in mod.Gate(ed, None).editable_paths())
-        rec("editable_paths: a finder's MAPPING, an .egg-link and a relative .pth into the tree are found; a path in "
-            "the venv, elsewhere, an import line or a direct_url.json is not",
-            got_ed == sorted([("__editable___pkg_1_0_finder.py", "package", "src/pkg", "pkg"),
-                              ("old.egg-link", "path", "src", None),
-                              ("rel.pth", "path", "src", None)]), f"{got_ed}")
+        rq = env.base / "reqproj"
+        (rq / "libs" / "helper").mkdir(parents=True)
+        cases = {"pinned.txt": ("rich==13.7.1 \\\n    --hash=sha256:ab\n# comment\n--index-url https://example.invalid\n"
+                                "idna==3.7 ; python_version >= '3.8'\n-e ./libs/helper\n", True),
+                 "range.txt": ("rich>=13\n", False), "star.txt": ("rich==13.*\n", False),
+                 "include.txt": ("-r pinned.txt\npytest==8.0.0\n", True), "badinclude.txt": ("-r range.txt\n", False),
+                 "outside.txt": ("-e /elsewhere/pkg\n", False), "url.txt": ("x @ https://example.invalid/x.whl\n", False),
+                 "urlhash.txt": ("x @ https://example.invalid/x.whl#sha256=ab\n", True)}
+        for f, (body, _) in cases.items():
+            (rq / f).write_text(body)
+        got_rq = {f: mod.requirements_pinned(rq / f, rq) for f in cases}
+        rec("requirements_pinned: == pins (markers, hashes, options), pinned includes, hashed URLs and paths in the "
+            "checkout count; ranges, wildcards, unhashed URLs and paths outside do not",
+            got_rq == {f: want for f, (_, want) in cases.items()}, f"{got_rq}")
+        dp = env.base / "declproj"
+        dp.mkdir()
+        (dp / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = []\n[dependency-groups]\n'
+                                           'dev = ["pytest"]\n[tool.poetry.dependencies]\npython = "^3.9"\n')
+        (dp / "setup.py").write_text("from setuptools import setup\nsetup(name='x')\n")
+        rec("python_declared_dependencies: [dependency-groups] counts; an empty dependency list, Poetry's python and a "
+            "setup.py without install_requires do not", mod.python_declared_dependencies(dp) == ["[dependency-groups]"],
+            f"{mod.python_declared_dependencies(dp)}")
+        di = env.base / "acme_foo-1.0.dist-info"
+        di.mkdir()
+        (di / "RECORD").write_text("acme/foo/__init__.py,,\nacme/baz/__init__.py,,\nacme/util.py,,\n"
+                                   "acme_foo-1.0.dist-info/METADATA,,\n")
+        rec("distribution_modules: a namespace package's installed subpackages and modules are named",
+            mod.distribution_modules(di) == {"acme", "acme.foo", "acme.baz", "acme.util"},
+            f"{mod.distribution_modules(di)}")
         got = {k: mod.runner_passed(k) for k in samples}
         rec("runner_passed reads the passed count from each known runner's summary, and None from anything else",
             got == samples, f"{ {k: v for k, v in got.items() if v != samples[k]} }")
