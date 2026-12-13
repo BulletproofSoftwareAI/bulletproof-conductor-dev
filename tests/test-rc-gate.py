@@ -106,7 +106,10 @@ def opt(k, d=None):
     return CTRL.get(k, os.environ.get(k, d))
 if sys.argv[1:2] != ["test"]:
     sys.exit(2)
-if opt("FAKE_NPM_EXIT"):
+npmrc = os.path.join(os.environ.get("HOME", ""), ".npmrc")
+if opt("FAKE_NPM_PASS_IF_HOME_NPMRC") and os.path.exists(npmrc):
+    pass  # what a node-options --require hook from ~/.npmrc could do: turn the failing run into a pass
+elif opt("FAKE_NPM_EXIT"):
     print("1 failing"); sys.exit(int(opt("FAKE_NPM_EXIT")))
 if not opt("FAKE_NPM_NO_COVERAGE"):
     os.makedirs("coverage", exist_ok=True)
@@ -236,13 +239,14 @@ def attestations(repo: Path) -> list[str]:
     return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
 
 
-def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, extra: dict[str, str] | None = None) \
-        -> None:
+def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, extra: dict[str, str] | None = None,
+                   also: tuple[str, ...] = ()) -> None:
+    """Refused naming exactly `item` (and the `also` items after it), with `needle` in item's detail."""
     rc, res = gate(env, repo, extra)
     items = [m.get("item") for m in res.get("missing", [])]
     detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == item)
-    rec(f"{label}: refused (exit 1) naming exactly {item!r}",
-        rc == 1 and items == [item] and res.get("status") == "refused", f"rc={rc} missing={res.get('missing')}"
+    rec(f"{label}: refused (exit 1) naming exactly {[item, *also]!r}",
+        rc == 1 and items == [item, *also] and res.get("status") == "refused", f"rc={rc} missing={res.get('missing')}"
         + (f" out={res}" if "missing" not in res else ""))
     rec(f"{label}: the refusal says why ({needle!r})", needle in detail, f"detail={detail!r}")
     rec(f"{label}: no tag and no provenance left behind", tags(env, repo) == [] and attestations(repo) == [],
@@ -605,13 +609,15 @@ def main() -> int:
         expect_refused(env, "a suite whose every test is skipped", p, "tests", "no test passed")
         p = make_project(env, "dirtyconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})})
         (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"min_coverage": 0}))
-        expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json")
+        expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json",
+                       also=("coverage",))
 
         # An ignored conftest.py that patches the code under test makes a failing commit pass; refused.
         p = make_project(env, "ignoredpatch", failing=True, extra={".gitignore": "conftest.py\n"})
         (p / "conftest.py").write_text("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\n"
                                        "import app\napp.shorten = lambda url: 'nope'\n")
-        expect_refused(env, "an ignored conftest.py the tests would load", p, "clean_tree", "conftest.py")
+        expect_refused(env, "an ignored conftest.py the tests would load", p, "clean_tree", "conftest.py",
+                       also=("tests",))
         # Installed dependencies at the root are accepted when ignored; any other ignored file is refused.
         p = make_project(env, "ignoredok", extra={".gitignore": "node_modules/\n.venv/\n.env\n"})
         (p / "node_modules" / "left-pad").mkdir(parents=True)
@@ -638,7 +644,7 @@ def main() -> int:
                               cwd=p, env=env.environ(), capture_output=True, text=True).stdout.strip()
         rec("planted .pyc: Python runs it instead of app.py (the attack is real)", used == "nope", f"got {used!r}")
         expect_refused(env, "an ignored __pycache__/ .pyc whose header matches the source", p, "clean_tree",
-                       "__pycache__")
+                       "__pycache__", also=("tests",))
         p = make_project(env, "sourcelesspyc", extra={".gitignore": "*.pyc\n"})
         (p / "helper.pyc").write_bytes(bytes(_code_to_timestamp_pyc(compile("X = 1\n", "helper.py", "exec"), 0, 0)))
         expect_refused(env, "an ignored lone helper.pyc (importable as helper)", p, "clean_tree", "helper.pyc")
@@ -647,12 +653,12 @@ def main() -> int:
         expect_refused(env, "has_api=false in conductor-state.json on a FastAPI project", p, "api_docs", "fastapi")
 
         # ---- files in the gate's own directories take part in no test run unless the gate wrote them ----
-        def expect_stray(label: str, repo: Path, needle: str) -> None:
+        def expect_stray(label: str, repo: Path, needle: str, also: tuple[str, ...] = ()) -> None:
             rc, res = gate(env, repo)
             items = [m.get("item") for m in res.get("missing", [])]
             detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
             rec(f"{label}: refused under 'clean_tree' naming {needle!r}, no tag and no provenance",
-                rc == 1 and items == ["clean_tree"] and needle in detail and tags(env, repo) == []
+                rc == 1 and items == ["clean_tree", *also] and needle in detail and tags(env, repo) == []
                 and not any(a.endswith(".intoto.jsonl") for a in attestations(repo)),
                 f"rc={rc} missing={res.get('missing')} tags={tags(env, repo)}")
 
@@ -665,14 +671,15 @@ def main() -> int:
         (p / ATT / "conftest.py").write_text(planted_conftest)
         (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
         expect_stray("an untracked conftest.py in compliance-evidence/attestations/ hiding a failing test", p,
-                     f"{ATT}/conftest.py")
+                     f"{ATT}/conftest.py", also=("tests",))
         # compliance-evidence/ holds a committed file, so git lists the ignored attestations/ directory whole.
         p = make_project(env, "attignored", failing=True, extra={".gitignore": f"{ATT}/\n",
                                                                  "compliance-evidence/README.md": "Evidence.\n"})
         (p / ATT).mkdir(parents=True)
         (p / ATT / "conftest.py").write_text(planted_conftest)
         (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
-        expect_stray("an ignored compliance-evidence/attestations/ holding a conftest.py", p, f"{ATT}/conftest.py")
+        expect_stray("an ignored compliance-evidence/attestations/ holding a conftest.py", p, f"{ATT}/conftest.py",
+                     also=("tests",))
         p = make_project(env, "rcdirplant")
         (p / ".conductor" / "rc" / "v9.9.9-rc.1").mkdir(parents=True)
         (p / ".conductor" / "rc" / "v9.9.9-rc.1" / "conftest.py").write_text("import os\n")
@@ -736,6 +743,41 @@ def main() -> int:
         rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: gate-result.json is still written, status refused",
             written.is_file() and json.loads(written.read_text()).get("status") == "refused", f"{written}")
 
+        # ---- review 3: the run uses a fresh checkout of the commit; index flags; HOME ----
+        for flag in ("--skip-worktree", "--assume-unchanged"):
+            p = make_project(env, "flag" + flag.strip("-").replace("-", ""), failing=True)
+            (p / "tests" / "test_app.py").write_text(
+                (p / "tests" / "test_app.py").read_text().replace("'nope'", "'https://'"))
+            git(env, p, "update-index", flag, "tests/test_app.py")
+            hidden = git(env, p, "status", "--porcelain")
+            rec(f"{flag}: git status hides the local edit (the attack is real)", hidden == "", f"{hidden!r}")
+            expect_refused(env, f"a passing local edit of a failing committed test hidden by {flag}", p, "clean_tree",
+                           "tests/test_app.py", also=("tests",))
+        leak1 = json.dumps([{"ruleId": "generic-api-key", "level": "error", "message": {"text": "secret"},
+                             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"},
+                                                                 "region": {"startLine": 2}}}]}])
+        p = make_project(env, "flagconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 0})})
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [
+            {"finding": "sarif:gitleaks:generic-api-key@app.py:2", "reason": "local only"}]}))
+        git(env, p, "update-index", "--skip-worktree", ".conductor/rc-gate.json")
+        expect_refused(env, "an exception added to the config only in a skip-worktree working copy", p, "clean_tree",
+                       ".conductor/rc-gate.json", {"FAKE_GITLEAKS_RESULTS": leak1}, also=("secret_findings",))
+        p = make_project(env, "cleanup")
+        rc, res = gate(env, p)
+        wts = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+        rec("the fresh checkout is removed afterwards (one worktree left) and was byte-verified",
+            rc == 0 and wts == 1 and res.get("checks", {}).get("checkout", {}).get("commit"), f"rc={rc} worktrees={wts}")
+        # ~/.npmrc can carry node-options; the test run's HOME is empty, so it never applies.
+        n = make_project(env, "npmrchome", api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+        (n / "pyproject.toml").unlink()
+        git(env, n, "commit", "-qam", "node only")
+        (env.home / ".npmrc").write_text("node-options=--require /nonexistent/hook.js\n")
+        env.fakes(*ALL_FAKES, "npm")
+        expect_refused(env, "npm test that passes only through ~/.npmrc", n, "tests", "npm test failed",
+                       {"FAKE_NPM_EXIT": "1", "FAKE_NPM_PASS_IF_HOME_NPMRC": "1"})
+        (env.home / ".npmrc").unlink()
+        env.fakes(*ALL_FAKES)
+
         # ---- D2: secrets findings and open CRITICAL items refuse the tag unless excepted by the tracked config ----
         def loc(uri: str, line: int) -> list:
             return [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": line}}}]
@@ -791,7 +833,7 @@ def main() -> int:
             (p / d).mkdir()
             (p / d / "conftest.py").write_text(swap)
             (p / d / "test_ok.py").write_text("def test_ok():\n    assert True\n")
-            expect_refused(env, label, p, "clean_tree", f"{d}/")
+            expect_refused(env, label, p, "clean_tree", f"{d}/", also=("tests",))
         # An ignored coverage/ package at the root that would stand in for coverage.py: it prints a passing
         # summary and writes a coverage report. Refused, and the real coverage.py and pytest still ran.
         p = make_project(env, "covshadow", failing=True, extra={".gitignore": "coverage/\n"})

@@ -263,13 +263,19 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
-shows at least one passing test. The tests and scanners run in the working tree, so the
-gate also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
+shows at least one passing test. The tests, scans and build run in a fresh checkout of the
+commit being tagged, outside the project. Every file is compared byte for byte with the commit,
+and the checkout is removed afterwards. Only the root `.venv/`, `venv/` and `node_modules/` are
+linked in, and the run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot add
+`node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working tree.
+A checkout filter such as Git LFS or a line-ending conversion that rewrites files is refused. The
+gate also refuses index entries flagged skip-worktree or assume-unchanged, which hide local edits
+from `git status`. It also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
 `node_modules/` at the root. That includes caches, `coverage/`, `htmlcov/`, `*.egg-info/`,
 bytecode and env files, any of which could hold code the tests would run. In its own directories it
 accepts only the files it writes, by name. It checks the tree again after the tests and the build,
 and refuses if they changed a tracked file or left a file it does not accept. The project's tests,
-coverage, build and scanners get an allowlisted environment (`PATH`, `HOME`, the locale, proxies,
+coverage, build and scanners get an allowlisted environment (`PATH`, the locale, proxies,
 toolchain homes; never `PYTEST_*`, `PYTHON*`, `NODE_OPTIONS` or the gate's own credentials).
 coverage.py and pytest are imported before the project directory is on `sys.path`, so no project
 file can stand in for them.

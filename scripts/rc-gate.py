@@ -20,8 +20,9 @@ all of these are present:
 
 Before any of that it needs a git repository with a commit, a clean working
 tree (the gate's own output and the conductor's state files excepted; ignored
-files count too, except .venv/, venv/ and node_modules/ at the root), checked
-again after the tests and the build, and a
+files count too, except .venv/, venv/ and node_modules/ at the root; no index
+entry may be flagged skip-worktree or assume-unchanged), checked again after the
+tests and the build, and a
 version (`[project].version` in pyproject.toml, `version` in package.json, or
 --version). When anything is missing the gate refuses: no tag, no provenance,
 exit 1, and every missing item is listed by the ids above. A scanner that is
@@ -51,6 +52,11 @@ Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
    "artifacts": ["dist/*.whl", ...]}
+The tests, the scans and the build run in a fresh checkout of the commit being
+tagged (git worktree, outside the project, byte-compared with the commit and
+removed afterwards), with only the root .venv/, venv/ and node_modules/ linked
+in, an empty HOME and empty npm config. The settings file is read from that
+commit (git show), never from the working tree.
 Without test_command the gate runs pytest under coverage.py for a Python
 project and `npm test` for a package.json project with a test script. A run
 that exits 0 counts as passed only when its output shows at least one passing
@@ -106,7 +112,7 @@ GATE_OUTPUT = re.compile(
     rf"|{re.escape(EVIDENCE_ROOT)}/(?:{_TAG_NAME}|unversioned)/(?:gate-result\.json|rc-manifest\.json|\.coverage"
     r"|tests-(?:python|node|configured)\.log|coverage-python\.json"
     r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
-    rf"|provenance-signing-key\.pub\.pem|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar"
+    rf"|provenance-signing-key\.pub\.pem|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
     r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
@@ -138,6 +144,10 @@ PROJECT_ENV = frozenset({
 # directory first, as `python -m pytest` does, so the tests import the project as usual.
 PY_BOOT = ("import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd())]; "
            "import coverage, pytest; from coverage.cmdline import main; sys.exit(main(sys.argv[1:]))")
+# HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
+# Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
+# reach the tests, coverage, build or scanners.
+PROJECT_HOME: dict[str, str] = {}
 # Credentials the gate itself uses. They are removed from the environment of the
 # project's tests, build and scanners, which run the project's own code.
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
@@ -215,9 +225,11 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
     """Run argv (never through a shell). Returns (exit code or None on timeout/not found, combined output).
     The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
     only when `secrets` is true, so the project's tests, build and scanners never see them. A `project`
-    process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, plus `env`."""
+    process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, with HOME and
+    npm's config replaced by PROJECT_HOME, plus `env`."""
     if project:
         full_env = {k: v for k, v in os.environ.items() if k in PROJECT_ENV or k.startswith("LC_")}
+        full_env.update(PROJECT_HOME)
     else:
         full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
     full_env.update(env or {})
@@ -341,7 +353,9 @@ class Gate:
         self.config: dict[str, Any] = {}
         self.timeouts: dict[str, int] = {}
         self.tree_before: set[str] = set()
-        self.written: list[str] = []  # path prefixes the test run and build may create (coverage, artifacts)
+        # The fresh checkout of the commit being tagged, where the tests, scans and build run (make_checkout).
+        self.work = root
+        self.checkout_tmp: Path | None = None
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
@@ -362,6 +376,16 @@ class Gate:
             self.miss("git", "the repository has no commit to tag")
             return False
         self.commit = head.strip()
+        flags = git_out(self.root, "ls-files", "-v", "-z")
+        if flags is None:
+            self.miss("git", "git ls-files -v failed")
+            return False
+        # Lowercase tag: assume-unchanged; S: skip-worktree. Either makes git status ignore local edits.
+        hidden = [e[2:] for e in flags.split("\0") if len(e) > 2 and (e[0].islower() or e[0] == "S")]
+        if hidden:
+            self.miss("clean_tree", f"index entries flagged skip-worktree or assume-unchanged hide local edits from "
+                                    f"git status: {shown(hidden)}; clear the flags (git update-index "
+                                    "--no-skip-worktree --no-assume-unchanged <file>) and commit or drop the edits")
         tree = self._tree()
         if tree is None:
             self.miss("git", "git status or git ls-files failed")
@@ -376,10 +400,8 @@ class Gate:
                                     f"commit: {shown(stray)}; delete them (or commit them)")
         return True
 
-    def _tree(self, written: tuple[str, ...] = ()) -> tuple[list[str], list[str]] | None:
-        """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails. `written` are
-        path prefixes a test run or build may have created as untracked or ignored files (its coverage
-        report, its artifacts); a change to a tracked file is never accepted."""
+    def _tree(self) -> tuple[list[str], list[str]] | None:
+        """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
         status = git_out(self.root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
         if status is None:
             return None
@@ -394,7 +416,7 @@ class Gate:
             code, path = entry[:2], entry[3:]
             if code[0] in "RC":
                 i += 1  # the rename/copy source follows as its own entry
-            if exempt(path) or (code == "??" and path.startswith(written)):
+            if exempt(path):
                 continue
             dirty.append(path)
         ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
@@ -406,23 +428,107 @@ class Gate:
             return None
         listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS)]
         listed += [p for p in inner.split("\0") if p]
-        return dirty, [p for p in listed if not (ignored_ok(p) or p.startswith(written))]
+        return dirty, [p for p in listed if not ignored_ok(p)]
 
-    def recheck_tree(self, after: str, written: tuple[str, ...]) -> None:
-        """Refuse when the run so far moved HEAD, changed a tracked file or left a new file the gate does not
-        accept: its evidence would not be of the tagged commit."""
+    def recheck_tree(self, after: str) -> None:
+        """Refuse when the run so far moved HEAD, changed a tracked file of the project or of the checkout, or
+        left a new file in the project that the gate does not accept: its evidence would not be of the
+        tagged commit."""
         head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
         if head is None or head.strip() != self.commit:
             self.miss("clean_tree", f"HEAD moved during the {after}; it is no longer {self.commit}")
             return
-        tree = self._tree(written)
+        tree = self._tree()
         if tree is None:
             self.miss("git", f"git status or git ls-files failed after the {after}")
             return
+        if self.work != self.root:
+            changed = git_out(self.work, "status", "--porcelain=v1", "-z", "--untracked-files=no")
+            if changed is None:
+                self.miss("git", f"git status of the checkout failed after the {after}")
+                return
+            edited = [e[3:] for e in changed.split("\0") if len(e) > 3]
+            if edited:
+                self.miss("clean_tree", f"the {after} changed tracked files of the checked-out commit, so the rest of "
+                                        f"its evidence is not of that commit: {shown(edited)}")
         new = [p for p in tree[0] + tree[1] if p not in self.tree_before]
         if new:
             self.miss("clean_tree", f"the {after} changed the working tree, so its evidence is not of the tagged "
                                     f"commit: {shown(new)}")
+
+    def make_checkout(self) -> bool:
+        """Check the commit being tagged out into a fresh worktree outside the project, where the tests, scans
+        and build run: no local edit, index flag, ignored or untracked file of the project's working tree can
+        reach them. Repository hooks are off for the checkout, and every file is compared with the commit's
+        blob byte for byte, so a checkout filter or line-ending conversion cannot change what runs either. The
+        root dependency directories (DEPENDENCY_DIRS) are linked in, trusted as installed. Also creates the
+        empty HOME of PROJECT_HOME."""
+        assert self.commit is not None
+        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-")).resolve()
+        self.checkout_tmp = tmp
+        (tmp / "no-hooks").mkdir()
+        home = tmp / "home"
+        home.mkdir()
+        (home / "npmrc").write_text("", encoding="utf-8")
+        PROJECT_HOME.clear()
+        PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                             "npm_config_userconfig": str(home / "npmrc"),
+                             "npm_config_globalconfig": str(home / "npmrc"), "PYTHONNOUSERSITE": "1"})
+        work = tmp / "src"
+        rc, out = run(["git", "-c", f"core.hooksPath={tmp / 'no-hooks'}", "-c", "core.fsmonitor=false", "worktree",
+                       "add", "--detach", "--force", str(work), self.commit], self.root, timeout=600)
+        if rc != 0:
+            self.miss("git", f"could not check {self.commit} out into a fresh worktree (exit {rc}): "
+                             f"{out.strip()[-200:]}")
+            return False
+        self.work = work
+        listing = git_out(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit)
+        fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
+        if listing is None or fmt not in ("sha1", "sha256"):
+            self.miss("git", f"git ls-tree of {self.commit} failed")
+            return False
+        differ = []
+        for entry in listing.split("\0"):
+            if not entry:
+                continue
+            meta, path = entry.split("\t", 1)
+            mode, kind, oid = meta.split()
+            if kind != "blob":
+                continue  # a submodule (gitlink) is not checked out with the commit
+            p = work / path
+            try:
+                data = os.readlink(p).encode("utf-8", "surrogateescape") if mode == "120000" else p.read_bytes()
+            except OSError:
+                differ.append(path)
+                continue
+            if hashlib.new(fmt, b"blob %d\0" % len(data) + data).hexdigest() != oid:
+                differ.append(path)
+        if differ:
+            self.miss("git", f"the fresh checkout of {self.commit} differs from the commit's content (a checkout "
+                             f"filter, such as Git LFS, or a line-ending conversion rewrote it): {shown(differ)}")
+            return False
+        for d in DEPENDENCY_DIRS:
+            src = self.root / d.rstrip("/")
+            if src.is_dir() and not src.is_symlink() and not os.path.lexists(work / d.rstrip("/")):
+                (work / d.rstrip("/")).symlink_to(src, target_is_directory=True)
+        self.checks["checkout"] = {"commit": self.commit, "files_verified": "byte-identical to the commit"}
+        return True
+
+    def remove_checkout(self) -> None:
+        """Remove the fresh checkout and its worktree registration (links are removed, never followed)."""
+        if self.checkout_tmp is None:
+            return
+        work = self.checkout_tmp / "src"
+        for d in DEPENDENCY_DIRS:
+            link = work / d.rstrip("/")
+            if link.is_symlink():
+                link.unlink()
+        if work.exists():
+            git_out(self.root, "worktree", "remove", "--force", str(work))
+        shutil.rmtree(self.checkout_tmp, ignore_errors=True)
+        git_out(self.root, "worktree", "prune")
+        self.checkout_tmp = None
+        PROJECT_HOME.clear()
 
     def read_timeouts(self) -> bool:
         """Read TIMEOUT_VARS from the environment (unset or empty: the default). False, with the bad values
@@ -442,10 +548,14 @@ class Gate:
         return True
 
     def load_config(self) -> None:
-        path = self.root / CONFIG_FILE
-        if not path.is_file():
+        """Read .conductor/rc-gate.json from the commit being tagged (git show), never from the working tree."""
+        if git_out(self.root, "cat-file", "-e", f"{self.commit}:{CONFIG_FILE}") is None:
             return
-        data = read_json(path)
+        raw = git_out(self.root, "show", f"{self.commit}:{CONFIG_FILE}")
+        try:
+            data = json.loads(raw) if raw is not None else None
+        except ValueError:
+            data = None
         if not isinstance(data, dict):
             self.miss("config", f"{CONFIG_FILE} is not a JSON object")
             return
@@ -490,12 +600,12 @@ class Gate:
         if self.version_arg:
             version, source = self.version_arg.lstrip("v"), "--version"
         else:
-            pyproject = self.root / "pyproject.toml"
+            pyproject = self.work / "pyproject.toml"
             if pyproject.is_file():
                 version = pyproject_version(pyproject.read_text(encoding="utf-8", errors="replace"))
                 source = "pyproject.toml" if version else None
-            if version is None and (self.root / "package.json").is_file():
-                pkg = read_json(self.root / "package.json")
+            if version is None and (self.work / "package.json").is_file():
+                pkg = read_json(self.work / "package.json")
                 if isinstance(pkg, dict) and isinstance(pkg.get("version"), str):
                     version, source = pkg["version"], "package.json"
         if version is None:
@@ -540,7 +650,7 @@ class Gate:
         else:
             if self._is_python():
                 suites.append(self._run_python())
-            pkg = read_json(self.root / "package.json") if (self.root / "package.json").is_file() else None
+            pkg = read_json(self.work / "package.json") if (self.work / "package.json").is_file() else None
             test_script = (pkg.get("scripts") or {}).get("test") if isinstance(pkg, dict) and \
                 isinstance(pkg.get("scripts"), dict) else None
             if isinstance(test_script, str) and "no test specified" not in test_script:
@@ -562,11 +672,11 @@ class Gate:
                                       f"{min_cov}")
 
     def _is_python(self) -> bool:
-        if any((self.root / m).is_file() for m in PY_MARKERS):
+        if any((self.work / m).is_file() for m in PY_MARKERS):
             return True
-        if any(self.root.glob("requirements*.txt")):
+        if any(self.work.glob("requirements*.txt")):
             return True
-        tracked = git_out(self.root, "ls-files", "-z", "--", "*.py") or ""
+        tracked = git_out(self.work, "ls-files", "-z", "--", "*.py") or ""
         return any(re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", p) for p in tracked.split("\0") if p)
 
     def _python(self) -> str:
@@ -580,7 +690,7 @@ class Gate:
         assert self.out is not None
         py = self._python()
         res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py", "python": rel(self.root, Path(py))}
-        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.root, timeout=120, project=True, env=NO_BYTECODE)
+        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True, env=NO_BYTECODE)
         if rc != 0:
             res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
                                             "them in the project's environment")
@@ -588,7 +698,7 @@ class Gate:
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         res["log"] = rel(self.root, log)
@@ -608,7 +718,7 @@ class Gate:
         if rc not in (0, 1):
             return res
         cov_json = self.out / "coverage-python.json"
-        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.root, env=env, timeout=300,
+        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.work, env=env, timeout=300,
                         project=True)
         pct = coverage_percent(cov_json) if cov_json.is_file() else None
         if pct is None:
@@ -633,10 +743,13 @@ class Gate:
             res.update(passed=False, detail="dependencies are not installed (no node_modules); run npm ci")
             return res
         log = self.out / "tests-node.log"
-        self.written.append("coverage/")  # where npm test writes its coverage report
+        cands = ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
+                 "coverage/cobertura-coverage.xml")
+        # A committed report is not this run's: only a report the run writes (a new modification time) counts.
+        before = {c: report_mtime(self.work, c) for c in cands}
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout,
+        rc, out = run([npm, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout,
                       project=True)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
@@ -647,10 +760,10 @@ class Gate:
         if not self._counted(res, out, "npm test"):
             return res
         found = None
-        for cand in ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
-                     "coverage/cobertura-coverage.xml"):
-            p = self.root / cand
-            if inside(self.root, p) and p.is_file() and p.stat().st_mtime >= start - 1:
+        for cand in cands:
+            p = self.work / cand
+            if inside(self.work, p) and p.is_file() and p.stat().st_mtime >= start - 1 \
+                    and report_mtime(self.work, cand) != before[cand]:
                 found = p
                 break
         if found is None:
@@ -667,11 +780,11 @@ class Gate:
         res: dict[str, Any] = {"suite": "configured", "runner": " ".join(argv)}
         log = self.out / "tests-configured.log"
         report = self.config.get("coverage_report")
-        if report:  # where the test run writes its coverage report
-            self.written.append(report.split("/", 1)[0] + "/" if "/" in report else report)
+        # A committed report is not this run's: only a report the run writes (a new modification time) counts.
+        before = report_mtime(self.work, report) if report else None
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run(argv, self.root, log=log, env=NO_BYTECODE, timeout=timeout, project=True)
+        rc, out = run(argv, self.work, log=log, env=NO_BYTECODE, timeout=timeout, project=True)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -684,8 +797,9 @@ class Gate:
         if not report:
             res["coverage_detail"] = f"{CONFIG_FILE} names no coverage_report"
             return res
-        p = self.root / report
-        if not inside(self.root, p) or not p.is_file() or p.stat().st_mtime < start - 1:
+        p = self.work / report
+        if not inside(self.work, p) or not p.is_file() or p.stat().st_mtime < start - 1 \
+                or report_mtime(self.work, report) == before:
             res["coverage_detail"] = f"the test run did not write {report}"
             return res
         self._take_coverage(res, p, "coverage-configured")
@@ -713,7 +827,7 @@ class Gate:
         assert self.out is not None
         pct = coverage_percent(path)
         if pct is None:
-            res["coverage_detail"] = f"{rel(self.root, path)} is not a coverage report this gate can read " \
+            res["coverage_detail"] = f"{rel(self.work, path)} is not a coverage report this gate can read " \
                                      "(coverage.py JSON, Istanbul JSON, LCOV or Cobertura XML)"
             return
         copy = self.out / (stem + "".join(path.suffixes[-1:]))
@@ -824,13 +938,15 @@ class Gate:
             argv = [exe, "git", "--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif",
                     "--report-path", str(sarif), "."]
         else:
+            # Its vulnerability database stays in the operator's cache: the scan's HOME is empty.
+            cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
             argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
-                    "--exit-code", "0", "."]
-        rc, out = run(argv, self.root, log=log, timeout=timeout, project=True)
+                    "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "."]
+        rc, out = run(argv, self.work, log=log, timeout=timeout, project=True)
         if tool == "gitleaks" and rc != 0 and "unknown command" in out:
             argv = [exe, "detect", "--source", ".", "--no-banner", "--redact", "--exit-code", "0",
                     "--report-format", "sarif", "--report-path", str(sarif)]
-            rc, out = run(argv, self.root, log=log, timeout=timeout, project=True)
+            rc, out = run(argv, self.work, log=log, timeout=timeout, project=True)
         self.byproducts.append(log)
         if rc != 0:
             return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
@@ -896,8 +1012,8 @@ class Gate:
                                            f"{CONFIG_FILE}")
 
     def check_docs(self) -> None:
-        readme = next((self.root / n for n in README_NAMES
-                       if inside(self.root, self.root / n) and (self.root / n).is_file()), None)
+        readme = next((self.work / n for n in README_NAMES
+                       if inside(self.work, self.work / n) and (self.work / n).is_file()), None)
         docs: dict[str, Any] = {}
         if readme is None:
             self.miss("readme", "no README at the project root")
@@ -928,14 +1044,14 @@ class Gate:
             return True, f"{STATE_FILE} project_characteristics.has_api"
         py_text = ""
         for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
-            if (self.root / name).is_file():
-                py_text += (self.root / name).read_text(encoding="utf-8", errors="replace").lower()
-        for req in self.root.glob("requirements*.txt"):
+            if (self.work / name).is_file():
+                py_text += (self.work / name).read_text(encoding="utf-8", errors="replace").lower()
+        for req in self.work.glob("requirements*.txt"):
             py_text += req.read_text(encoding="utf-8", errors="replace").lower()
         for fw in PY_API_FRAMEWORKS:
             if re.search(rf"(^|[\s\"'\[,(]){re.escape(fw)}([\s\"'\]=<>~!;,\[)]|$)", py_text, re.M):
                 return True, f"depends on {fw}"
-        pkg = read_json(self.root / "package.json") if (self.root / "package.json").is_file() else None
+        pkg = read_json(self.work / "package.json") if (self.work / "package.json").is_file() else None
         if isinstance(pkg, dict):
             deps = {}
             for key in ("dependencies", "devDependencies"):
@@ -955,18 +1071,18 @@ class Gate:
         seen: set[tuple[int, int]] = set()
 
         def take(p: Path) -> None:
-            if inside(self.root, p) and p.is_file() and p.stat().st_size > 0:
+            if inside(self.work, p) and p.is_file() and p.stat().st_size > 0:
                 st = p.stat()
                 if (st.st_dev, st.st_ino) not in seen:
                     seen.add((st.st_dev, st.st_ino))
-                    found.append(rel(self.root, p))
+                    found.append(rel(self.work, p))
 
         for d in API_SPEC_DIRS:
             for n in API_SPEC_NAMES:
-                take(self.root / (d + n))
+                take(self.work / (d + n))
         for n in API_DOC_FILES:
-            take(self.root / n)
-        api_dir = self.root / "docs" / "api"
+            take(self.work / n)
+        api_dir = self.work / "docs" / "api"
         if api_dir.is_dir() and not api_dir.is_symlink():
             for p in sorted(api_dir.iterdir()):
                 if p.suffix in (".md", ".html", ".json", ".yaml", ".yml"):
@@ -1041,23 +1157,28 @@ class Gate:
         build = self.config.get("build_command")
         if build:
             log = self.out / "build.log"
-            rc, _ = run(list(build), self.root, log=log, env=NO_BYTECODE,
+            rc, _ = run(list(build), self.work, log=log, env=NO_BYTECODE,
                         timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
             self.byproducts.append(log)
             if rc != 0:
                 self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
                 return
-        # What a build may create: its artifacts' directories, setuptools' build/ and *.egg-info/.
-        self.written += ["build/"] + [pat.split("/", 1)[0] + "/" if "/" in pat else pat
-                                      for pat in self.config.get("artifacts") or []]
-        self.written += [p for p in (git_out(self.root, "ls-files", "-z", "--others", "--directory") or "")
-                         .split("\0") if p.rstrip("/").endswith(".egg-info") and p.rstrip("/") not in self.tree_before]
+        # The build ran in the checkout, which is removed at the end: its artifacts are kept in the evidence.
+        art_dir = self.out / "artifacts"
         for pattern in self.config.get("artifacts") or []:
-            matches = sorted(Path(p) for p in glob.glob(str(self.root / pattern))
-                             if inside(self.root, Path(p)) and Path(p).is_file())
+            matches = sorted(Path(p) for p in glob.glob(str(self.work / pattern))
+                             if inside(self.work, Path(p)) and Path(p).is_file())
             if not matches:
                 self.miss("artifacts", f"artifact pattern {pattern!r} matched no file")
-            self.artifacts.extend(matches)
+            for m in matches:
+                art_dir.mkdir(exist_ok=True)
+                copy = art_dir / m.name
+                if copy.exists() or not re.fullmatch(r"[A-Za-z0-9._+-]+", m.name):
+                    self.miss("artifacts", f"artifact {m.name!r} has the name of another artifact or characters "
+                                           "outside A-Z a-z 0-9 . _ + -")
+                    continue
+                shutil.copyfile(m, copy)
+                self.artifacts.append(copy)
 
     def provenance(self) -> tuple[dict[str, Any], bytes]:
         assert self.commit is not None and self.tag is not None
@@ -1068,10 +1189,10 @@ class Gate:
             source["uri"] = f"git+{repo}@refs/tags/{self.tag}"
         deps = [source]
         for name in LOCKFILES:
-            p = self.root / name
+            p = self.work / name
             if p.is_file() and not p.is_symlink():
                 deps.append({"name": name, "digest": {"sha256": sha256_file(p)}})
-        for p in sorted(self.root.glob("requirements*.txt")):
+        for p in sorted(self.work.glob("requirements*.txt")):
             if p.is_file() and not p.is_symlink():
                 deps.append({"name": p.name, "digest": {"sha256": sha256_file(p)}})
         hosted = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -1170,6 +1291,12 @@ class Gate:
             self.miss("tag", f"{self.tag} is not an annotated tag of {self.commit}")
             return False
         return True
+
+
+def report_mtime(root: Path, relpath: str) -> int | None:
+    """Modification time (ns) of a report file inside root, or None when there is none."""
+    p = root / relpath
+    return p.stat().st_mtime_ns if inside(root, p) and p.is_file() else None
 
 
 class SigningError(Exception):
@@ -1436,6 +1563,8 @@ def sarif_summary(path: Path) -> dict[str, Any] | None:
 def execute(gate: Gate) -> dict[str, Any]:
     if not gate.check_repo():
         return finish(gate, "refused")
+    if not gate.make_checkout():
+        return finish(gate, "refused")
     gate.load_config()
     gate.determine_version()
     gate.prepare_evidence_dir()
@@ -1445,13 +1574,13 @@ def execute(gate: Gate) -> dict[str, Any]:
     gate.check_scans()
     gate.check_findings()
     gate.check_docs()
-    gate.recheck_tree("test run and scans", tuple(gate.written))
+    gate.recheck_tree("test run and scans")
     bpc = gate.check_bpc_available()
     if gate.missing:
         return finish(gate, "refused")
     gate.build_artifacts()
     if not gate.missing:
-        gate.recheck_tree("build", tuple(gate.written))
+        gate.recheck_tree("build")
     if gate.missing:
         return finish(gate, "refused")
     assert gate.out is not None and gate.tag is not None
@@ -1602,11 +1731,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.version and not SEMVER.match(args.version.lstrip("v")):
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
         return 2
+    gate = Gate(root, args.version)
     try:
-        result = execute(Gate(root, args.version))
+        result = execute(gate)
     except Usage as exc:
         print(f"rc-gate: {exc}", file=sys.stderr)
         return 2
+    finally:
+        gate.remove_checkout()
     if args.format == "json":
         sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     else:
