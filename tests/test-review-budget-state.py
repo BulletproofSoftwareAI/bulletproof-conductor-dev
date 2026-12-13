@@ -20,11 +20,13 @@ and the conductor prose that act on those decisions. The cases:
      script's exit contract holds and the state it wrote is schema-valid too (skipped, visibly,
      without one): a re-review that lists the CRITICAL under "resolved" PASSes, a plain [] after a
      CRITICAL does not (REVISE below the cap, STOP at it), a validator that exits 124 by itself is
-     125, and per-finding history, severity_raw and detected_by validate.
+     125, one killed by signal N is 128+N, and per-finding history, severity_raw and detected_by validate.
   6. With the same checkout, the review_budget block of schemas/conductor-state.schema.json equals
      the kernel's workflow-state schema apart from descriptions.
 
 Usage: python3 tests/test-review-budget-state.py      Exit 0 = all pass.
+With REVIEW_BUDGET_REQUIRE_KERNEL=1 (CI, next to the pinned kernel) cases 5 and 6 fail instead of
+skipping when they cannot run.
 """
 
 import copy
@@ -58,6 +60,18 @@ def bad(msg, detail=""):
     print(f"FAIL {msg}")
     if detail:
         print(f"     {detail[:600]}")
+
+
+# CI sets REVIEW_BUDGET_REQUIRE_KERNEL=1 next to a pinned kernel checkout: then the kernel cases
+# (5, 6) must run, and a reason to skip them is a failure.
+REQUIRE_KERNEL = os.environ.get("REVIEW_BUDGET_REQUIRE_KERNEL") == "1"
+
+
+def kernel_skip(msg):
+    if REQUIRE_KERNEL:
+        bad(f"{msg} (REVIEW_BUDGET_REQUIRE_KERNEL=1)")
+    else:
+        skip(msg)
 
 
 def skip(msg):
@@ -187,11 +201,11 @@ for needle in ("scripts/review-budget.py", " round --state conductor-state.json"
            "(validator text alone cannot turn a FAIL into a carry-forward)")
 for needle in ('{"findings": [...], "resolved": [...]}', "| no `REVIEW-BUDGET:` line | 2 |",
                "Exit 20 is a STOP even when stderr says it was NOT recorded",
-               "125 means the validator itself exited 124"):
+               "125 means the validator itself exited 124", "128+N that it was killed by signal N"):
     (ok if needle in prose else bad)(f"conductor.md covers {needle}")
 with open(os.path.join(ROOT, "commands", "conduct.md")) as f:
     conduct = f.read()
-for needle in ("| any | 125 |", "| any, with a `review-budget: ERROR:` line on stderr | 2 |",
+for needle in ("| any | 125 |", "| any | 128+N |", "| any, with a `review-budget: ERROR:` line on stderr | 2 |",
                '`{"findings": [...], "resolved": [...]}`'):
     (ok if needle in conduct else bad)(f"conduct.md covers {needle}")
 (ok if "remediation_loops < 3? If exceeded, ESCALATE to user" not in prose else bad)(
@@ -201,9 +215,9 @@ for needle in ("| any | 125 |", "| any, with a `review-budget: ERROR:` line on s
 kroot = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
 rb = os.path.join(kroot, "scripts", "review-budget.py") if kroot else ""
 if not rb or not os.path.isfile(rb):
-    skip("real review-budget.py: set CONDUCTOR_KERNEL_ROOT to a conductor-kernel checkout that has it")
+    kernel_skip("real review-budget.py: set CONDUCTOR_KERNEL_ROOT to a conductor-kernel checkout that has it")
 elif jsonschema is None:
-    skip("real review-budget.py: python jsonschema is not installed")
+    kernel_skip("real review-budget.py: python jsonschema is not installed")
 else:
     d = tempfile.mkdtemp(prefix="rb-real.")
     TMP.append(d)
@@ -266,6 +280,9 @@ else:
     own124 = subprocess.run([sys.executable, rb, "run", "--state", p, "--phase", "2", "--gate", "gemini-y",
                              "--label", "gemini-validator", "--budget", "30", "--", "sh", "-c", "exit 124"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+    killed = subprocess.run([sys.executable, rb, "run", "--state", p, "--phase", "2", "--gate", "gemini-z",
+                             "--label", "gemini-validator", "--budget", "30", "--", "sh", "-c", "kill -TERM $$"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
     with open(p) as f:
         written = json.load(f)
     with open(sp_resolved) as f:
@@ -295,6 +312,9 @@ else:
     check(raw_codes == [10, 20],
           "real review-budget.py: a missing severity and an upper-case key alias count as CRITICAL (STOP at the cap)",
           f"codes={raw_codes}")
+    check(killed.returncode == 128 + 15 and b"REVIEW-BUDGET:" not in killed.stdout,
+          "real review-budget.py: a validator killed by SIGTERM from outside is 128+15, not a budget hit",
+          f"rc={killed.returncode}")
     check(own124.returncode == 125,
         "real review-budget.py: a validator that exits 124 by itself is exit 125", f"rc={own124.returncode}")
     rbs = written.get("review_budget") or {}
@@ -315,7 +335,7 @@ else:
 # 6. Same review_budget schema as the kernel's, apart from descriptions -------------------
 kschema = os.path.join(kroot, "schemas", "workflow-state.schema.json") if kroot else ""
 if not kschema or not os.path.isfile(kschema):
-    skip("review_budget schema equals the kernel's: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
+    kernel_skip("review_budget schema equals the kernel's: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
 else:
     def _nodesc(o):
         if isinstance(o, dict):
