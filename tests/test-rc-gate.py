@@ -1338,6 +1338,7 @@ def main() -> int:
         bare = {"tests/test_dep.py": "from depmod import ok\n\n\ndef test_ok():\n    assert ok()\n",
                 "conftest.py": conftest, ".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
                     "test_command": ["pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        depok_t = {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})}
         rc, res = gate(env, make_project(env, "barepytest", tests=False, extra=bare),
                        {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
         rec("test_command [\"pytest\", ...] with pytest from the base interpreter sees the lock's packages: tagged",
@@ -1368,6 +1369,59 @@ def main() -> int:
             env, "shcactive", tests=False, extra=shc), "tests", "inside the operator's activated environment",
             {"VIRTUAL_ENV": str(opv), "PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}",
              "FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
+        # PATH for project processes is an allowlist. A stacked conda environment (CONDA_PREFIX_1, the outer one,
+        # still on PATH) does not reach the tests: a command only the outer environment has is not found.
+        outer, inner = env.base / "conda-outer", env.base / "conda-inner"
+        for prefix in (outer, inner):
+            (prefix / "conda-meta").mkdir(parents=True)
+            (prefix / "bin").mkdir()
+        (outer / "bin" / "rcg-outer-check").write_text(
+            "#!/bin/sh\nmkdir -p cov\nprintf 'TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n' > cov/lcov.info\n"
+            "echo '1 passed in 0.01s'\n")
+        (outer / "bin" / "rcg-outer-check").chmod(0o755)
+        stacked = {"CONDA_PREFIX": str(inner), "CONDA_PREFIX_1": str(outer),
+                   "PATH": f"{inner}/bin:{outer}/bin:{env.fakebin}:{env.sysbin}"}
+        cfg = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "rcg-outer-check"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a stacked conda environment: the outer environment's bin (CONDA_PREFIX_1) is not on the "
+                       "tests' PATH", make_project(env, "stacked", tests=False, extra=cfg), "tests",
+                       "test_command failed", stacked)
+        cfg2 = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["rcg-outer-check"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a test_command found only in a stacked conda environment", make_project(
+            env, "stackedcmd", tests=False, extra=cfg2), "tests", "was found only at", stacked)
+        plain = env.base / "plain-tools"
+        plain.mkdir()
+        (plain / "rcg-outer-check").write_text((outer / "bin" / "rcg-outer-check").read_text())
+        (plain / "rcg-outer-check").chmod(0o755)
+        rc, res = gate(env, make_project(env, "plaincmd", tests=False, extra=cfg2),
+                       {"PATH": f"{plain}:{env.fakebin}:{env.sysbin}"})
+        rec("control: the same test_command from a plain directory on PATH is linked into the tests' PATH: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # A virtualenv on PATH but not activated (no VIRTUAL_ENV): its executables are refused as a test_command.
+        shg = {**bare, ".conductor/rc-gate.json": json.dumps({
+            "test_command": [f"{opv}/bin/pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a test_command in a virtualenv that is on PATH but not activated", make_project(
+            env, "pathonlyvenv", tests=False, extra=shg), "tests", "resolves to",
+            {"PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}", **depok_t})
+        # A tool (uv) in an environment directory is never picked: the next one on PATH is, or the gate refuses.
+        opuv = env.base / "operator-tool-venv"
+        (opuv / "bin").mkdir(parents=True)
+        (opuv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (opuv / "bin" / "uv").write_text("#!/bin/sh\necho 'operator uv used' >&2\nexit 7\n")
+        (opuv / "bin" / "uv").chmod(0o755)
+        rc, res = gate(env, make_project(env, "tooluvskip"), {"PATH": f"{opuv}/bin:{env.fakebin}:{env.sysbin}"})
+        rec("uv in a virtualenv directory first on PATH is skipped for the next uv on PATH: tagged", rc == 0,
+            f"rc={rc} {res.get('missing')}")
+        onlybin = env.base / "only-tools"
+        onlybin.mkdir()
+        for tool in os.listdir(env.fakebin):
+            if tool != "uv":
+                (onlybin / tool).symlink_to(env.fakebin / tool)
+        rc, res = gate(env, make_project(env, "tooluvonly"), {"PATH": f"{opuv}/bin:{onlybin}:{env.sysbin}"})
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "tests")
+        rec("uv found only in a virtualenv directory: refused under tests, naming where it was found",
+            rc == 1 and "uv was found only at" in detail and str(opuv) in detail, f"rc={rc} {res.get('missing')}")
         # The gate run by a conda environment's python (a full installation: a virtualenv made from it with
         # --system-site-packages would inherit its site-packages) is refused; the same interpreter without
         # conda-meta, with $CONDA_PREFIX naming another directory, is not.
@@ -1550,18 +1604,28 @@ def main() -> int:
         env.fakes(*ALL_FAKES, "yarn")
         ylock = ('# yarn lockfile v1\n\n\nms@2.1.2:\n  version "2.1.2"\n  resolved "https://registry.example/ms"\n'
                  '\n"@s/p@^1.0.0", "@s/p@^1.1.0":\n  version "1.1.0"\n')
-        for label, ms, ok in (("installs a version yarn.lock does not pin (workspace drift)", "2.1.3", False),
-                              ("installs only versions yarn.lock pins", "2.1.2", True)):
-            n = node_ws(f"yarn1{ms.replace('.', '')}", {"yarn.lock": ylock}, deps)
+        same = json.dumps({"lockfileEntries": {"ms@2.1.2": "https://registry.example/ms"}})
+        moved = json.dumps({"lockfileEntries": {"ms@2.1.2": "https://registry.example/ms",
+                                                "ms@https://other.example/ms.tgz": "https://other.example/ms.tgz#a1"}})
+        for label, ms, integrity, needle in (
+                ("installs a version yarn.lock does not pin (workspace drift)", "2.1.3", same,
+                 "ms@2.1.3 (packages/lib/node_modules/ms)"),
+                ("installs only versions and sources yarn.lock pins", "2.1.2", same, None),
+                ("installs the same name@version from a source yarn.lock does not name (workspace repointed)",
+                 "2.1.2", moved, "ms@https://other.example/ms.tgz -> https://other.example/ms.tgz#a1"),
+                ("writes no .yarn-integrity, so its sources cannot be checked", "2.1.2", None, "yarn-integrity")):
+            n = node_ws(f"yarn1{ms.replace('.', '')}{len(integrity or '')}", {"yarn.lock": ylock}, deps)
             files = {"packages/lib/node_modules/ms/package.json": json.dumps({"name": "ms", "version": ms}),
                      "node_modules/@s/p/package.json": json.dumps({"name": "@s/p", "version": "1.1.0"}),
                      "node_modules/@s/p/lib/package.json": json.dumps({"type": "module"})}
+            if integrity:
+                files["node_modules/.yarn-integrity"] = integrity
             extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps(files)}
-            if ok:
+            if needle is None:
                 rc, res = gate(env, n, extra_y)
                 rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
             else:
-                expect_refused(env, f"yarn 1 {label}", n, "tests", "ms@2.1.3 (packages/lib/node_modules/ms)", extra_y)
+                expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
         env.fakes(*ALL_FAKES)
         real_npm, real_node = shutil.which("npm"), shutil.which("node")
         if real_npm and real_node:
@@ -1754,9 +1818,39 @@ def main() -> int:
         rec("error_tail quotes npm's cause (lock out of sync, Missing: ...), not its help text",
             "Missing: lib@1.0.0 from lock file" in tail and "in sync" in tail and "npm help ci" not in tail
             and "Clean install" not in tail, tail)
-        cp = mod.clean_path(os.pathsep.join(["/opt/venv/bin", "", "rel/bin", "/proj/node_modules/.bin", "/usr/bin"]),
-                            ["/opt/venv", "/proj"])
-        rec("clean_path drops empty and relative entries and those inside the excluded prefixes", cp == "/usr/bin", cp)
+        envs = env.base / "envunits"
+        (envs / "venv" / "bin").mkdir(parents=True)
+        (envs / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (envs / "conda" / "conda-meta").mkdir(parents=True)
+        (envs / "conda" / "bin").mkdir()
+        (envs / "plain" / "bin").mkdir(parents=True)
+        real = str(envs.resolve())
+        got_env = [mod.environment_of(str(envs / d / "bin"), []) for d in ("venv", "conda", "plain")]
+        rec("environment_of: a virtualenv's and a conda environment's bin belong to them, a plain bin to none",
+            got_env == [f"{real}/venv", f"{real}/conda", None], f"{got_env}")
+        rec("environment_of: a directory inside an excluded prefix belongs to it",
+            mod.environment_of(str(envs / "plain" / "bin"), [f"{real}/plain"]) == f"{real}/plain")
+        saved = {k: os.environ.get(k) for k in ("VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_PREFIX_1", "CONDA_PREFIX_2",
+                                                 "PYENV_VIRTUAL_ENV")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ.update({"CONDA_PREFIX": f"{real}/conda", "CONDA_PREFIX_1": f"{real}/plain",
+                               "CONDA_PREFIX_2": f"{real}/venv"})
+            pref = mod.operator_env_prefixes()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        rec("operator_env_prefixes includes every stacked CONDA_PREFIX_<n>",
+            pref == [f"{real}/conda", f"{real}/plain", f"{real}/venv"], f"{pref}")
+        yr = mod.yarn_lock_resolved('ms@2.1.2:\n  version "2.1.2"\n  resolved "https://r.example/ms#ab"\n\n'
+                                    '"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n  resolved "https://r/c#cd"\n')
+        rec("yarn_lock_resolved maps every pattern of an entry to its resolved source",
+            yr == {"ms@2.1.2": "https://r.example/ms#ab", "@b/c@^7.0.0": "https://r/c#cd",
+                   "@b/c@^7.1.0": "https://r/c#cd"}, f"{yr}")
         yl = mod.yarn_lock_versions('# yarn lockfile v1\n\n"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n\n'
                                     'ms@2.1.2:\n  version "2.1.2"\n\n"al@npm:real@1.0.0":\n  version "1.0.0"\n')
         rec("yarn_lock_versions reads scoped, plain and alias entries",

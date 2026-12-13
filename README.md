@@ -285,7 +285,8 @@ commit pins and nothing of the working tree.
   `pnpm-lock.yaml` runs `pnpm install --frozen-lockfile`, `yarn.lock` runs `yarn install
   --immutable` (Yarn 2 and later, Plug'n'Play included) or `yarn install --frozen-lockfile`
   (Yarn 1, which does not check a workspace's package.json against the lock, so a package it
-  installs at a version `yarn.lock` does not pin is refused). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
+  installs at a version `yarn.lock` does not pin, or from a source the lock does not name, is
+  refused). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
   Workspace packages are linked inside the checkout, so build them in the `test` script (or
   before it in the same run). A package.json with dependencies but no such lockfile is refused.
 - Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
@@ -305,14 +306,20 @@ commit pins and nothing of the working tree.
   project's own choice. Run the gate with the Python the project targets. The fresh
   environment's bin gets `pytest`, `py.test` and `coverage` shims (`python -m pytest`, ...)
   when the lock installs none, so a bare `pytest` in a `test_command` runs the fresh interpreter.
-- An activated environment of the operator is never used: `VIRTUAL_ENV`, `CONDA_PREFIX`,
-  `CONDA_DEFAULT_ENV`, `PYENV_VIRTUAL_ENV`, `POETRY_ACTIVE`, `PIPENV_ACTIVE` and the like are not
-  passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH` is rebuilt for every install, test,
-  build and scan: the fresh virtualenv's bin and the checkout's `node_modules/.bin` first, then
-  the operator's `PATH` without empty or relative entries and without every entry inside the
-  working tree or the prefixes those variables name. A `test_command` whose executable resolves
+- An activated environment of the operator is never used: `VIRTUAL_ENV`, `CONDA_PREFIX` (and
+  the stacked `CONDA_PREFIX_1`, ...), `CONDA_DEFAULT_ENV`, `PYENV_VIRTUAL_ENV`, `POETRY_ACTIVE`,
+  `PIPENV_ACTIVE` and the like are not passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH`
+  for every install, test, build and scan is an allowlist, nothing else of the operator's `PATH`:
+  the fresh virtualenv's bin, the checkout's `node_modules/.bin`, a directory of the gate's own
+  with a link to each tool it resolved (git, node, the package manager, uv or poetry, the
+  scanners, the `test_command`'s and `build_command`'s executable, and `python3` for the
+  interpreter running the gate), then `/usr/bin:/bin:/usr/sbin:/sbin`. Each tool is looked up on
+  the operator's `PATH` skipping every directory inside the working tree, an activated
+  environment, or any other virtualenv or conda environment (a `pyvenv.cfg` or `conda-meta` at or
+  above it); a tool found only there is refused, naming where it was found. A script that calls
+  another tool by name gets only these. A `test_command` whose executable resolves
   inside the working tree or such an environment, or any of whose arguments (a `sh -c` string
-  included) names a path inside such an environment, is refused. The gate run by a conda
+  included) names a path inside an activated environment, is refused. The gate run by a conda
   environment's python (its prefix has `conda-meta`, or is `$CONDA_PREFIX`) is refused: a
   virtualenv made from that full installation would inherit its site-packages. Run `conda
   deactivate` first, or run the gate with a python3 that is not a conda environment's.
@@ -392,7 +399,9 @@ ignored or uncommitted files, edits hidden by index flags, whatever the operator
 `venv/` or `node_modules/` hold: the dependencies are installed fresh from the committed lockfile,
 and the import-origin check refuses a project module that resolves elsewhere), environment leakage
 (inherited variables, `HOME` config, user site-packages) and scanner suppressions. The lifecycle
-scripts an install runs are committed content. Out of scope: a person who can edit `.git/config`,
+scripts an install runs are committed content, as is a `test_command` that reaches an
+environment indirectly (a `sh -c` string that builds the path, quotes it apart, encodes it or goes
+through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Out of scope: a person who can edit `.git/config`,
 the refs, the base interpreter's site-packages or the package managers' cache directory locally,
 who can run `git tag` directly anyway. The cheap mitigations that still apply to them are the
 replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object

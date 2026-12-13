@@ -214,12 +214,15 @@ NODE_LOCKS = {"package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "pnpm-lo
 # index's or the requirements file's hashes; uv checks downloads against uv.lock but trusts what is already
 # unpacked in its cache, so whoever can write the cache directory is trusted like the base interpreter.
 CACHE_ENV = "CONDUCTOR_RC_CACHE_DIR"
-# An activated environment of the operator never reaches a project process: VIRTUAL_ENV, CONDA_PREFIX,
-# CONDA_DEFAULT_ENV, PYENV_VIRTUAL_ENV, POETRY_ACTIVE, PIPENV_ACTIVE and the like are not in PROJECT_ENV
-# (VIRTUAL_ENV is set to the fresh virtualenv instead), and PATH (PROJECT_HOME) is rebuilt: the fresh virtualenv's
-# bin and the checkout's node_modules/.bin first, then the operator's PATH without its empty and relative entries
-# and without every entry inside the project's working tree or inside the prefixes these variables name.
+# An activated environment of the operator never reaches a project process: VIRTUAL_ENV, CONDA_PREFIX (and the
+# stacked CONDA_PREFIX_<n>), CONDA_DEFAULT_ENV, PYENV_VIRTUAL_ENV, POETRY_ACTIVE, PIPENV_ACTIVE and the like are not
+# in PROJECT_ENV (VIRTUAL_ENV is set to the fresh virtualenv instead), and PATH (PROJECT_HOME) is an allowlist,
+# nothing else of the operator's PATH: the fresh virtualenv's bin, the checkout's node_modules/.bin, the gate's own
+# tool directory (a link to each tool the gate resolved, Gate.find_tool) and SYSTEM_PATH.
 ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
+# The fixed system directories at the end of every project process's PATH.
+SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
+               else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
 # Entry points of the base interpreter's toolchain that get a shim in the fresh virtualenv's bin, so a bare
 # `pytest` or `coverage` in a test_command or build_command runs the fresh interpreter (`python -m <module>`)
 # and sees the packages installed from the lock.
@@ -515,8 +518,12 @@ class Gate:
         self.venv: Path | None = None
         self.py: str | None = None
         self.node_pm: tuple[str, str] | None = None
-        # The working tree and the operator's activated environments, kept off the project processes' PATH.
-        self.path_excluded: list[str] = []
+        # The tools the gate resolved (find_tool), those found only inside an environment it does not use, and the
+        # directory of links to them that is the only part of the operator's PATH project processes see.
+        self.tools: dict[str, str | None] = {}
+        self.tool_shadowed: dict[str, tuple[str, str]] = {}
+        self.toolbin: Path | None = None
+        self.tool_dirs: list[str] = []
         self._blobs: dict[tuple[str, str], list[str] | None] = {}
 
     def miss(self, item: str, detail: str) -> None:
@@ -781,11 +788,20 @@ class Gate:
             self.miss("git", f"could not add a fresh worktree for {self.commit} (exit {rc}): {out.strip()[-200:]}")
             return False
         self.work = work
-        # Where an activated environment of the operator, or the working tree, could put executables on PATH.
-        self.path_excluded = [os.path.realpath(self.root)] + [
-            os.path.realpath(os.environ[v]) for v in ACTIVE_ENV_VARS if os.environ.get(v, "").strip()]
-        PROJECT_HOME["PATH"] = os.pathsep.join([str(work / "node_modules" / ".bin"),
-                                                clean_path(os.environ.get("PATH", ""), self.path_excluded)])
+        # PATH for project processes is an allowlist: the gate's tool directory gets a link to each tool it
+        # resolves (find_tool), git and node now, and python3 for the interpreter the gate runs on (its base).
+        self.toolbin = tmp / "tools"
+        self.toolbin.mkdir()
+        for tool, found in list(self.tools.items()):
+            if found:
+                self._link_tool(tool, found)
+        for tool in ("git", "node"):
+            self.find_tool(tool)
+        base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable or "")
+        if base and os.path.isfile(base) and not environment_of(os.path.dirname(base), operator_env_prefixes()):
+            for tool in ("python3", "python"):
+                self._link_tool(tool, base)
+        self._set_path()
         rc, out = run(["git", "-c", hooks, "read-tree", self.commit], work, timeout=600)
         if rc != 0:
             self.miss("git", f"could not read {self.commit} into the fresh worktree's index (exit {rc}): "
@@ -1133,7 +1149,8 @@ class Gate:
         self.py = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
         # From here on every project process (installs, tests, build, scanners) runs in the fresh virtualenv.
         bindir = venv / ("Scripts" if os.name == "nt" else "bin")
-        PROJECT_HOME.update({"VIRTUAL_ENV": str(venv), "PATH": f"{bindir}{os.pathsep}{PROJECT_HOME.get('PATH', '')}"})
+        PROJECT_HOME["VIRTUAL_ENV"] = str(venv)
+        self._set_path()
         env = self.cache_env()
         info["python"] = {"base_interpreter": base, "virtualenv": "fresh, outside the checkout, with the base "
                                                                   "interpreter's site-packages as its toolchain"}
@@ -1142,23 +1159,24 @@ class Gate:
         reqs = sorted(p for p in work.glob("requirements*.txt") if p.is_file())
         installed_project = False
         if lock == "uv.lock":
-            uv = shutil.which("uv")
+            uv = self.find_tool("uv")
             if uv is None:
-                return ["uv.lock is committed but uv is not installed; install uv"]
+                return [self.tool_missing("uv", "uv.lock is committed but uv is not installed; install uv")]
             ok, why = self._install_log(name, [uv, "sync", "--locked", "--python", self.py],
                                         {**env, "UV_PROJECT_ENVIRONMENT": str(venv)})
             installed_project = True
         elif lock == "poetry.lock":
-            poetry = shutil.which("poetry")
+            poetry = self.find_tool("poetry")
             if poetry is None:
-                return ["poetry.lock is committed but poetry is not installed; install poetry (or commit uv.lock "
-                        "or pinned requirements instead)"]
+                return [self.tool_missing("poetry", "poetry.lock is committed but poetry is not installed; install "
+                                                    "poetry (or commit uv.lock or pinned requirements instead)")]
             ok, why = self._install_log(name, [poetry, "install", "--no-root", "--no-interaction"],
                                         {**env, "POETRY_VIRTUALENVS_CREATE": "false"})
         elif lock == "pylock.toml":
-            uv = shutil.which("uv")
+            uv = self.find_tool("uv")
             if uv is None:
-                return ["pylock.toml is committed but uv, which installs it, is not installed; install uv"]
+                return [self.tool_missing("uv", "pylock.toml is committed but uv, which installs it, is not "
+                                                "installed; install uv")]
             ok, why = self._install_log(name, [uv, "pip", "install", "--python", self.py, "-r", "pylock.toml"], env)
         elif reqs:
             unpinned = [p.name for p in reqs if not requirements_pinned(p, work)]
@@ -1245,13 +1263,15 @@ class Gate:
                     + ": commit package-lock.json (npm), pnpm-lock.yaml (pnpm) or yarn.lock (yarn)"]
         else:
             manager = wanted if wanted in ("pnpm", "yarn") else "npm"
-            exe = shutil.which(manager)
+            exe = self.find_tool(manager)
             self.node_pm = (manager, exe) if exe else None
             return []
-        exe = shutil.which(manager)
+        exe = self.find_tool(manager)
         if exe is None:
-            return [f"{shown([n for n in locks if NODE_LOCKS[n] == manager])} is committed but {manager} is not "
-                    "installed"]
+            return [self.tool_missing(manager, f"{shown([n for n in locks if NODE_LOCKS[n] == manager])} is "
+                                               f"committed but {manager} is not installed")]
+        if manager == "npm":
+            self.find_tool("npx")
         self.node_pm = (manager, exe)
         env = {"CI": "true", **self.cache_env()}
         if manager == "npm":
@@ -1281,6 +1301,9 @@ class Gate:
                         f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
                         "does not check workspaces' package.json against the lock); run yarn install and commit "
                         "yarn.lock"]
+            moved = self._yarn_resolved_drift()
+            if moved:
+                return [moved]
         info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
         return []
 
@@ -1482,21 +1505,119 @@ class Gate:
         """Where the configured test_command's executable resolves, on the project processes' PATH (a path is
         taken relative to the checkout): inside the working tree or an activated environment of the operator is
         refused, since the command would not run the commit with its fresh environment. Records it in `res`."""
-        if os.path.isabs(cmd):
-            found: str | None = cmd
-        elif os.sep in cmd or (os.altsep and os.altsep in cmd):
-            found = str(self.work / cmd)
-        else:
-            found = shutil.which(cmd, path=PROJECT_HOME.get("PATH", ""))
+        found = self.resolve_command(cmd)
         if found is None:
+            if cmd in self.tool_shadowed:
+                return f"test_command's {self.tool_missing(cmd, '')}"
             return None  # the run fails to start and says so
         res["command"] = found
         real = os.path.realpath(found)
-        if any(real == x or real.startswith(x + os.sep) for x in self.path_excluded):
-            return (f"test_command's {cmd!r} resolves to {found}, inside the project's working tree or the "
-                    "operator's activated environment, so it would not run the checked-out commit in its fresh "
-                    "environment; name a command found on PATH or a path in the checkout")
+        # The checkout and the gate's own directory (the fresh virtualenv, whose python links to the base
+        # interpreter, and the tool directory, whose links find_tool vetted) are the gate's.
+        own = [os.path.realpath(p) for p in (self.work, self.checkout_tmp) if p is not None]
+        if within(os.path.realpath(os.path.dirname(found)), own) or within(real, own):
+            return None
+        where = (within(real, [os.path.realpath(self.root)] + operator_env_prefixes())
+                 or environment_of(os.path.dirname(found), []) or environment_of(os.path.dirname(real), []))
+        if where:
+            return (f"test_command's {cmd!r} resolves to {found}, inside {where} (the project's working tree, an "
+                    "activated environment of the operator, or another virtualenv or conda environment), so it "
+                    "would not run the checked-out commit in its fresh environment; name a command found on PATH "
+                    "or a path in the checkout")
         return None
+
+    def resolve_command(self, cmd: str) -> str | None:
+        """A test_command's or build_command's executable: a path as given (relative to the checkout), else on the
+        project processes' PATH, else found by find_tool (which links it into the gate's tool directory)."""
+        if os.path.isabs(cmd):
+            return cmd
+        if os.sep in cmd or (os.altsep and os.altsep in cmd):
+            return str(self.work / cmd)
+        return shutil.which(cmd, path=PROJECT_HOME.get("PATH", "")) or self.find_tool(cmd)
+
+    def find_tool(self, name: str) -> str | None:
+        """`name` on the operator's PATH, skipping every directory inside the project's working tree, an activated
+        environment of the operator (operator_env_prefixes) or any other virtualenv or conda environment
+        (environment_of), and every hit whose real path is inside the first two; a tool found only there is
+        recorded in tool_shadowed and never used. The found tool is linked into the gate's tool directory."""
+        if name in self.tools:
+            return self.tools[name]
+        excluded = [os.path.realpath(self.root)] + operator_env_prefixes()
+        found = None
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry or not os.path.isabs(entry):
+                continue
+            hit = shutil.which(name, path=entry)
+            if not hit:
+                continue
+            where = environment_of(entry, excluded) or within(os.path.realpath(hit), excluded)
+            if where:
+                self.tool_shadowed.setdefault(name, (hit, where))
+                continue
+            found = hit
+            break
+        self.tools[name] = found
+        if found:
+            self._link_tool(name, found)
+        return found
+
+    def tool_missing(self, name: str, message: str) -> str:
+        """`message`, or why `name` was not used when find_tool found it only inside an environment it skips."""
+        shadow = self.tool_shadowed.get(name)
+        if not shadow:
+            return message
+        return (f"{name} was found only at {shadow[0]}, inside {shadow[1]} (the project's working tree, an activated "
+                "environment of the operator, or a virtualenv or conda environment), which the gate does not use; "
+                f"install {name} outside such environments, or put such an install first on PATH")
+
+    def _link_tool(self, name: str, found: str) -> None:
+        if self.toolbin is None:
+            return
+        if os.name == "nt":
+            if os.path.dirname(found) not in self.tool_dirs:
+                self.tool_dirs.append(os.path.dirname(found))
+                self._set_path()
+            return
+        link = self.toolbin / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(found)
+
+    def _set_path(self) -> None:
+        """PATH for project processes, an allowlist: the fresh virtualenv's bin, the checkout's node_modules/.bin,
+        the gate's tool directory, SYSTEM_PATH."""
+        parts: list[str] = []
+        if self.venv is not None:
+            parts.append(str(self.venv / ("Scripts" if os.name == "nt" else "bin")))
+        if self.work is not None:
+            parts.append(str(self.work / "node_modules" / ".bin"))
+        if self.toolbin is not None:
+            parts.append(str(self.toolbin))
+        parts += self.tool_dirs + [d for d in SYSTEM_PATH if os.path.isdir(d)]
+        PROJECT_HOME["PATH"] = os.pathsep.join(parts)
+
+    def _yarn_resolved_drift(self) -> str | None:
+        """Yarn 1 records in node_modules/.yarn-integrity the lock entries it installed from (pattern -> resolved
+        URL and hash). Each must be in the committed yarn.lock with the same resolved source, or a workspace that
+        repoints a dependency to other bytes of the same name@version would install what the lock does not
+        name. None when they all match."""
+        nm = self.work / "node_modules"
+        if not nm.is_dir():
+            return None
+        try:
+            committed = yarn_lock_resolved((self.work / "yarn.lock").read_text(encoding="utf-8"))
+        except OSError:
+            committed = {}
+        data = read_json(nm / ".yarn-integrity")
+        entries = data.get("lockfileEntries") if isinstance(data, dict) else None
+        if not isinstance(entries, dict):
+            return ("yarn wrote no readable node_modules/.yarn-integrity, so the sources it installed could not be "
+                    "checked against yarn.lock")
+        moved = [f"{p} -> {r}" for p, r in sorted(entries.items()) if committed.get(p) != r]
+        if not moved:
+            return None
+        return (f"yarn installed {len(moved)} dependency source(s) that yarn.lock does not name: "
+                f"{', '.join(moved[:5])}{' ...' if len(moved) > 5 else ''} (Yarn 1's --frozen-lockfile does not check "
+                "workspaces' package.json against the lock); run yarn install and commit yarn.lock")
 
     def _run_configured(self) -> dict[str, Any]:
         assert self.out is not None
@@ -1707,9 +1828,9 @@ class Gate:
         return items, None
 
     def _local_scan(self, cat: str, tool: str, scan_dir: Path) -> dict[str, Any]:
-        exe = shutil.which(tool)
+        exe = self.find_tool(tool)
         if exe is None:
-            return {"ran": False, "reason": "not installed"}
+            return {"ran": False, "reason": self.tool_missing(tool, "not installed")}
         sarif = scan_dir / f"{tool}.sarif"
         log = scan_dir / f"{tool}.log"
         timeout = self.timeouts["CONDUCTOR_RC_SCAN_TIMEOUT"]
@@ -2009,6 +2130,7 @@ class Gate:
         self.artifacts.append(src)
         build = self.config.get("build_command")
         if build:
+            self.resolve_command(build[0])
             log = self.out / "build.log"
             rc, _ = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env()},
                         timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
@@ -2261,18 +2383,56 @@ def pyproject_value(text: str, key: str) -> str | None:
     return found.get("project") or found.get("tool.poetry")
 
 
-def clean_path(path: str, excluded: list[str]) -> str:
-    """PATH without empty or relative entries (they resolve against the checkout) and without every entry inside
-    one of the `excluded` real paths."""
-    keep = []
-    for entry in path.split(os.pathsep):
-        if not entry or not os.path.isabs(entry):
-            continue
-        real = os.path.realpath(entry)
-        if any(real == x or real.startswith(x + os.sep) for x in excluded):
-            continue
-        keep.append(entry)
-    return os.pathsep.join(keep)
+def operator_env_vars() -> list[str]:
+    """ACTIVE_ENV_VARS and every stacked conda prefix (CONDA_PREFIX_1, ...) that is set."""
+    return list(ACTIVE_ENV_VARS) + sorted((k for k in os.environ if re.fullmatch(r"CONDA_PREFIX_\d+", k)),
+                                          key=lambda k: int(k.rsplit("_", 1)[1]))
+
+
+def operator_env_prefixes() -> list[str]:
+    """Real paths of the operator's activated environments (operator_env_vars)."""
+    out: list[str] = []
+    for v in operator_env_vars():
+        value = os.environ.get(v, "").strip()
+        if value and os.path.isabs(value) and os.path.realpath(value) not in out:
+            out.append(os.path.realpath(value))
+    return out
+
+
+def within(path: str, prefixes: list[str]) -> str | None:
+    """The first of `prefixes` (real paths) that `path` (a real path) is or is inside, else None."""
+    for x in prefixes:
+        if path == x or path.startswith(x.rstrip(os.sep) + os.sep):
+            return x
+    return None
+
+
+def environment_of(directory: str, excluded: list[str]) -> str | None:
+    """The environment a directory belongs to: one of `excluded` (real paths) that holds it, or the nearest
+    directory at or above it with conda-meta (a conda environment) or pyvenv.cfg (a virtualenv); else None."""
+    real = os.path.realpath(directory)
+    hit = within(real, excluded)
+    if hit:
+        return hit
+    p = Path(real)
+    for anc in (p, *p.parents):
+        if (anc / "conda-meta").is_dir() or (anc / "pyvenv.cfg").is_file():
+            return str(anc)
+    return None
+
+
+def yarn_lock_resolved(text: str) -> dict[str, str]:
+    """pattern -> resolved (URL#hash) of every entry of a Yarn 1 yarn.lock that has a resolved line."""
+    found: dict[str, str] = {}
+    names: list[str] = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#") and line.rstrip().endswith(":"):
+            names = [spec.strip().strip('"') for spec in line.rstrip()[:-1].split(",") if spec.strip()]
+        else:
+            m = re.match(r'\s+resolved\s+"?([^"\s]+)"?\s*$', line)
+            if m:
+                found.update((n, m.group(1)) for n in names)
+    return found
 
 
 def active_env_reference(argv: list[str]) -> str | None:
@@ -2280,7 +2440,7 @@ def active_env_reference(argv: list[str]) -> str | None:
     that ACTIVE_ENV_VARS names, as given or as its real path; None otherwise. A cheap check: a command can still
     reach such a path indirectly, which the threat model leaves out (it is committed content)."""
     prefixes: set[str] = set()
-    for v in ACTIVE_ENV_VARS:
+    for v in operator_env_vars():
         value = os.environ.get(v, "").strip()
         if value and os.path.isabs(value):
             prefixes.update(p.rstrip("/\\") for p in (value, os.path.realpath(value)))
