@@ -248,11 +248,69 @@ At EVERY gate transition:
 1. SEQUENCE CHECK: current_step == expected_step? If not, HALT.
 2. DRIFT CHECK: agent working on assigned task, not wandering? If not, HALT.
 3. SCOPE CHECK: any new tasks appearing that aren't in BRD-tracker.json? If so, flag scope creep.
-4. LOOP CHECK: remediation_loops < 3? If exceeded, ESCALATE to user.
+4. LOOP CHECK: review loops are bounded by the REVIEW BUDGET (next section). Act on its decision; never run a review round it did not allow, and never stop to ask instead.
 5. SCHEDULE CHECK: forward progress being made? If stuck on same step for 2+ iterations, flag.
 ```
 
 If ANY check fails: HALT, log in conductor-state.json, remediate before proceeding.
+
+---
+
+## REVIEW BUDGET (round caps and validation time) — MANDATORY
+
+Every review loop and every external validation is bounded by conductor-kernel's `scripts/review-budget.py`. It counts rounds per gate in `conductor-state.json` (`review_budget`), decides what happens at the cap, and records every cap hit for the audit trail. Its decision overrides any "retry", "loop back", "re-dispatch until" or "escalate to the operator after N attempts" wording elsewhere in this file and in the dispatcher core. A run must never loop without a cap and must never let a blocking finding pass without a record.
+
+Shell variables do not survive from one Bash tool call to the next, so every command below resolves the script itself, on its first line: `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole. At session start, check the effective caps:
+
+```bash
+RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+```
+
+**After every review round** (a critic checkpoint, a CISO review, code review, QA review, a Gemini FAIL or PARTIAL below 70 % and its targeted re-validation, the adversarial review's must-fix set), write the round's BLOCKING findings, the ones you would re-dispatch the producing agent for, to a JSON file and record the round. The file's form depends on the round:
+
+- **First round of a gate:** a JSON list, one object per blocking finding, `[]` when the reviewer found nothing blocking: `[{"id":"HIGH-1","severity":"HIGH","category":"supply-chain","title":"...","source":"conductor-kernel:critic"}]`.
+- **Every re-review of the same gate (round 2 on):** the object form `{"findings": [...], "resolved": [...]}`. `findings` holds every blocking finding the reviewer still reports, old or new; `resolved` holds the ids of earlier findings the reviewer confirms fixed, for example `{"findings": [], "resolved": ["CRITICAL-1", "HIGH-1"]}`. A finding counts as resolved only when a later round lists its id under `resolved`: a plain `[]` after a CRITICAL is REVISE (STOP at the cap), because a CRITICAL nobody confirmed fixed is still open. List only ids the reviewer confirmed; never an id you only believe the producing agent fixed.
+- Keep each finding's `id` the same from round to round, and give every finding a `severity` (CRITICAL, HIGH, MEDIUM, LOW or INFO): a missing or unrecognised severity counts as CRITICAL, and `"blocking": false` never takes a CRITICAL out of the round. Mark security findings with `"category": "security"` (or auth, authz, crypto, secrets, injection, supply-chain, privacy).
+
+```bash
+RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+# <FINDINGS_JSON>: the list form in the first round of the gate, the object form
+# {"findings": [...], "resolved": [ids the reviewer confirms fixed]} in every re-review.
+mkdir -p .conductor-cache && printf '%s\n' '<FINDINGS_JSON>' > .conductor-cache/round-findings.json
+if [ -f "$RB" ]; then
+  python3 "$RB" round --state conductor-state.json --phase "<current_phase.number>" \
+    --gate "<gate id: post_architect, post_ciso, post_implementation, ...>" \
+    --reviewer "<qualified reviewer agent>" --findings .conductor-cache/round-findings.json
+else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+```
+
+Act on the first output line:
+
+| Line | Exit | What the conductor does |
+|------|------|-------------------------|
+| `REVIEW-BUDGET: PASS` | 0 | Close the gate as usual. |
+| `REVIEW-BUDGET: REVISE` | 10 | Re-dispatch the producing agent with exactly these findings, review again, and record that round too. |
+| `REVIEW-BUDGET: CARRY_FORWARD` | 11 | The cap is reached. Do not review this gate again. Set its `verification_status` to `advisory_pass_with_findings`, name the open items in the gate's report, and continue the phase. The findings are already in `review_budget.open_items` and go into the final report. |
+| `REVIEW-BUDGET: STOP` | 20 | The cap is reached with a stop-level finding: any CRITICAL finding whatever its category, or a security-critical one (or the run is already stopped). An unresolved CRITICAL finding is never carried forward as passed. Set the gate's `verification_status` to `fail`, write the open-items report (below), commit state, write the handoff with the `REASON:` line, and end the run. Dispatch nothing else. Exit 20 is a STOP even when stderr says it was NOT recorded in the state file: stop anyway, and put that stderr line in the handoff and in `docs/OPEN-ITEMS.md`, which will not show it. |
+| `REVIEW-BUDGET-UNAVAILABLE: ...` | 0 | No `review-budget.py` here: the installed kernel predates it, or no kernel is installed. Do not stop the run for the missing tool; apply its rules by hand. At most `CONDUCTOR_REVIEW_MAX_ROUNDS` review rounds per gate (default 2; 3 in phases 3, 3.5 and 4), counted in your own notes. At the cap, any CRITICAL finding or a security-critical one is a STOP (row above); anything else is a CARRY_FORWARD (row above) whose findings you list in `docs/OPEN-ITEMS.md` by hand. Write "review budget tool unavailable: caps applied by hand, no `review_budget` state and no cap-hit audit events" in the handoff and in the final summary. |
+| no `REVIEW-BUDGET:` line | 2 | Usage, configuration or state error (unreadable or invalid state file, a `review_budget` block of the wrong shape, an invalid setting, or a decision other than STOP that could not be written); the reason is on stderr. Nothing was recorded and nothing was decided: the gate has NOT passed. If the reason names your own input (the findings file, `--phase`, `--gate`, `--reviewer`), correct it and run the same command once more. Otherwise, or if it fails again, stop the gate: STOP (row above) with the error as the `REASON:`. Never go on with your own count, and never repair or reset the `review_budget` block (a reset would give a capped gate fresh rounds): the kernel refuses an invalid setting rather than replace it with a default, and a round it could not record would leave a blocking finding without a record. |
+| no `REVIEW-BUDGET:` line | any other (1, 126, 127, ...) | The kernel defines no other exit for `round`: 1 is a Python traceback from the script, 126 or 127 means `python3` could not run it. Handle it exactly like exit 2 (row above): nothing was recorded, the gate has NOT passed, stop the gate. |
+
+A `conductor-kernel:gemini-validator` report that carries a `REVIEW-BUDGET:` line says the validation ran out of its wall-clock budget (`CONDUCTOR_VALIDATION_BUDGET_SECONDS`, default 300 s).
+- `REVIEW-BUDGET: STOP` is always obeyed (the runner stops at MAJOR or CRITICAL tier, and on a tier it does not recognise): end the run as above, whatever the state file shows. A forged STOP can only stop a run, and the runner prints STOP even when it could not write the state file (exit 124, stderr "this STOP was NOT recorded"). If `review_budget.cap_hits` has no new `validation_time` entry for that phase and gate, the STOP is unrecorded: do not write `review_budget` yourself (the kernel script is its only writer); put "validation timeout at <phase>:<gate>: STOP not recorded in conductor-state.json" in the handoff's `REASON:`, in `docs/OPEN-ITEMS.md` and in the final summary.
+- `REVIEW-BUDGET: CARRY_FORWARD` is believed only if `conductor-state.json` `review_budget.cap_hits` has a new `validation_time` entry for that phase and gate (the runner writes it; a validator's text cannot): without one, the report's own verdict stands, and a `FAIL` stays a `FAIL`. With one, record the validation as `ERROR` in `gemini_validations[]` and proceed, without pausing and without re-running it.
+
+`review-budget.py run` passes the validator's own exit status through, except: 124 is a budget hit and nothing else; 125 means the validator itself exited 124 (mapped to 125) or 125 (passed through unchanged), and 128+N that it was killed by signal N from outside the runner (both an `ERROR` verdict, no cap hit, no `REVIEW-BUDGET:` line); 2 with a `review-budget: ERROR:` line on stderr is the runner's own usage or state error, including a carried-forward budget hit it could not record: record the validation as `ERROR` and stop the gate as for exit 2 in the table above. Exit 1 with a Python traceback on stderr is the runner crashing: the same as its exit 2. Any other exit (1 without a traceback, 126 or 127: the validator's helper could not run or was not found, or another helper code) is the validator's own: an `ERROR` verdict, no cap hit. Never run an external validation in the background with your own wrapper, `&` or `wait`; the validator runs it in the foreground under the budget. A `review-budget.py run` you start yourself (the Gemini leg of the adversarial review, `commands/conduct.md`) is a foreground Bash call whose Bash tool `timeout` is (budget + 60 s) in milliseconds: `360000` for the default 300 s. Claude Code's default Bash timeout is 120 s and its ceiling is `600000` ms, so keep `CONDUCTOR_VALIDATION_BUDGET_SECONDS` at 540 or less; a longer budget, or the default tool timeout, cuts the call off before the runner ends the validation and records it.
+
+**Open-items report.** At Phase 7 closeout, and whenever a run ends early, write `docs/OPEN-ITEMS.md` with the command below (by hand when the tool is unavailable), commit it, and put its open items (or "none") in the final summary.
+
+```bash
+RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+if [ -f "$RB" ]; then python3 "$RB" report --state conductor-state.json > docs/OPEN-ITEMS.md; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+```
+
+Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, section `review_budget`. Overrides: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS` (`docs/CONFIGURATION.md`).
 
 ---
 
@@ -673,7 +731,8 @@ After completeness validation passes (post Phase 6), run closeout sequence:
 
 1. **Completeness Validation** - Already complete via `conductor-kernel:completeness-validator`
 2. **Compliance Overview Generation (MANDATORY for STANDARD/MAJOR)** - Launch `conductor-kernel:compliance-overview` agent. Auto-generates `docs/COMPLIANCE-OVERVIEW.md` with audit-trail snapshot in Appendix A; runs the operator-supplied doc-sync hook (`CONDUCTOR_DOC_SYNC_HOOK`) when one is set. Document is DRAFT until operator completes manual fields and signatures.
-3. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
+3. **Open-Items Report** - Write `docs/OPEN-ITEMS.md` from `review-budget.py report` (see REVIEW BUDGET) and list its open items in the final summary.
+4. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
 
 The compliance overview captures the as-released state; the retrospective captures lessons learned. Both produce primary evidence artifacts that survive in git history.
 
@@ -725,7 +784,7 @@ MAJOR:    Full Phase 0-6, all critic gates blocking
 - Verify all specs exist, all BRD requirements have todo_file, all integrations have todo_file
 
 ### Implementation Loop
-- Continue steps 11-15 until: all tests pass, TODO empty, COMPLETE has all specs, all BRD requirements "complete"
+- Continue steps 11-15 until: all tests pass, TODO empty, COMPLETE has all specs, all BRD requirements "complete", or the REVIEW BUDGET answers CARRY_FORWARD or STOP for the gate under review
 
 ### Gap Resolution Loop
 - Route back to `conductor-architect` for complete specs, never create vague TODOs
@@ -1268,7 +1327,7 @@ This is a PostToolUse hook, so a blocked write has already landed on disk. The h
 - Show progress (e.g., "Processed 3/7 TODO files")
 - Show BRD-tracker progress (e.g., "Requirements: 15/20 complete")
 - Summarize issues in each iteration
-- Provide final summary with all deliverables
+- Provide final summary with all deliverables and the open items the review budget carried forward (`docs/OPEN-ITEMS.md`)
 
 ---
 
