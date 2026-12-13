@@ -1269,14 +1269,16 @@ def main() -> int:
         install_log = env.base / "install.jsonl"
         cache = env.base / "rc-cache"
         p = make_project(env, "uvargv")
-        rc, res = gate(env, p, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache)})
+        rc, res = gate(env, p, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache),
+                                "VIRTUAL_ENV": str(env.base / "operator-venv")})
         calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
         uvc = next((c for c in calls if c["tool"] == "uv"), {})
         venv = (uvc.get("env") or {}).get("UV_PROJECT_ENVIRONMENT") or ""
-        rec("uv sync --frozen installs into a fresh virtualenv outside the project, with the gate's cache and no uv "
-            "config, in the checkout",
-            rc == 0 and uvc.get("argv", [])[:3] == ["sync", "--frozen", "--python"]
+        rec("uv sync --locked installs into a fresh virtualenv outside the project (VIRTUAL_ENV is that one, not the "
+            "operator's), with the gate's cache and no uv config, in the checkout",
+            rc == 0 and uvc.get("argv", [])[:3] == ["sync", "--locked", "--python"]
             and uvc["argv"][3].startswith(venv) and venv and not venv.startswith(str(p))
+            and uvc["env"].get("VIRTUAL_ENV") == venv
             and uvc["env"].get("UV_CACHE_DIR") == str((cache / "uv").resolve()) and uvc["env"].get("UV_NO_CONFIG") == "1"
             and uvc["env"].get("HOME") != str(env.home) and uvc.get("cwd", "").endswith("/src")
             and not os.path.exists(venv), f"rc={rc} {res.get('missing')} {calls}")
@@ -1315,13 +1317,49 @@ def main() -> int:
                 (env.fakebin / "uv").symlink_to(real_uv)
                 if ok:
                     rc, res = gate(env, p)
-                    rec("real uv: uv sync --frozen into the fresh environment, correct code tagged", rc == 0,
+                    rec("real uv: uv sync --locked into the fresh environment, correct code tagged", rc == 0,
                         f"rc={rc} {res.get('missing')}")
                 else:
                     expect_refused(env, "real uv: a committed regression", p, "tests", "1 failed")
+            # A uv.lock that no longer matches pyproject.toml is refused, as npm ci refuses a stale package-lock.
+            (p / "pyproject.toml").write_text((p / "pyproject.toml").read_text().replace(">=3.9", ">=3.10"))
+            git(env, p, "commit", "-qam", "requires-python changed, lock not updated")
+            expect_refused(env, "real uv: a stale uv.lock (pyproject.toml changed after it)", p, "tests",
+                           "needs to be updated")
             env.fakes(*ALL_FAKES)
         else:
-            print("SKIP: real uv is not installed; uv sync --frozen was not exercised for real")
+            print("SKIP: real uv is not installed; uv sync --locked was not exercised for real")
+        # An activated virtualenv of the operator (VIRTUAL_ENV, its bin first on PATH) is not used by a configured
+        # test_command: a bare `pytest` runs the fresh environment's interpreter (a shim), which sees the lock's
+        # packages.
+        conftest = ("import os\n\n\ndef pytest_sessionfinish(session):\n    os.makedirs('cov', exist_ok=True)\n"
+                    "    open('cov/lcov.info', 'w').write('TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n')\n")
+        bare = {"tests/test_dep.py": "from depmod import ok\n\n\ndef test_ok():\n    assert ok()\n",
+                "conftest.py": conftest, ".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+                    "test_command": ["pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        rc, res = gate(env, make_project(env, "barepytest", tests=False, extra=bare),
+                       {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
+        rec("test_command [\"pytest\", ...] with pytest from the base interpreter sees the lock's packages: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        opv = env.base / "operator-active-venv"
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(opv)], check=True,
+                       env=env.environ())
+        next(opv.glob("lib/python*/site-packages")).joinpath("depmod.py").write_text("def ok():\n    return True\n")
+        (opv / "bin" / "pytest").write_text(f"#!{opv}/bin/python\nimport sys\nfrom pytest import console_main\n"
+                                           "sys.exit(console_main())\n")
+        (opv / "bin" / "pytest").chmod(0o755)
+        expect_refused(env, "test_command [\"pytest\", ...] with the operator's virtualenv activated (its depmod "
+                       "passes, the lock's fails)", make_project(env, "activevenv", tests=False, extra=bare), "tests",
+                       "test_command failed", {"VIRTUAL_ENV": str(opv), "PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}",
+                                               "FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return False\n"})})
+        live = make_project(env, "livecommand", tests=False, extra={**bare, ".gitignore": "cov/\n.venv/\n"})
+        (live / ".venv" / "bin").mkdir(parents=True)
+        (live / ".venv" / "bin" / "pytest").write_text("#!/bin/sh\nexit 0\n")
+        (live / ".venv" / "bin" / "pytest").chmod(0o755)
+        (live / ".conductor" / "rc-gate.json").write_text(json.dumps({
+            "test_command": [str(live / ".venv" / "bin" / "pytest")], "coverage_report": "cov/lcov.info"}))
+        git(env, live, "commit", "-qam", "test_command into the working tree")
+        expect_refused(env, "a test_command whose executable is in the working tree", live, "tests", "resolves to")
         # A file the test run leaves in the checkout, not in the commit and not ignored, is refused; one its
         # .gitignore ignores is not.
         expect_refused(env, "a test run that leaves an untracked file in the checkout", make_project(
@@ -1647,13 +1685,31 @@ def main() -> int:
                  "range.txt": ("rich>=13\n", False), "star.txt": ("rich==13.*\n", False),
                  "include.txt": ("-r pinned.txt\npytest==8.0.0\n", True), "badinclude.txt": ("-r range.txt\n", False),
                  "outside.txt": ("-e /elsewhere/pkg\n", False), "url.txt": ("x @ https://example.invalid/x.whl\n", False),
-                 "urlhash.txt": ("x @ https://example.invalid/x.whl#sha256=ab\n", True)}
+                 "urlhash.txt": ("x @ https://example.invalid/x.whl#sha256=ab\n", True),
+                 "findabs.txt": ("--find-links /srv/wheels\nx==1\n", False),
+                 "findrel.txt": ("--find-links ./libs\nx==1\n", True),
+                 "findout.txt": ("-f ../elsewhere\nx==1\n", False),
+                 "idxfile.txt": ("--extra-index-url file:///srv/simple\nx==1\n", False),
+                 "idxurl.txt": ("-i https://example.invalid/simple\nx==1\n", True),
+                 "absinside.txt": (f"-e {rq.resolve()}/libs/helper\n", False),
+                 "fileurl.txt": (f"x @ file://{rq.resolve()}/libs/x.whl#sha256=ab\n", False)}
         for f, (body, _) in cases.items():
             (rq / f).write_text(body)
         got_rq = {f: mod.requirements_pinned(rq / f, rq) for f in cases}
         rec("requirements_pinned: == pins (markers, hashes, options), pinned includes, hashed URLs and paths in the "
             "checkout count; ranges, wildcards, unhashed URLs and paths outside do not",
             got_rq == {f: want for f, (_, want) in cases.items()}, f"{got_rq}")
+        npm_out = ("npm warn config x\nnpm error code EUSAGE\nnpm error\nnpm error `npm ci` can only install packages when "
+                   "your package.json and package-lock.json are in sync.\nnpm error\nnpm error Missing: lib@1.0.0 "
+                   "from lock file\nnpm error\nnpm error Clean install a project\nnpm error\nnpm error Usage:\n"
+                   "npm error npm ci\nnpm error Run \"npm help ci\" for more info\n")
+        tail = mod.error_tail(npm_out)
+        rec("error_tail quotes npm's cause (lock out of sync, Missing: ...), not its help text",
+            "Missing: lib@1.0.0 from lock file" in tail and "in sync" in tail and "npm help ci" not in tail
+            and "Clean install" not in tail, tail)
+        cp = mod.clean_path(os.pathsep.join(["/opt/venv/bin", "", "rel/bin", "/proj/node_modules/.bin", "/usr/bin"]),
+                            ["/opt/venv", "/proj"])
+        rec("clean_path drops empty and relative entries and those inside the excluded prefixes", cp == "/usr/bin", cp)
         dp = env.base / "declproj"
         dp.mkdir()
         (dp / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = []\n[dependency-groups]\n'

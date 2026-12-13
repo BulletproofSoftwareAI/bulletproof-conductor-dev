@@ -288,9 +288,12 @@ commit pins and nothing of the working tree.
   Workspace packages are linked inside the checkout, so build them in the `test` script (or
   before it in the same run). A package.json with dependencies but no such lockfile is refused.
 - Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
-  `--system-site-packages`, then the lock: `uv.lock` (`uv sync --frozen`), `poetry.lock`
+  `--system-site-packages`, then the lock: `uv.lock` (`uv sync --locked`, which refuses a
+  `uv.lock` that no longer matches `pyproject.toml`, as `npm ci` does), `poetry.lock`
   (`poetry install --no-root`), `pylock.toml` (`uv pip install`), or `requirements*.txt` files
-  that pin every requirement with `==` (or a hashed URL, or a path in the checkout); then the
+  that pin every requirement with `==` (or a hashed URL, or a relative path in the checkout; a
+  `--find-links` or index location must be an http(s) URL or a relative path in the checkout,
+  never an absolute path or one outside it); then the
   checkout itself with `pip install --no-deps -e .` when it declares a build system (uv installs
   it itself). A lock is required only when the project declares dependencies (`[project]`
   dependencies or optional dependencies, `[dependency-groups]`, Poetry's tables, requirements
@@ -298,7 +301,16 @@ commit pins and nothing of the working tree.
   base interpreter's site-packages are the toolchain (pytest, coverage, build backends), not part
   of the clean room: the environment's own site-packages come first (checked on every run), and
   an import of an undeclared package that the base interpreter happens to provide is the
-  project's own choice. Run the gate with the Python the project targets.
+  project's own choice. Run the gate with the Python the project targets. The fresh
+  environment's bin gets `pytest`, `py.test` and `coverage` shims (`python -m pytest`, ...)
+  when the lock installs none, so a bare `pytest` in a `test_command` runs the fresh interpreter.
+- An activated environment of the operator is never used: `VIRTUAL_ENV`, `CONDA_PREFIX`,
+  `CONDA_DEFAULT_ENV`, `PYENV_VIRTUAL_ENV`, `POETRY_ACTIVE`, `PIPENV_ACTIVE` and the like are not
+  passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH` is rebuilt for every install, test,
+  build and scan: the fresh virtualenv's bin and the checkout's `node_modules/.bin` first, then
+  the operator's `PATH` without empty or relative entries and without every entry inside the
+  working tree or the prefixes those variables name. A `test_command` whose executable resolves
+  inside the working tree or such an environment is refused.
 
 The installs run with the tests' environment (allowlisted variables, the empty `HOME`), may use
 the network, and run the lifecycle and build scripts the commit declares (committed content, the

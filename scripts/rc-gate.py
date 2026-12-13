@@ -58,7 +58,7 @@ tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
 SIGHUP), with an empty HOME and empty npm config. The project's dependencies
 are installed fresh into that checkout from its committed lockfile (npm ci,
-pnpm install --frozen-lockfile, yarn install --immutable, uv sync --frozen,
+pnpm install --frozen-lockfile, yarn install --immutable, uv sync --locked,
 poetry install, pinned requirements), never taken from the operator's .venv/,
 venv/ or node_modules/ (Gate.install_dependencies). The settings file is read
 from that commit (git show), never from the working tree. Committed scanner suppressions are not
@@ -151,7 +151,7 @@ NO_BYTECODE = {"PYTHONDONTWRITEBYTECODE": "1"}
 # LD_*/DYLD_* or GOFLAGS cannot change what runs. Proxy and CA settings stay so scanners can fetch their rules
 # and databases; the toolchain homes stay so a configured test_command finds its compiler and caches.
 PROJECT_ENV = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "CI", "VIRTUAL_ENV",
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "CI",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE",
     "SSL_CERT_DIR", "XDG_CACHE_HOME", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "JAVA_HOME", "GOPATH",
     "GOROOT", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME"})
@@ -214,6 +214,16 @@ NODE_LOCKS = {"package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "pnpm-lo
 # index's or the requirements file's hashes; uv checks downloads against uv.lock but trusts what is already
 # unpacked in its cache, so whoever can write the cache directory is trusted like the base interpreter.
 CACHE_ENV = "CONDUCTOR_RC_CACHE_DIR"
+# An activated environment of the operator never reaches a project process: VIRTUAL_ENV, CONDA_PREFIX,
+# CONDA_DEFAULT_ENV, PYENV_VIRTUAL_ENV, POETRY_ACTIVE, PIPENV_ACTIVE and the like are not in PROJECT_ENV
+# (VIRTUAL_ENV is set to the fresh virtualenv instead), and PATH (PROJECT_HOME) is rebuilt: the fresh virtualenv's
+# bin and the checkout's node_modules/.bin first, then the operator's PATH without its empty and relative entries
+# and without every entry inside the project's working tree or inside the prefixes these variables name.
+ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
+# Entry points of the base interpreter's toolchain that get a shim in the fresh virtualenv's bin, so a bare
+# `pytest` or `coverage` in a test_command or build_command runs the fresh interpreter (`python -m <module>`)
+# and sees the packages installed from the lock.
+TOOLCHAIN_SHIMS = {"pytest": "pytest", "py.test": "pytest", "coverage": "coverage"}
 # HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
 # Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
 # reach the tests, coverage, build or scanners.
@@ -505,6 +515,8 @@ class Gate:
         self.venv: Path | None = None
         self.py: str | None = None
         self.node_pm: tuple[str, str] | None = None
+        # The working tree and the operator's activated environments, kept off the project processes' PATH.
+        self.path_excluded: list[str] = []
         self._blobs: dict[tuple[str, str], list[str] | None] = {}
 
     def miss(self, item: str, detail: str) -> None:
@@ -769,6 +781,11 @@ class Gate:
             self.miss("git", f"could not add a fresh worktree for {self.commit} (exit {rc}): {out.strip()[-200:]}")
             return False
         self.work = work
+        # Where an activated environment of the operator, or the working tree, could put executables on PATH.
+        self.path_excluded = [os.path.realpath(self.root)] + [
+            os.path.realpath(os.environ[v]) for v in ACTIVE_ENV_VARS if os.environ.get(v, "").strip()]
+        PROJECT_HOME["PATH"] = os.pathsep.join([str(work / "node_modules" / ".bin"),
+                                                clean_path(os.environ.get("PATH", ""), self.path_excluded)])
         rc, out = run(["git", "-c", hooks, "read-tree", self.commit], work, timeout=600)
         if rc != 0:
             self.miss("git", f"could not read {self.commit} into the fresh worktree's index (exit {rc}): "
@@ -1045,13 +1062,6 @@ class Gate:
                 "PIP_CACHE_DIR": str(c / "pip"), "PIP_CONFIG_FILE": os.devnull, "PIP_NO_INPUT": "1",
                 "PIP_DISABLE_PIP_VERSION_CHECK": "1", "POETRY_CACHE_DIR": str(c / "poetry")}
 
-    def venv_env(self) -> dict[str, str]:
-        """The fresh virtualenv first on PATH, as VIRTUAL_ENV (empty when there is none)."""
-        if self.venv is None:
-            return {}
-        bindir = self.venv / ("Scripts" if os.name == "nt" else "bin")
-        return {"VIRTUAL_ENV": str(self.venv), "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}
-
     def install_dependencies(self) -> bool:
         """Install the project's dependencies fresh into the checkout from its committed lockfile, so the tests and
         the build use exactly what the commit pins and nothing of the operator's .venv/, venv/ or node_modules/:
@@ -1093,13 +1103,13 @@ class Gate:
             fh.write(f"$ {' '.join(argv)}\n{out}\n")
         if log not in self.byproducts:
             self.byproducts.append(log)
-        tail = " ".join(out.strip().splitlines()[-6:])[-400:]
+        tail = error_tail(out)
         return rc == 0, (f"timed out or could not start: {tail}" if rc is None else f"exit {rc}: {tail}")
 
     def _install_python(self, info: dict[str, Any]) -> list[str]:
         """A new virtualenv outside the checkout, made by the gate's own interpreter with --system-site-packages
         (the base interpreter's site-packages are the toolchain: pytest, coverage, build backends; the
-        environment's own site-packages come first), then the committed lock: uv.lock (uv sync --frozen),
+        environment's own site-packages come first), then the committed lock: uv.lock (uv sync --locked),
         poetry.lock (poetry install --no-root), pylock.toml (uv pip install), or requirements*.txt files that pin
         every requirement; then the checkout itself (pip install --no-deps -e) when it declares a build system
         and uv did not install it. A project that declares no dependencies needs no lock. Returns the
@@ -1115,7 +1125,10 @@ class Gate:
             return [f"could not create a fresh virtualenv with {base} ({why})"]
         self.venv = venv
         self.py = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-        env = {**self.cache_env(), **self.venv_env()}
+        # From here on every project process (installs, tests, build, scanners) runs in the fresh virtualenv.
+        bindir = venv / ("Scripts" if os.name == "nt" else "bin")
+        PROJECT_HOME.update({"VIRTUAL_ENV": str(venv), "PATH": f"{bindir}{os.pathsep}{PROJECT_HOME.get('PATH', '')}"})
+        env = self.cache_env()
         info["python"] = {"base_interpreter": base, "virtualenv": "fresh, outside the checkout, with the base "
                                                                   "interpreter's site-packages as its toolchain"}
         declared = python_declared_dependencies(work)
@@ -1126,7 +1139,7 @@ class Gate:
             uv = shutil.which("uv")
             if uv is None:
                 return ["uv.lock is committed but uv is not installed; install uv"]
-            ok, why = self._install_log(name, [uv, "sync", "--frozen", "--python", self.py],
+            ok, why = self._install_log(name, [uv, "sync", "--locked", "--python", self.py],
                                         {**env, "UV_PROJECT_ENVIRONMENT": str(venv)})
             installed_project = True
         elif lock == "poetry.lock":
@@ -1146,7 +1159,8 @@ class Gate:
             if unpinned:
                 return [f"requirements files that do not pin every requirement are not a lock: {shown(unpinned)}; "
                         "pin each with == (pip-compile --generate-hashes or uv pip compile writes such a file), or "
-                        "commit uv.lock"]
+                        "commit uv.lock; --find-links, --index-url, --extra-index-url, -e, path and file: targets "
+                        "must be http(s) URLs or relative paths inside the checkout"]
             lock = ", ".join(p.name for p in reqs)
             argv = [self.py, "-m", "pip", "install"]
             for p in reqs:
@@ -1173,6 +1187,15 @@ class Gate:
                 return [f"installing the checked-out project (pip install --no-deps -e .) failed ({why}); see the "
                         "install log"]
             info["python"]["project"] = "pip install --no-deps -e ."
+        shims = []
+        for name_, module in TOOLCHAIN_SHIMS.items():
+            target = bindir / name_
+            if os.name != "nt" and not os.path.lexists(target):
+                target.write_text(f'#!/bin/sh\nexec "{self.py}" -m {module} "$@"\n', encoding="utf-8")
+                target.chmod(0o755)
+                shims.append(name_)
+        if shims:
+            info["python"]["toolchain_shims"] = shims
         return []
 
     def _pip(self, argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
@@ -1298,10 +1321,10 @@ class Gate:
         return [r for r in (self.work / "src", self.work) if r.is_dir()]
 
     def python_env(self, drop_live: bool) -> dict[str, str]:
-        """PYTHONPATH with the import roots and the fresh virtualenv (venv_env); with drop_live, RC_GATE_LIVE_TREE
+        """PYTHONPATH with the import roots; with drop_live, RC_GATE_LIVE_TREE
         too, so PY_BOOT and PY_ORIGIN drop every sys.path entry in the working tree (the gate's own pytest
         run)."""
-        env = {"PYTHONPATH": os.pathsep.join(str(r) for r in self.import_roots()), **self.venv_env()}
+        env = {"PYTHONPATH": os.pathsep.join(str(r) for r in self.import_roots())}
         if drop_live:
             env["RC_GATE_LIVE_TREE"] = str(self.root)
         return env
@@ -1436,6 +1459,26 @@ class Gate:
         self._take_coverage(res, found, "coverage-node")
         return res
 
+    def command_origin_problem(self, cmd: str, res: dict[str, Any]) -> str | None:
+        """Where the configured test_command's executable resolves, on the project processes' PATH (a path is
+        taken relative to the checkout): inside the working tree or an activated environment of the operator is
+        refused, since the command would not run the commit with its fresh environment. Records it in `res`."""
+        if os.path.isabs(cmd):
+            found: str | None = cmd
+        elif os.sep in cmd or (os.altsep and os.altsep in cmd):
+            found = str(self.work / cmd)
+        else:
+            found = shutil.which(cmd, path=PROJECT_HOME.get("PATH", ""))
+        if found is None:
+            return None  # the run fails to start and says so
+        res["command"] = found
+        real = os.path.realpath(found)
+        if any(real == x or real.startswith(x + os.sep) for x in self.path_excluded):
+            return (f"test_command's {cmd!r} resolves to {found}, inside the project's working tree or the "
+                    "operator's activated environment, so it would not run the checked-out commit in its fresh "
+                    "environment; name a command found on PATH or a path in the checkout")
+        return None
+
     def _run_configured(self) -> dict[str, Any]:
         assert self.out is not None
         argv = list(self.config["test_command"])
@@ -1447,6 +1490,10 @@ class Gate:
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         env = {**NO_BYTECODE, **self.cache_env()}
+        problem = self.command_origin_problem(argv[0], res)
+        if problem:
+            res.update(passed=False, detail=problem)
+            return res
         if self._is_python():
             pyenv = self.python_env(drop_live=False)
             problem = self.import_origin_problem(self._python(), pyenv, res)
@@ -1944,7 +1991,7 @@ class Gate:
         build = self.config.get("build_command")
         if build:
             log = self.out / "build.log"
-            rc, _ = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env(), **self.venv_env()},
+            rc, _ = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env()},
                         timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
             self.byproducts.append(log)
             if rc != 0:
@@ -2195,6 +2242,32 @@ def pyproject_value(text: str, key: str) -> str | None:
     return found.get("project") or found.get("tool.poetry")
 
 
+def clean_path(path: str, excluded: list[str]) -> str:
+    """PATH without empty or relative entries (they resolve against the checkout) and without every entry inside
+    one of the `excluded` real paths."""
+    keep = []
+    for entry in path.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        real = os.path.realpath(entry)
+        if any(real == x or real.startswith(x + os.sep) for x in excluded):
+            continue
+        keep.append(entry)
+    return os.pathsep.join(keep)
+
+
+def error_tail(out: str) -> str:
+    """The end of an installer's output that says why it failed: the lines before a usage or help text (npm
+    prints `npm ci`'s help after the cause), bare prefixes dropped, at most six lines and 600 characters."""
+    lines = [ln.rstrip() for ln in out.splitlines() if ln.strip() and ln.strip() not in ("npm error", "npm ERR!")]
+    cut = next((i for i, ln in enumerate(lines) if re.search(r"\bUsage:", ln)), None)
+    if cut:
+        lines = lines[:cut]
+        if len(lines) > 1 and lines[-1].startswith(("npm error", "npm ERR!")):
+            lines = lines[:-1]  # npm's one-line description of the command before its usage
+    return " ".join(lines[-6:])[-600:]
+
+
 def read_pyproject(work: Path) -> dict[str, Any] | None:
     """pyproject.toml parsed: {} when there is none, None when it cannot be parsed (bad TOML, or no tomllib
     before Python 3.11)."""
@@ -2268,10 +2341,30 @@ def python_build_system(work: Path) -> str | None:
 REQUIREMENT_PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[^\]]*\])?\s*===?\s*[^\s,;*<>=!~]+\s*(;.*)?$")
 
 
+def requirement_location_ok(target: str, path: Path, work: Path, url_ok: bool) -> bool:
+    """A requirements file's local target (a path, a file: URL, a --find-links or index location): only a relative
+    path that resolves inside the checkout, never an absolute path or one outside it (the working tree's ignored
+    wheels, for one). With url_ok, an http(s) URL (an index) is fine too."""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", target)
+    if m and m.group(1).lower() in ("http", "https") and len(m.group(1)) > 1:
+        return url_ok
+    if m and m.group(1).lower() == "file":
+        target = unquote(target[5:])
+        if target.startswith("//"):
+            return False  # file://host/path or file:///path: absolute
+    elif m and len(m.group(1)) > 1:
+        return False  # another scheme
+    if os.path.isabs(target) or (m and len(m.group(1)) == 1):
+        return False  # absolute (a Windows drive letter included)
+    r, w = str((path.parent / target).resolve()), str(work.resolve())
+    return r == w or r.startswith(w + os.sep)
+
+
 def requirements_pinned(path: Path, work: Path, seen: set[Path] | None = None) -> bool:
     """True when the requirements file pins every requirement: name==version (markers allowed), a direct URL
-    with a hash, or a path inside the checkout (committed code); -r / -c includes must be pinned the same way.
-    Option lines (--hash, index options) are allowed."""
+    with a hash, or a relative path inside the checkout (committed code); -r / -c includes must be pinned the
+    same way. Option lines (--hash, index options) are allowed, but a --find-links or index location must be an
+    http(s) URL or a relative path inside the checkout (requirement_location_ok)."""
     seen = seen or set()
     try:
         rp = path.resolve()
@@ -2294,12 +2387,15 @@ def requirements_pinned(path: Path, work: Path, seen: set[Path] | None = None) -
             if not inside(work, inc) or not requirements_pinned(inc, work, seen):
                 return False
             continue
+        m = re.match(r"^(--find-links|--index-url|--extra-index-url|-f|-i)(?:\s*=\s*|\s+)?(\S+)$", head)
+        if m:
+            if not requirement_location_ok(m.group(2), path, work, url_ok=True):
+                return False
+            continue
         m = re.match(r"^(?:-e|--editable)[\s=]+(\S+)$", head)
         target = m.group(1) if m else head
         if target.startswith((".", "/")) or target.startswith("file:"):
-            local = Path(unquote(urlparse(target).path)) if target.startswith("file:") else path.parent / target
-            r, w = str(local.resolve()), str(work.resolve())
-            if r != w and not r.startswith(w + os.sep):
+            if not requirement_location_ok(target, path, work, url_ok=False):
                 return False
             continue
         if m:
@@ -2307,7 +2403,9 @@ def requirements_pinned(path: Path, work: Path, seen: set[Path] | None = None) -
         if head.startswith("-"):
             continue  # an option line (index, find-links, binary options)
         if " @ " in head:
-            if not (hashed or "#sha256=" in head):
+            url = head.split(" @ ", 1)[1].split(";", 1)[0].strip()
+            if not (hashed or "#sha256=" in head) or (
+                    url.startswith("file:") and not requirement_location_ok(url.split("#", 1)[0], path, work, False)):
                 return False
             continue
         if not REQUIREMENT_PIN.match(head):
