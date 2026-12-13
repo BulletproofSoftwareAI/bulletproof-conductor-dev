@@ -84,12 +84,12 @@
       "behaviour": "Do not pause. Gather what is missing from the PRD, the codebase or a research/analysis agent, then take the most conservative reading inside the PRD's scope and record it as an assumption."
     },
     {
-      "id": "loop-check-escalate",
+      "id": "review-budget-overrides-escalation",
       "file": "agents/conductor.md",
-      "anchor": "LOOP CHECK: remediation_loops < 3? If exceeded, ESCALATE to user.",
-      "asks": "A decision once a step has used up its remediation loops.",
-      "unattended": "default",
-      "behaviour": "Stop looping on that step: mark it failed with its finding history (failed_tasks), continue independent work, and report it. The failed gate keeps the release candidate from passing; nothing is marked as passed."
+      "anchor": "Every review loop and every external validation is bounded by conductor-kernel's",
+      "asks": "Nothing: it names the old escalate-to-the-operator wording only to override it with the review budget.",
+      "unattended": "not_an_ask",
+      "behaviour": "The review budget decides (PASS, REVISE, CARRY_FORWARD or STOP) in every run mode and waits on nobody. A step out of review rounds carries its findings forward as open items, or stops the run for a CRITICAL or security-critical one."
     },
     {
       "id": "intent-missing",
