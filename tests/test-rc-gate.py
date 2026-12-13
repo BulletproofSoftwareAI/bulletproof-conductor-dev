@@ -68,6 +68,8 @@ for flag in ("--output", "--report-path"):
     if flag in args:
         out = args[args.index(flag) + 1]
 results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}}] if name == "semgrep" else []
+if opt("FAKE_" + name.upper() + "_RESULTS"):
+    results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
 with open(out, "w") as fh:
     json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
 '''
@@ -734,6 +736,51 @@ def main() -> int:
         rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: gate-result.json is still written, status refused",
             written.is_file() and json.loads(written.read_text()).get("status") == "refused", f"{written}")
 
+        # ---- D2: secrets findings and open CRITICAL items refuse the tag unless excepted by the tracked config ----
+        def loc(uri: str, line: int) -> list:
+            return [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": line}}}]
+
+        leak = json.dumps([{"ruleId": "generic-api-key", "level": "error", "message": {"text": "secret"},
+                            "locations": loc("app.py", 2)}])
+        leak_key = "sarif:gitleaks:generic-api-key@app.py:2"
+        expect_refused(env, "a gitleaks finding", make_project(env, "secretfound"), "secret_findings", leak_key,
+                       {"FAKE_GITLEAKS_RESULTS": leak})
+        p = make_project(env, "secretexcepted", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "fixture token in a test, not a credential"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
+        applied = res.get("checks", {}).get("exceptions", {}).get("applied", [])
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+        rec("a gitleaks finding with an exact exception is tagged, and the exception is recorded",
+            rc == 0 and [a.get("finding") for a in applied] == [leak_key]
+            and f"exception (secret): {leak_key}: fixture token" in msg, f"rc={rc} missing={res.get('missing')} "
+            f"applied={applied} msg={msg!r}")
+        vuln = json.dumps([{"ruleId": "CVE-2026-0001", "level": "error", "message": {"text": "rce"},
+                            "properties": {"security-severity": "9.8"}, "locations": loc("pyproject.toml", 1)}])
+        expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
+                       "critical_findings", "sarif:trivy:CVE-2026-0001@pyproject.toml:1",
+                       {"FAKE_TRIVY_RESULTS": vuln})
+        expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
+            env, "critopen", state={"review_budget": {"open_items": [
+                {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "blocks_run"},
+                {"id": "post_architect-r3-1", "severity": "HIGH", "status": "open"},
+                {"id": "post_qa-r1-0", "severity": "CRITICAL", "status": "resolved"}]}}),
+            "critical_findings", "open_item:post_architect-r3-0")
+        p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "sarif:gitleaks:*", "reason": "all of them"},
+            {"finding": leak_key, "reason": "  "}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
+        cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
+        rec("a wildcard exception and a blank reason are bad config, and the finding is still refused",
+            rc == 1 and "exceptions[0]" in cfg and "exceptions[1]" in cfg
+            and "secret_findings" in [m.get("item") for m in res.get("missing", [])] and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "staleexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "sarif:gitleaks:generic-api-key@old.py:9", "reason": "removed last release"}]})})
+        rc, res = gate(env, p)
+        rec("an exception that matches nothing is reported, not applied, and does not block a clean build",
+            rc == 0 and res.get("checks", {}).get("exceptions", {}).get("unmatched")
+            and any("matched no finding" in n for n in res.get("notes", [])), f"rc={rc} res={str(res)[:300]}")
+
         # ---- review 2: ignored directories, the environment, the tree after the run, spoofed summaries ----
         swap = ("def pytest_collection_modifyitems(session, config, items):\n"
                 "    items[:] = [i for i in items if 'test_ok' in str(i.fspath)]\n")
@@ -823,6 +870,23 @@ def main() -> int:
             "No tests found, exiting with code 0": (None, None),
             "ok\nall good": (None, None),
         }
+        crit = env.base / "crit.sarif"
+        crit.write_text(json.dumps({"runs": [{"tool": {"driver": {"name": "trivy", "rules": [
+            {"id": "R1", "properties": {"tags": ["vulnerability", "CRITICAL"]}},
+            {"id": "R2", "properties": {"security-severity": "7.5"}}]}},
+            "results": [{"ruleId": "R1", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "a"},
+                                                                               "region": {"startLine": 3}}}],
+                         "partialFingerprints": {"primaryLocationLineHash": "abc123"}},
+                        {"ruleIndex": 1, "level": "error"}]}]}))
+        got_f = mod.sarif_findings(crit, "trivy")
+        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 does not",
+            [(f["key"], f["critical"], f["fingerprints"]) for f in got_f]
+            == [("sarif:trivy:R1@a:3", True, ["fingerprint:abc123"]), ("sarif:trivy:R2@:0", False, [])], f"{got_f}")
+        chf = mod.codehardener_findings([{"id": "f9", "severity": "critical", "scanner": "gitleaks"},
+                                         {"id": "f8", "severity": "high", "scanner": "opengrep"}])
+        rec("codehardener_findings: severity critical and a secrets scanner are read",
+            [(f["key"], f["critical"], f["secrets"]) for f in chf]
+            == [("codehardener:f9", True, True), ("codehardener:f8", False, False)], f"{chf}")
         got = {k: mod.runner_passed(k) for k in samples}
         rec("runner_passed reads the passed count from each known runner's summary, and None from anything else",
             got == samples, f"{ {k: v for k, v in got.items() if v != samples[k]} }")

@@ -12,6 +12,8 @@ all of these are present:
   scan_sast          a SAST scan ran and its results are attached;
   scan_secrets       a secrets scan ran and its results are attached;
   scan_dependencies  a dependency scan ran and its results are attached;
+  secret_findings    no secrets finding, unless excepted;
+  critical_findings  no open CRITICAL finding or review item, unless excepted;
   readme             a README with real content;
   api_docs           API docs, when the project is an API;
   compliance_report  `bpc report` (bulletproof-compliance) produced its report.
@@ -141,7 +143,21 @@ PY_BOOT = ("import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag")
+         "scan_dependencies", "secret_findings", "critical_findings", "readme", "api_docs", "compliance_report",
+         "artifacts", "provenance", "tag")
+# Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
+# every secrets finding, and every open CRITICAL finding or review item. Each finding has one key, printed in
+# the refusal: sarif:<tool>:<ruleId>@<path>:<line> for a local scanner's SARIF result (fingerprint:<value>
+# also names it when the result carries fingerprints), codehardener:<finding id> for a Code Hardener finding,
+# open_item:<id> for a review-budget open item in conductor-state.json. An exception names one key, never a
+# pattern, and gives a reason.
+EXCEPTION_KEY = re.compile(r"^(?:sarif|fingerprint|open_item):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$")
+# A SARIF result is CRITICAL when its security-severity (result properties, else its rule's; the CVSS-style
+# score GitHub code scanning reads) is 9.0 or more, or a `severity` property or a tag says CRITICAL. The SARIF
+# `level` alone never makes a result CRITICAL: "error" is not a severity.
+CRITICAL_SECURITY_SEVERITY = 9.0
+# review_budget.open_items statuses that close an item; any other status (open, blocks_run) is open.
+OPEN_ITEM_CLOSED = {"resolved", "closed", "fixed", "done"}
 
 CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
@@ -445,6 +461,14 @@ class Gate:
         arts = data.get("artifacts")
         if arts is not None and not (isinstance(arts, list) and arts and all(self._inside(a) for a in arts)):
             problems.append("artifacts must be a non-empty list of relative paths or globs inside the project")
+        exc = data.get("exceptions")
+        if exc is not None and not isinstance(exc, list):
+            problems.append("exceptions must be a list")
+        for i, e in enumerate(exc if isinstance(exc, list) else []):
+            if not (isinstance(e, dict) and set(e) == {"finding", "reason"} and isinstance(e["finding"], str)
+                    and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
+                problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, fingerprint:, "
+                                "codehardener: or open_item:, no wildcard), \"reason\": a non-empty reason}")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -818,6 +842,58 @@ class Gate:
                 "findings": summary}
 
     # ---------- docs ----------
+
+    def check_findings(self) -> None:
+        """Refuse on every secrets finding and every open CRITICAL finding or review item that the tracked
+        config does not except, one by one. Unmatched exceptions are reported, never applied."""
+        scans = self.checks.get("scans") or {}
+        secrets: list[dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
+        for tool, res in (scans.get("local") or {}).items():
+            if res.get("ran"):
+                hits = sarif_findings(self.root / res["report"], tool)
+                found += hits
+                if res.get("category") == "secrets":
+                    secrets += hits
+        ch = scans.get("codehardener") or {}
+        if ch.get("used"):
+            data = read_json(self.root / ch["files"][1])
+            hits = codehardener_findings(data if isinstance(data, list) else [])
+            found += hits
+            secrets += [f for f in hits if f.get("secrets")]
+        found += open_items(self.state)
+        critical = [f for f in found if f["critical"]]
+        exceptions = self.config.get("exceptions") or []
+        used: set[int] = set()
+        applied: dict[str, dict[str, str]] = {}
+
+        def excepted(f: dict[str, Any], kind: str) -> bool:
+            for i, e in enumerate(exceptions):
+                if e["finding"] == f["key"] or e["finding"] in f["fingerprints"]:
+                    used.add(i)
+                    applied.setdefault(f["key"], {"finding": f["key"], "as": e["finding"], "reason": e["reason"],
+                                                  "kinds": ""})
+                    applied[f["key"]]["kinds"] = ",".join(sorted(set(filter(None, applied[f["key"]]["kinds"]
+                                                                            .split(","))) | {kind}))
+                    return True
+            return False
+
+        left_secrets = [f["key"] for f in secrets if not excepted(f, "secret")]
+        left_critical = sorted({f["key"] for f in critical if not excepted(f, "critical")})
+        unmatched = [e for i, e in enumerate(exceptions) if i not in used]
+        for e in unmatched:
+            self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not applied "
+                              "(remove it)")
+        self.checks["exceptions"] = {"applied": list(applied.values()), "unmatched": unmatched}
+        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical)}
+        if left_secrets:
+            self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
+                                         f"secret (and rotate it), or list the key with a reason under exceptions "
+                                         f"in {CONFIG_FILE}")
+        if left_critical:
+            self.miss("critical_findings", f"{len(left_critical)} open CRITICAL finding(s): {shown(left_critical)}; "
+                                           f"fix them, or list each key with a reason under exceptions in "
+                                           f"{CONFIG_FILE}")
 
     def check_docs(self) -> None:
         readme = next((self.root / n for n in README_NAMES
@@ -1218,6 +1294,79 @@ def runner_passed(output: str) -> tuple[int | None, str | None]:
     return min(n for n, _ in found), "+".join(r for _, r in found)
 
 
+def _critical(props: list[Any]) -> bool:
+    for p in props:
+        if not isinstance(p, dict):
+            continue
+        try:
+            if float(p.get("security-severity")) >= CRITICAL_SECURITY_SEVERITY:
+                return True
+        except (TypeError, ValueError):
+            pass
+        if str(p.get("severity", "")).upper() == "CRITICAL":
+            return True
+        if any(str(t).upper() == "CRITICAL" for t in p.get("tags") or [] if isinstance(p.get("tags"), list)):
+            return True
+    return False
+
+
+def sarif_findings(path: Path, tool: str) -> list[dict[str, Any]]:
+    """Every result of a SARIF report: its key (sarif:<tool>:<ruleId>@<path>:<line>), its fingerprints as
+    fingerprint:<value> keys, and whether it is CRITICAL (see CRITICAL_SECURITY_SEVERITY)."""
+    data = read_json(path) if path.is_file() else None
+    out: list[dict[str, Any]] = []
+    for run_ in (data.get("runs") if isinstance(data, dict) and isinstance(data.get("runs"), list) else []):
+        if not isinstance(run_, dict):
+            continue
+        rules = ((run_.get("tool") or {}).get("driver") or {}).get("rules") or []
+        rules = [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+        by_id = {str(r.get("id")): r for r in rules}
+        for res in run_.get("results") or []:
+            if not isinstance(res, dict):
+                continue
+            idx = res.get("ruleIndex")
+            rule = by_id.get(str(res.get("ruleId"))) or (rules[idx] if isinstance(idx, int) and 0 <= idx < len(rules)
+                                                         else {})
+            rule_id = str(res.get("ruleId") or rule.get("id") or "unknown")
+            loc = (res.get("locations") or [{}])[0] if isinstance(res.get("locations"), list) else {}
+            phys = (loc or {}).get("physicalLocation") or {}
+            uri = str((phys.get("artifactLocation") or {}).get("uri") or "")
+            line = (phys.get("region") or {}).get("startLine") or 0
+            fps = []
+            for k in ("fingerprints", "partialFingerprints"):
+                if isinstance(res.get(k), dict):
+                    fps += [f"fingerprint:{v}" for v in res[k].values() if isinstance(v, str) and v]
+            out.append({"key": f"sarif:{tool}:{rule_id}@{uri}:{line}", "fingerprints": fps,
+                        "critical": _critical([res.get("properties"), rule.get("properties")])})
+    return out
+
+
+def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
+    """Code Hardener's open findings: key codehardener:<id>; CRITICAL by its severity; a secrets finding when
+    its scanner is a secrets scanner."""
+    out = []
+    for f in findings:
+        if isinstance(f, dict) and f.get("id") is not None:
+            out.append({"key": f"codehardener:{f['id']}", "fingerprints": [],
+                        "critical": str(f.get("severity", "")).upper() == "CRITICAL",
+                        "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
+    return out
+
+
+def open_items(state: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The review budget's open items (conductor-state.json review_budget.open_items; its cap_hits name the
+    same items by finding_ids): key open_item:<id>, CRITICAL by severity. A closed status drops an item."""
+    rb = (state or {}).get("review_budget")
+    items = rb.get("open_items") if isinstance(rb, dict) else None
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if isinstance(it, dict) and it.get("id") is not None \
+                and str(it.get("status", "open")).lower() not in OPEN_ITEM_CLOSED:
+            out.append({"key": f"open_item:{it['id']}", "fingerprints": [],
+                        "critical": str(it.get("severity", "")).upper() == "CRITICAL"})
+    return out
+
+
 def summarise_counts(counts: dict[str, int]) -> str:
     return ", ".join(f"{n} {w}" for w, n in counts.items() if w != "warning")
 
@@ -1294,6 +1443,7 @@ def execute(gate: Gate) -> dict[str, Any]:
         return finish(gate, "refused")
     gate.check_tests()
     gate.check_scans()
+    gate.check_findings()
     gate.check_docs()
     gate.recheck_tree("test run and scans", tuple(gate.written))
     bpc = gate.check_bpc_available()
@@ -1392,6 +1542,8 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     prov = gate.checks.get("provenance") or {}
     lines.append(f"provenance: {prov.get('path')} sha256 {prov.get('sha256')}, "
                  f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
+    for e in (gate.checks.get("exceptions") or {}).get("applied") or []:
+        lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
     return "\n".join(lines) + "\n"
 
