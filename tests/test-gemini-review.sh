@@ -13,7 +13,8 @@
 #        working directory   -> agy starts in an empty directory it cannot write
 #                               to, never in the caller's; the review still comes back
 #        validation budget   -> a hung agy ends at CONDUCTOR_VALIDATION_BUDGET_SECONDS,
-#                               with or without timeout(1) on PATH; ERROR + BUDGET line
+#                               with or without timeout(1) on PATH; ERROR + BUDGET line;
+#                               AGY_OUTER_TIMEOUT never exceeds the budget
 #   B. workflows/adversarial-review.js, run with stubbed Workflow primitives
 #      (tests/lib/run-adversarial-workflow.mjs):
 #        no agyReview arg    -> geminiStatus SKIPPED, no Gemini agent dispatched,
@@ -59,7 +60,8 @@ case "${STUB_MODE:-answer}" in
     empty)  printf '\n' ;;
     fail)   echo "boom" >&2; exit 9 ;;
     hang)   sleep 30 ;;
-    hangchild) sleep 30 & echo "$!" > "$STUB_DIR/child.pid"; sleep 30 ;;
+    # The child ignores SIGHUP and outlives agy by minutes: only a kill ends it.
+    hangchild) ( trap '' HUP; exec sleep 300 ) & echo "$!" > "$STUB_DIR/child.pid"; sleep 30 ;;
 esac
 exit 0
 STUB
@@ -216,6 +218,36 @@ if [ ! -e "$TMP/noto/pkill" ] && [ "$RC" -eq 3 ] && [ -n "$CHILD" ] && ! kill -0
 else
     bad "budget: watchdog child kill: rc=$RC child=$CHILD"
     [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+fi
+# AGY_OUTER_TIMEOUT can only shorten the budget. 0 means "no limit" to timeout(1)
+# and a legacy 1380 would keep the old 23 minutes; those, a negative and a
+# non-numeric value all end a hung agy at the 2 s budget, with timeout(1) on PATH
+# and with the watchdog.
+for TPATH in "$TMP/bin:$PATH" "$TMP/noto"; do
+    case "$TPATH" in "$TMP/noto") HOW=watchdog ;; *) HOW="timeout(1)" ;; esac
+    for OUTER in 0 -5 soon 1380; do
+        START=$SECONDS
+        run_wrapper PATH="$TPATH" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hang \
+            CONDUCTOR_VALIDATION_BUDGET_SECONDS=2 AGY_OUTER_TIMEOUT="$OUTER"
+        TOOK=$((SECONDS - START))
+        if [ "$RC" -eq 3 ] && [ "$TOOK" -le 8 ] \
+            && grep -qx 'BUDGET: validation exceeded its wall-clock budget of 2 s' "$TMP/out"; then
+            ok "budget: AGY_OUTER_TIMEOUT=$OUTER is clamped to the 2 s budget ($HOW, ${TOOK}s)"
+        else
+            bad "budget: AGY_OUTER_TIMEOUT=$OUTER ($HOW): rc=$RC took=${TOOK}s out='$(cat "$TMP/out")'"
+        fi
+    done
+done
+# A value under the budget is kept: it may shorten a review, never lengthen it.
+START=$SECONDS
+run_wrapper PATH="$TMP/bin:$PATH" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1 STUB_MODE=hang \
+    CONDUCTOR_VALIDATION_BUDGET_SECONDS=60 AGY_OUTER_TIMEOUT=2
+TOOK=$((SECONDS - START))
+if [ "$RC" -eq 3 ] && [ "$TOOK" -le 8 ] \
+    && grep -qx 'BUDGET: validation exceeded its wall-clock budget of 2 s' "$TMP/out"; then
+    ok "budget: AGY_OUTER_TIMEOUT=2 under a 60 s budget is kept (${TOOK}s)"
+else
+    bad "budget: AGY_OUTER_TIMEOUT under the budget: rc=$RC took=${TOOK}s out='$(cat "$TMP/out")'"
 fi
 run_wrapper PATH="$TMP/noto" AGY_BIN="$TMP/bin/agy" CONDUCTOR_AGY_REVIEW=1
 [ "$RC" -eq 0 ] && [ "$(first_line)" = "GEMINI-STATUS: RAN" ] && ok "budget: watchdog path passes a quick answer through" \

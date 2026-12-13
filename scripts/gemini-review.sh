@@ -37,7 +37,8 @@
 #                         section review_budget documents the measurements). agy
 #                         is killed at the budget; its print timeout is 10 s earlier.
 #   AGY_PRINT_TIMEOUT     agy --print-timeout value (default: budget - 10 s)
-#   AGY_OUTER_TIMEOUT     hard kill after N seconds (default: the budget)
+#   AGY_OUTER_TIMEOUT     hard kill after N seconds (default and maximum: the budget;
+#                         0, negative or non-numeric also mean the budget)
 #   AGY_MAX_PROMPT_BYTES  refuse prompts larger than this (default 524288)
 #
 # Adapted from conductor-kernel's scripts/agy-print.sh (binary resolution with
@@ -103,10 +104,17 @@ if [ "$BUDGET" -lt 1 ] || [ "$BUDGET" -gt 3600 ]; then
 fi
 if [ "$BUDGET" -gt 20 ]; then DEFAULT_PRINT="$((BUDGET - 10))s"; else DEFAULT_PRINT="${BUDGET}s"; fi
 PRINT_TIMEOUT="${AGY_PRINT_TIMEOUT:-$DEFAULT_PRINT}"
-OUTER_TIMEOUT="${AGY_OUTER_TIMEOUT:-$BUDGET}"
+# AGY_OUTER_TIMEOUT can only shorten the budget. Unset, non-numeric, zero or
+# negative (0 means "no limit" to timeout(1)) and anything over the budget (a
+# legacy 1380 would keep the old 23 minutes) all become the budget.
+OUTER_TIMEOUT="${AGY_OUTER_TIMEOUT:-}"
 case "$OUTER_TIMEOUT" in
-    ''|*[!0-9]*) status ERROR "AGY_OUTER_TIMEOUT must be a whole number of seconds, got '$OUTER_TIMEOUT'"; exit 2 ;;
+    ''|*[!0-9]*) OUTER_TIMEOUT="$BUDGET" ;;
 esac
+OUTER_TIMEOUT=$((10#$OUTER_TIMEOUT))
+if [ "$OUTER_TIMEOUT" -lt 1 ] || [ "$OUTER_TIMEOUT" -gt "$BUDGET" ]; then
+    OUTER_TIMEOUT="$BUDGET"
+fi
 
 # Printed after a timeout's status lines; conductor-kernel's
 # scripts/review-budget.py records a validation that prints it as a cap hit.
