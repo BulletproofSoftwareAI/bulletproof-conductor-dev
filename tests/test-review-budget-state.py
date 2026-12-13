@@ -305,7 +305,7 @@ else:
         json.dump(dict(base, tier="MAJOR"), fh)
     with open(ro_state, "rb") as fh:
         ro_before = fh.read()
-    os.chmod(ro, 0o555)
+    os.chmod(ro, 0o500)
     try:
         if os.access(ro, os.W_OK):
             ro_result = None  # root: mode bits do not apply, the case cannot be built here
@@ -318,7 +318,7 @@ else:
                 ro_result = (rr.returncode, (rr.stdout.decode().strip().splitlines() or [""])[-1],
                              "NOT recorded" in rr.stderr.decode(), fh.read() == ro_before)
     finally:
-        os.chmod(ro, 0o755)
+        os.chmod(ro, 0o700)
     if ro_result is None:
         skip("real review-budget.py: unrecorded STOP needs a non-root user (read-only directory)")
     else:
