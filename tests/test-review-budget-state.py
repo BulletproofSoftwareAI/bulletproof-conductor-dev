@@ -20,7 +20,8 @@ and the conductor prose that act on those decisions. The cases:
      script's exit contract holds and the state it wrote is schema-valid too (skipped, visibly,
      without one): a re-review that lists the CRITICAL under "resolved" PASSes, a plain [] after a
      CRITICAL does not (REVISE below the cap, STOP at it), a validator that exits 124 by itself is
-     125, one killed by signal N is 128+N, and per-finding history, severity_raw and detected_by validate.
+     125, one killed by signal N is 128+N, a STOP it cannot record (read-only state directory) is
+     still exit 124 ending in REVIEW-BUDGET: STOP, and per-finding history, severity_raw and detected_by validate.
   6. With the same checkout, the review_budget block of schemas/conductor-state.schema.json equals
      the kernel's workflow-state schema apart from descriptions.
 
@@ -196,16 +197,27 @@ for line in ("REVIEW-BUDGET: PASS", "REVIEW-BUDGET: REVISE", "REVIEW-BUDGET: CAR
 for needle in ("scripts/review-budget.py", " round --state conductor-state.json", "report --state",
                "docs/OPEN-ITEMS.md", "advisory_pass_with_findings", "CONDUCTOR_VALIDATION_BUDGET_SECONDS"):
     (ok if needle in prose else bad)(f"conductor.md names {needle.strip()}")
-(ok if "Believe it only if `conductor-state.json` `review_budget.cap_hits` has a new `validation_time`" in prose
- else bad)("conductor.md checks a validator's REVIEW-BUDGET line against the recorded cap hit "
+(ok if "`REVIEW-BUDGET: CARRY_FORWARD` is believed only if `conductor-state.json` `review_budget.cap_hits` "
+       "has a new `validation_time`" in prose
+ else bad)("conductor.md checks a validator's CARRY_FORWARD against the recorded cap hit "
            "(validator text alone cannot turn a FAIL into a carry-forward)")
+(ok if "`REVIEW-BUDGET: STOP` is always obeyed" in prose and "STOP not recorded in conductor-state.json" in prose
+ else bad)("conductor.md obeys a validator's STOP even when the runner could not record it, and says so")
+(ok if "Believe it only if" not in prose else bad)(
+    "conductor.md no longer makes a STOP depend on the state file")
 for needle in ('{"findings": [...], "resolved": [...]}', "| no `REVIEW-BUDGET:` line | 2 |",
+               "| no `REVIEW-BUDGET:` line | any other (1, 126, 127, ...) |",
+               "125 means the validator itself exited 124 (mapped to 125) or 125 (passed through unchanged)",
                "Exit 20 is a STOP even when stderr says it was NOT recorded",
                "125 means the validator itself exited 124", "128+N that it was killed by signal N"):
     (ok if needle in prose else bad)(f"conductor.md covers {needle}")
 with open(os.path.join(ROOT, "commands", "conduct.md")) as f:
     conduct = f.read()
-for needle in ("| any | 125 |", "| any | 128+N |", "| any, with a `review-budget: ERROR:` line on stderr | 2 |",
+for needle in ("| any | 125 |", "or exited 125 (passed through unchanged)", "| any | 128+N |",
+               "| any, with a `review-budget: ERROR:` line on stderr | 2 |",
+               "| any, with a Python traceback on stderr | 1 |", "| any | 126 / 127 |",
+               "| any | any other (1 without a traceback, ...) |",
+               'unless stderr says "this STOP was NOT recorded"',
                '`{"findings": [...], "resolved": [...]}`'):
     (ok if needle in conduct else bad)(f"conduct.md covers {needle}")
 (ok if "remediation_loops < 3? If exceeded, ESCALATE to user" not in prose else bad)(
@@ -283,6 +295,37 @@ else:
     killed = subprocess.run([sys.executable, rb, "run", "--state", p, "--phase", "2", "--gate", "gemini-z",
                              "--label", "gemini-validator", "--budget", "30", "--", "sh", "-c", "kill -TERM $$"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+    # A STOP the runner cannot record: tier MAJOR, state directory read-only. The runner still
+    # exits 124 with REVIEW-BUDGET: STOP last and says on stderr that it was NOT recorded; the
+    # state file is unchanged, so the conductor must obey the STOP without a cap hit to check.
+    ro = tempfile.mkdtemp(prefix="rb-ro.")
+    TMP.append(ro)
+    ro_state = os.path.join(ro, "conductor-state.json")
+    with open(ro_state, "w") as fh:
+        json.dump(dict(base, tier="MAJOR"), fh)
+    with open(ro_state, "rb") as fh:
+        ro_before = fh.read()
+    os.chmod(ro, 0o555)
+    try:
+        if os.access(ro, os.W_OK):
+            ro_result = None  # root: mode bits do not apply, the case cannot be built here
+        else:
+            rr = subprocess.run([sys.executable, rb, "run", "--state", ro_state, "--phase", "2", "--gate",
+                                 "gemini-ro", "--label", "gemini-validator", "--budget", "1", "--",
+                                 "sleep", "30"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+            with open(ro_state, "rb") as fh:
+                ro_result = (rr.returncode, (rr.stdout.decode().strip().splitlines() or [""])[-1],
+                             "NOT recorded" in rr.stderr.decode(), fh.read() == ro_before)
+    finally:
+        os.chmod(ro, 0o755)
+    if ro_result is None:
+        skip("real review-budget.py: unrecorded STOP needs a non-root user (read-only directory)")
+    else:
+        check(ro_result == (124, "REVIEW-BUDGET: STOP", True, True),
+              "real review-budget.py: a STOP it cannot record (read-only state) is still exit 124 ending in "
+              "REVIEW-BUDGET: STOP, stderr NOT recorded, state unchanged",
+              f"(rc, last line, stderr says NOT recorded, state unchanged) = {ro_result}")
     with open(p) as f:
         written = json.load(f)
     with open(sp_resolved) as f:

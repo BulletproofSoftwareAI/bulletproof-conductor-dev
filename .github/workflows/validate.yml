@@ -314,6 +314,8 @@ jobs:
           token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
+          # All history and tags, so the pin check below can resolve the marketplace's tag.
+          fetch-depth: 0
       - name: Gate enforcement behavioural suite
         run: tests/test-gate-contract.sh
       # schemas/prd-v1.sections.json is extracted from the kernel's BRD template; with the pinned
@@ -324,17 +326,20 @@ jobs:
           PRD_INTAKE_REQUIRE_KERNEL: "1"
         run: python3 tests/test-prd-intake.py
       # The marketplace pins the kernel by tag and commit; CI checks this repository against the
-      # kernel commit in CONDUCTOR_KERNEL_SHA. They must be the same commit, or CI would verify a
-      # kernel that installs never get.
+      # kernel commit in CONDUCTOR_KERNEL_SHA. The tag, the sha, the variable and the checkout must
+      # all be the same commit, or CI would verify a kernel that installs never get.
       - name: Marketplace kernel pin is the kernel commit CI checks against
         env:
           CONDUCTOR_KERNEL_SHA: ${{ vars.CONDUCTOR_KERNEL_SHA }}
         run: |
           PINNED="$(jq -r '.plugins[] | select(.name == "conductor-kernel") | .source.sha // empty' .claude-plugin/marketplace.json)"
+          REF="$(jq -r '.plugins[] | select(.name == "conductor-kernel") | .source.ref // empty' .claude-plugin/marketplace.json)"
+          REF_SHA="$(git -C .kernel-pinned rev-parse --verify --quiet "refs/tags/${REF}^{commit}" || true)"
           CHECKED_OUT="$(git -C .kernel-pinned rev-parse HEAD)"
-          echo "marketplace.json sha: ${PINNED:-<none>}  CONDUCTOR_KERNEL_SHA: ${CONDUCTOR_KERNEL_SHA}  checked out: ${CHECKED_OUT}"
-          if [ "${PINNED}" != "${CONDUCTOR_KERNEL_SHA}" ] || [ "${CHECKED_OUT}" != "${CONDUCTOR_KERNEL_SHA}" ]; then
-            echo "::error::.claude-plugin/marketplace.json pins conductor-kernel at '${PINNED:-<none>}', CI checks against '${CONDUCTOR_KERNEL_SHA}' (checked out '${CHECKED_OUT}'). Set both to the same full commit sha."
+          echo "marketplace.json ref: ${REF:-<none>} -> ${REF_SHA:-<unresolved>}  sha: ${PINNED:-<none>}  CONDUCTOR_KERNEL_SHA: ${CONDUCTOR_KERNEL_SHA}  checked out: ${CHECKED_OUT}"
+          if [ -z "${REF}" ] || [ "${REF_SHA}" != "${PINNED}" ] || [ "${PINNED}" != "${CONDUCTOR_KERNEL_SHA}" ] \
+             || [ "${CHECKED_OUT}" != "${CONDUCTOR_KERNEL_SHA}" ]; then
+            echo "::error::.claude-plugin/marketplace.json pins conductor-kernel at ref '${REF:-<none>}' (resolves to '${REF_SHA:-<unresolved>}') and sha '${PINNED:-<none>}'; CI checks against '${CONDUCTOR_KERNEL_SHA}' (checked out '${CHECKED_OUT}'). The tag, the sha and the variable must name the same full commit."
             exit 1
           fi
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
