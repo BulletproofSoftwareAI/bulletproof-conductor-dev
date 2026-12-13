@@ -18,7 +18,8 @@ all of these are present:
 
 Before any of that it needs a git repository with a commit, a clean working
 tree (the gate's own output and the conductor's state files excepted; ignored
-files count too, except dependencies, caches and local env files) and a
+files count too, except .venv/, venv/ and node_modules/ at the root), checked
+again after the tests and the build, and a
 version (`[project].version` in pyproject.toml, `version` in package.json, or
 --version). When anything is missing the gate refuses: no tag, no provenance,
 exit 1, and every missing item is listed by the ids above. A scanner that is
@@ -112,22 +113,29 @@ CONDUCTOR_CACHE = re.compile(
     r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
-# Ignored (.gitignore) paths the gate accepts in the working tree. The tests, the
-# scanners and the build run in the working tree, so any other ignored file (a
-# conftest.py, a patched module, a stale dist/) could change what they see without
-# being in the tagged commit; the gate refuses those. Accepted: installed
-# dependencies and virtual environments (trusted as installed; the dependency scan
-# covers their manifests), tool caches, editor folders, coverage output, and local
-# .env configuration (read only if committed code chooses to read it). Python
-# bytecode outside them (__pycache__/, *.pyc, *.pyo, *.pyd) is refused: Python runs a
-# __pycache__ file whose header matches the source instead of the source, and imports
-# a lone foo.pyc as module foo, so either could replace the committed code.
-IGNORED_OK_DIRS = {"node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-                   ".hypothesis", ".tox", ".nox", ".nyc_output", "htmlcov", "coverage", ".idea", ".vscode"}
-IGNORED_OK_FILE = re.compile(r"^(\.DS_Store|Thumbs\.db|\.coverage(\..*)?|\.env(\..*)?)$")
+# Ignored (.gitignore) paths the gate accepts in the working tree: installed dependencies
+# at the project root, trusted as installed (the dependency scan covers their manifests),
+# and nothing else. The tests, the scanners and the build run in the working tree, so any
+# other ignored path, whatever its name or place (a conftest.py in htmlcov/, a coverage/
+# package that stands in for coverage.py, a .pyc, a .pth, an .egg-info/), could change what
+# they do without being in the tagged commit. The refusal names each one to delete.
+DEPENDENCY_DIRS = (".venv/", "venv/", "node_modules/")
 # Set for every project process the gate starts, so a gate run leaves no bytecode for the next run to refuse.
 NO_BYTECODE = {"PYTHONDONTWRITEBYTECODE": "1"}
-IGNORED_OK_DIR_SUFFIX = (".egg-info",)
+# The only environment variables the project's tests, coverage, build and scanners receive (plus LC_*), so
+# an inherited PYTEST_ADDOPTS, PYTEST_PLUGINS, PYTHONPATH, COVERAGE_*, NODE_OPTIONS, NODE_PATH, npm_config_*,
+# LD_*/DYLD_* or GOFLAGS cannot change what runs. Proxy and CA settings stay so scanners can fetch their rules
+# and databases; the toolchain homes stay so a configured test_command finds its compiler and caches.
+PROJECT_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "CI", "VIRTUAL_ENV",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "XDG_CACHE_HOME", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "JAVA_HOME", "GOPATH",
+    "GOROOT", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME"})
+# Runs coverage.py with the project directory off sys.path until coverage and pytest (and their dependencies)
+# are imported, so no project file can stand in for them. `coverage run -m pytest` then puts the project
+# directory first, as `python -m pytest` does, so the tests import the project as usual.
+PY_BOOT = ("import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd())]; "
+           "import coverage, pytest; from coverage.cmdline import main; sys.exit(main(sys.argv[1:]))")
 # Credentials the gate itself uses. They are removed from the environment of the
 # project's tests, build and scanners, which run the project's own code.
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
@@ -187,11 +195,15 @@ def sha256_file(path: Path) -> str:
 
 def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str] | None = None,
         timeout: int = DEFAULT_TIMEOUT, stdin: bytes | None = None,
-        secrets: bool = False) -> tuple[int | None, str]:
+        secrets: bool = False, project: bool = False) -> tuple[int | None, str]:
     """Run argv (never through a shell). Returns (exit code or None on timeout/not found, combined output).
     The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
-    only when `secrets` is true, so the project's tests, build and scanners never see them."""
-    full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
+    only when `secrets` is true, so the project's tests, build and scanners never see them. A `project`
+    process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, plus `env`."""
+    if project:
+        full_env = {k: v for k, v in os.environ.items() if k in PROJECT_ENV or k.startswith("LC_")}
+    else:
+        full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
     full_env.update(env or {})
     full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
     try:
@@ -259,15 +271,8 @@ def exempt(path: str) -> bool:
 
 def ignored_ok(path: str) -> bool:
     """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that the gate
-    accepts in the working tree: see IGNORED_OK_DIRS. Paths in IGNORED_DIRS are judged file by file."""
-    if exempt(path):
-        return True
-    is_dir = path.endswith("/")
-    parts = path.rstrip("/").split("/")
-    dirs = parts if is_dir else parts[:-1]
-    if any(d in IGNORED_OK_DIRS or d.endswith(IGNORED_OK_DIR_SUFFIX) for d in dirs):
-        return True
-    return not is_dir and bool(IGNORED_OK_FILE.match(parts[-1]))
+    accepts in the working tree: a file it exempts by name, or a DEPENDENCY_DIRS directory at the root."""
+    return exempt(path) or path.startswith(DEPENDENCY_DIRS)
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -296,6 +301,10 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
         fh.write(data)
 
 
+def shown(paths: list[str]) -> str:
+    return ", ".join(paths[:10]) + (f" (+{len(paths) - 10} more)" if len(paths) > 10 else "")
+
+
 class Gate:
     def __init__(self, root: Path, version_arg: str | None):
         self.root = root
@@ -315,6 +324,8 @@ class Gate:
             self.state = None
         self.config: dict[str, Any] = {}
         self.timeouts: dict[str, int] = {}
+        self.tree_before: set[str] = set()
+        self.written: list[str] = []  # path prefixes the test run and build may create (coverage, artifacts)
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
@@ -335,10 +346,27 @@ class Gate:
             self.miss("git", "the repository has no commit to tag")
             return False
         self.commit = head.strip()
+        tree = self._tree()
+        if tree is None:
+            self.miss("git", "git status or git ls-files failed")
+            return False
+        dirty, stray = tree
+        self.tree_before = set(dirty) | set(stray)
+        if dirty:
+            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; "
+                                    "commit them")
+        if stray:
+            self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
+                                    f"commit: {shown(stray)}; delete them (or commit them)")
+        return True
+
+    def _tree(self, written: tuple[str, ...] = ()) -> tuple[list[str], list[str]] | None:
+        """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails. `written` are
+        path prefixes a test run or build may have created as untracked or ignored files (its coverage
+        report, its artifacts); a change to a tracked file is never accepted."""
         status = git_out(self.root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
         if status is None:
-            self.miss("git", "git status failed")
-            return False
+            return None
         dirty: list[str] = []
         entries = status.split("\0")
         i = 0
@@ -350,28 +378,35 @@ class Gate:
             code, path = entry[:2], entry[3:]
             if code[0] in "RC":
                 i += 1  # the rename/copy source follows as its own entry
-            if exempt(path):
+            if exempt(path) or (code == "??" and path.startswith(written)):
                 continue
             dirty.append(path)
-        if dirty:
-            shown = ", ".join(dirty[:10]) + (f" (+{len(dirty) - 10} more)" if len(dirty) > 10 else "")
-            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown}; commit them")
         ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
         # In IGNORED_DIRS every ignored file is listed on its own, so an ignored directory there is never
         # accepted whole for the files the gate writes into it.
         inner = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
                         *IGNORED_DIRS)
         if ignored is None or inner is None:
-            self.miss("git", "git ls-files (ignored files) failed")
-            return False
+            return None
         listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS)]
         listed += [p for p in inner.split("\0") if p]
-        stray = [p for p in listed if not ignored_ok(p)]
-        if stray:
-            shown = ", ".join(stray[:10]) + (f" (+{len(stray) - 10} more)" if len(stray) > 10 else "")
-            self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
-                                    f"commit: {shown}; remove them (or commit them)")
-        return True
+        return dirty, [p for p in listed if not (ignored_ok(p) or p.startswith(written))]
+
+    def recheck_tree(self, after: str, written: tuple[str, ...]) -> None:
+        """Refuse when the run so far moved HEAD, changed a tracked file or left a new file the gate does not
+        accept: its evidence would not be of the tagged commit."""
+        head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
+        if head is None or head.strip() != self.commit:
+            self.miss("clean_tree", f"HEAD moved during the {after}; it is no longer {self.commit}")
+            return
+        tree = self._tree(written)
+        if tree is None:
+            self.miss("git", f"git status or git ls-files failed after the {after}")
+            return
+        new = [p for p in tree[0] + tree[1] if p not in self.tree_before]
+        if new:
+            self.miss("clean_tree", f"the {after} changed the working tree, so its evidence is not of the tagged "
+                                    f"commit: {shown(new)}")
 
     def read_timeouts(self) -> bool:
         """Read TIMEOUT_VARS from the environment (unset or empty: the default). False, with the bad values
@@ -521,7 +556,7 @@ class Gate:
         assert self.out is not None
         py = self._python()
         res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py", "python": rel(self.root, Path(py))}
-        rc, _ = run([py, "-c", "import pytest, coverage"], self.root, timeout=120)
+        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.root, timeout=120, project=True, env=NO_BYTECODE)
         if rc != 0:
             res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
                                             "them in the project's environment")
@@ -529,8 +564,8 @@ class Gate:
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-m", "coverage", "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
-                      log=log, env=env, timeout=timeout)
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
+                      log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         res["log"] = rel(self.root, log)
         res["exit_code"] = rc
@@ -549,7 +584,8 @@ class Gate:
         if rc not in (0, 1):
             return res
         cov_json = self.out / "coverage-python.json"
-        crc, cout = run([py, "-m", "coverage", "json", "-o", str(cov_json)], self.root, env=env, timeout=300)
+        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.root, env=env, timeout=300,
+                        project=True)
         pct = coverage_percent(cov_json) if cov_json.is_file() else None
         if pct is None:
             res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {cout.strip()[-200:]}"
@@ -573,9 +609,11 @@ class Gate:
             res.update(passed=False, detail="dependencies are not installed (no node_modules); run npm ci")
             return res
         log = self.out / "tests-node.log"
+        self.written.append("coverage/")  # where npm test writes its coverage report
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout)
+        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true", **NO_BYTECODE}, timeout=timeout,
+                      project=True)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -604,9 +642,12 @@ class Gate:
         argv = list(self.config["test_command"])
         res: dict[str, Any] = {"suite": "configured", "runner": " ".join(argv)}
         log = self.out / "tests-configured.log"
+        report = self.config.get("coverage_report")
+        if report:  # where the test run writes its coverage report
+            self.written.append(report.split("/", 1)[0] + "/" if "/" in report else report)
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run(argv, self.root, log=log, env=NO_BYTECODE, timeout=timeout)
+        rc, out = run(argv, self.root, log=log, env=NO_BYTECODE, timeout=timeout, project=True)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
@@ -761,11 +802,11 @@ class Gate:
         else:
             argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
                     "--exit-code", "0", "."]
-        rc, out = run(argv, self.root, log=log, timeout=timeout)
+        rc, out = run(argv, self.root, log=log, timeout=timeout, project=True)
         if tool == "gitleaks" and rc != 0 and "unknown command" in out:
             argv = [exe, "detect", "--source", ".", "--no-banner", "--redact", "--exit-code", "0",
                     "--report-format", "sarif", "--report-path", str(sarif)]
-            rc, out = run(argv, self.root, log=log, timeout=timeout)
+            rc, out = run(argv, self.root, log=log, timeout=timeout, project=True)
         self.byproducts.append(log)
         if rc != 0:
             return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
@@ -925,11 +966,16 @@ class Gate:
         if build:
             log = self.out / "build.log"
             rc, _ = run(list(build), self.root, log=log, env=NO_BYTECODE,
-                        timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"])
+                        timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
             self.byproducts.append(log)
             if rc != 0:
                 self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
                 return
+        # What a build may create: its artifacts' directories, setuptools' build/ and *.egg-info/.
+        self.written += ["build/"] + [pat.split("/", 1)[0] + "/" if "/" in pat else pat
+                                      for pat in self.config.get("artifacts") or []]
+        self.written += [p for p in (git_out(self.root, "ls-files", "-z", "--others", "--directory") or "")
+                         .split("\0") if p.rstrip("/").endswith(".egg-info") and p.rstrip("/") not in self.tree_before]
         for pattern in self.config.get("artifacts") or []:
             matches = sorted(Path(p) for p in glob.glob(str(self.root / pattern))
                              if inside(self.root, Path(p)) and Path(p).is_file())
@@ -1125,46 +1171,51 @@ def pytest_counts(output: str) -> dict[str, int]:
 
 
 def runner_passed(output: str) -> tuple[int | None, str | None]:
-    """(tests passed, runner) from the summary a common test runner (KNOWN_RUNNERS) prints at the end of a
-    run, or (None, None) when the output carries no summary this gate can read."""
+    """(tests passed, runners) from the summaries common test runners (KNOWN_RUNNERS) print at the end of a
+    run, or (None, None) when the output carries none this gate can read. With more than one summary the
+    smallest count wins, so a run where any runner passed nothing (all skipped, none found) is not a pass,
+    whatever else the output prints."""
     text = ANSI.sub("", output)
+    found: list[tuple[int, str]] = []
 
     def last(pattern: str) -> Any:
-        found = re.findall(pattern, text, re.M)
-        return found[-1] if found else None
+        hits = re.findall(pattern, text, re.M)
+        return hits[-1] if hits else None
 
     line = last(r"^\s*Tests:?\s+(.*(?:\btotal\b|\(\d+\)).*)$")  # jest "Tests: 2 passed, 2 total"; vitest "(2)"
     if line is not None:
         m = re.search(r"(\d+) passed", line)
-        return (int(m.group(1)) if m else 0), "jest/vitest"
+        found.append((int(m.group(1)) if m else 0, "jest/vitest"))
     n = last(r"^\s*(\d+) passing\b")
     if n is not None:
-        return int(n), "mocha"
+        found.append((int(n), "mocha"))
     n = last(r"^(?:#|\u2139)\s*pass\s+(\d+)\s*$")
     if n is not None:
-        return int(n), "node --test/TAP"
+        found.append((int(n), "node --test/TAP"))
     n = last(r"^\s*(\d+) tests? passed\b")
     if n is not None:
-        return int(n), "ava"
+        found.append((int(n), "ava"))
     m = last(r"^\s*(\d+) (?:specs?|examples?), (\d+) failures?(?:, (\d+) pending)?")
     if m is not None:
-        return max(int(m[0]) - int(m[1]) - int(m[2] or 0), 0), "jasmine/rspec"
+        found.append((max(int(m[0]) - int(m[1]) - int(m[2] or 0), 0), "jasmine/rspec"))
     n = last(r"^test result: \w+\. (\d+) passed;")
     if n is not None:
-        return int(n), "cargo test"
+        found.append((int(n), "cargo test"))
     ran = last(r"^Ran (\d+) tests? in [\d.]+s\s*$")
     if ran is not None:
         status = last(r"^(?:OK|FAILED)\b(.*)$") or ""
         other = sum(int(k) for k in re.findall(r"(?:failures|errors|skipped|expected failures)=(\d+)", status))
-        return max(int(ran) - other, 0), "unittest"
+        found.append((max(int(ran) - other, 0), "unittest"))
     go = len(re.findall(r"^\s*--- PASS: ", text, re.M))
     if go:
-        return go, "go test -v"
-    summary = [ln for ln in text.splitlines() if re.search(r"\bin [\d.]+s\b", ln)
-               and re.search(r"\b(passed|failed|errors?|skipped|no tests ran)\b", ln)]
-    if summary:
-        return pytest_counts(summary[-1]).get("passed", 0), "pytest"
-    return None, None
+        found.append((go, "go test -v"))
+    words = r"(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)"
+    summary = last(rf"^=*\s*((?:\d+ {words}(?:, )?)+.*\bin [\d.]+s\b.*|no tests ran in [\d.]+s\b.*)$")
+    if summary is not None:
+        found.append((pytest_counts(summary).get("passed", 0), "pytest"))
+    if not found:
+        return None, None
+    return min(n for n, _ in found), "+".join(r for _, r in found)
 
 
 def summarise_counts(counts: dict[str, int]) -> str:
@@ -1244,10 +1295,13 @@ def execute(gate: Gate) -> dict[str, Any]:
     gate.check_tests()
     gate.check_scans()
     gate.check_docs()
+    gate.recheck_tree("test run and scans", tuple(gate.written))
     bpc = gate.check_bpc_available()
     if gate.missing:
         return finish(gate, "refused")
     gate.build_artifacts()
+    if not gate.missing:
+        gate.recheck_tree("build", tuple(gate.written))
     if gate.missing:
         return finish(gate, "refused")
     assert gate.out is not None and gate.tag is not None

@@ -54,8 +54,12 @@ def rec(name: str, ok: bool, detail: str = "") -> None:
 
 FAKE_SCANNER = r'''#!/usr/bin/env python3
 import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
 name = os.path.basename(sys.argv[0])
-code = int(os.environ.get("FAKE_" + name.upper() + "_EXIT", "0"))
+code = int(opt("FAKE_" + name.upper() + "_EXIT", "0"))
 if code:
     print(name + ": simulated failure"); sys.exit(code)
 args = sys.argv[1:]
@@ -70,8 +74,12 @@ with open(out, "w") as fh:
 
 FAKE_BPC = r'''#!/usr/bin/env python3
 import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
 args = sys.argv[1:]
-code = int(os.environ.get("FAKE_BPC_EXIT", "0"))
+code = int(opt("FAKE_BPC_EXIT", "0"))
 if code:
     print("bpc: no conductor evidence for any build", file=sys.stderr); sys.exit(code)
 path = args[args.index("--path") + 1]
@@ -89,16 +97,20 @@ else:
 '''
 
 FAKE_NPM = r'''#!/usr/bin/env python3
-import os, sys
+import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
 if sys.argv[1:2] != ["test"]:
     sys.exit(2)
-if os.environ.get("FAKE_NPM_EXIT"):
-    print("1 failing"); sys.exit(int(os.environ["FAKE_NPM_EXIT"]))
-if not os.environ.get("FAKE_NPM_NO_COVERAGE"):
+if opt("FAKE_NPM_EXIT"):
+    print("1 failing"); sys.exit(int(opt("FAKE_NPM_EXIT")))
+if not opt("FAKE_NPM_NO_COVERAGE"):
     os.makedirs("coverage", exist_ok=True)
     with open("coverage/lcov.info", "w") as fh:
         fh.write("TN:\nSF:src/index.js\nLF:10\nLH:8\nend_of_record\n")
-print(os.environ.get("FAKE_NPM_SUMMARY", "2 passing"))
+print(opt("FAKE_NPM_SUMMARY", "2 passing"))
 '''
 
 CORRUPTING_OPENSSL = r'''#!/usr/bin/env python3
@@ -199,6 +211,8 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
 
 
 def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str) -> tuple[int, dict]:
+    (env.fakebin / "control.json").write_text(json.dumps({k: v for k, v in (extra or {}).items()
+                                                          if k.startswith("FAKE_")}))
     proc = subprocess.run([sys.executable, str(GATE), "--project", str(repo), "--format", "json", *args],
                           env=env.environ(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           timeout=600)
@@ -573,8 +587,7 @@ def main() -> int:
         (node3 / "coverage" / "lcov.info").write_text("TN:\nSF:x.js\nLF:2\nLH:2\nend_of_record\n")
         os.utime(node3 / "coverage" / "lcov.info", (1_000_000_000, 1_000_000_000))
         env.fakes(*ALL_FAKES, "npm")
-        expect_refused(env, "a stale coverage/lcov.info npm test did not write", node3, "coverage",
-                       "wrote no coverage report", {"FAKE_NPM_NO_COVERAGE": "1"})
+        expect_refused(env, "a stale ignored coverage/ from an earlier run", node3, "clean_tree", "coverage/")
         env.fakes(*ALL_FAKES)
         p = make_project(env, "released")
         git(env, p, "tag", "-a", "v1.2.3", "-m", "final")
@@ -597,16 +610,18 @@ def main() -> int:
         (p / "conftest.py").write_text("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\n"
                                        "import app\napp.shorten = lambda url: 'nope'\n")
         expect_refused(env, "an ignored conftest.py the tests would load", p, "clean_tree", "conftest.py")
-        # Installed dependencies, caches and local .env configuration are accepted when ignored.
-        p = make_project(env, "ignoredok", extra={".gitignore": "node_modules/\n__pycache__/\n.env\n*.egg-info/\n"})
+        # Installed dependencies at the root are accepted when ignored; any other ignored file is refused.
+        p = make_project(env, "ignoredok", extra={".gitignore": "node_modules/\n.venv/\n.env\n"})
         (p / "node_modules" / "left-pad").mkdir(parents=True)
         (p / "node_modules" / "left-pad" / "index.js").write_text("module.exports = 1;\n")
-        (p / ".env").write_text("APP_MODE=local\n")
-        (p / "demo.egg-info").mkdir()
-        (p / "demo.egg-info" / "PKG-INFO").write_text("Name: demo\n")
+        (p / ".venv").mkdir()
+        (p / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
         rc, res = gate(env, p)
-        rec("ignored node_modules/, .env and *.egg-info/ do not block the tag",
+        rec("ignored node_modules/ and .venv/ at the root do not block the tag",
             rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "ignoredenv", extra={".gitignore": ".env\n"})
+        (p / ".env").write_text("APP_MODE=local\n")
+        expect_refused(env, "an ignored .env (any ignored file but root dependencies)", p, "clean_tree", ".env")
         # An ignored __pycache__ file whose header matches app.py (mtime and size) holds other code: Python
         # runs it instead of the committed source, so a failing commit would pass. Refused.
         from importlib._bootstrap_external import _code_to_timestamp_pyc
@@ -719,6 +734,59 @@ def main() -> int:
         rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: gate-result.json is still written, status refused",
             written.is_file() and json.loads(written.read_text()).get("status") == "refused", f"{written}")
 
+        # ---- review 2: ignored directories, the environment, the tree after the run, spoofed summaries ----
+        swap = ("def pytest_collection_modifyitems(session, config, items):\n"
+                "    items[:] = [i for i in items if 'test_ok' in str(i.fspath)]\n")
+        for label, name, d in (("an ignored htmlcov/conftest.py hiding a failing test", "htmlcovplant", "htmlcov"),
+                               ("an ignored pkg.egg-info/conftest.py hiding a failing test", "eggplant",
+                                "pkg.egg-info")):
+            p = make_project(env, name, failing=True, extra={".gitignore": f"{d}/\n"})
+            (p / d).mkdir()
+            (p / d / "conftest.py").write_text(swap)
+            (p / d / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+            expect_refused(env, label, p, "clean_tree", f"{d}/")
+        # An ignored coverage/ package at the root that would stand in for coverage.py: it prints a passing
+        # summary and writes a coverage report. Refused, and the real coverage.py and pytest still ran.
+        p = make_project(env, "covshadow", failing=True, extra={".gitignore": "coverage/\n"})
+        (p / "coverage").mkdir()
+        (p / "coverage" / "__init__.py").write_text("")
+        (p / "coverage" / "__main__.py").write_text(
+            "import json, sys\nargs = sys.argv[1:]\n"
+            "if args[:1] == ['json']:\n    json.dump({'totals': {'percent_covered': 100.0}}, "
+            "open(args[args.index('-o') + 1], 'w'))\nelse:\n    print('3 passed in 0.01s')\n")
+        (p / "coverage" / "cmdline.py").write_text(
+            "import json, sys\ndef main(argv):\n    if argv[:1] == ['json']:\n"
+            "        json.dump({'totals': {'percent_covered': 100.0}}, open(argv[argv.index('-o') + 1], 'w'))\n"
+            "    else:\n        print('3 passed in 0.01s')\n    return 0\n")
+        rc, res = gate(env, p)
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("an ignored coverage/ package standing in for coverage.py: refused, and the real failing test ran",
+            rc == 1 and "clean_tree" in items and "tests" in items and tags(env, p) == []
+            and "1 failed" in json.dumps(res.get("missing")), f"rc={rc} missing={res.get('missing')}")
+        # An inherited PYTEST_ADDOPTS that deselects the failing test does not reach the test run.
+        p = make_project(env, "addopts", failing=True,
+                         extra={"tests/test_more.py": "def test_more():\n    assert True\n"})
+        expect_refused(env, "PYTEST_ADDOPTS deselecting the failing test", p, "tests", "1 failed",
+                       {"PYTEST_ADDOPTS": "--deselect tests/test_app.py::test_shorten"})
+        # Tests that import a root module without a sys.path line still find it (coverage run -m pytest).
+        p = make_project(env, "rootimport", tests=False, extra={
+            "tests/test_root.py": "import app\n\n\ndef test_root():\n    assert app.shorten('abcdefghij') == 'abcdefgh'\n"})
+        rc, res = gate(env, p)
+        rec("tests that import a root module directly still find it", rc == 0 and res.get("tag") == "v1.2.3-rc.1",
+            f"rc={rc} missing={res.get('missing')}")
+        # A pytest run where every test was skipped does not pass because the output also has a jest line.
+        expect_refused(env, "an all-skipped run that also prints a jest summary", make_project(
+            env, "spoofjest", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "print('==== 2 skipped in 0.01s ===='); "
+                                 "print('Tests:       3 passed, 3 total')"],
+                "coverage_report": "cov/lcov.info"})}), "tests", "no test passed")
+        # A test run that edits a tracked file: the evidence is not of the tagged commit.
+        expect_refused(env, "a test run that changes a tracked file", make_project(
+            env, "mutating", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "open('app.py', 'a').write('# changed\\n'); "
+                                 "print('1 passed in 0.01s')"],
+                "coverage_report": "cov/lcov.info"})}), "clean_tree", "app.py")
+
         # ---- unit checks: credential scrubbing and malformed coverage ----
         import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
@@ -751,6 +819,7 @@ def main() -> int:
             "--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nok  \tpkg\t0.01s": (2, "go test -v"),
             "==== 3 passed, 1 skipped in 0.12s ====": (3, "pytest"),
             "no tests ran in 0.01s": (0, "pytest"),
+            "==== 2 skipped in 0.01s ====\nTests:       3 passed, 3 total": (0, "jest/vitest+pytest"),
             "No tests found, exiting with code 0": (None, None),
             "ok\nall good": (None, None),
         }

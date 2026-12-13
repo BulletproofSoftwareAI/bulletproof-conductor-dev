@@ -261,13 +261,15 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
 shows at least one passing test. The tests and scanners run in the working tree, so the
-gate also refuses uncommitted changes and ignored files other than installed dependencies,
-virtual environments, tool caches and local env files. Python bytecode (`__pycache__/`, `*.pyc`)
-outside a virtual environment is refused, because Python can run it instead of the committed
-source. In its own directories it accepts only
-the files it writes, by name, so a planted `conftest.py` there is refused. The project's tests, build and scanners
-never see the gate's own credentials (`CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE`,
-`CODEHARDENER_API_KEY`).
+gate also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
+`node_modules/` at the root. That includes caches, `coverage/`, `htmlcov/`, `*.egg-info/`,
+bytecode and env files, any of which could hold code the tests would run. In its own directories it
+accepts only the files it writes, by name. It checks the tree again after the tests and the build,
+and refuses if they changed a tracked file or left a file it does not accept. The project's tests,
+coverage, build and scanners get an allowlisted environment (`PATH`, `HOME`, the locale, proxies,
+toolchain homes; never `PYTEST_*`, `PYTHON*`, `NODE_OPTIONS` or the gate's own credentials).
+coverage.py and pytest are imported before the project directory is on `sys.path`, so no project
+file can stand in for them.
 
 On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
 digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an
