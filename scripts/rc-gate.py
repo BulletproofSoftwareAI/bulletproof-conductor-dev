@@ -858,8 +858,9 @@ class Gate:
                         if mode == "120000":
                             os.symlink(os.fsdecode(data), p)
                         else:
+                            # Owner-only: the checkout is the gate's private copy; git records only the x bit.
                             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                                         0o755 if mode == "100755" else 0o644)
+                                         0o700 if mode == "100755" else 0o600)
                             with os.fdopen(fd, "wb") as fh:
                                 fh.write(data)
                     except (OSError, ValueError):
