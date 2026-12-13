@@ -66,7 +66,8 @@ HIT = {"at": "2026-12-11T07:39:00Z", "kind": "review_rounds", "phase": "2", "gat
        "finding_ids": ["MEDIUM-1"], "reason": "review cap of 2 rounds reached at gate 2:post_architect"}
 BUDGET = {
     "config": {"max_review_rounds": 2, "max_review_rounds_by_phase": {"3": 3},
-               "validation_budget_seconds": 300, "security_stop_severities": ["CRITICAL", "HIGH"]},
+               "validation_budget_seconds": 300, "stop_severities": ["CRITICAL"],
+               "security_stop_severities": ["CRITICAL", "HIGH"]},
     "gates": {"2:post_architect": {"phase": "2", "gate": "post_architect", "rounds_used": 2,
                                    "max_rounds": 2, "status": "carried_forward",
                                    "history": [{"round": 1, "blocking": 1}, {"round": 2, "blocking": 1}]}},

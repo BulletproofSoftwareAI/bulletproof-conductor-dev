@@ -30,8 +30,8 @@ CODEHARDENER_CODE_DIR=$HOME/Code
 
 # --- Review budget (read by conductor-kernel's scripts/review-budget.py) --------
 # Review rounds per review gate (default 2; 3 in phases 3, 3.5 and 4). At the cap
-# the blocking findings become open items and the phase continues; a
-# security-critical one stops the run.
+# the blocking findings become open items and the phase continues; any CRITICAL
+# finding, or a security-critical one, stops the run.
 # CONDUCTOR_REVIEW_MAX_ROUNDS=2
 # One phase only ("." becomes "_"):
 # CONDUCTOR_REVIEW_MAX_ROUNDS_P3=3
