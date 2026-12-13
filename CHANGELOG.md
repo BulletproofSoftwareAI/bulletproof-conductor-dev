@@ -33,6 +33,9 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   - the `bpc report` compliance report.
 
   Otherwise it refuses with exit 1 and lists every missing item by id. A missing scanner or `bpc` is a listed gap, never a pass.
+  - A test run that exits 0 counts as passed only when it shows a passing test: pytest's count for a Python project, and for `npm test` or a configured `test_command` the summary of a known runner (pytest, unittest, jest, vitest, mocha, `node --test`, TAP, ava, jasmine, rspec, `cargo test`, `go test -v`). Without one it is refused under `tests`.
+  - The clean-tree check accepts only the files the gate writes into `.conductor/rc/<tag>/` and `compliance-evidence/attestations/`, and the conductor's hook files in `.conductor-cache/`, each by name. Any other file there, untracked or ignored, is refused, so a planted `conftest.py` cannot replace a failing committed test.
+  - A `CONDUCTOR_RC_*_TIMEOUT` that is not a whole number of seconds is refused under `config`, and `gate-result.json` is still written.
   - On success it writes SLSA v1 provenance (a DSSE envelope; signed when `CONDUCTOR_RC_SIGNING_KEY` is set) to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It then runs `bpc report` so the report sees that provenance, and writes `.conductor/rc/<tag>/rc-manifest.json`, whose sha256 the tag message carries. The level stated is SLSA Build L1: L2 needs a hosted build platform's signature.
   - `/conduct rc` runs it on demand. `conductor-state.json` gains `release_candidate`. On refusal the conductor remediates for at most two rounds, then reports the list; it never asks a question.
   - `tests/test-rc-gate.py` covers the gate: a complete fixture is tagged with matching digests, a fixture missing each item in turn is refused naming that item, and Code Hardener, signing and the Node.js path are each tested. It runs in CI (`rc-gate`) and in `tests/validate-plugin.sh`.

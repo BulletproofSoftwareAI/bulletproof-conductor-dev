@@ -49,7 +49,9 @@ Optional project settings, .conductor/rc-gate.json:
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
    "artifacts": ["dist/*.whl", ...]}
 Without test_command the gate runs pytest under coverage.py for a Python
-project and `npm test` for a package.json project with a test script.
+project and `npm test` for a package.json project with a test script. A run
+that exits 0 counts as passed only when its output shows at least one passing
+test (KNOWN_RUNNERS lists the summaries read for npm test and test_command).
 
 Evidence goes to .conductor/rc/<tag>/ in the project; gate-result.json there is
 the machine-readable outcome, and `--format json` prints the same document.
@@ -90,7 +92,25 @@ ATTESTATIONS = "compliance-evidence/attestations"
 # plus the two directories this gate writes into). Nothing else under .conductor/
 # is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
 IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
+# In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
+# directory as a whole: the tests, scanners and build run in the working tree, so a conftest.py or a test
+# module left there would be collected without being in the tagged commit. No name below is source code.
 IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
+_TAG_NAME = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-rc\.[1-9]\d*"
+# The files this gate writes: the provenance, and the evidence of a run in .conductor/rc/<tag>/.
+GATE_OUTPUT = re.compile(
+    rf"^(?:{re.escape(ATTESTATIONS)}/{_TAG_NAME}\.intoto\.jsonl"
+    rf"|{re.escape(EVIDENCE_ROOT)}/(?:{_TAG_NAME}|unversioned)/(?:gate-result\.json|rc-manifest\.json|\.coverage"
+    r"|tests-(?:python|node|configured)\.log|coverage-python\.json"
+    r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
+    rf"|provenance-signing-key\.pub\.pem|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar"
+    r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
+# The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
+# hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
+CONDUCTOR_CACHE = re.compile(
+    r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
+    r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|\.phase\.[A-Za-z0-9]{6,}"
+    r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
 # Ignored (.gitignore) paths the gate accepts in the working tree. The tests, the
 # scanners and the build run in the working tree, so any other ignored file (a
@@ -100,8 +120,7 @@ IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
 # covers their manifests), tool caches, editor folders, coverage output, and local
 # .env configuration (read only if committed code chooses to read it).
 IGNORED_OK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-                   ".hypothesis", ".tox", ".nox", ".nyc_output", "htmlcov", "coverage", ".idea", ".vscode",
-                   ".conductor-cache"}
+                   ".hypothesis", ".tox", ".nox", ".nyc_output", "htmlcov", "coverage", ".idea", ".vscode"}
 IGNORED_OK_FILE = re.compile(r"^(\.DS_Store|Thumbs\.db|.*\.py[cod]|\.coverage(\..*)?|\.env(\..*)?)$")
 IGNORED_OK_DIR_SUFFIX = (".egg-info",)
 # Credentials the gate itself uses. They are removed from the environment of the
@@ -137,6 +156,12 @@ README_MIN_CHARS = 200
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 SCAN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 DEFAULT_TIMEOUT = 1800
+# Time limits (seconds) the operator may set; a value that is not a whole number of seconds is refused.
+TIMEOUT_VARS = {"CONDUCTOR_RC_TEST_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_SCAN_TIMEOUT": DEFAULT_TIMEOUT,
+                "CONDUCTOR_RC_BUILD_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_BPC_TIMEOUT": 900}
+# Test runners whose end-of-run summary gives the number of tests that passed (runner_passed).
+KNOWN_RUNNERS = "pytest, unittest, jest, vitest, mocha, node --test, TAP, ava, jasmine, rspec, cargo test, go test -v"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 class Usage(Exception):
@@ -221,10 +246,16 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
+def exempt(path: str) -> bool:
+    """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
+    conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path))
+
+
 def ignored_ok(path: str) -> bool:
     """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that the gate
-    accepts in the working tree: see IGNORED_OK_DIRS."""
-    if path in IGNORED_FILES or any(path.startswith(d) for d in IGNORED_DIRS):
+    accepts in the working tree: see IGNORED_OK_DIRS. Paths in IGNORED_DIRS are judged file by file."""
+    if exempt(path):
         return True
     is_dir = path.endswith("/")
     parts = path.rstrip("/").split("/")
@@ -278,6 +309,7 @@ class Gate:
         if not isinstance(self.state, dict):
             self.state = None
         self.config: dict[str, Any] = {}
+        self.timeouts: dict[str, int] = {}
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
@@ -313,21 +345,44 @@ class Gate:
             code, path = entry[:2], entry[3:]
             if code[0] in "RC":
                 i += 1  # the rename/copy source follows as its own entry
-            if path in IGNORED_FILES or any(path.startswith(d) for d in IGNORED_DIRS):
+            if exempt(path):
                 continue
             dirty.append(path)
         if dirty:
             shown = ", ".join(dirty[:10]) + (f" (+{len(dirty) - 10} more)" if len(dirty) > 10 else "")
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown}; commit them")
         ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
-        if ignored is None:
+        # In IGNORED_DIRS every ignored file is listed on its own, so an ignored directory there is never
+        # accepted whole for the files the gate writes into it.
+        inner = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                        *IGNORED_DIRS)
+        if ignored is None or inner is None:
             self.miss("git", "git ls-files (ignored files) failed")
             return False
-        stray = [p for p in ignored.split("\0") if p and not ignored_ok(p)]
+        listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS)]
+        listed += [p for p in inner.split("\0") if p]
+        stray = [p for p in listed if not ignored_ok(p)]
         if stray:
             shown = ", ".join(stray[:10]) + (f" (+{len(stray) - 10} more)" if len(stray) > 10 else "")
             self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
                                     f"commit: {shown}; remove them (or commit them)")
+        return True
+
+    def read_timeouts(self) -> bool:
+        """Read TIMEOUT_VARS from the environment (unset or empty: the default). False, with the bad values
+        listed under `config`, when one is not a whole number of seconds from 1 up."""
+        bad = []
+        for name, default in TIMEOUT_VARS.items():
+            raw = os.environ.get(name, "")
+            if raw == "":
+                self.timeouts[name] = default
+            elif re.fullmatch(r"[1-9][0-9]{0,6}", raw):
+                self.timeouts[name] = int(raw)
+            else:
+                bad.append(f"{name}={raw[:40]!r}")
+        if bad:
+            self.miss("config", f"not a whole number of seconds (1 to 9999999): {', '.join(bad)}; fix or unset it")
+            return False
         return True
 
     def load_config(self) -> None:
@@ -468,7 +523,7 @@ class Gate:
             return res
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
-        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         rc, out = run([py, "-m", "coverage", "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.root,
                       log=log, env=env, timeout=timeout)
         self.byproducts.append(log)
@@ -514,15 +569,16 @@ class Gate:
             return res
         log = self.out / "tests-node.log"
         start = time.time()
-        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
-        rc, _ = run([npm, "test"], self.root, log=log, env={"CI": "true"}, timeout=timeout)
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
+        rc, out = run([npm, "test"], self.root, log=log, env={"CI": "true"}, timeout=timeout)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
             res.update(passed=False, detail="the test run timed out or could not start" if rc is None
                        else f"npm test failed (exit {rc})")
             return res
-        res.update(passed=True, detail="npm test passed")
+        if not self._counted(res, out, "npm test"):
+            return res
         found = None
         for cand in ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
                      "coverage/cobertura-coverage.xml"):
@@ -544,15 +600,16 @@ class Gate:
         res: dict[str, Any] = {"suite": "configured", "runner": " ".join(argv)}
         log = self.out / "tests-configured.log"
         start = time.time()
-        timeout = int(os.environ.get("CONDUCTOR_RC_TEST_TIMEOUT", DEFAULT_TIMEOUT))
-        rc, _ = run(argv, self.root, log=log, timeout=timeout)
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
+        rc, out = run(argv, self.root, log=log, timeout=timeout)
         self.byproducts.append(log)
         res.update(log=rel(self.root, log), exit_code=rc)
         if rc != 0:
             res.update(passed=False, detail="the test run timed out or could not start" if rc is None
                        else f"test_command failed (exit {rc})")
             return res
-        res.update(passed=True, detail="test_command passed")
+        if not self._counted(res, out, "test_command"):
+            return res
         report = self.config.get("coverage_report")
         if not report:
             res["coverage_detail"] = f"{CONFIG_FILE} names no coverage_report"
@@ -563,6 +620,24 @@ class Gate:
             return res
         self._take_coverage(res, p, "coverage-configured")
         return res
+
+    @staticmethod
+    def _counted(res: dict[str, Any], out: str, what: str) -> bool:
+        """Mark a run that exited 0 as passed only when its output shows at least one passing test (most
+        runners also exit 0 when they ran nothing). Without a summary this gate can read, it is not a pass."""
+        passed, runner = runner_passed(out)
+        res["counts"] = {} if passed is None else {"passed": passed}
+        res["count_source"] = runner
+        if passed is None:
+            res.update(passed=False, detail=f"{what} exited 0, but its output has no test summary this gate can "
+                                            f"read ({KNOWN_RUNNERS}), so no test is shown to have passed; make "
+                                            "it print its runner's summary")
+            return False
+        if passed == 0:
+            res.update(passed=False, detail=f"no test passed ({runner} summary of {what})")
+            return False
+        res.update(passed=True, detail=f"{what} passed: {passed} passed ({runner} summary)")
+        return True
 
     def _take_coverage(self, res: dict[str, Any], path: Path, stem: str) -> None:
         assert self.out is not None
@@ -670,7 +745,7 @@ class Gate:
             return {"ran": False, "reason": "not installed"}
         sarif = scan_dir / f"{tool}.sarif"
         log = scan_dir / f"{tool}.log"
-        timeout = int(os.environ.get("CONDUCTOR_RC_SCAN_TIMEOUT", DEFAULT_TIMEOUT))
+        timeout = self.timeouts["CONDUCTOR_RC_SCAN_TIMEOUT"]
         if tool == "semgrep":
             config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
             argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif), "--metrics", "off",
@@ -797,7 +872,7 @@ class Gate:
         assert self.out is not None
         report_json = self.out / "compliance-report.json"
         report_md = self.out / "compliance-report.md"
-        timeout = int(os.environ.get("CONDUCTOR_RC_BPC_TIMEOUT", "900"))
+        timeout = self.timeouts["CONDUCTOR_RC_BPC_TIMEOUT"]
         log = self.out / "compliance-report.log"
         rc, out = run([bpc, "report", "--path", str(self.root), "--format", "json", "--out", str(report_json)],
                       self.root, log=log, timeout=timeout)
@@ -844,8 +919,7 @@ class Gate:
         build = self.config.get("build_command")
         if build:
             log = self.out / "build.log"
-            rc, _ = run(list(build), self.root, log=log,
-                        timeout=int(os.environ.get("CONDUCTOR_RC_BUILD_TIMEOUT", DEFAULT_TIMEOUT)))
+            rc, _ = run(list(build), self.root, log=log, timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"])
             self.byproducts.append(log)
             if rc != 0:
                 self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}")
@@ -1044,6 +1118,49 @@ def pytest_counts(output: str) -> dict[str, int]:
     return counts
 
 
+def runner_passed(output: str) -> tuple[int | None, str | None]:
+    """(tests passed, runner) from the summary a common test runner (KNOWN_RUNNERS) prints at the end of a
+    run, or (None, None) when the output carries no summary this gate can read."""
+    text = ANSI.sub("", output)
+
+    def last(pattern: str) -> Any:
+        found = re.findall(pattern, text, re.M)
+        return found[-1] if found else None
+
+    line = last(r"^\s*Tests:?\s+(.*(?:\btotal\b|\(\d+\)).*)$")  # jest "Tests: 2 passed, 2 total"; vitest "(2)"
+    if line is not None:
+        m = re.search(r"(\d+) passed", line)
+        return (int(m.group(1)) if m else 0), "jest/vitest"
+    n = last(r"^\s*(\d+) passing\b")
+    if n is not None:
+        return int(n), "mocha"
+    n = last(r"^(?:#|\u2139)\s*pass\s+(\d+)\s*$")
+    if n is not None:
+        return int(n), "node --test/TAP"
+    n = last(r"^\s*(\d+) tests? passed\b")
+    if n is not None:
+        return int(n), "ava"
+    m = last(r"^\s*(\d+) (?:specs?|examples?), (\d+) failures?(?:, (\d+) pending)?")
+    if m is not None:
+        return max(int(m[0]) - int(m[1]) - int(m[2] or 0), 0), "jasmine/rspec"
+    n = last(r"^test result: \w+\. (\d+) passed;")
+    if n is not None:
+        return int(n), "cargo test"
+    ran = last(r"^Ran (\d+) tests? in [\d.]+s\s*$")
+    if ran is not None:
+        status = last(r"^(?:OK|FAILED)\b(.*)$") or ""
+        other = sum(int(k) for k in re.findall(r"(?:failures|errors|skipped|expected failures)=(\d+)", status))
+        return max(int(ran) - other, 0), "unittest"
+    go = len(re.findall(r"^\s*--- PASS: ", text, re.M))
+    if go:
+        return go, "go test -v"
+    summary = [ln for ln in text.splitlines() if re.search(r"\bin [\d.]+s\b", ln)
+               and re.search(r"\b(passed|failed|errors?|skipped|no tests ran)\b", ln)]
+    if summary:
+        return pytest_counts(summary[-1]).get("passed", 0), "pytest"
+    return None, None
+
+
 def summarise_counts(counts: dict[str, int]) -> str:
     return ", ".join(f"{n} {w}" for w, n in counts.items() if w != "warning")
 
@@ -1116,6 +1233,8 @@ def execute(gate: Gate) -> dict[str, Any]:
     gate.load_config()
     gate.determine_version()
     gate.prepare_evidence_dir()
+    if not gate.read_timeouts():
+        return finish(gate, "refused")
     gate.check_tests()
     gate.check_scans()
     gate.check_docs()

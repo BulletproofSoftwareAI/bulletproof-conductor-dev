@@ -259,9 +259,11 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - the compliance report from `bpc report` (bulletproof-compliance).
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
-installed is a listed gap, never a pass. The tests and scanners run in the working tree, so the
+installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
+shows at least one passing test. The tests and scanners run in the working tree, so the
 gate also refuses uncommitted changes and ignored files other than installed dependencies,
-virtual environments, tool caches and local env files. The project's tests, build and scanners
+virtual environments, tool caches and local env files. In its own directories it accepts only
+the files it writes, by name, so a planted `conftest.py` there is refused. The project's tests, build and scanners
 never see the gate's own credentials (`CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE`,
 `CODEHARDENER_API_KEY`).
 
@@ -529,7 +531,7 @@ session start and on every request) that only a development-mode Code Hardener a
 | `CONDUCTOR_RC_SIGNING_KEY` | — | Path to an Ed25519 or ECDSA private key (PEM). When set, the release-candidate gate signs its provenance with it and publishes the public half beside the evidence; a key it cannot use refuses the tag. `CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE` unlocks an encrypted key. Unset means unsigned provenance. |
 | `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
 | `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
-| `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`. |
+| `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 

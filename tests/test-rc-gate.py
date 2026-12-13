@@ -98,7 +98,7 @@ if not os.environ.get("FAKE_NPM_NO_COVERAGE"):
     os.makedirs("coverage", exist_ok=True)
     with open("coverage/lcov.info", "w") as fh:
         fh.write("TN:\nSF:src/index.js\nLF:10\nLH:8\nend_of_record\n")
-print("2 passing")
+print(os.environ.get("FAKE_NPM_SUMMARY", "2 passing"))
 '''
 
 CORRUPTING_OPENSSL = r'''#!/usr/bin/env python3
@@ -158,6 +158,7 @@ class Env:
 
 
 ALL_FAKES = ("semgrep", "gitleaks", "trivy", "bpc")
+ATT = "compliance-evidence/attestations"
 
 
 def git(env: Env, repo: Path, *args: str) -> str:
@@ -360,7 +361,7 @@ def main() -> int:
         expect_refused(env, "failing test", make_project(env, "failing", failing=True), "tests", "1 failed")
         expect_refused(env, "no tests", make_project(env, "notests", tests=False), "tests", "collected no tests")
         expect_refused(env, "no coverage", make_project(env, "nocov", extra={
-            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('ok')"]})}),
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('1 passed in 0.01s')"]})}),
             "coverage", "names no coverage_report")
         expect_refused(env, "coverage below min_coverage", make_project(env, "lowcov", extra={
             ".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})}), "coverage", "below min_coverage")
@@ -549,7 +550,7 @@ def main() -> int:
             f"rc={rc} missing={res.get('missing')}")
         (outside / "lcov.info").write_text("TN:\nSF:a.py\nLF:10\nLH:10\nend_of_record\n")
         p = make_project(env, "linkedcov", extra={
-            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "import os; os.utime("
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "import os; print('1 passed in 0.01s'); os.utime("
                                                                      f"{str(outside / 'lcov.info')!r})"],
                                                    "coverage_report": "covdir/lcov.info"})})
         (p / "covdir").symlink_to(outside)
@@ -560,7 +561,7 @@ def main() -> int:
         # ---- stale evidence, released versions, skipped suites, uncommitted gate settings ----
         p = make_project(env, "stalecov", extra={
             "cov/lcov.info": "TN:\nSF:app.py\nLF:4\nLH:4\nend_of_record\n",
-            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('ok')"],
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('1 passed in 0.01s')"],
                                                    "coverage_report": "cov/lcov.info"})})
         os.utime(p / "cov" / "lcov.info", (1_000_000_000, 1_000_000_000))
         expect_refused(env, "a coverage report the test run did not write", p, "coverage", "did not write")
@@ -610,6 +611,96 @@ def main() -> int:
         p = make_project(env, "stateapioff", api_doc=False, state={"project_characteristics": {"has_api": False}})
         expect_refused(env, "has_api=false in conductor-state.json on a FastAPI project", p, "api_docs", "fastapi")
 
+        # ---- files in the gate's own directories take part in no test run unless the gate wrote them ----
+        def expect_stray(label: str, repo: Path, needle: str) -> None:
+            rc, res = gate(env, repo)
+            items = [m.get("item") for m in res.get("missing", [])]
+            detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+            rec(f"{label}: refused under 'clean_tree' naming {needle!r}, no tag and no provenance",
+                rc == 1 and items == ["clean_tree"] and needle in detail and tags(env, repo) == []
+                and not any(a.endswith(".intoto.jsonl") for a in attestations(repo)),
+                f"rc={rc} missing={res.get('missing')} tags={tags(env, repo)}")
+
+        planted_conftest = ("def pytest_collection_modifyitems(session, config, items):\n"
+                            "    items[:] = [i for i in items if 'attestations' in str(i.fspath)]\n")
+        # The committed test fails; an untracked conftest.py and test module in the attestations directory
+        # deselect it and pass in its place. The gate must refuse, not tag.
+        p = make_project(env, "attconftest", failing=True)
+        (p / ATT).mkdir(parents=True)
+        (p / ATT / "conftest.py").write_text(planted_conftest)
+        (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+        expect_stray("an untracked conftest.py in compliance-evidence/attestations/ hiding a failing test", p,
+                     f"{ATT}/conftest.py")
+        # compliance-evidence/ holds a committed file, so git lists the ignored attestations/ directory whole.
+        p = make_project(env, "attignored", failing=True, extra={".gitignore": f"{ATT}/\n",
+                                                                 "compliance-evidence/README.md": "Evidence.\n"})
+        (p / ATT).mkdir(parents=True)
+        (p / ATT / "conftest.py").write_text(planted_conftest)
+        (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+        expect_stray("an ignored compliance-evidence/attestations/ holding a conftest.py", p, f"{ATT}/conftest.py")
+        p = make_project(env, "rcdirplant")
+        (p / ".conductor" / "rc" / "v9.9.9-rc.1").mkdir(parents=True)
+        (p / ".conductor" / "rc" / "v9.9.9-rc.1" / "conftest.py").write_text("import os\n")
+        expect_stray("an untracked conftest.py in .conductor/rc/<tag>/", p, ".conductor/rc/v9.9.9-rc.1/conftest.py")
+        p = make_project(env, "cacheplant", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "planted.test.js").write_text("test('ok', () => {});\n")
+        expect_stray("an ignored .conductor-cache/ holding a test module", p, ".conductor-cache/planted.test.js")
+        # The conductor's own cache files, ignored or not, do not block the tag.
+        p = make_project(env, "cacheok", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase"):
+            (p / ".conductor-cache" / name).write_text("{}\n")
+        rc, res = gate(env, p)
+        rec("the conductor's .conductor-cache files do not block the tag",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+
+        # ---- a run that exits 0 counts as passed only when it shows a passing test ----
+        for label, name, summary, needle in (
+                ("npm test that exits 0 with no test summary", "nodenosummary", "done", "no test summary"),
+                ("npm test that exits 0 having run no test", "nodezero", "  0 passing (1ms)", "no test passed")):
+            n = make_project(env, name, api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            env.fakes(*ALL_FAKES, "npm")
+            expect_refused(env, label, n, "tests", needle, {"FAKE_NPM_SUMMARY": summary})
+        env.fakes(*ALL_FAKES)
+        write_cov = ("import os; os.makedirs('cov', exist_ok=True); "
+                     "open('cov/lcov.info', 'w').write('TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n'); ")
+        for label, name, summary, needle in (
+                ("a test_command that exits 0 with no test summary", "cfgnosummary", "ok", "no test summary"),
+                ("a test_command that exits 0 having run no test", "cfgzero", "no tests ran in 0.01s",
+                 "no test passed")):
+            expect_refused(env, label, make_project(env, name, extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + f"print({summary!r})"],
+                "coverage_report": "cov/lcov.info"})}), "tests", needle)
+        rc, res = gate(env, make_project(env, "cfgcounted", extra={".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", write_cov + "print('3 passed in 0.10s')"],
+            "coverage_report": "cov/lcov.info"})}))
+        suites = res.get("checks", {}).get("tests", [])
+        rec("a test_command whose output shows 3 passing tests is tagged, with the count recorded",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1" and suites and suites[0].get("counts") == {"passed": 3},
+            f"rc={rc} missing={res.get('missing')} suites={suites}")
+
+        # ---- a time limit that is not a number is a refusal with a result file, not a traceback ----
+        p = make_project(env, "badtimeout")
+        proc = subprocess.run([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc"}),
+                              capture_output=True, text=True, timeout=600)
+        try:
+            res = json.loads(proc.stdout)
+        except ValueError:
+            res = {}
+        detail = json.dumps(res.get("missing"))
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: refused under 'config' naming each, no traceback, no tag",
+            proc.returncode == 1 and [m.get("item") for m in res.get("missing", [])] == ["config"]
+            and "CONDUCTOR_RC_TEST_TIMEOUT='30m'" in detail and "CONDUCTOR_RC_BPC_TIMEOUT='abc'" in detail
+            and "Traceback" not in proc.stderr and tags(env, p) == [],
+            f"rc={proc.returncode} missing={res.get('missing')} stderr={proc.stderr[-300:]!r}")
+        written = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "gate-result.json"
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: gate-result.json is still written, status refused",
+            written.is_file() and json.loads(written.read_text()).get("status") == "refused", f"{written}")
+
         # ---- unit checks: credential scrubbing and malformed coverage ----
         import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
@@ -626,6 +717,28 @@ def main() -> int:
         bad_lcov = env.base / "bad.info"
         bad_lcov.write_text("TN:\nSF:a\nLF:ten\nLH:3\n")
         rec("a malformed LCOV report is no coverage figure, not a crash", mod.coverage_percent(bad_lcov) is None, "")
+        samples = {
+            "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 2 passed, 3 total": (2, "jest/vitest"),
+            " Test Files  1 passed (1)\n      Tests  1 failed | 4 passed (5)": (4, "jest/vitest"),
+            "Tests:       2 skipped, 2 total": (0, "jest/vitest"),
+            "\x1b[32m  3 passing\x1b[39m (12ms)": (3, "mocha"),
+            "# tests 5\n# pass 5\n# fail 0": (5, "node --test/TAP"),
+            "\u2139 tests 2\n\u2139 pass 2": (2, "node --test/TAP"),
+            "  6 tests passed": (6, "ava"),
+            "4 specs, 1 failure, 1 pending spec": (2, "jasmine/rspec"),
+            "5 examples, 0 failures": (5, "jasmine/rspec"),
+            "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s":
+                (7, "cargo test"),
+            "Ran 4 tests in 0.002s\n\nOK (skipped=1)": (3, "unittest"),
+            "--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nok  \tpkg\t0.01s": (2, "go test -v"),
+            "==== 3 passed, 1 skipped in 0.12s ====": (3, "pytest"),
+            "no tests ran in 0.01s": (0, "pytest"),
+            "No tests found, exiting with code 0": (None, None),
+            "ok\nall good": (None, None),
+        }
+        got = {k: mod.runner_passed(k) for k in samples}
+        rec("runner_passed reads the passed count from each known runner's summary, and None from anything else",
+            got == samples, f"{ {k: v for k, v in got.items() if v != samples[k]} }")
         probe = [sys.executable, "-c", "import os; print(sorted(k for k in os.environ if k in "
                  "('CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE', 'CODEHARDENER_API_KEY')))"]
         saved = {k: os.environ.get(k) for k in mod.GATE_SECRETS}
