@@ -260,8 +260,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - no secrets finding and no open CRITICAL finding (from the attached scans, every page of Code
   Hardener's findings, or the review budget's open items in `conductor-state.json`), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
-  An exception that would match more than one finding is refused. A scan result whose severity
-  nothing states counts as CRITICAL;
+  A scan result's key ends with a hash of the flagged source lines, so an exception stops
+  matching when different code is flagged at the same place. An exception that would match more
+  than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
@@ -272,18 +273,24 @@ SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object 
 against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
 with their committed modes and links, `core.autocrlf` changes nothing, and a Git LFS file stays
 its pointer. A commit with submodules is refused, because their content is not in the commit.
-Only the root `.venv/`, `venv/` and `node_modules/` are linked in, and a root `.venv/` or `venv/`
-holding an editable install of the project (a `.pth`, `__editable__` finder, `.egg-link` or
-editable `direct_url.json` pointing into the working tree) is refused, because the tests would
-import the working tree. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
+Only the root `.venv/`, `venv/` and `node_modules/` are linked in. For a Python project the
+checkout's import roots go first on `sys.path` (`PYTHONPATH`): every working-tree directory an
+editable install points at, mapped to the same path in the checkout, then `src/`, then the
+checkout. Before the tests run, the gate checks where the project's top-level modules resolve,
+in the same environment: if one resolves outside the checkout (a stale `pip install .` copy in
+site-packages, or the working tree through an editable install), it refuses with that path. So
+`pip install -e .`, `uv sync`, PEP 660 finder-style editables and a forgotten reinstall all test
+the commit. The gate's own pytest run also drops every working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
 add `node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working
 tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
 an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
 that apply to tracked files. It also refuses index entries flagged skip-worktree or
-assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes and every ignored file except `.venv/`, `venv/` and
-`node_modules/` at the root. That includes caches, `coverage/`, `htmlcov/`, `*.egg-info/`,
-bytecode and env files, any of which could hold code the tests would run. In its own directories it
-accepts only the files it writes, by name. It checks the tree again after the tests and the build,
+assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes. An ignored file of the working tree is refused only where it
+can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
+other than the files the gate writes, a root `.venv`, `venv` or `node_modules` that is not a
+directory, and an importable module or package in a working-tree directory that an editable
+install puts on `sys.path`. Other ignored files (`.env`, `__pycache__/`, `.pytest_cache/`, `.idea/`,
+`*.egg-info/`) cannot reach the checkout and are accepted. It checks the tree again after the tests and the build,
 and refuses if they changed a tracked file or left a file it does not accept, in the project or in
 the checkout (there, a new file is accepted only when the commit's `.gitignore` ignores it or it is
 the coverage report or an artifact the gate reads). The project's tests,
@@ -293,10 +300,12 @@ coverage.py and pytest are imported before the project directory is on `sys.path
 file can stand in for them.
 
 Committed scanner suppressions are not honoured. The local scans run with the gate's own settings:
-`gitleaks` with its default rules (`[extend] useDefault = true`), `--ignore-gitleaks-allow`, and no
-`.gitleaks.toml` or `.gitleaksignore` (it scans the history from an empty directory); `semgrep` with
-`--disable-nosem` and `--x-ignore-semgrepignore-files`; `trivy` with an empty `--config` and
-`--ignorefile`. The suppressions found in the commit are listed in a note and in
+`gitleaks` with its default rules but without their global allowlist (which skips `*.gitleaks.toml`,
+lock files and `node_modules/`; the gate reads the default config from the gitleaks binary and
+drops that table), `--ignore-gitleaks-allow`, and no `.gitleaks.toml` or `.gitleaksignore` (it
+scans the history from an empty directory); `semgrep` with `--disable-nosem`,
+`--x-ignore-semgrepignore-files` and `--max-target-bytes=0` (files over 1 MB are scanned too);
+`trivy` with an empty `--config` and `--ignorefile`. The suppressions found in the commit are listed in a note and in
 `checks.suppressions`. Code Hardener's scanners run elsewhere and may honour them, so its scan
 counts for a category only when every suppression of that category (`suppression:<path>` or
 `suppression:<path>:<line>`) is listed as an exception; otherwise the local scanner runs for it.
@@ -304,7 +313,10 @@ Code Hardener findings of every status count: `ignored`, `false_positive`, `defe
 are dispositions kept outside the tracked config, so only an exception waives one. A finding
 without an id refuses, and one without a severity counts as CRITICAL. A review-budget open item is
 closed only when its gate's findings history marks it resolved, which is what the review budget
-writes; any status other than `open` or `blocks_run` is refused.
+writes; any status other than `open` or `blocks_run` is refused. Code Hardener's findings are read
+5000 per page (its maximum). Its API has no stable order, so with more findings than that, rows can
+move between pages; the pages then do not add up and the gate refuses until a re-run reads them
+consistently.
 
 The empty `HOME` means tools find none of the operator's per-user state. rustup's `cargo` needs
 `RUSTUP_HOME` and `CARGO_HOME` exported (both are passed through), as Go needs `GOPATH`,
@@ -316,12 +328,13 @@ login is not visible, so Pro rules are not used: `CONDUCTOR_RC_SEMGREP_CONFIG` (
 
 **Threat model.** In scope: what is committed (the gate tests and scans exactly the tagged
 commit's bytes and refuses on its findings, its suppressions included), agent mistakes (stray,
-ignored or uncommitted files, edits hidden by index flags, editable installs), environment leakage
-(inherited variables, `HOME` config, user site-packages) and scanner suppressions. Out of scope: a
-person who can edit `.git/config`, the refs or the trusted dependency directories locally, who can
-run `git tag` directly anyway. The cheap mitigations that still apply to them are the replace-ref,
-graft, filter-driver and editable-install refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object
-checkout and the recheck after the run.
+ignored or uncommitted files, edits hidden by index flags, an editable install or a stale installed
+copy of the project: the import-origin check makes the tests import the commit or refuses),
+environment leakage (inherited variables, `HOME` config, user site-packages) and scanner
+suppressions. Out of scope: a person who can edit `.git/config`, the refs or the trusted dependency
+directories locally, who can run `git tag` directly anyway. The cheap mitigations that still apply
+to them are the replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the
+raw-object checkout, the import-origin check and the recheck after the run.
 
 On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
 digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an

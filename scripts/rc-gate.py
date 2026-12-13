@@ -21,10 +21,9 @@ all of these are present:
 
 Before any of that it needs a git repository with a commit, a clean working
 tree (the gate's own output and the conductor's state files excepted; ignored
-files count too, except .venv/, venv/ and node_modules/ at the root; no index
-entry may be flagged skip-worktree or assume-unchanged; no replace ref, graft,
-local filter or textconv driver, submodule, or editable install of the project
-in the root virtualenv), checked again after the tests and the build, and a
+files count where they can still reach the run; no index entry may be flagged
+skip-worktree or assume-unchanged; no replace ref, graft, local filter or
+textconv driver, or submodule), checked again after the tests and the build, and a
 version (`[project].version` in pyproject.toml, `version` in package.json, or
 --version). When anything is missing the gate refuses: no tag, no provenance,
 exit 1, and every missing item is listed by the ids above. A scanner that is
@@ -66,8 +65,9 @@ Threat model: in scope are committed content, agent mistakes, environment
 leakage and scanner suppressions. Out of scope is a person who can edit
 .git/config, the refs or the trusted dependency directories locally (they can
 run `git tag` themselves); the cheap mitigations still apply to them: replace
-refs, grafts, local filter/textconv drivers and editable installs are refused,
-and git runs with GIT_NO_REPLACE_OBJECTS=1.
+refs, grafts and local filter/textconv drivers are refused, git runs with
+GIT_NO_REPLACE_OBJECTS=1, and a Python project's modules must import from the
+checkout (Gate.import_origin_problem).
 Without test_command the gate runs pytest under coverage.py for a Python
 project and `npm test` for a package.json project with a test script. A run
 that exits 0 counts as passed only when its output shows at least one passing
@@ -81,6 +81,7 @@ Exit codes: 0 tagged, 1 refused, 2 usage error.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import glob
 import hashlib
@@ -115,8 +116,8 @@ ATTESTATIONS = "compliance-evidence/attestations"
 # is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
 IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
 # In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
-# directory as a whole: the tests, scanners and build run in the working tree, so a conftest.py or a test
-# module left there would be collected without being in the tagged commit. No name below is source code.
+# directory as a whole: `bpc report` reads the project's working tree, so any other file there, ignored or
+# not, could change the compliance report. No name below is source code.
 IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
 _TAG_NAME = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-rc\.[1-9]\d*"
 # The files this gate writes: the provenance, and the evidence of a run in .conductor/rc/<tag>/.
@@ -134,13 +135,14 @@ CONDUCTOR_CACHE = re.compile(
     r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
-# Ignored (.gitignore) paths the gate accepts in the working tree: installed dependencies
-# at the project root, trusted as installed (the dependency scan covers their manifests),
-# and nothing else. The tests, the scanners and the build run in the working tree, so any
-# other ignored path, whatever its name or place (a conftest.py in htmlcov/, a coverage/
-# package that stands in for coverage.py, a .pyc, a .pth, an .egg-info/), could change what
-# they do without being in the tagged commit. The refusal names each one to delete.
+# Installed dependencies at the project root, linked into the checkout and trusted as installed (the
+# dependency scan covers their manifests). The tests, scanners and build run in the checkout, so an ignored
+# file of the working tree reaches them only through these, through `bpc report` (which reads .conductor/ and
+# compliance-evidence/ of the working tree), or through a working-tree directory that an editable install puts
+# on sys.path: an ignored path there is refused (Gate.reachable_ignored); any other is not.
 DEPENDENCY_DIRS = (".venv/", "venv/", "node_modules/")
+# Working-tree directories that `bpc report` reads.
+BPC_INPUTS = (".conductor/", "compliance-evidence/")
 # Set for every project process the gate starts, so a gate run leaves no bytecode for the next run to refuse.
 NO_BYTECODE = {"PYTHONDONTWRITEBYTECODE": "1"}
 # The only environment variables the project's tests, coverage, build and scanners receive (plus LC_*), so
@@ -152,11 +154,47 @@ PROJECT_ENV = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE",
     "SSL_CERT_DIR", "XDG_CACHE_HOME", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "JAVA_HOME", "GOPATH",
     "GOROOT", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME"})
-# Runs coverage.py with the project directory off sys.path until coverage and pytest (and their dependencies)
-# are imported, so no project file can stand in for them. `coverage run -m pytest` then puts the project
-# directory first, as `python -m pytest` does, so the tests import the project as usual.
-PY_BOOT = ("import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd())]; "
-           "import coverage, pytest; from coverage.cmdline import main; sys.exit(main(sys.argv[1:]))")
+# The start of every Python process the gate runs itself. PYTHONPATH carries the checkout's import roots
+# (Gate.import_roots). With RC_GATE_LIVE_TREE set, every sys.path entry in the project's working tree outside
+# its dependency directories (what an editable install's .pth adds) is dropped, so nothing of the working tree
+# is importable.
+PY_PRELUDE = """\
+import os, sys
+R = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]
+L = os.environ.get('RC_GATE_LIVE_TREE', '')
+def live(p):
+    if not L:
+        return False
+    r = os.path.realpath(p or '.')
+    return (r == L or r.startswith(L + os.sep)) and not any(
+        r == os.path.join(L, d) or r.startswith(os.path.join(L, d) + os.sep) for d in ('.venv', 'venv', 'node_modules'))
+"""
+# Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
+# their dependencies) are imported, so no project file can stand in for them; then the import roots go first.
+# `coverage run -m pytest` puts the project directory first, as `python -m pytest` does.
+PY_BOOT = PY_PRELUDE + """\
+sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd()) and p not in R and not live(p)]
+import coverage, pytest
+sys.path[:0] = R
+from coverage.cmdline import main
+sys.exit(main(sys.argv[1:]))
+"""
+# Where each named top-level module resolves, as the tests would import it (sys.path as PY_BOOT leaves it,
+# with the checkout first): {name: [origin and package directories]}, [] when it is not importable.
+PY_ORIGIN = PY_PRELUDE + """\
+import importlib.util, json
+sys.path[:] = [p for p in sys.path if p not in R and not live(p)]
+sys.path[:0] = R
+out = {}
+for n in sys.argv[1:]:
+    try:
+        spec = importlib.util.find_spec(n)
+    except (ImportError, ValueError):
+        spec = None
+    out[n] = [] if spec is None else [x for x in [spec.origin] + list(spec.submodule_search_locations or [])
+                                      if x and x not in ('built-in', 'frozen')]
+print(json.dumps(out))
+"""
 # HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
 # Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
 # reach the tests, coverage, build or scanners.
@@ -178,10 +216,14 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, and every open CRITICAL finding or review item. Each finding has one key, printed in
 # the refusal, built from a stable identity of its source:
-#   sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]  a local scanner's SARIF result: the rule and the
-#       exact position identify it in the tagged tree; <commit> (gitleaks' commitSha) tells copies of a secret in
-#       different commits apart. Fingerprint values are never used: real scanners fill them with shared values
-#       (an author, an e-mail, "requires login") that would match many findings.
+#   sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]#<content>  a local scanner's SARIF result: the
+#       rule and the exact position identify it in the tagged tree; <commit> (gitleaks' commitSha) tells copies
+#       of a secret in different commits apart; <content> is the first 16 hex digits of the sha256 of the flagged
+#       source lines (startLine..endLine, trailing whitespace dropped, stripped) read from the git objects of the
+#       tagged commit (or of <commit>), else of the result's snippet, else of its message. So an exception
+#       reviewed for one finding stops matching when different code or a different secret is flagged at the
+#       same position. Fingerprint values are never used: real scanners fill them with shared values (an
+#       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
 #   open_item:<id>  a review-budget open item in conductor-state.json.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
@@ -190,7 +232,8 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
 EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$")
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
-# them: gitleaks runs with the gate's own config (the default rules), --ignore-gitleaks-allow and no
+# them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
+# skips files such as *.gitleaks.toml, lock files and node_modules/), --ignore-gitleaks-allow and no
 # .gitleaksignore; semgrep with --disable-nosem and --x-ignore-semgrepignore-files; trivy with an empty config
 # and an empty ignore file. Code Hardener's scanners run elsewhere and may honour them, so a category Code
 # Hardener covers counts only when every suppression of that category is listed as an exception; otherwise
@@ -199,8 +242,8 @@ SUPPRESSION_FILES = {"secrets": (".gitleaks.toml", ".gitleaksignore"), "sast": (
                      "dependencies": (".trivyignore", ".trivyignore.yaml", "trivy.yaml")}
 SUPPRESSION_MARKS = {"secrets": re.compile(rb"gitleaks:allow"),
                      "sast": re.compile(rb"\bnosem(?:grep)?\b", re.IGNORECASE)}
-# The gate's gitleaks config: gitleaks' default rules and nothing from the repository.
-GITLEAKS_CONFIG = 'title = "rc-gate: gitleaks default rules, no repository allowlist"\n\n[extend]\nuseDefault = true\n'
+# gitleaks' default config as its binary embeds it (gitleaks_rules_config): it starts with this line.
+GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
 # A SARIF result is CRITICAL when its security-severity (result properties, else its rule's; the CVSS-style
 # score GitHub code scanning reads) is 9.0 or more, when a `severity` property or a tag says CRITICAL, or when
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
@@ -214,8 +257,12 @@ OPEN_ITEM_STATUSES = ("open", "blocks_run")
 # The review budget's severities (conductor-kernel scripts/review-budget.py); any other value counts as CRITICAL.
 REVIEW_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE", "WARNING", "ERROR"}
-# Code Hardener findings are read page by page (its API caps a page); every page must agree on the total.
-CH_PAGE_SIZE = 500
+# Code Hardener findings are read page by page; every page must agree on the total. The page size is the
+# server's maximum (limit 5000), so up to 5000 findings come in one page. Its API offers no stable order (pages
+# are sorted by severity, then created_at, with LIMIT/OFFSET): with more findings, rows with equal timestamps
+# can move between pages, the pages then do not add up, and the gate refuses (fail-safe) until a re-run reads
+# them consistently.
+CH_PAGE_SIZE = 5000
 
 CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
@@ -366,12 +413,6 @@ def exempt(path: str) -> bool:
     return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path))
 
 
-def ignored_ok(path: str) -> bool:
-    """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that the gate
-    accepts in the working tree: a file it exempts by name, or a DEPENDENCY_DIRS directory at the root."""
-    return exempt(path) or path.startswith(DEPENDENCY_DIRS)
-
-
 def inside(root: Path, path: Path) -> bool:
     """True when path is under root and no component between root and path is a symbolic link, so
     reading or writing it can never reach outside the project. The path itself need not exist."""
@@ -437,6 +478,9 @@ class Gate:
         self.suppressions: dict[str, list[str]] = {c: [] for c in SUPPRESSION_FILES}
         self.suppression_findings: list[dict[str, Any]] = []
         self.git_common: Path | None = None
+        # What an install in the root virtualenv points at in the working tree (editable_paths).
+        self.editables: list[dict[str, Any]] = []
+        self._blobs: dict[tuple[str, str], list[str] | None] = {}
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
@@ -469,11 +513,7 @@ class Gate:
                                     "--no-skip-worktree --no-assume-unchanged <file>) and commit or drop the edits")
         if not self.check_local_git():
             return False
-        editable = self.editable_installs()
-        if editable:
-            self.miss("clean_tree", f"an editable install in the root virtualenv makes Python import the project's "
-                                    f"working tree, not the tagged commit: {shown(editable)}; reinstall the project "
-                                    "non-editable (pip install .) or remove it from the virtualenv")
+        self.editables = self.editable_paths()
         tree = self._tree()
         if tree is None:
             self.miss("git", "git status or git ls-files failed")
@@ -484,8 +524,10 @@ class Gate:
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; "
                                     "commit them")
         if stray:
-            self.miss("clean_tree", f"ignored files the tests, scanners or build could read are not in the tagged "
-                                    f"commit: {shown(stray)}; delete them (or commit them)")
+            self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
+                                    "report reads .conductor/ and compliance-evidence/; an editable install puts its "
+                                    "working-tree directory on sys.path; a root .venv, venv or node_modules that is "
+                                    f"not a directory is used as it is): {shown(stray)}; delete them (or commit them)")
         return True
 
     def check_local_git(self) -> bool:
@@ -539,51 +581,94 @@ class Gate:
                              + "; remove them from .git/config (git config --local --remove-section <section>)")
         return True
 
-    def editable_installs(self) -> list[str]:
-        """Files in the root .venv/ or venv/ site-packages that point Python at the project's working tree (an
-        editable install: a .pth path, an __editable__ finder's mapping, an .egg-link, an editable
-        direct_url.json). The tests would import the working tree instead of the checked-out commit."""
-        hits: list[str] = []
+    def editable_paths(self) -> list[dict[str, Any]]:
+        """What an install in the root .venv/ or venv/ site-packages points at inside the project's working tree
+        (outside the dependency directories): a .pth or .egg-link path line (kind "path", a sys.path entry), or
+        an entry of an __editable__ finder's MAPPING (kind "package", with its module name). Each with the file
+        that says it, relative to the project."""
+        found: list[dict[str, Any]] = []
         quoted = re.compile(r"""['"]([^'"\n]+)['"]""")
+        for site in self.site_dirs():
+            for f in sorted(site.iterdir()):
+                name = f.name
+                try:
+                    if f.is_file() and name.endswith((".pth", ".egg-link")):
+                        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                            s = line.strip()
+                            if s and not s.startswith(("#", "import ", "import\t")):
+                                found += [{"file": rel(self.root, f), "kind": "path", "path": t}
+                                          for t in [self._in_tree(site, s)] if t is not None]
+                    elif f.is_file() and name.startswith("__editable__") and name.endswith(".py"):
+                        text = f.read_text(encoding="utf-8", errors="replace")
+                        m = re.search(r"^MAPPING\s*(?::[^=\n]*)?=\s*(\{.*?\})\s*$", text, re.M | re.S)
+                        try:
+                            mapping = ast.literal_eval(m.group(1)) if m else {}
+                        except (ValueError, SyntaxError):
+                            mapping = {}
+                        if isinstance(mapping, dict):
+                            for mod_name, target in mapping.items():
+                                t = self._in_tree(site, str(target))
+                                if t is not None and str(mod_name).isidentifier():
+                                    found.append({"file": rel(self.root, f), "kind": "package", "path": t,
+                                                  "name": str(mod_name)})
+                        else:
+                            found += [{"file": rel(self.root, f), "kind": "package", "path": t, "name": None}
+                                      for t in (self._in_tree(site, c) for c in quoted.findall(text)) if t]
+                except OSError:
+                    continue
+        return found
+
+    def site_dirs(self) -> list[Path]:
+        """The site-packages directories of the root .venv/ and venv/ (real directories only)."""
+        out: list[Path] = []
         for d in ("venv", ".venv"):
             base = self.root / d
-            if not base.is_dir() or base.is_symlink():
-                continue
-            sites = sorted(p for pat in ("lib/python*/site-packages", "lib64/python*/site-packages",
-                                         "Lib/site-packages") for p in base.glob(pat) if p.is_dir())
-            for site in sites:
-                for f in sorted(site.iterdir()):
-                    name, cands = f.name, []
-                    try:
-                        if f.is_file() and name.endswith((".pth", ".egg-link")):
-                            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-                                s = line.strip()
-                                if s and not s.startswith("#"):
-                                    cands += quoted.findall(s) if s.startswith(("import ", "import\t")) else [s]
-                        elif f.is_file() and name.startswith("__editable__") and name.endswith(".py"):
-                            cands = quoted.findall(f.read_text(encoding="utf-8", errors="replace"))
-                        elif f.is_dir() and name.endswith(".dist-info"):
-                            du = read_json(f / "direct_url.json")
-                            info = du.get("dir_info") if isinstance(du, dict) else None
-                            url = du.get("url") if isinstance(du, dict) else None
-                            if isinstance(info, dict) and info.get("editable") is True and isinstance(url, str) \
-                                    and url.startswith("file:"):
-                                cands = [unquote(urlparse(url).path)]
-                    except OSError:
-                        continue
-                    if any(self._points_into_tree(site, c) for c in cands):
-                        hits.append(rel(self.root, f))
-        return hits
+            if base.is_dir() and not base.is_symlink():
+                out += sorted(p for pat in ("lib/python*/site-packages", "lib64/python*/site-packages",
+                                            "Lib/site-packages") for p in base.glob(pat) if p.is_dir())
+        return out
 
-    def _points_into_tree(self, site: Path, cand: str) -> bool:
-        """True when cand (relative to site) is the project's working tree or a path in it, outside the
-        dependency directories."""
+    def _in_tree(self, site: Path, cand: str) -> Path | None:
+        """cand (relative to site) resolved, when it is the project's working tree or a path in it, outside the
+        dependency directories; else None."""
         p = Path(cand)
         try:
-            parts = (p if p.is_absolute() else site / p).resolve().relative_to(self.root).parts
+            r = (p if p.is_absolute() else site / p).resolve()
+            parts = r.relative_to(self.root).parts
         except (ValueError, OSError, RuntimeError):
+            return None
+        return r if not parts or parts[0] not in tuple(d.rstrip("/") for d in DEPENDENCY_DIRS) else None
+
+    def reachable_ignored(self, path: str) -> bool:
+        """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that can still
+        reach the run, so it is refused: in the gate's own directories or bpc's inputs unless exempt by name, a
+        root dependency entry that is not a real directory, or a path in or above a working-tree directory that an
+        editable install puts on sys.path, where it could be imported (a module file or a directory named like a
+        package; not __pycache__/, whose cached files the import system never loads without their source, nor
+        build metadata such as *.egg-info/, dotfiles or caches), the same in a package directory an editable
+        finder maps, or a directory above either."""
+        if exempt(path):
             return False
-        return not parts or parts[0] not in tuple(d.rstrip("/") for d in DEPENDENCY_DIRS)
+        if path.startswith(IGNORED_DIRS + BPC_INPUTS):
+            return True
+        top = path.rstrip("/")
+        if top in tuple(d.rstrip("/") for d in DEPENDENCY_DIRS):
+            return not path.endswith("/") or (self.root / top).is_symlink()
+        if path.startswith(DEPENDENCY_DIRS):
+            return False
+        for e in self.editables:
+            live = e["path"].relative_to(self.root).as_posix()
+            live = "" if live == "." else live + "/"
+            if path.startswith(live):
+                parts = [c for c in path[len(live):].split("/") if c]
+                dirs, last = (parts, None) if path.endswith("/") else (parts[:-1], parts[-1] if parts else None)
+                if parts and "__pycache__" not in parts and all(c.isidentifier() for c in dirs) and (
+                        last is None or (last.split(".", 1)[0].isidentifier()
+                                         and last.endswith((".py", ".pyc", ".pyd", ".so")))):
+                    return True
+            elif live.startswith(path if path.endswith("/") else path + "/"):
+                return True
+        return False
 
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
@@ -605,15 +690,15 @@ class Gate:
                 continue
             dirty.append(path)
         ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
-        # In IGNORED_DIRS every ignored file is listed on its own, so an ignored directory there is never
-        # accepted whole for the files the gate writes into it.
+        # In IGNORED_DIRS and BPC_INPUTS every ignored file is listed on its own, so an ignored directory there is
+        # never accepted whole for the files the gate writes into it.
         inner = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
-                        *IGNORED_DIRS)
+                        *IGNORED_DIRS, *BPC_INPUTS)
         if ignored is None or inner is None:
             return None
-        listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS)]
+        listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS + BPC_INPUTS)]
         listed += [p for p in inner.split("\0") if p]
-        return dirty, [p for p in listed if not ignored_ok(p)]
+        return dirty, [p for p in listed if self.reachable_ignored(p)]
 
     def recheck_tree(self, after: str) -> None:
         """Refuse when the run so far moved HEAD, changed a tracked file of the project, changed or removed a
@@ -998,13 +1083,19 @@ class Gate:
         assert self.out is not None
         py = self._python()
         res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py", "python": rel(self.root, Path(py))}
-        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True, env=NO_BYTECODE)
+        pyenv = self.python_env(drop_live=True)
+        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True,
+                    env={**NO_BYTECODE, **pyenv})
         if rc != 0:
             res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
                                             "them in the project's environment")
             return res
+        problem = self.import_origin_problem(py, pyenv, res)
+        if problem:
+            res.update(passed=False, detail=problem)
+            return res
         log = self.out / "tests-python.log"
-        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1"}
+        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
         rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
@@ -1036,6 +1127,87 @@ class Gate:
             res["coverage_report"] = rel(self.root, cov_json)
             self.byproducts.append(cov_json)
         return res
+
+    def import_roots(self) -> list[Path]:
+        """The checkout's import roots, first on sys.path for a Python run, so the tests import the checked-out
+        commit: every working-tree directory an editable install puts on sys.path (and the parent of each package
+        an editable finder maps), at the same relative path in the checkout, then src/ for a src layout, then the
+        checkout itself."""
+        roots: list[Path] = []
+        for e in self.editables:
+            live = e["path"] if e["kind"] == "path" else e["path"].parent
+            roots.append(self.work / live.relative_to(self.root))
+        roots += [self.work / "src", self.work]
+        out: list[Path] = []
+        for r in roots:
+            if r.is_dir() and r not in out:
+                out.append(r)
+        return out
+
+    def python_env(self, drop_live: bool) -> dict[str, str]:
+        """PYTHONPATH with the import roots; with drop_live, RC_GATE_LIVE_TREE too, so PY_BOOT and PY_ORIGIN drop
+        every sys.path entry in the working tree (the gate's own pytest run)."""
+        env = {"PYTHONPATH": os.pathsep.join(str(r) for r in self.import_roots())}
+        if drop_live:
+            env["RC_GATE_LIVE_TREE"] = str(self.root)
+        return env
+
+    def project_modules(self) -> list[str]:
+        """The project's top-level module names: the packages and modules in the import roots (in the checkout
+        root only packages with __init__.py, and its .py modules), those in the working-tree directories an
+        editable install points at, the names an editable finder maps, and the top-level names of the project's
+        own installed distribution ([project].name) in the root virtualenv. Standard-library names are left out."""
+        names: set[str] = set()
+        work = self.work.resolve()
+        for r in self.import_roots():
+            names |= modules_in(r, require_init=r.resolve() == work)
+        for e in self.editables:
+            if e["kind"] == "package" and e.get("name"):
+                names.add(e["name"])
+            elif e["kind"] == "path" and e["path"].is_dir():
+                names |= modules_in(e["path"], require_init=e["path"] == self.root)
+        pyproject = self.work / "pyproject.toml"
+        project = pyproject_value(pyproject.read_text(encoding="utf-8", errors="replace"), "name") \
+            if pyproject.is_file() else None
+        if project:
+            want = re.sub(r"[-_.]+", "-", project).lower()
+            for site in self.site_dirs():
+                for d in sorted(site.glob("*.dist-info")):
+                    if re.sub(r"[-_.]+", "-", d.name[:-len(".dist-info")].split("-", 1)[0]).lower() == want:
+                        names |= distribution_modules(d)
+        skip = set(getattr(sys, "stdlib_module_names", ())) | {d.rstrip("/") for d in DEPENDENCY_DIRS}
+        return sorted(n for n in names if n not in skip and not n.startswith("__editable__"))
+
+    def import_origin_problem(self, py: str, env: dict[str, str], res: dict[str, Any]) -> str | None:
+        """Where the project's top-level modules resolve with `env` (as the tests would import them), checked
+        before the tests run: a module that resolves outside the checkout (the working tree through an editable
+        install, or an installed copy in site-packages) means the tests would not test the commit. Returns that
+        refusal, or None. Records the import roots and the modules checked in `res`."""
+        names = self.project_modules()
+        res["import_roots"] = [rel(self.work, Path(r)) or "." for r in env["PYTHONPATH"].split(os.pathsep)]
+        res["modules_checked"] = names
+        if not names:
+            return None
+        rc, out = run([py, "-B", "-c", PY_ORIGIN, *names], self.work, env={**NO_BYTECODE, **env}, timeout=120,
+                      project=True)
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            data = None
+        if rc != 0 or not isinstance(data, dict):
+            return f"could not check where the project's modules import from (exit {rc}): {out.strip()[-200:]}"
+        work = os.path.realpath(self.work)
+        outside = []
+        for n in names:
+            locs = data.get(n) if isinstance(data.get(n), list) else []
+            bad = [x for x in locs if not (os.path.realpath(str(x)) + os.sep).startswith(work + os.sep)]
+            if bad:
+                outside.append(f"{n} from {bad[0]}")
+        if outside:
+            return ("the project's own modules would be imported from outside the checked-out commit, so the tests "
+                    f"would not test it: {shown(outside)}. Make them importable from the commit (src/ or the "
+                    "project root) or remove the installed copy from the virtualenv")
+        return None
 
     def _run_node(self, pkg: dict[str, Any]) -> dict[str, Any]:
         assert self.out is not None
@@ -1093,7 +1265,15 @@ class Gate:
         before = report_mtime(self.work, report) if report else None
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run(argv, self.work, log=log, env=NO_BYTECODE, timeout=timeout, project=True)
+        env = dict(NO_BYTECODE)
+        if self._is_python():
+            pyenv = self.python_env(drop_live=False)
+            problem = self.import_origin_problem(self._python(), pyenv, res)
+            if problem:
+                res.update(passed=False, detail=problem)
+                return res
+            env.update(pyenv)
+        rc, out = run(argv, self.work, log=log, env=env, timeout=timeout, project=True)
         if report:
             self.expected_outputs.append(report)
         self.byproducts.append(log)
@@ -1295,11 +1475,16 @@ class Gate:
             config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
             argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif),
                     f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--quiet",
-                    "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files", "."]
+                    "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
+                    "--max-target-bytes=0", "."]
         elif tool == "gitleaks":
             # gitleaks reads .gitleaks.toml and .gitleaksignore from the directory it scans, whatever its flags
             # say, so it scans the repository's history (GIT_DIR) from an empty directory of the gate's own.
-            (own / "gitleaks.toml").write_text(GITLEAKS_CONFIG, encoding="utf-8")
+            rules = gitleaks_rules_config(exe)
+            if rules is None:
+                return {"ran": False, "reason": "its default rules could not be read from the gitleaks binary, so "
+                                                "it cannot run without their built-in allowlist"}
+            (own / "gitleaks.toml").write_text(rules, encoding="utf-8")
             (own / "gitleaks-source").mkdir(exist_ok=True)
             cwd, env = own / "gitleaks-source", {"GIT_DIR": str(self.git_common)}
             flags = ["--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
@@ -1344,7 +1529,7 @@ class Gate:
         for tool, res in (scans.get("local") or {}).items():
             if res.get("ran"):
                 side = semgrep_severities(self.root / res["json"]) if res.get("json") else None
-                hits = sarif_findings(self.root / res["report"], tool, side,
+                hits = sarif_findings(self.root / res["report"], tool, side, content=self.flagged_text,
                                       unknown_is_critical=res.get("category") != "secrets")
                 found += hits
                 if res.get("category") == "secrets":
@@ -1403,6 +1588,34 @@ class Gate:
             problems.insert(0, self.state_problem)
         if problems:
             self.miss("review_budget", "; ".join(problems))
+
+    def flagged_text(self, uri: str, start: int, end: int, commit: str | None) -> str | None:
+        """Lines start..end (1-based, at most 50) of the file at uri in the tagged commit, or in `commit` when the
+        scanner names one (gitleaks' commitSha), read from the git objects; None when there is no such file or
+        line. Trailing whitespace is dropped from each line and the text is stripped."""
+        rev = commit if commit and re.fullmatch(r"[0-9a-f]{7,64}", commit) else self.commit
+        path = unquote(urlparse(uri).path) if uri.startswith("file:") else uri
+        if os.path.isabs(path):
+            try:
+                path = Path(path).resolve().relative_to(self.work).as_posix()
+            except (ValueError, OSError):
+                return None
+        if not path or start < 1:
+            return None
+        key = (rev, path)
+        if key not in self._blobs:
+            try:
+                proc = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], cwd=str(self.root),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
+                self._blobs[key] = proc.stdout.decode("utf-8", "replace").split("\n") if proc.returncode == 0 \
+                    else None
+            except (OSError, subprocess.TimeoutExpired):
+                self._blobs[key] = None
+        lines = self._blobs[key]
+        if lines is None or start > len(lines):
+            return None
+        return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + 49)]).strip()
 
     def check_docs(self) -> None:
         readme = next((self.work / n for n in README_NAMES
@@ -1697,6 +1910,45 @@ class SigningError(Exception):
     pass
 
 
+def gitleaks_rules_config(exe: str) -> str | None:
+    """gitleaks' default config, read from the binary that will run (it embeds the TOML text), without its
+    top-level [allowlist] / [[allowlists]] tables: the default rules (with their own per-rule allowlists), and
+    none of the global allowlist that skips whole files such as *.gitleaks.toml, lock files and node_modules/
+    (`[extend] useDefault` keeps it, and a child config cannot remove it). None when the text is not found or
+    does not parse as a config with rules."""
+    try:
+        data = Path(exe).resolve().read_bytes()
+    except OSError:
+        return None
+    i = data.find(GITLEAKS_DEFAULT_TITLE)
+    if i < 0:
+        return None
+    m = re.compile(rb"[\t\n\r\x20-\x7e]*").match(data, i)
+    text = data[i:m.end() if m else i].decode("ascii")
+    out, skip = [], False
+    for line in text.splitlines(keepends=True):
+        h = re.match(r"^\[\[?([A-Za-z0-9_.-]+)\]\]?\s*$", line)
+        if h:
+            skip = h.group(1) in ("allowlist", "allowlists")
+        if not skip:
+            out.append(line)
+    config = "".join(out)
+    if config.count("[[rules]]") < 1:
+        return None
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return config
+    try:
+        doc = tomllib.loads(config)
+    except ValueError:
+        return None
+    rules = doc.get("rules")
+    if not (isinstance(rules, list) and rules) or "allowlist" in doc or "allowlists" in doc:
+        return None
+    return config
+
+
 def run_bytes(argv: list[str], cwd: Path, timeout: int = 60) -> tuple[int | None, bytes]:
     """Run argv (never through a shell) and return (exit code, stdout); stderr is discarded."""
     try:
@@ -1731,11 +1983,16 @@ def build_id(state: dict[str, Any] | None) -> str | None:
 
 def pyproject_version(text: str) -> str | None:
     """[project].version, else [tool.poetry].version, from pyproject.toml text."""
+    return pyproject_value(text, "version")
+
+
+def pyproject_value(text: str, key: str) -> str | None:
+    """[project].<key>, else [tool.poetry].<key> (a string), from pyproject.toml text."""
     try:
         import tomllib  # Python 3.11+
         data = tomllib.loads(text)
-        for v in ((data.get("project") or {}).get("version"),
-                  ((data.get("tool") or {}).get("poetry") or {}).get("version")):
+        for v in ((data.get("project") or {}).get(key),
+                  ((data.get("tool") or {}).get("poetry") or {}).get(key)):
             if isinstance(v, str):
                 return v
         return None
@@ -1751,10 +2008,49 @@ def pyproject_version(text: str) -> str | None:
         if m:
             section = m.group(1).strip()
             continue
-        m = re.match(r'^version\s*=\s*["\']([^"\']+)["\']', s)
+        m = re.match(rf'^{re.escape(key)}\s*=\s*["\']([^"\']+)["\']', s)
         if m and section in ("project", "tool.poetry") and section not in found:
             found[section] = m.group(1)
     return found.get("project") or found.get("tool.poetry")
+
+
+def modules_in(d: Path, require_init: bool) -> set[str]:
+    """Top-level module names a sys.path entry d provides: .py modules and packages (a directory named like an
+    identifier with __init__.py, or, unless require_init, any such directory holding a .py file: a namespace
+    package)."""
+    names: set[str] = set()
+    try:
+        entries = sorted(d.iterdir())
+    except OSError:
+        return names
+    for e in entries:
+        n = e.name
+        if e.is_dir() and n.isidentifier() and n != "__pycache__":
+            if (e / "__init__.py").is_file() or (not require_init and next(e.rglob("*.py"), None) is not None):
+                names.add(n)
+        elif e.is_file() and e.suffix == ".py" and e.stem.isidentifier():
+            names.add(e.stem)
+    return names
+
+
+def distribution_modules(dist_info: Path) -> set[str]:
+    """Top-level module names an installed distribution provides: its top_level.txt, else the first component
+    of each file in its RECORD (metadata, scripts outside site-packages and caches left out)."""
+    top = dist_info / "top_level.txt"
+    if top.is_file():
+        return {n.strip() for n in top.read_text(encoding="utf-8", errors="replace").splitlines()
+                if n.strip().isidentifier()}
+    names: set[str] = set()
+    record = dist_info / "RECORD"
+    lines = record.read_text(encoding="utf-8", errors="replace").splitlines() if record.is_file() else []
+    for line in lines:
+        first = line.split(",", 1)[0].split("/", 1)
+        head = first[0]
+        if len(first) == 2 and head.isidentifier() and head != "__pycache__":
+            names.add(head)
+        elif len(first) == 1 and head.endswith(".py") and head[:-3].isidentifier():
+            names.add(head[:-3])
+    return names
 
 
 def pytest_counts(output: str) -> dict[str, int]:
@@ -1832,10 +2128,13 @@ def _critical(props: list[Any]) -> bool:
 
 
 def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] | None = None,
+                   content: Any = None,
                    unknown_is_critical: bool = True) -> list[dict[str, Any]]:
     """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL and whether its
     severity was unknown (see CRITICAL_SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
-    tool reported elsewhere (semgrep's JSON)."""
+    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit)` returns the flagged source lines
+    for the key's content hash; without it, or when it has none, the result's snippet, else its message, is
+    hashed."""
     data = read_json(path) if path.is_file() else None
     out: list[dict[str, Any]] = []
     for run_ in (data.get("runs") if isinstance(data, dict) and isinstance(data.get("runs"), list) else []):
@@ -1859,8 +2158,18 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
             key = f"sarif:{tool}:{rule_id}@{uri}:{line}" + (f":{region['startColumn']}" if region.get("startColumn")
                                                              else "")
             pfp = res.get("partialFingerprints")
-            if isinstance(pfp, dict) and isinstance(pfp.get("commitSha"), str) and pfp["commitSha"]:
-                key += f"@{pfp['commitSha']}"
+            commit = pfp["commitSha"] if isinstance(pfp, dict) and isinstance(pfp.get("commitSha"), str) \
+                and pfp["commitSha"] else None
+            if commit:
+                key += f"@{commit}"
+            start = line if isinstance(line, int) else 0
+            end = region.get("endLine") if isinstance(region.get("endLine"), int) else start
+            text = content(uri, start, end, commit) if content is not None else None
+            if text is None:
+                snippet = region.get("snippet") if isinstance(region.get("snippet"), dict) else {}
+                msg = res.get("message") if isinstance(res.get("message"), dict) else {}
+                text = str(snippet.get("text") or msg.get("text") or "").strip()
+            key += "#" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
             props = [res.get("properties"), rule.get("properties")]
             critical = _critical(props)
             known = critical or _severity_stated(props)
