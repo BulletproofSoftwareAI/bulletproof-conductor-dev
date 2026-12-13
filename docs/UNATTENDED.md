@@ -41,7 +41,7 @@ The derived block comes from the PRD itself, and the same PRD always gives the s
 - `prohibited_behaviors` come from the out-of-scope section ("Building out-of-scope item: ...").
 - `trade_offs` and `delegation_boundaries` are conservative defaults: security beats speed, thoroughness beats velocity on authentication, authorization and data handling, and nothing is added beyond the PRD's scope. These defaults are listed in `derived_from`.
 
-The block is marked `derived: true` and carries `derived_from` (the PRD headings used), `derived_fields`, `sign_off_required: true` and `derivation_notes` (for example, that the PRD names no users). When Section 3.6 is only partly filled, the parts it does fill are kept, and only the missing parts are derived. The PRD is read as text only: nothing from it is executed or put on a command line, and each copied item is cut to 300 characters.
+The block is marked `derived: true` and carries `derived_from` (the PRD headings used), `derived_fields`, `sign_off_required: true` and `derivation_notes` (for example, that the PRD names no users). When Section 3.6 is only partly filled, the parts it does fill are kept, and only the missing parts are derived. The same holds for `users` and `prohibited_behaviors`: when Section 3.6 fills them under their own heading (listed in `section_3_6.also_filled`), they are kept as written and not derived. The PRD is read as text only: nothing from it is executed or put on a command line, and each copied item is cut to 300 characters.
 
 ### Starting from a PRD file (`/conduct new --prd`)
 

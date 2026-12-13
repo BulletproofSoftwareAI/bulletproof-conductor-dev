@@ -172,6 +172,24 @@ check(out.get("action") == "derive" and out["section_3_6"]["found"] == ["objecti
       and "objectives" not in d.get("derived_fields", []),
       "partial Section 3.6 (placeholders only in three parts): only the missing parts are derived",
       json.dumps(out)[:400])
+check("users" in d and "prohibited_behaviors" in d,
+      "partial Section 3.6 without users or prohibited behaviours: both are derived", json.dumps(d)[:300])
+with tempfile.TemporaryDirectory() as td:
+    extra = Path(td) / "partial-extra.md"
+    text = (FIX / "prd-partial-intent.md").read_text()
+    anchor = "#### 3.6.2 Trade-Off Rules"
+    assert anchor in text, "fixture has no 3.6.2 heading"
+    extra.write_text(text.replace(anchor, "#### 3.6.5 Users\n\n- Finance reviewers who approve exports\n\n"
+                                          "#### 3.6.6 Prohibited Behaviors\n\n- Emailing ledgers outside the company\n\n"
+                                  + anchor))
+    rc, out = intake(extra, "unattended")
+    d = out.get("derived_intent", {})
+    check(rc == 0 and out.get("action") == "derive" and "users" not in d and "prohibited_behaviors" not in d
+          and "users" not in d.get("derived_fields", []) and "prohibited_behaviors" not in d.get("derived_fields", [])
+          and {"trade_offs", "delegation_boundaries", "hard_limits"} <= set(d)
+          and out["section_3_6"].get("also_filled") == ["users", "prohibited_behaviors"],
+          "partial Section 3.6 that fills users and prohibited behaviours keeps them: neither is derived",
+          json.dumps(out)[:500])
 rc, out = intake(FIX / "prd-with-intent.md", "unattended")
 check("derived_marker" not in out, "a Section 3.6 a person wrote carries no derived marker")
 with tempfile.TemporaryDirectory() as td:

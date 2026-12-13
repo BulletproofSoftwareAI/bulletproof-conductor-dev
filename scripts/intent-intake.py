@@ -297,6 +297,25 @@ def intent_parts_found(sec):
     return found
 
 
+# Intent fields outside the four required parts that a Section 3.6 may fill under its own heading.
+EXTRA_PATTERNS = {
+    "users": USER_HEADING,
+    "prohibited_behaviors": re.compile(r"prohibit", re.I),
+}
+
+
+def extras_found(sec):
+    """Which of users / prohibited_behaviors the Section 3.6 subtree fills under its own heading (a
+    heading that also names one of the four parts does not count). These are kept as written."""
+    found = []
+    for key, pat in EXTRA_PATTERNS.items():
+        holders = [c for c in sec.subtree() if c is not sec and pat.search(c.title)
+                   and not any(p.search(c.title) for p in PART_PATTERNS.values())]
+        if any(filled_items(x) for h in holders for x in h.subtree()):
+            found.append(key)
+    return found
+
+
 def outside(sec, excluded):
     p = sec
     while p is not None:
@@ -482,12 +501,15 @@ def main(argv):
     sec = find_intent_section(root)
     found = intent_parts_found(sec) if sec else []
     missing = [p for p in PARTS if p not in found]
+    also_filled = extras_found(sec) if sec else []
     out = {
         "prd": str(path),
         "mode": args.mode,
         "section_3_6": {"present": sec is not None, "heading": sec.label() if sec else None,
                         "found": found, "missing": missing},
     }
+    if also_filled:
+        out["section_3_6"]["also_filled"] = also_filled
     marker = derived_marker(sec) if sec else None
     if marker:
         out["derived_marker"] = marker
@@ -500,7 +522,14 @@ def main(argv):
                       else "Section 3.6 Intent Engineering does not fill: " + ", ".join(missing)}
     else:
         intent, derived_from, notes = derive(root, sec, path.name)
-        derived = {k: v for k, v in intent.items() if k in missing or k not in PARTS}
+        # Keep what Section 3.6 fills: derive only its missing parts, and users / prohibited_behaviors
+        # only when it does not provide them.
+        derived = {k: v for k, v in intent.items()
+                   if (k in missing or k not in PARTS) and k not in also_filled}
+        if "users" in also_filled:
+            notes = [n for n in notes if not n.startswith("The PRD names no users")]
+        if also_filled:
+            notes.append("Section 3.6 fills " + ", ".join(also_filled) + "; kept as written, not derived.")
         derived.update({
             "derived": True,
             "derived_from": derived_from,
