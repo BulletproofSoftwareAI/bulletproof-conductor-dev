@@ -95,7 +95,7 @@
       "id": "intent-missing",
       "file": "agents/conductor.md",
       "anchor": "If intent section missing from BRD: **ASK the user**",
-      "asks": "Objectives, trade-offs, delegation boundaries and hard limits when BRD Section 3.6 is missing or incomplete.",
+      "asks": "Objectives, trade-offs, delegation boundaries and hard limits when BRD Section 3.6 is missing or incomplete, including a --prd PRD the intake only warned about (prd_intake.intent_to_ask). Interactive: intent-intake.py returns action ask and the operator is asked.",
       "unattended": "default",
       "behaviour": "Derive the intent with scripts/intent-intake.py (action derive) from the PRD's own goals, users and constraints; record it with derived: true, derived_from, derived_fields and sign_off_required: true; flag it in the final report for human sign-off."
     },

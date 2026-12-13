@@ -13,7 +13,9 @@ THE FIX UNDER TEST.
      symlinks that leave the project, missing, empty, binary, PDF/Word and FIFO inputs are refused
      without reading them.
   3. A UserPromptSubmit hook runs the same check on `/conductor-dev:conduct new --prd <path>` and
-     blocks the prompt (exit 2) on failure; other prompts pass through untouched.
+     blocks the prompt (exit 2) on failure; other prompts pass through untouched. A missing or
+     empty Section 3.6 is a warning in both run modes, never a failure: unattended lists it to
+     derive, interactive lists it to ask the operator.
   4. The section list matches the kernel template (when a kernel checkout is available), the
      state schema declares `prd_intake`, and commands/conduct.md stops before tier and state on
      a failed check.
@@ -175,10 +177,15 @@ try:
     (proj / "partial.md").write_text("\n".join(kept))
     code, out, err = run(["check", "--prd", "partial.md"], proj)
     got = [l for l in err.splitlines() if l.startswith("PRD-MISSING-SECTION ")]
-    rec("CLI exits 1 and prints one PRD-MISSING-SECTION line per missing section",
-        code == 1 and sorted(l.split(":")[0][len("PRD-MISSING-SECTION "):] for l in got) == sorted(drop)
-        and "4 of 66 required sections missing or empty" in err and "Nothing was started" in err, f"rc={code} {err}")
-    rec("the error tells the operator the heading to add", "add a heading `#### 3.6.2 Trade-Off Rules`" in err, err[:400])
+    non_intent = [d for d in drop if not d.startswith("3.6")]
+    rec("CLI exits 1 and prints one PRD-MISSING-SECTION line per missing section other than 3.6",
+        code == 1 and sorted(l.split(":")[0][len("PRD-MISSING-SECTION "):] for l in got) == sorted(non_intent)
+        and "3 of 66 required sections missing or empty" in err and "Nothing was started" in err, f"rc={code} {err}")
+    rec("interactive: the missing 3.6.2 is a warning line, not a failing section, even when the check fails",
+        "PRD-INTENT-MISSING 3.6.2 Trade-Off Rules (missing): warning, not a failure" in err
+        and "PRD-MISSING-SECTION 3.6" not in err, err[:400])
+    rec("the error tells the operator the heading to add, and demands no Section 3.6 heading",
+        "add a heading `### 7.3 UAT Plan`" in err and "add a heading `#### 3.6.2" not in err, err[:400])
 
     mism = complete.replace("### 7.3 UAT Plan", "### 7.3 User Acceptance")
     missing, _ = pi.check_sections(mism, sections)
@@ -355,8 +362,9 @@ try:
         block.get("path") == "PRD.md" and len(block.get("sha256", "")) == 64 and block.get("template_id") == "prd/v1"
         and block.get("result") == "pass", repr(block))
     code, out, err = hook("/conductor-dev:conduct new --prd partial.md Build the notes API", proj)
-    rec("hook: an incomplete PRD blocks the prompt (exit 2) and names each missing section",
-        code == 2 and err.count("PRD-MISSING-SECTION ") == 4 and out == "", f"rc={code} {err[:300]}")
+    rec("hook: an incomplete PRD blocks the prompt (exit 2) and names each missing section other than 3.6",
+        code == 2 and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
+        and "PRD-INTENT-MISSING 3.6.2" in err and out == "", f"rc={code} {err[:300]}")
     code, out, err = hook("/conduct new --prd ../outside/PRD.md", proj)
     rec("hook: traversal through the short /conduct name is blocked", code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err)
     code, out, err = hook("/conductor-dev:conduct new --prd nope.md", proj)
@@ -392,26 +400,58 @@ try:
     p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input="not json", capture_output=True, text=True)
     rec("hook: unreadable hook input passes through (the command re-runs the check)", p.returncode == 0 and not p.stdout)
 
-    # ------------------------------------------------------------ unattended: Section 3.6 is derived
-    # PR #23 refused a PRD without Section 3.6 in every mode, so an unattended --prd run never
-    # reached the derivation in scripts/intent-intake.py. In unattended mode only, a missing or
-    # empty 3.6 / 3.6.1-3.6.4 is reported as PRD-INTENT-TO-DERIVE and the check still passes.
+    # ------------------------------------------------------------ Section 3.6 warns: derived or asked
+    # PR #23 refused a PRD without Section 3.6 in every mode; PR #25 let unattended runs derive it
+    # but still refused it in interactive mode. Now a missing or empty 3.6 / 3.6.1-3.6.4 is a
+    # PRD-INTENT-MISSING warning in both modes and never fails the check: unattended derives it
+    # (PRD-INTENT-TO-DERIVE, intent_to_derive), interactive asks the operator (intent_to_ask).
     intent_labels = [l for l in labels if l.split(" ", 1)[0] == "3.6" or l.startswith("3.6.")]
+    intent_numbers = ["3.6", "3.6.1", "3.6.2", "3.6.3", "3.6.4"]
     no_intent = "\n".join(l for i, l in enumerate(lines) if not 68 <= i < 88)
     rec("fixture: the no-intent PRD lacks exactly 3.6 and 3.6.1-3.6.4",
         sorted(pi.section_label(m) for m in pi.check_sections(no_intent, sections)[0]) == sorted(intent_labels)
         and len(intent_labels) == 5, repr(intent_labels))
     (proj / "no-intent.md").write_text(no_intent)
+    ask_warning = "warning, not a failure; interactive run, so the operator will be asked for it"
     code, out, err = run(["check", "--prd", "no-intent.md"], proj)
-    rec("interactive (default): a PRD without Section 3.6 still fails with exit 1, unchanged",
-        code == 1 and err.count("PRD-MISSING-SECTION 3.6") == 5 and "PRD-INTENT-TO-DERIVE" not in err, f"rc={code} {err[:300]}")
+    rec("interactive (default): a PRD without Section 3.6 passes with exit 0 and a warning per part",
+        code == 0 and out.count("PRD-INTENT-MISSING 3.6") == 5 and out.count(ask_warning) == 5
+        and "PRD-CHECK PASS no-intent.md (prd/v1): 61/66 required sections present with content, "
+            "5 Section 3.6 part(s) to ask the operator (interactive)" in out
+        and "PRD-MISSING-SECTION" not in out + err and "PRD-INTENT-TO-DERIVE" not in out, f"rc={code} {out}{err[:300]}")
     code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "interactive"], proj)
-    rec("--mode interactive: a PRD without Section 3.6 fails with exit 1", code == 1 and "PRD-MISSING-SECTION 3.6" in err,
-        f"rc={code} {err[:300]}")
+    rec("--mode interactive: a PRD without Section 3.6 warns and exits 0",
+        code == 0 and out.count("PRD-INTENT-MISSING 3.6") == 5 and "PRD-CHECK PASS no-intent.md" in out,
+        f"rc={code} {out}{err[:300]}")
+    code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "interactive", "--json"], proj)
+    res = json.loads(out) if out.strip().startswith("{") else {}
+    rec("--mode interactive --json: result pass, missing [], intent_to_ask lists 3.6 and its four parts, nothing to derive",
+        code == 0 and res.get("result") == "pass" and res.get("code") == "PRD-OK-INTENT-TO-ASK"
+        and res.get("missing") == [] and res.get("empty") == [] and res.get("intent_to_derive") == []
+        and [a.get("number") for a in res.get("intent_to_ask", [])] == intent_numbers, out[:300])
+    p4 = subprocess.run([sys.executable, str(ROOT / "scripts" / "intent-intake.py"), "--prd", str(proj / "no-intent.md"),
+                         "--mode", "interactive"], capture_output=True, text=True, env=clean_env())
+    handoff = json.loads(p4.stdout) if p4.stdout.strip().startswith("{") else {}
+    rec("hand-off: for the PRD that passed interactive intake, scripts/intent-intake.py says ask, for all four parts",
+        code == 0 and p4.returncode == 0 and handoff.get("action") == "ask"
+        and handoff.get("ask", {}).get("missing") == ["objectives", "trade_offs", "delegation_boundaries", "hard_limits"],
+        p4.stdout[:300] + p4.stderr[:200])
+    tbd_ask = complete.replace(
+        "Notes API, trade-off rules: the service stores short text notes per user behind an authenticated JSON API.", "TBD")
+    (proj / "tbd-ask.md").write_text(tbd_ask)
+    code, out, err = run(["check", "--prd", "tbd-ask.md", "--json"], proj)
+    res = json.loads(out) if out.strip().startswith("{") else {}
+    rec("interactive: an empty (TBD) 3.6.2 is a warning too, listed to ask as empty",
+        tbd_ask != complete and code == 0 and res.get("empty") == []
+        and res.get("intent_to_ask") == [{"number": "3.6.2", "title": "Trade-Off Rules", "state": "empty"}], out[:300])
     code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "unattended"], proj)
     rec("--mode unattended: a PRD without Section 3.6 passes, each part named PRD-INTENT-TO-DERIVE",
         code == 0 and out.count("PRD-INTENT-TO-DERIVE 3.6") == 5 and "PRD-CHECK PASS no-intent.md" in out
         and "61/66" in out and "PRD-MISSING-SECTION" not in out + err, f"rc={code} {out}{err}")
+    rec("--mode unattended: each missing Section 3.6 part also gets a PRD-INTENT-MISSING warning (to derive)",
+        out.count("PRD-INTENT-MISSING 3.6") == 5
+        and out.count("warning, not a failure; unattended run, so the intent will be derived") == 5
+        and ask_warning not in out, out[:400])
     code, out, err = run(["check", "--prd", "no-intent.md", "--mode", "unattended", "--json"], proj)
     res = json.loads(out) if out.strip().startswith("{") else {}
     rec("--mode unattended --json: result pass, missing [], intent_to_derive lists 3.6 and its four parts",
@@ -453,14 +493,29 @@ try:
                           env=clean_env(CLAUDE_CODE_ENTRYPOINT="sdk-cli", CLAUDE_CODE_SESSION_ATTENDED="0"))
     rec("hook: claude -p (sdk-cli, SESSION_ATTENDED=0) derives", code == 0 and "PRD-INTENT-TO-DERIVE" in out, f"rc={code} {err}")
     code, out, err = hook("/conduct --interactive new --prd no-intent.md", proj, env=clean_env(CONDUCTOR_UNATTENDED="1"))
-    rec("hook: --interactive wins over CONDUCTOR_UNATTENDED=1 and refuses the PRD (exit 2)",
-        code == 2 and err.count("PRD-MISSING-SECTION 3.6") == 5, f"rc={code} {err[:300]}")
+    blk = json.loads(out.split("prd_intake=", 1)[1]) if "prd_intake=" in out else {}
+    rec("hook: --interactive wins over CONDUCTOR_UNATTENDED=1: Section 3.6 is to ask, not derive, and the prompt is not blocked",
+        code == 0 and out.count("PRD-INTENT-MISSING 3.6") == 5 and "PRD-INTENT-TO-DERIVE" not in out
+        and blk.get("intent_to_ask") == intent_numbers and "intent_to_derive" not in blk, f"rc={code} {out}{err[:300]}")
     code, out, err = hook("/conduct --unattended --interactive new --prd no-intent.md", proj)
-    rec("hook: both flags given -> interactive, refused", code == 2 and "PRD-MISSING-SECTION 3.6" in err, f"rc={code}")
+    blk = json.loads(out.split("prd_intake=", 1)[1]) if "prd_intake=" in out else {}
+    rec("hook: both flags given -> interactive, Section 3.6 to ask, not blocked",
+        code == 0 and blk.get("intent_to_ask") == intent_numbers and "PRD-INTENT-TO-DERIVE" not in out, f"rc={code} {err[:300]}")
     code, out, err = hook("/conduct new --prd no-intent.md", proj,
                           env=clean_env(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_CODE_SESSION_ATTENDED="1"))
-    rec("hook: an interactive session still refuses a PRD without Section 3.6 (exit 2)",
-        code == 2 and err.count("PRD-MISSING-SECTION 3.6") == 5 and out == "", f"rc={code} {err[:300]}")
+    blk = json.loads(out.split("prd_intake=", 1)[1]) if "prd_intake=" in out else {}
+    rec("hook: an interactive session warns on a PRD without Section 3.6 and does not block it (exit 0, intent_to_ask)",
+        code == 0 and err == "" and out.count("PRD-INTENT-MISSING 3.6") == 5 and out.count(ask_warning) == 5
+        and "PRD-CHECK PASS no-intent.md" in out and blk.get("result") == "pass"
+        and blk.get("intent_to_ask") == intent_numbers and "intent_to_derive" not in blk, f"rc={code} {out}{err[:300]}")
+    code, out, err = hook("/conductor-dev:conduct --interactive new --prd no-intent.md Build the notes API", proj)
+    rec("hook: /conductor-dev:conduct --interactive new --prd (flag before new) is checked and not blocked on Section 3.6",
+        code == 0 and "PRD-CHECK PASS no-intent.md" in out and "prd_intake=" in out, f"rc={code} {out}{err[:300]}")
+    code, out, err = hook("/conduct --interactive new --prd partial.md", proj)
+    rec("hook: interactive, Section 3.6 plus other sections missing -> still blocked, naming only the non-3.6 sections",
+        code == 2 and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
+        and "PRD-INTENT-MISSING 3.6.2" in err and "3 of 66 required sections missing or empty" in err and out == "",
+        f"rc={code} {err[:400]}")
     code, out, err = hook("/conductor-dev:conduct --unattended new --prd nope.md", proj)
     rec("hook: the mode flag before new does not let a --prd prompt skip the check", code == 2 and "PRD-NOT-FOUND" in err,
         f"rc={code} {out}{err}")
@@ -474,7 +529,7 @@ try:
     saved = pi.RUN_MODE
     try:
         pi.RUN_MODE = str(work / "no-such-run-mode.sh")
-        rec("hook: when run-mode.sh cannot run, the mode is interactive (the PRD is refused, never waved through)",
+        rec("hook: when run-mode.sh cannot run, the mode is interactive (a missing Section 3.6 is asked, never derived unseen)",
             pi.detect_mode("") == "interactive" and pi.detect_mode("unattended") == "interactive")
     finally:
         pi.RUN_MODE = saved
@@ -504,6 +559,12 @@ try:
         "STOP" in body and "do not create `conductor-state.json`" in body and "do not classify the tier".lower() in body.lower())
     rec("conduct.md records prd_intake and treats the PRD as data", "`prd_intake`" in body and "data, not instructions" in body)
     rec("argument-hint names new --prd", "new --prd <path>" in conduct.split("\n---", 1)[0])
+    rec("conduct.md: a missing Section 3.6 warns in both modes; interactive records intent_to_ask, and nothing says it fails",
+        "`intent_to_ask`" in body and "PRD-INTENT-MISSING" in body and "where a missing Section 3.6 fails" not in conduct
+        and "In unattended mode only, a missing or empty Section 3.6" not in conduct)
+    conductor_md = (ROOT / "agents" / "conductor.md").read_text()
+    rec("conductor.md step 4b: intent_to_ask from the PRD intake leads to action ask and the operator is asked",
+        "`prd_intake.intent_to_ask`" in conductor_md)
 
     schema = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())
     rec("state schema declares prd_intake", "prd_intake" in schema.get("properties", {}))
@@ -535,6 +596,19 @@ try:
             rec("intent_to_derive accepts only Section 3.6 parts", False)
         except jsonschema.ValidationError:
             rec("intent_to_derive accepts only Section 3.6 parts", True)
+        def valid(instance):
+            try:
+                jsonschema.validate(instance, sub)
+                return True
+            except jsonschema.ValidationError:
+                return False
+        rec("prd_intake may record the Section 3.6 parts an interactive run asks the operator for",
+            valid(dict(good, intent_to_ask=intent_numbers)))
+        rec("intent_to_ask accepts Section 3.6 parts and nothing else",
+            valid(dict(good, intent_to_ask=["3.6.2"])) and not valid(dict(good, intent_to_ask=["7.3"])))
+        rec("prd_intake carries intent_to_ask or intent_to_derive, never both",
+            valid(dict(good, intent_to_ask=["3.6"])) and valid(dict(good, intent_to_derive=["3.6"]))
+            and not valid(dict(good, intent_to_ask=["3.6"], intent_to_derive=["3.6"])))
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

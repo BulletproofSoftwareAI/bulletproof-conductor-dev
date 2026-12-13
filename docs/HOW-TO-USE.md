@@ -37,10 +37,10 @@ Put the PRD in the project as Markdown and name it with `--prd`:
 
 Before anything starts, `scripts/prd-intake.py` checks the PRD against the 66 required sections of the BRD template built into `conductor-kernel:research` (listed in `schemas/prd-v1.sections.json`; print them with `python3 scripts/prd-intake.py sections`). Headings are Markdown `#` headings. Underlined (setext) headings, headings inside block quotes, and headings inside code blocks or HTML comments do not count. A section counts when a heading has the template's number and title (or the title alone, unnumbered) and has content under it. Case, punctuation, parenthetical notes such as `(MANDATORY)` and the heading level do not matter. A subsection belongs to the section whose number it extends: a deeper numbered heading that does not (`#### 3.6` right after `### 3.5`) ends the section above it, so an empty `3.5` is still reported.
 
-If a section is missing or empty, the command stops before any tier classification, state file or agent, and lists each one:
+If a section other than Section 3.6 is missing or empty, the command stops before any tier classification, state file or agent, and lists each one:
 
 ```
-PRD-MISSING-SECTION 3.6.2 Trade-Off Rules: add a heading `#### 3.6.2 Trade-Off Rules` with its content
+PRD-MISSING-SECTION 4.3.2 Security Requirements: add a heading `#### 4.3.2 Security Requirements` with its content
 PRD-EMPTY-SECTION 7.3 UAT Plan (line 187): the heading is there but has no content
 PRD-CHECK FAIL PRD.md (prd/v1): 2 of 66 required sections missing or empty (1 missing, 1 empty). Nothing was started. Fix the PRD and run the command again.
 ```
@@ -55,7 +55,7 @@ A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_
 python3 scripts/prd-intake.py check --prd PRD.md --project-root . --json
 ```
 
-Under `claude -p "/conductor-dev:conduct new --prd PRD.md"` the hook blocks a failing PRD before any model turn and prints the `PRD-*` lines, but `claude -p` still exits 0, so gate the pipeline on the script's exit code. A `claude -p` run is unattended ([UNATTENDED.md](UNATTENDED.md)), and in unattended mode a missing or empty Section 3.6 (`3.6`, `3.6.1`–`3.6.4`) does not fail the check: each part is listed on a `PRD-INTENT-TO-DERIVE` line and the conductor derives it from the rest of the PRD for sign-off. Pass `--mode unattended` to the script so the pipeline gate agrees; the default, `--mode interactive`, still fails on it.
+Under `claude -p "/conductor-dev:conduct new --prd PRD.md"` the hook blocks a failing PRD before any model turn and prints the `PRD-*` lines, but `claude -p` still exits 0, so gate the pipeline on the script's exit code. A missing or empty Section 3.6 (`3.6`, `3.6.1`–`3.6.4`) never fails the check, in either mode: each part gets a `PRD-INTENT-MISSING` warning line and the script exits `0` if nothing else is missing. A `claude -p` run is unattended ([UNATTENDED.md](UNATTENDED.md)): each part is also listed on a `PRD-INTENT-TO-DERIVE` line and the conductor derives it from the rest of the PRD for sign-off. In an interactive run (the script's default, `--mode interactive`) the parts are listed in `intent_to_ask` and the conductor asks the operator for them. Pass `--mode unattended` to the script so the pipeline's JSON matches the headless run.
 
 ## What happens on `new`
 
