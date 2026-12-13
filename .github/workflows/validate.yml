@@ -239,6 +239,8 @@ jobs:
         run: python3 tests/test-command-refs.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
         run: python3 tests/test-adoption-default.py
+      - name: /conduct new --prd checks the PRD's sections and refuses unsafe paths before anything starts
+        run: python3 tests/test-prd-intake.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools
@@ -308,6 +310,13 @@ jobs:
           persist-credentials: false
       - name: Gate enforcement behavioural suite
         run: tests/test-gate-contract.sh
+      # schemas/prd-v1.sections.json is extracted from the kernel's BRD template; with the pinned
+      # kernel checked out the drift check must run, not skip.
+      - name: PRD section list matches the pinned kernel's BRD template
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
+          PRD_INTAKE_REQUIRE_KERNEL: "1"
+        run: python3 tests/test-prd-intake.py
       - name: Gate contract consistency check
         # STRICT=1 with kernel and dev REQUIRED: both checkouts are present, so a
         # SKIP over them means something moved, and that is a failure. The
