@@ -12,6 +12,9 @@
 #     SESSION: run_mode.mode == "unattended", run_mode.source == "flag
 #     --unattended" and run_mode.session_id == the payload's session_id, and
 #     the operator has not set CONDUCTOR_UNATTENDED=0.
+# The --interactive flag recorded for THIS SESSION (run_mode.mode ==
+# "interactive", run_mode.source == "flag --interactive", same session_id) wins
+# over every environment signal, as the flag comes first in docs/UNATTENDED.md.
 # A state written by a headless run (source "env ...") never blocks a question
 # in an interactive session, including a --continue/--resume of that same
 # session id; nor does a state from another session.
@@ -49,6 +52,19 @@ fi
 # Outside a conductor workflow the hook never interferes.
 find_state_file >/dev/null 2>&1 || exit 0
 
+state_mode=""; state_source=""; state_session=""
+if [ -n "$hook_session" ]; then
+    state_mode="$(read_state_field '.run_mode.mode' 2>/dev/null)" || state_mode=""
+    state_source="$(read_state_field '.run_mode.source' 2>/dev/null)" || state_source=""
+    state_session="$(read_state_field '.run_mode.session_id' 2>/dev/null)" || state_session=""
+fi
+
+# The operator passed --interactive to /conduct in this session: the flag wins.
+if [ "$state_mode" = "interactive" ] && [ "$state_source" = "flag --interactive" ] \
+        && [ "$state_session" = "$hook_session" ]; then
+    exit 0
+fi
+
 source_desc=""
 env_mode="$(bash "$PLUGIN_ROOT/scripts/run-mode.sh" 2>/dev/null)" || env_mode=""
 case "$env_mode" in
@@ -62,9 +78,6 @@ case "$env_mode" in
 esac
 
 if [ -z "$source_desc" ] && [ -n "$hook_session" ]; then
-    state_mode="$(read_state_field '.run_mode.mode' 2>/dev/null)" || state_mode=""
-    state_source="$(read_state_field '.run_mode.source' 2>/dev/null)" || state_source=""
-    state_session="$(read_state_field '.run_mode.session_id' 2>/dev/null)" || state_session=""
     if [ "$state_mode" = "unattended" ] && [ "$state_source" = "flag --unattended" ] \
             && [ "$state_session" = "$hook_session" ]; then
         source_desc="/conduct --unattended in this session"

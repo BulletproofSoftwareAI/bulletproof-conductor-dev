@@ -295,6 +295,20 @@ rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="1"), flag_state)
 check(rc == 0 and denies(out), "ask-guard: --unattended given in this session -> refused", out)
 rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="0"), flag_state)
 check(rc == 0 and out.strip() == "", "ask-guard: CONDUCTOR_UNATTENDED=0 overrides a --unattended state", out)
+interactive_flag = {"run_mode": {"mode": "interactive", "source": "flag --interactive", "session_id": SESSION}}
+for env in ({"CONDUCTOR_UNATTENDED": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_ATTENDED": "1"},
+            {"CONDUCTOR_UNATTENDED": "1"}, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+    rc, out = guard(clean_env(**env), interactive_flag)
+    check(rc == 0 and out.strip() == "",
+          f"ask-guard: --interactive given in this session wins over the environment ({env})", out)
+rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"),
+                dict(interactive_flag, run_mode=dict(interactive_flag["run_mode"],
+                                                     session_id="99999999-0000-0000-0000-000000000000")))
+check(rc == 0 and denies(out),
+      "ask-guard: an --interactive state left by another session does not override CONDUCTOR_UNATTENDED=1", out)
+rc, out = guard(clean_env(CONDUCTOR_UNATTENDED="1"), interactive_flag, session="")
+check(rc == 0 and denies(out),
+      "ask-guard: a payload without a session id never matches an --interactive state", out)
 rc, out = guard(clean_env(CLAUDE_CODE_SESSION_ATTENDED="1"), workflow)
 check(rc == 0 and out.strip() == "",
       "ask-guard: resuming a headless run's session interactively (same session id, env source) -> question "
