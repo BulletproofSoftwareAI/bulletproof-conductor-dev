@@ -892,7 +892,8 @@ The exit status (`GEMINI_RC`) and the first stdout line decide:
 | `GEMINI-STATUS: ERROR` | 2/3 | agy ran but gave no usable answer (empty, a tool attempt that was denied, an agy error) | `geminiStatus = "ERROR"`, `geminiReviewComplete = false` |
 | `VALIDATION-STATUS: TIMEOUT` | 124 | the runner ended agy at the budget (the usual timeout: the runner's clock starts first); `VERDICT: ERROR`, `SUMMARY:` and `BUDGET:` follow | `geminiStatus = "ERROR"`, `geminiReviewComplete = false`, then the last line below |
 | `GEMINI-STATUS: ERROR` | 124 | agy's own print timeout ended it first; the wrapper's `BUDGET:` line follows | the same as the row above |
-| anything else | 2 | the runner refused to start (reason on stderr, such as an unreadable state file) | `geminiStatus = "ERROR"` with that reason, `geminiReviewComplete = false` |
+| any | 125 | the wrapper itself exited 124 without a budget hit; the runner maps that to 125 so that 124 always means a budget hit | `geminiStatus = "ERROR"`, `geminiReviewComplete = false`; no cap hit was recorded and there is no `REVIEW-BUDGET:` line |
+| any, with a `review-budget: ERROR:` line on stderr | 2 | the runner's own usage or state error: it refused to start (unreadable state file, invalid setting), or a carried-forward budget hit could not be recorded (stdout then ends with a `VERDICT: ERROR` block) | `geminiStatus = "ERROR"` with the stderr reason, `geminiReviewComplete = false`; then stop the gate as for a `round` exit 2 (`agents/conductor.md`, REVIEW BUDGET): nothing was recorded, and the gate has not passed |
 
 Exit 124 means the validation hit its budget and the cap hit is already recorded; only that exit means it. Its last line is `REVIEW-BUDGET: CARRY_FORWARD` or `REVIEW-BUDGET: STOP`:
 - `CARRY_FORWARD` (tiers below MAJOR): continue as a single-reviewer review (below), without re-running Gemini.
@@ -902,7 +903,7 @@ With exit 0, a `BUDGET:` or `REVIEW-BUDGET:` line is part of Gemini's answer (mo
 
 SKIPPED, UNAVAILABLE, ERROR and a carried-forward timeout are NEVER a Gemini pass. The review continues as a single-reviewer review: every Claude finding goes to Step 4, where an independent Claude subagent is the challenger, and the review document states that Gemini did not run and why.
 
-Timeout: 300s for the Claude review. The must-fix findings of each review pass are one review round of the `adversarial_review` gate in the review budget (`agents/conductor.md`, REVIEW BUDGET).
+Timeout: 300s for the Claude review. The must-fix findings of each review pass are one review round of the `adversarial_review` gate in the review budget (`agents/conductor.md`, REVIEW BUDGET): a list of them in the first pass, and in every later pass the object form `{"findings": [...], "resolved": [...]}`, where `resolved` lists the ids of earlier must-fix findings the reviewers confirm fixed. Without that list a CRITICAL from an earlier pass stays open.
 
 ### Step 3: Merge & Classify
 

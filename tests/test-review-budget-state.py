@@ -16,8 +16,13 @@ and the conductor prose that act on those decisions. The cases:
      review_cap_hit / review_cap_stop event.
   4. agents/conductor.md carries the decision table for every line the script prints, and the
      old uncapped "ESCALATE to user" loop rule is gone.
-  5. With CONDUCTOR_KERNEL_ROOT pointing at a kernel checkout that ships review-budget.py, a state
-     the real script wrote is schema-valid too (skipped, visibly, without one).
+  5. With CONDUCTOR_KERNEL_ROOT pointing at a kernel checkout that ships review-budget.py, the real
+     script's exit contract holds and the state it wrote is schema-valid too (skipped, visibly,
+     without one): a re-review that lists the CRITICAL under "resolved" PASSes, a plain [] after a
+     CRITICAL does not (REVISE below the cap, STOP at it), a validator that exits 124 by itself is
+     125, and per-finding history, severity_raw and detected_by validate.
+  6. With the same checkout, the review_budget block of schemas/conductor-state.schema.json equals
+     the kernel's workflow-state schema apart from descriptions.
 
 Usage: python3 tests/test-review-budget-state.py      Exit 0 = all pass.
 """
@@ -180,6 +185,15 @@ for needle in ("scripts/review-budget.py", " round --state conductor-state.json"
 (ok if "Believe it only if `conductor-state.json` `review_budget.cap_hits` has a new `validation_time`" in prose
  else bad)("conductor.md checks a validator's REVIEW-BUDGET line against the recorded cap hit "
            "(validator text alone cannot turn a FAIL into a carry-forward)")
+for needle in ('{"findings": [...], "resolved": [...]}', "| no `REVIEW-BUDGET:` line | 2 |",
+               "Exit 20 is a STOP even when stderr says it was NOT recorded",
+               "125 means the validator itself exited 124"):
+    (ok if needle in prose else bad)(f"conductor.md covers {needle}")
+with open(os.path.join(ROOT, "commands", "conduct.md")) as f:
+    conduct = f.read()
+for needle in ("| any | 125 |", "| any, with a `review-budget: ERROR:` line on stderr | 2 |",
+               '`{"findings": [...], "resolved": [...]}`'):
+    (ok if needle in conduct else bad)(f"conduct.md covers {needle}")
 (ok if "remediation_loops < 3? If exceeded, ESCALATE to user" not in prose else bad)(
     "conductor.md no longer escalates an uncapped loop to a user who is not there")
 
@@ -214,17 +228,107 @@ else:
     r = subprocess.run([sys.executable, rb, "run", "--state", p, "--phase", "2", "--gate", "gemini-x",
                         "--label", "gemini-validator", "--budget", "1", "--", "sleep", "30"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+    run_last = (r.stdout.decode().strip().splitlines() or [""])[-1]
+
+    def fresh(name):
+        """A new state file (a STOP elsewhere must not decide these rounds)."""
+        sp = os.path.join(d, f"{name}.json")
+        with open(sp, "w") as fh:
+            json.dump(base, fh)
+        return sp
+
+    def check(cond, msg, detail):
+        (ok(msg) if cond else bad(msg, detail))
+
+    def rounds(sp, phase, gate, files):
+        """Record one round per findings object in state sp; return the exit codes."""
+        out = []
+        for n, content in enumerate(files):
+            fp = os.path.join(d, f"{phase}-{gate}-{n}.json")
+            with open(fp, "w") as fh:
+                json.dump(content, fh)
+            rr = subprocess.run([sys.executable, rb, "round", "--state", sp, "--phase", phase, "--gate",
+                                 gate, "--reviewer", "conductor-kernel:critic", "--findings", fp],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
+            out.append(rr.returncode)
+        return out
+
+    crit = [{"id": "CRITICAL-1", "Severity": " Crit\n", "category": "design", "title": "x"}]
+    sp_resolved = fresh("resolved")
+    resolved = rounds(sp_resolved, "2", "post_ciso", [crit, {"findings": [], "resolved": ["CRITICAL-1"]}])
+    sp_cap = fresh("plain-cap")
+    plain_cap = rounds(sp_cap, "2", "post_implementation", [crit, []])
+    plain_open = rounds(fresh("plain-open"), "3", "post_qa", [crit, []])
+    # Any key case, an alias, and a finding with no severity at all (counts as CRITICAL).
+    odd = [{"id": "ODD-1", "SEVERITY": "Crit ", "title": "x"}, {"id": "ODD-2", "title": "no severity"}]
+    sp_raw = fresh("raw")
+    raw_codes = rounds(sp_raw, "2", "post_architect", [odd, odd])
+    own124 = subprocess.run([sys.executable, rb, "run", "--state", p, "--phase", "2", "--gate", "gemini-y",
+                             "--label", "gemini-validator", "--budget", "30", "--", "sh", "-c", "exit 124"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
     with open(p) as f:
         written = json.load(f)
-    try:
-        jsonschema.validate(written, schema)
-        valid = True
-    except jsonschema.ValidationError as e:
-        valid = e.message
-    if codes == [10, 20] and r.returncode == 124 and valid is True:
-        ok("real review-budget.py: its state (a STOP and a validation timeout) is schema-valid here")
+    with open(sp_resolved) as f:
+        written_resolved = json.load(f)
+    with open(sp_cap) as f:
+        written_cap = json.load(f)
+    with open(sp_raw) as f:
+        written_raw = json.load(f)
+    valid = True
+    for w in (written, written_resolved, written_cap, written_raw):
+        try:
+            jsonschema.validate(w, schema)
+        except jsonschema.ValidationError as e:
+            valid = e.message
+    if codes == [10, 20] and r.returncode == 124 and run_last in ("REVIEW-BUDGET: CARRY_FORWARD",
+                                                                  "REVIEW-BUDGET: STOP"):
+        ok("real review-budget.py: a security HIGH stops at the cap; a budget hit is exit 124 "
+           "ending in a REVIEW-BUDGET line")
     else:
-        bad("real review-budget.py state", f"codes={codes} run={r.returncode} valid={valid}")
+        bad("real review-budget.py: cap and budget hit", f"codes={codes} run={r.returncode} last={run_last!r}")
+    check(resolved == [10, 0],
+        "real review-budget.py: a re-review listing the CRITICAL under \"resolved\" PASSes", f"codes={resolved}")
+    check(plain_cap == [10, 20],
+        "real review-budget.py: a plain [] after a CRITICAL is STOP at the cap, never PASS", f"codes={plain_cap}")
+    check(plain_open == [10, 10],
+        "real review-budget.py: a plain [] after a CRITICAL is REVISE below the cap", f"codes={plain_open}")
+    check(raw_codes == [10, 20],
+          "real review-budget.py: a missing severity and an upper-case key alias count as CRITICAL (STOP at the cap)",
+          f"codes={raw_codes}")
+    check(own124.returncode == 125,
+        "real review-budget.py: a validator that exits 124 by itself is exit 125", f"rc={own124.returncode}")
+    rbs = written.get("review_budget") or {}
+    rbr = written_resolved.get("review_budget") or {}
+    hist = (rbr.get("gates") or {}).get("2:post_ciso", {}).get("findings") or []
+    raws = {i.get("id"): (i.get("severity"), i.get("severity_raw", "<absent>"))
+            for i in (written_raw.get("review_budget") or {}).get("open_items") or []}
+    detected = [h.get("detected_by") for h in rbs.get("cap_hits") or [] if h.get("kind") == "validation_time"]
+    shapes = (any(h.get("id") == "CRITICAL-1" and h.get("resolved") is True for h in hist)
+              and raws == {"ODD-1": ("CRITICAL", "Crit "), "ODD-2": ("CRITICAL", None)}
+              and detected == ["runner_budget"])
+    if valid is True and shapes:
+        ok("real review-budget.py: its state (finding history, severity_raw, detected_by, a STOP) "
+           "is schema-valid here")
+    else:
+        bad("real review-budget.py state", f"valid={valid} history={hist} raws={raws} detected={detected}")
+
+# 6. Same review_budget schema as the kernel's, apart from descriptions -------------------
+kschema = os.path.join(kroot, "schemas", "workflow-state.schema.json") if kroot else ""
+if not kschema or not os.path.isfile(kschema):
+    skip("review_budget schema equals the kernel's: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
+else:
+    def _nodesc(o):
+        if isinstance(o, dict):
+            return {k: _nodesc(v) for k, v in o.items() if k != "description"}
+        if isinstance(o, list):
+            return [_nodesc(x) for x in o]
+        return o
+    with open(kschema) as f:
+        kblock = json.load(f).get("properties", {}).get("review_budget")
+    with open(SCHEMA) as f:
+        dblock = json.load(f)["properties"].get("review_budget")
+    (ok if kblock is not None and _nodesc(kblock) == _nodesc(dblock) else bad)(
+        "schema: review_budget equals the kernel's workflow-state schema apart from descriptions")
 
 for d in TMP:
     shutil.rmtree(d, ignore_errors=True)
