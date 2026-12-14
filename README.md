@@ -129,6 +129,9 @@ is missing report SKIP rather than failing.
 # Validate completeness before release
 /conduct validate
 
+# Run the release-candidate gate now (the Phase 7 closeout runs it for STANDARD and MAJOR builds)
+/conduct rc
+
 # Reset (deletes conductor-state.json — irreversible)
 /conduct reset
 ```
@@ -241,6 +244,193 @@ no mandatory step can be skipped. Trigger with `/conduct workflow hardening` or
 enforcement, human-approval gates, and the git ratchet; the scripts return validated JSON the
 conductor persists. Verified structurally and at the Code Hardener `/api/v1` contract level.
 See `workflows/README.md` for authoring rules.
+
+## Release Candidate Gate (on by default)
+
+A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor runs
+`scripts/rc-gate.py` in the built project. The script creates a local annotated tag
+`vX.Y.Z-rc.N` (never pushed) only when all of these are present:
+
+- the tests pass with coverage recorded;
+- a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
+  Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
+  `gitleaks` and `trivy`;
+- a README, plus API docs when the project is an API;
+- the compliance report from `bpc report` (bulletproof-compliance);
+- no secrets finding and no open CRITICAL finding (from the attached scans, every page of Code
+  Hardener's findings, or the review budget's open items in `conductor-state.json`), unless the
+  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
+  A scan result's key ends with a hash of the flagged source lines, so an exception stops
+  matching when different code is flagged at the same place. The hash covers only the flagged
+  lines (at most 50) and the key holds the line number: a change elsewhere (a taint source above a
+  flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
+  matching and must be renewed (it fails closed). An exception that would match more
+  than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
+
+Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
+installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
+shows at least one passing test. The tests, scans and build run in a fresh checkout of the
+commit being tagged, outside the project, removed afterwards (also when the gate is stopped by
+SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object and hashed
+against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
+with the modes a `git checkout` gives them (the committed executable bit, less the umask) and
+their links, `core.autocrlf` changes nothing, and a Git LFS file stays its pointer. A commit with submodules is refused, because their content is not in the commit.
+The operator's `.venv/`, `venv/` and `node_modules/` are never used: the dependencies are installed
+fresh into the checkout from the committed lockfile, so the tests and the build get exactly what the
+commit pins and nothing of the working tree.
+
+- Node: the committed lockfile picks the package manager (package.json's `packageManager` decides
+  when there are several): `package-lock.json` or `npm-shrinkwrap.json` runs `npm ci`,
+  `pnpm-lock.yaml` runs `pnpm install --frozen-lockfile`, `yarn.lock` runs `yarn install
+  --immutable` (Yarn 2 and later, Plug'n'Play included) or `yarn install --frozen-lockfile`
+  (Yarn 1, which does not check a workspace's package.json against the lock, so a package it
+  installs at a version `yarn.lock` does not pin, or from a source the lock does not name, is
+  refused; a `file:` or `link:` dependency, which has no `resolved` line, matches by its pattern). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
+  Workspace packages are linked inside the checkout, so build them in the `test` script (or
+  before it in the same run). A package.json with dependencies but no such lockfile is refused.
+- Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
+  `--system-site-packages`, then the lock: `uv.lock` (`uv sync --locked`, which refuses a
+  `uv.lock` that no longer matches `pyproject.toml`, as `npm ci` does), `poetry.lock`
+  (`poetry install --no-root`), `pylock.toml` (`uv pip install`), or `requirements*.txt` files
+  that pin every requirement with `==` (or a hashed URL, or a relative path in the checkout; a
+  `--find-links` or index location must be an http(s) URL or a relative path in the checkout,
+  never an absolute path or one outside it); then the
+  checkout itself with `pip install --no-deps -e .` when it declares a build system (uv installs
+  it itself). A lock is required only when the project declares dependencies (`[project]`
+  dependencies or optional dependencies, `[dependency-groups]`, Poetry's tables, requirements
+  files, `install_requires`); one that declares none just gets the checkout installed. The
+  base interpreter's site-packages are the toolchain (pytest, coverage, build backends), not part
+  of the clean room: the environment's own site-packages come first (checked on every run), and
+  an import of an undeclared package that the base interpreter happens to provide is the
+  project's own choice. Run the gate with the Python the project targets. The fresh
+  environment's bin gets `pytest`, `py.test` and `coverage` shims (`python -m pytest`, ...)
+  when the lock installs none, so a bare `pytest` in a `test_command` runs the fresh interpreter.
+- An activated environment of the operator is never used: `VIRTUAL_ENV`, `CONDA_PREFIX` (and
+  the stacked `CONDA_PREFIX_1`, ...), `CONDA_DEFAULT_ENV`, `PYENV_VIRTUAL_ENV`, `POETRY_ACTIVE`,
+  `PIPENV_ACTIVE` and the like are not passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH`
+  for every install, test, build and scan is an allowlist, nothing else of the operator's `PATH`:
+  the fresh virtualenv's bin, the checkout's `node_modules/.bin`, a directory of the gate's own
+  with a link to each tool it resolved (git, node, the package manager, uv, poetry and the
+  scanners unless they live in a virtualenv, see below, the `test_command`'s and
+  `build_command`'s executable, and `python3` for the interpreter running the gate), then `/usr/bin:/bin:/usr/sbin:/sbin`. Each tool is looked up on
+  the operator's `PATH` skipping every directory inside the working tree, an activated
+  environment, or any other virtualenv or conda environment (a `pyvenv.cfg` or `conda-meta` at or
+  above it, for the `PATH` entry and for the tool's real path, so a pipx-style link into a
+  virtualenv is skipped too); a tool found only there is refused, naming where it was found. The
+  gate's own scanners, uv and poetry may live in such an environment (Homebrew and pipx install
+  them so): the gate runs them, but does not link them onto the tests' `PATH`. A `node_modules`, `package.json`, `pnpm-workspace.yaml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml` or `.pnp.cjs`/`.pnp.js` in
+  any directory above the gate's fresh checkout is refused before the install, naming it: node's
+  `require()` and npm's script `PATH` look in every parent's `node_modules`, a parent `package.json`
+  can be a Yarn workspace root (Yarn 1 would install there and ignore the committed `yarn.lock`),
+  pnpm takes a parent `pnpm-workspace.yaml` as its workspace, and Yarn reads `.yarnrc` (`yarn-path`),
+  `.yarnrc.yml` and `.npmrc` from every parent (set `TMPDIR` elsewhere if one is there). One that the
+  install, the tests or the build create there is refused too, and a Yarn 1 install must write
+  `node_modules/.yarn-integrity` in the checkout. A script that calls
+  another tool by name gets only these: list such tools (bare names, e.g. `jq`, `make`,
+  `docker`) in `.conductor/rc-gate.json`'s `extra_tools`, and each is resolved and linked the
+  same way (a name with a path is a config error). A test or build that exits 127 or prints
+  "command not found" is refused naming the missing command and this key. A `test_command` whose executable resolves
+  inside the working tree or such an environment, or any of whose arguments (a `sh -c` string
+  included) names a path inside an activated environment, is refused. The gate run by a conda
+  environment's python (its prefix has `conda-meta`, or is `$CONDA_PREFIX`) is refused: a
+  virtualenv made from that full installation would inherit its site-packages. Run `conda
+  deactivate` first, or run the gate with a python3 that is not a conda environment's.
+
+The installs run with the tests' environment (allowlisted variables, the empty `HOME`), may use
+the network, and run the lifecycle and build scripts the commit declares (committed content, the
+project's choice). A missing package manager, a failed install (its error is quoted) or an install
+that changes a committed file is refused under `tests`; the gate never falls back to the
+operator's directories. The package managers' caches are kept between runs in
+`$CONDUCTOR_RC_CACHE_DIR`, else `$XDG_CACHE_HOME/conductor-rc-gate` or
+`~/.cache/conductor-rc-gate`; `CONDUCTOR_RC_CACHE_DIR=none` gives each run an empty cache.
+npm checks every package against the lockfile's integrity hash (a corrupted cache entry is
+fetched again, never installed; `pnpm-lock.yaml` and `yarn.lock` carry integrity hashes too); pip checks downloads against the requirements file's
+`--hash` values, or the index's hash when there are none; uv checks downloads against `uv.lock`
+but trusts what is already unpacked in its cache. Whoever can write the cache directory is
+therefore trusted like the base interpreter. `CONDUCTOR_RC_INSTALL_TIMEOUT` (default 1800
+seconds) bounds each install step. The cost: each run installs the dependencies once (fast
+from a warm cache, slower on the first run or with `none`), and needs the package manager the
+lockfile names.
+
+For a Python project the checkout's import roots (`src/`, then the checkout) go first on
+`sys.path`, and before the tests run the gate checks where the project's modules resolve, in
+the same environment: one that resolves outside the checkout and its fresh environment (a stale
+copy in the base interpreter's site-packages) is refused with its path. For a namespace package
+only the project's own portion must be there; a dependency's portion of the same namespace
+elsewhere is fine, and the modules of the project's portion, and those its installed
+distribution lists, are checked in its place. The gate's own pytest run also drops every
+working-tree entry from `sys.path`. The run gets an empty `HOME`, empty npm user and global config, and
+`PREFIX` set to that home (Yarn 1 ignores npm's `globalconfig` and reads `<prefix>/etc/npmrc`), so
+neither `~/.npmrc` (`node-options`), `~/.yarnrc` (`yarn-path`) nor the node installation's global
+`npmrc` reaches the install or the tests; the project's committed `.npmrc` and `.yarnrc` still apply. `.conductor/rc-gate.json` is read from the commit, never from the working
+tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
+an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
+that apply to tracked files. It also refuses index entries flagged skip-worktree or
+assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes. An ignored file of the working tree is refused only where it
+can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
+other than the files the gate writes. Other ignored files (`.env`, `.venv/`, `node_modules/`,
+`__pycache__/`, `.pytest_cache/`, `.idea/`, `*.egg-info/`) cannot reach the checkout and are
+accepted. It checks the tree again after the tests and the build,
+and refuses if they changed a tracked file or left a file it does not accept, in the project or in
+the checkout (there, a new file is accepted only when the commit's `.gitignore` ignores it, the
+dependency install wrote it, or it is the coverage report or an artifact the gate reads; the
+installed `node_modules/` directories are not checked). The project's tests,
+coverage, build and scanners get an allowlisted environment (`PATH`, the locale, proxies,
+toolchain homes; never `PYTEST_*`, `PYTHON*`, `NODE_OPTIONS` or the gate's own credentials).
+coverage.py and pytest are imported before the project directory is on `sys.path`, so no project
+file can stand in for them.
+
+Committed scanner suppressions are not honoured. The local scans run with the gate's own settings:
+`gitleaks` with its default rules but without their global allowlist (which skips `*.gitleaks.toml`,
+lock files and `node_modules/`; the gate reads the default config from the gitleaks binary and
+drops that table), `--ignore-gitleaks-allow`, and no `.gitleaks.toml` or `.gitleaksignore` (it
+scans the history from an empty directory); `semgrep` with `--disable-nosem`,
+`--x-ignore-semgrepignore-files` and `--max-target-bytes=0` (files over 1 MB are scanned too);
+`trivy` with an empty `--config` and `--ignorefile`. The suppressions found in the commit are listed in a note and in
+`checks.suppressions`. Code Hardener's scanners run elsewhere and may honour them, so its scan
+counts for a category only when every suppression of that category (`suppression:<path>` or
+`suppression:<path>:<line>`) is listed as an exception; otherwise the local scanner runs for it.
+Code Hardener findings of every status count: `ignored`, `false_positive`, `deferred` and `fixed`
+are dispositions kept outside the tracked config, so only an exception waives one. A finding
+without an id refuses, and one without a severity counts as CRITICAL. A review-budget open item is
+closed only when its gate's findings history marks it resolved, which is what the review budget
+writes; any status other than `open` or `blocks_run` is refused. Code Hardener's findings are read
+5000 per page (its maximum). Its API has no stable order, so with more findings than that, rows can
+move between pages; the pages then do not add up and the gate refuses until a re-run reads them
+consistently.
+
+The empty `HOME` means tools find none of the operator's per-user state. rustup's `cargo` needs
+`RUSTUP_HOME` and `CARGO_HOME` exported (both are passed through), as Go needs `GOPATH`,
+`GOMODCACHE` and `GOCACHE` for its caches (`GOPROXY` and `GOPRIVATE` are not passed). A semgrep
+login is not visible, so Pro rules are not used: `CONDUCTOR_RC_SEMGREP_CONFIG` (default
+`p/default`) names the rules that run. trivy keeps its database in `$XDG_CACHE_HOME/trivy` or
+`~/.cache/trivy` of the operator, through `--cache-dir`. Tests that need the working tree's own
+`.git` metadata get the fresh checkout's, which is a detached worktree of the commit.
+
+**Threat model.** In scope: what is committed (the gate tests and scans exactly the tagged
+commit's bytes and refuses on its findings, its suppressions included), agent mistakes (stray,
+ignored or uncommitted files, edits hidden by index flags, whatever the operator's `.venv/`,
+`venv/` or `node_modules/` hold: the dependencies are installed fresh from the committed lockfile,
+and the import-origin check refuses a project module that resolves elsewhere), environment leakage
+(inherited variables, `HOME` config, user site-packages) and scanner suppressions. The lifecycle
+scripts an install runs are committed content, as is a `test_command` that reaches an
+environment indirectly (a `sh -c` string that builds the path, quotes it apart, encodes it or goes
+through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Out of scope: the operator's own wrapper scripts that start an environment's interpreter (pyenv- or asdf-style shims named in `extra_tools`), which are not detected (real binaries inside a virtualenv, conda or pipx environment are refused); system-wide package-manager config (Yarn 1's `/etc/yarnrc`, npm's built-in `npmrc` in its install directory); and a person who can edit `.git/config`,
+the refs, the base interpreter's site-packages or the package managers' cache directory locally,
+who can run `git tag` directly anyway. The cheap mitigations that still apply to them are the
+replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object
+checkout, the integrity checks of npm and pip, the import-origin check and the
+recheck after the run.
+
+On success it writes SLSA v1 provenance for the commit, the build inputs and every artifact
+digest to `compliance-evidence/attestations/<tag>.intoto.jsonl`. It writes the evidence and an
+`rc-manifest.json` of their digests to `.conductor/rc/<tag>/`. The level reached is **SLSA Build
+L1**: Build L2 needs provenance signed by a hosted build platform, so the gate does not claim it.
+`/conduct rc` runs the same gate on demand. Rules and the remediation loop are in
+[`commands/conduct.md`](commands/conduct.md), "Release Candidate Gate". Optional per-project
+settings (`test_command`, `coverage_report`, `min_coverage`, `api`, `build_command`, `artifacts`, `extra_tools`)
+go in `.conductor/rc-gate.json`.
 
 ## Hookify Enforcement (operator-authored, not shipped)
 
@@ -494,6 +684,10 @@ session start and on every request) that only a development-mode Code Hardener a
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `CONDUCTOR_KERNEL_ROOT` | — | Absolute path to the installed `conductor-kernel` plugin directory. Required by `/conduct refresh-skill-index`, `skill publish`, `promote-skill` and `promote-skill-patch` and by the code-mode dispatch path, which run kernel scripts from `$CONDUCTOR_KERNEL_ROOT/scripts/`; they stop with an error naming the variable when it is unset. |
+| `CONDUCTOR_RC_SIGNING_KEY` | — | Path to an Ed25519 or ECDSA private key (PEM). When set, the release-candidate gate signs its provenance with it and publishes the public half beside the evidence; a key it cannot use refuses the tag. `CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE` unlocks an encrypted key. Unset means unsigned provenance. |
+| `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
+| `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
+| `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 

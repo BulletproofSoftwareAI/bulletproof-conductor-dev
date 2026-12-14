@@ -1,0 +1,2209 @@
+#!/usr/bin/env python3
+"""test-rc-gate.py — the release-candidate gate tags only a complete build, and names what is missing.
+
+THE HOLE. A conductor build never produced a tagged release candidate, provenance or a security
+scan of the project it built: Phase 6 "Deployment & Release" is optional and nothing at the end of
+a build checks tests, coverage, scans, docs or the compliance report.
+
+THE FIX UNDER TEST. scripts/rc-gate.py, run at the end of every STANDARD/MAJOR build:
+  - a complete fixture project gets a local annotated tag vX.Y.Z-rc.N on its HEAD, a DSSE/in-toto
+    SLSA provenance statement in compliance-evidence/attestations/ whose subject digests match the
+    artifacts, and rc-manifest.json whose digest the tag message carries;
+  - a fixture missing exactly one item (tests, coverage, each scan category, README, API docs, the
+    compliance report, a clean tree, a version, a git repository) is refused with exit 1, that item
+    and only that item named, and no tag and no provenance left behind;
+  - a missing scanner or bpc is a recorded gap, never a pass; Code Hardener's recorded scan covers
+    the categories its scanners ran;
+  - provenance is signed when CONDUCTOR_RC_SIGNING_KEY is set, and the signature verifies;
+  - credentials in the origin URL never reach the provenance.
+
+The scanners, npm and bpc are stand-ins on a private PATH (tests must not depend on network rule
+downloads); pytest and coverage.py are real and must be importable by this interpreter.
+
+Usage: python3 tests/test-rc-gate.py
+Exit 0 = all pass.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GATE = ROOT / "scripts" / "rc-gate.py"
+PASS = FAIL = 0
+
+
+def rec(name: str, ok: bool, detail: str = "") -> None:
+    global PASS, FAIL
+    if ok:
+        PASS += 1
+        print(f"PASS: {name}")
+    else:
+        FAIL += 1
+        print(f"FAIL: {name} {detail}")
+
+
+FAKE_SCANNER = r'''#!/usr/bin/env python3
+import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
+name = os.path.basename(sys.argv[0])
+if opt("FAKE_ARGV_LOG"):
+    with open(opt("FAKE_ARGV_LOG"), "a") as fh:
+        files = {f: open(sys.argv[sys.argv.index(f) + 1]).read() for f in ("--config", "--ignorefile")
+                 if f in sys.argv and os.path.isfile(sys.argv[sys.argv.index(f) + 1])}
+        fh.write(json.dumps({"tool": name, "argv": sys.argv[1:], "cwd": os.getcwd(), "files": files,
+                             "git_dir": os.environ.get("GIT_DIR")}) + "\n")
+code = int(opt("FAKE_" + name.upper() + "_EXIT", "0"))
+if code:
+    print(name + ": simulated failure"); sys.exit(code)
+args = sys.argv[1:]
+out = None
+for flag in ("--output", "--report-path"):
+    if flag in args:
+        out = args[args.index(flag) + 1]
+results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}}] if name == "semgrep" else []
+if opt("FAKE_" + name.upper() + "_RESULTS"):
+    results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
+with open(out, "w") as fh:
+    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
+side = [a.split("=", 1)[1] for a in args if a.startswith("--json-output=")]
+if side:
+    def where(r):
+        ph = ((r.get("locations") or [{}])[0] or {}).get("physicalLocation") or {}
+        return str((ph.get("artifactLocation") or {}).get("uri") or ""), (ph.get("region") or {}).get("startLine") or 0
+    with open(side[0], "w") as fh:
+        json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
+                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results]}, fh)
+''' + ('# What the gitleaks binary embeds: its default config, with a global allowlist the gate leaves out.\n'
+       '_EMBEDDED = """title = "gitleaks config"\nminVersion = "v8.0.0"\n\n[allowlist]\n'
+       'description = "global allow lists"\npaths = ["package-lock[.]json"]\n\n[[rules]]\n'
+       'id = "generic-api-key"\ndescription = "Generic API key"\nregex = "key[0-9]{8}"\n' + chr(12) + '"""\n')
+
+FAKE_BPC = r'''#!/usr/bin/env python3
+import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
+args = sys.argv[1:]
+code = int(opt("FAKE_BPC_EXIT", "0"))
+if code:
+    print("bpc: no conductor evidence for any build", file=sys.stderr); sys.exit(code)
+path = args[args.index("--path") + 1]
+fmt = args[args.index("--format") + 1]
+out = args[args.index("--out") + 1]
+att = os.path.join(path, "compliance-evidence", "attestations")
+seen = sorted(os.listdir(att)) if os.path.isdir(att) else []
+if fmt == "json":
+    with open(out, "w") as fh:
+        json.dump({"summary": {"pass": 9, "fail": 1, "no_evidence": 3}, "attestations_seen": seen,
+                   "yardstick": [{"framework": "nist-ssdf-1.1", "verdict": "gap"}]}, fh)
+else:
+    with open(out, "w") as fh:
+        fh.write("# Build compliance report\n")
+'''
+
+FAKE_NPM = r'''#!/usr/bin/env python3
+import json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
+name = os.path.basename(sys.argv[0])  # npm, pnpm or yarn
+if opt("FAKE_INSTALL_LOG"):
+    with open(opt("FAKE_INSTALL_LOG"), "a") as fh:
+        fh.write(json.dumps({"tool": name, "argv": sys.argv[1:], "cwd": os.getcwd(), "env": {
+            k: os.environ.get(k) for k in ("npm_config_cache", "npm_config_store_dir", "YARN_CACHE_FOLDER",
+                                           "COREPACK_HOME", "HOME", "PREFIX", "npm_config_userconfig",
+                                           "npm_config_globalconfig")}}) + "\n")
+if sys.argv[1:2] == ["--version"]:
+    print(opt("FAKE_YARN_VERSION", "4.5.0")); sys.exit(0)
+if sys.argv[1:2] in (["ci"], ["install"]):
+    if opt("FAKE_PM_INSTALL_FAIL"):
+        print("npm error code E404"); print("npm error 404 Not Found - GET https://registry.example/x"); sys.exit(1)
+    for link, target in json.loads(opt("FAKE_PM_LINKS", "{}")).items():
+        os.makedirs(os.path.dirname(link) or ".", exist_ok=True)
+        os.symlink(target, link)
+    for rel, body in json.loads(opt("FAKE_PM_FILES", "{}")).items():
+        os.makedirs(os.path.dirname(rel) or ".", exist_ok=True)
+        open(rel, "w").write(body)
+    sys.exit(0)
+if sys.argv[1:2] != ["test"]:
+    sys.exit(2)
+user, glob = os.environ.get("npm_config_userconfig"), os.environ.get("npm_config_globalconfig")
+if user and glob and os.path.realpath(user) == os.path.realpath(glob):
+    # what npm 11 does with one file as both its user and its global config
+    print(f'npm error double-loading config "{glob}" as "global", previously loaded as "user"')
+    sys.exit(1)
+need = [n for n in opt("FAKE_NPM_NEEDS", "").split(",") if n]
+if any(not os.path.exists(n) for n in need):
+    print("1 failing"); sys.exit(1)  # what a test that requires these files sees without them
+npmrc = os.path.join(os.environ.get("HOME", ""), ".npmrc")
+if opt("FAKE_NPM_PASS_IF_HOME_NPMRC") and os.path.exists(npmrc):
+    pass  # what a node-options --require hook from ~/.npmrc could do: turn the failing run into a pass
+elif opt("FAKE_NPM_EXIT"):
+    print("1 failing"); sys.exit(int(opt("FAKE_NPM_EXIT")))
+if not opt("FAKE_NPM_NO_COVERAGE"):
+    os.makedirs("coverage", exist_ok=True)
+    with open("coverage/lcov.info", "w") as fh:
+        fh.write("TN:\nSF:src/index.js\nLF:10\nLH:8\nend_of_record\n")
+print(opt("FAKE_NPM_SUMMARY", "2 passing"))
+'''
+
+# uv: `uv sync` into UV_PROJECT_ENVIRONMENT (FAKE_UV_FILES are written into its site-packages), `uv pip install`.
+FAKE_UV = r'''#!/usr/bin/env python3
+import glob, json, os, sys
+CTRL_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "control.json")
+CTRL = json.load(open(CTRL_PATH)) if os.path.exists(CTRL_PATH) else {}
+def opt(k, d=None):
+    return CTRL.get(k, os.environ.get(k, d))
+if opt("FAKE_INSTALL_LOG"):
+    with open(opt("FAKE_INSTALL_LOG"), "a") as fh:
+        fh.write(json.dumps({"tool": "uv", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": {
+            k: os.environ.get(k) for k in ("UV_CACHE_DIR", "UV_PROJECT_ENVIRONMENT", "UV_NO_CONFIG", "HOME",
+                                           "VIRTUAL_ENV", "PIP_CONFIG_FILE")}}) + "\n")
+if opt("FAKE_UV_FAIL"):
+    print("error: The lockfile at `uv.lock` needs to be updated, but `--frozen` was provided."); sys.exit(2)
+if sys.argv[1:2] == ["sync"]:
+    venv = os.environ.get("UV_PROJECT_ENVIRONMENT")
+    files = json.loads(opt("FAKE_UV_FILES", "{}"))
+    if venv and files:
+        site = glob.glob(os.path.join(venv, "lib", "python*", "site-packages"))[0]
+        for rel, body in files.items():
+            os.makedirs(os.path.dirname(os.path.join(site, rel)), exist_ok=True)
+            open(os.path.join(site, rel), "w").write(body)
+    sys.exit(0)
+sys.exit(0 if sys.argv[1:3] == ["pip", "install"] else 2)
+'''
+
+CORRUPTING_OPENSSL = r'''#!/usr/bin/env python3
+import os, subprocess, sys
+args = sys.argv[1:]
+rc = subprocess.call([os.environ["REAL_OPENSSL"], *args])
+if rc == 0 and "-sign" in args and "-out" in args:
+    out = args[args.index("-out") + 1]
+    data = bytearray(open(out, "rb").read())
+    data[0] ^= 0xFF
+    open(out, "wb").write(bytes(data))
+sys.exit(rc)
+'''
+
+README = "# Fixture API\n\n" + ("This service shortens URLs. Install it with pip, run it with uvicorn, and test it "
+                                "with pytest. Configuration comes from environment variables. ") * 3 + "\n"
+
+
+class Env:
+    """A private PATH with only the tools the gate may use, plus the stand-ins chosen per test."""
+
+    def __init__(self, base: Path):
+        self.base = base
+        self.sysbin = base / "sysbin"
+        self.fakebin = base / "fakebin"
+        self.sysbin.mkdir()
+        self.fakebin.mkdir()
+        # git and openssl for the gate; bash, curl, mktemp, cat and rm for the Code Hardener helper.
+        for tool in ("git", "openssl", "bash", "curl", "mktemp", "cat", "rm"):
+            found = shutil.which(tool)
+            if found:
+                (self.sysbin / tool).symlink_to(found)
+        (self.sysbin / "python3").symlink_to(sys.executable)
+        self.home = base / "home"
+        self.home.mkdir()
+
+    def fakes(self, *names: str) -> None:
+        """The stand-ins `names`, plus a fake uv (every fixture commits a uv.lock); a test that wants the real
+        uv links it over the fake."""
+        for p in self.fakebin.iterdir():
+            p.unlink()
+        for n in (*names, *(() if "uv" in names else ("uv",))):
+            body = {"bpc": FAKE_BPC, "npm": FAKE_NPM, "pnpm": FAKE_NPM, "yarn": FAKE_NPM, "uv": FAKE_UV}.get(
+                n, FAKE_SCANNER)
+            p = self.fakebin / n
+            p.write_text(body)
+            p.chmod(0o755)
+
+    def environ(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "PATH": f"{self.fakebin}:{self.sysbin}",
+            "HOME": str(self.home),
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            "LANG": "C.UTF-8",
+        }
+        env.update(extra or {})
+        return env
+
+
+ALL_FAKES = ("semgrep", "gitleaks", "trivy", "bpc")
+ATT = "compliance-evidence/attestations"
+
+
+def git(env: Env, repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, env=env.environ(), check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True).stdout
+
+
+def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
+                 tests: bool = True, readme: str | None = README, api_doc: bool = True,
+                 state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
+    repo = env.base / name
+    (repo / "tests").mkdir(parents=True)
+    deps = '"fastapi>=0.110"' if api else '"rich>=13"'
+    ver = f'version = "{version}"\n' if version else ""
+    (repo / "pyproject.toml").write_text(f'[project]\nname = "{name}"\n{ver}dependencies = [{deps}]\n')
+    (repo / "app.py").write_text("def shorten(url):\n    return url[:8]\n\n\ndef unused():\n    return 1\n")
+    if tests:
+        expect = "'nope'" if failing else "'https://'"
+        (repo / "tests" / "test_app.py").write_text(
+            "import sys, os\nsys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))\nimport app\n\n\n"
+            f"def test_shorten():\n    assert app.shorten('https://example.com') == {expect}\n")
+    if readme is not None:
+        (repo / "README.md").write_text(readme)
+    if api_doc:
+        (repo / "docs").mkdir()
+        (repo / "docs" / "API.md").write_text("# API\n\nPOST /links creates a short link.\n")
+    st = {"project_name": name, "initiated_at": "2026-12-11T00:00:00Z", "tier": "STANDARD",
+          "governance": {"audit_session_id": "c0ffee00-0000-4000-8000-00000000b11d"}}
+    st.update(state or {})
+    (repo / "conductor-state.json").write_text(json.dumps(st, indent=2))
+    # The project declares a dependency, so it commits a lock: the gate installs from it (the fake uv by default).
+    (repo / "uv.lock").write_text('version = 1\nrequires-python = ">=3.9"\n')
+    for rel, body in (extra or {}).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], env=env.environ(), check=True)
+    git(env, repo, "add", "-A")
+    git(env, repo, "commit", "-qm", "fixture")
+    return repo
+
+
+def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
+         python: str | None = None) -> tuple[int, dict]:
+    (env.fakebin / "control.json").write_text(json.dumps({k: v for k, v in (extra or {}).items()
+                                                          if k.startswith("FAKE_")}))
+    proc = subprocess.run([python or sys.executable, str(GATE), "--project", str(repo), "--format", "json", *args],
+                          env=env.environ(extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          timeout=600)
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError:
+        result = {"_stdout": proc.stdout, "_stderr": proc.stderr}
+    return proc.returncode, result
+
+
+def ckey(base: str, flagged: str) -> str:
+    """A SARIF finding key: base (sarif:<tool>:<rule>@<path>:<line>...) and the hash of the flagged lines."""
+    import hashlib
+    return base + "#" + hashlib.sha256(flagged.encode()).hexdigest()[:16]
+
+
+def tags(env: Env, repo: Path) -> list[str]:
+    if not (repo / ".git").exists():
+        return []
+    return git(env, repo, "tag", "--list").split()
+
+
+def attestations(repo: Path) -> list[str]:
+    d = repo / "compliance-evidence" / "attestations"
+    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+
+def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, extra: dict[str, str] | None = None,
+                   also: tuple[str, ...] = ()) -> None:
+    """Refused naming exactly `item` (and the `also` items after it), with `needle` in item's detail."""
+    rc, res = gate(env, repo, extra)
+    items = [m.get("item") for m in res.get("missing", [])]
+    detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == item)
+    rec(f"{label}: refused (exit 1) naming exactly {[item, *also]!r}",
+        rc == 1 and items == [item, *also] and res.get("status") == "refused", f"rc={rc} missing={res.get('missing')}"
+        + (f" out={res}" if "missing" not in res else ""))
+    rec(f"{label}: the refusal says why ({needle!r})", needle in detail, f"detail={detail!r}")
+    rec(f"{label}: no tag and no provenance left behind", tags(env, repo) == [] and attestations(repo) == [],
+        f"tags={tags(env, repo)} att={attestations(repo)}")
+
+
+class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
+    scanners: list[dict] = []
+    status = "completed"
+    commit: str | None = None
+    findings: list[dict] = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+    page_cap = 50          # the most findings one page returns, whatever limit asks
+    total_override: int | None = None
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_GET(self):
+        if self.path in ("/health",):
+            body = {"status": "healthy"}
+        elif self.path == "/api/v1/scans/scan-42":
+            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "commit": self.commit,
+                             "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+                             "scannerResults": self.scanners}}
+        elif self.path.startswith("/api/v1/scans/scan-42/findings"):
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            limit = min(int(q.get("limit", ["50"])[0]), self.page_cap)
+            page = int(q.get("page", ["1"])[0])
+            status = q.get("status", ["open"])[0]
+            rows = [f for f in self.findings if status == "all" or f.get("status", "open") == status]
+            total = len(rows) if self.total_override is None else self.total_override
+            body = {"data": rows[(page - 1) * limit:page * limit],
+                    "meta": {"page": page, "limit": limit, "total": total, "totalPages": -(-total // limit)}}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def main() -> int:
+    try:
+        import coverage  # noqa: F401
+        import pytest  # noqa: F401
+    except ImportError:
+        print("FAIL: pytest and coverage must be importable by this interpreter (pip install pytest coverage)")
+        return 1
+    if not GATE.is_file():
+        rec("scripts/rc-gate.py exists", False, "missing")
+        print(f"\nRESULT: {PASS} passed, {FAIL} failed")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="rc-gate-test-") as tmp:
+        env = Env(Path(tmp))
+
+        # ---- the complete fixture is tagged ----
+        env.fakes(*ALL_FAKES)
+        repo = make_project(env, "complete")
+        git(env, repo, "remote", "add", "origin", "https://ci-user:s3cr3t-token@example.invalid/org/complete.git")
+        head = git(env, repo, "rev-parse", "HEAD").strip()
+        rc, res = gate(env, repo)
+        rec("complete fixture: tagged (exit 0)", rc == 0 and res.get("status") == "tagged",
+            f"rc={rc} missing={res.get('missing')} res={str(res)[:400]}")
+        rec("complete fixture: tag is v1.2.3-rc.1", tags(env, repo) == ["v1.2.3-rc.1"], f"tags={tags(env, repo)}")
+        kind = git(env, repo, "cat-file", "-t", "v1.2.3-rc.1").strip() if tags(env, repo) else ""
+        target = git(env, repo, "rev-parse", "v1.2.3-rc.1^{commit}").strip() if tags(env, repo) else ""
+        rec("complete fixture: the tag is annotated and points at HEAD", kind == "tag" and target == head,
+            f"kind={kind} target={target} head={head}")
+        att = repo / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+        envelope = json.loads(att.read_text()) if att.is_file() else {}
+        statement = json.loads(base64.b64decode(envelope.get("payload", "e30="))) if envelope else {}
+        rec("provenance: DSSE envelope with an in-toto statement and a SLSA v1 predicate",
+            envelope.get("payloadType") == "application/vnd.in-toto+json"
+            and statement.get("_type") == "https://in-toto.io/Statement/v1"
+            and statement.get("predicateType") == "https://slsa.dev/provenance/v1", f"envelope={str(envelope)[:200]}")
+        ev = repo / (res.get("evidence_dir") or "missing")
+        subj = {s["name"]: s["digest"]["sha256"] for s in statement.get("subject", [])}
+        src = ev / "complete-v1.2.3-rc.1.src.tar"
+        import hashlib
+        rec("provenance: the subject digest is the source archive's sha256",
+            src.is_file() and subj.get(src.name) == hashlib.sha256(src.read_bytes()).hexdigest(), f"subj={subj}")
+        pred = statement.get("predicate", {})
+        deps = pred.get("buildDefinition", {}).get("resolvedDependencies", [])
+        rec("provenance: build inputs carry the commit and pyproject.toml digest",
+            any(d.get("digest", {}).get("gitCommit") == head for d in deps)
+            and any(d.get("name") == "pyproject.toml" for d in deps), f"deps={deps}")
+        byproducts = [b["name"] for b in pred.get("runDetails", {}).get("byproducts", [])]
+        rec("provenance: byproducts include the test log, coverage and every scan report",
+            any(b.endswith("tests-python.log") for b in byproducts)
+            and any(b.endswith("coverage-python.json") for b in byproducts)
+            and all(any(b.endswith(f"scans/{t}.sarif") for b in byproducts) for t in ("semgrep", "gitleaks", "trivy")),
+            f"byproducts={byproducts}")
+        rec("provenance: the invocation id is the conductor build id",
+            pred.get("runDetails", {}).get("metadata", {}).get("invocationId") == "c0ffee00-0000-4000-8000-00000000b11d")
+        rec("provenance: credentials in the origin URL never reach it",
+            att.is_file() and "s3cr3t" not in att.read_text() and "s3cr3t" not in base64.b64decode(envelope.get("payload", "")).decode()
+            and "example.invalid/org/complete.git" in json.dumps(statement), "")
+        rec("provenance: unsigned without a key, and the level stated is SLSA Build L1, not L2",
+            envelope.get("signatures") == [] and res.get("checks", {}).get("provenance", {}).get("slsa_build_level") == 1
+            and "Build L2 needs" in res.get("checks", {}).get("provenance", {}).get("slsa_note", ""),
+            f"prov={res.get('checks', {}).get('provenance')}")
+        comp = json.loads((ev / "compliance-report.json").read_text()) if (ev / "compliance-report.json").is_file() else {}
+        rec("compliance: bpc report ran after the provenance was written, so it sees it",
+            comp.get("attestations_seen") == ["v1.2.3-rc.1.intoto.jsonl"], f"comp={comp}")
+        tests = res.get("checks", {}).get("tests", [])
+        rec("tests: pytest ran under coverage and the coverage figure is recorded",
+            len(tests) == 1 and tests[0].get("passed") and isinstance(tests[0].get("coverage_percent"), float)
+            and tests[0].get("counts", {}).get("passed") == 1, f"tests={tests}")
+        manifest = ev / "rc-manifest.json"
+        msg = git(env, repo, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("manifest: the tag message carries the manifest's sha256",
+            manifest.is_file() and hashlib.sha256(manifest.read_bytes()).hexdigest() in msg, f"msg={msg!r}")
+        mf = json.loads(manifest.read_text()) if manifest.is_file() else {}
+        rec("manifest: every listed file's digest matches",
+            mf.get("files") and all(hashlib.sha256((repo / f["path"]).read_bytes()).hexdigest() == f["sha256"]
+                                    for f in mf["files"]), "")
+        rec("state patch: release_candidate records the tag for the conductor to write",
+            res.get("state_patch", {}).get("release_candidate", {}).get("tag") == "v1.2.3-rc.1"
+            and res["state_patch"]["release_candidate"]["status"] == "tagged", f"{res.get('state_patch')}")
+        try:
+            import jsonschema
+            schema = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())
+            state = json.loads((ROOT / "tests" / "fixtures" / "gates" / "phase2-gates-pass.json").read_text())
+            state.update(res.get("state_patch", {}))
+            jsonschema.validate(state, schema)
+            rec("state patch: a state carrying it validates against schemas/conductor-state.schema.json", True)
+        except ImportError:
+            print("SKIP: jsonschema not importable; state patch not validated against the schema")
+        except Exception as exc:  # jsonschema.ValidationError and friends
+            rec("state patch: a state carrying it validates against schemas/conductor-state.schema.json", False,
+                str(exc)[:300])
+        rc2, res2 = gate(env, repo)
+        rec("a second run on the same version tags v1.2.3-rc.2 (gate output does not dirty the tree)",
+            rc2 == 0 and res2.get("tag") == "v1.2.3-rc.2", f"rc={rc2} missing={res2.get('missing')}")
+
+        # ---- each missing item is refused, by name ----
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "failing test", make_project(env, "failing", failing=True), "tests", "1 failed")
+        expect_refused(env, "no tests", make_project(env, "notests", tests=False), "tests", "collected no tests")
+        expect_refused(env, "no coverage", make_project(env, "nocov", extra={
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('1 passed in 0.01s')"]})}),
+            "coverage", "names no coverage_report")
+        expect_refused(env, "coverage below min_coverage", make_project(env, "lowcov", extra={
+            ".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})}), "coverage", "below min_coverage")
+        expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
+        expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
+                       "characters of text")
+        expect_refused(env, "API without API docs", make_project(env, "noapidoc", api_doc=False), "api_docs",
+                       "depends on fastapi")
+        expect_refused(env, "no version", make_project(env, "nover", version=None), "version", "no version")
+        dirty = make_project(env, "dirty")
+        (dirty / "app.py").write_text("def shorten(url):\n    return url[:8]  # edited\n")
+        expect_refused(env, "uncommitted change", dirty, "clean_tree", "app.py")
+        nogit = env.base / "nogit"
+        nogit.mkdir()
+        (nogit / "README.md").write_text(README)
+        expect_refused(env, "not a git repository", nogit, "git", "not a git repository")
+
+        env.fakes("gitleaks", "trivy", "bpc")
+        expect_refused(env, "semgrep not installed", make_project(env, "nosast"), "scan_sast",
+                       "semgrep: not installed")
+        env.fakes("semgrep", "trivy", "bpc")
+        expect_refused(env, "gitleaks not installed", make_project(env, "nosecrets"), "scan_secrets",
+                       "gitleaks: not installed")
+        env.fakes("semgrep", "gitleaks", "bpc")
+        expect_refused(env, "trivy not installed", make_project(env, "nodeps"), "scan_dependencies",
+                       "trivy: not installed")
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "scanner fails", make_project(env, "sastfail"), "scan_sast", "failed (exit 2)",
+                       {"FAKE_SEMGREP_EXIT": "2"})
+        env.fakes("semgrep", "gitleaks", "trivy")
+        expect_refused(env, "bpc not installed", make_project(env, "nobpc"), "compliance_report",
+                       "bpc is not on PATH")
+        env.fakes(*ALL_FAKES)
+        expect_refused(env, "bpc finds no evidence", make_project(env, "bpcfail"), "compliance_report",
+                       "found no build evidence", {"FAKE_BPC_EXIT": "3"})
+
+        # ---- a project that is not an API needs no API docs ----
+        rc, res = gate(env, make_project(env, "notapi", api=False, api_doc=False))
+        rec("a non-API project without API docs is tagged", rc == 0 and res.get("tag") == "v1.2.3-rc.1",
+            f"rc={rc} missing={res.get('missing')}")
+
+        # ---- a TypeScript/JS project: npm test with coverage ----
+        pkg = json.dumps({"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run --coverage"}})
+        node = make_project(env, "nodeproj", api=False, api_doc=False, tests=False,
+                            extra={"package.json": pkg})
+        (node / "pyproject.toml").unlink()
+        git(env, node, "commit", "-qam", "node only")
+        env.fakes(*ALL_FAKES, "npm")
+        rc, res = gate(env, node)
+        suites = res.get("checks", {}).get("tests", [])
+        rec("node project: npm test with an LCOV report is tagged v0.4.0-rc.1 with 80% coverage",
+            rc == 0 and res.get("tag") == "v0.4.0-rc.1" and suites and suites[0].get("coverage_percent") == 80.0,
+            f"rc={rc} missing={res.get('missing')} suites={suites}")
+        node2 = make_project(env, "nodenocov", api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+        (node2 / "pyproject.toml").unlink()
+        git(env, node2, "commit", "-qam", "node only")
+        expect_refused(env, "node project without coverage", node2, "coverage", "wrote no coverage report",
+                       {"FAKE_NPM_NO_COVERAGE": "1"})
+
+        # ---- Code Hardener's recorded scan covers the categories its scanners ran ----
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCodeHardener)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        ch_env = {"CODEHARDENER_URL": f"http://127.0.0.1:{server.server_address[1]}"}
+        hard = {"hardening": {"status": "completed", "lastScanId": "scan-42"}}
+
+        def ch_project(name: str, extra: dict[str, str] | None = None) -> Path:
+            """A project whose HEAD is the commit the fake Code Hardener scan records."""
+            p = make_project(env, name, state=hard, extra=extra)
+            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+            FakeCodeHardener.status = "completed"
+            return p
+
+        try:
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            rc, res = gate(env, ch_project("chfull"), ch_env)
+            covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+            rec("Code Hardener scan of the tagged commit covering all three categories is enough without local scanners",
+                rc == 0 and set(covered) == {"sast", "secrets", "dependencies"}
+                and all(v == "codehardener scan scan-42" for v in covered.values()),
+                f"rc={rc} missing={res.get('missing')} covered={covered}")
+            env.fakes("gitleaks", "trivy", "bpc")
+            p = ch_project("chrunning")
+            FakeCodeHardener.status = "running"
+            expect_refused(env, "Code Hardener scan not completed", p, "scan_sast", "not completed", ch_env)
+            p = ch_project("chothercommit")
+            FakeCodeHardener.commit = "0" * 40
+            expect_refused(env, "Code Hardener scan of another commit", p, "scan_sast", "not the tagged commit", ch_env)
+            p = ch_project("chnocommit")
+            FakeCodeHardener.commit = None
+            expect_refused(env, "Code Hardener scan that records no commit", p, "scan_sast", "records no commit",
+                           ch_env)
+            env.fakes("bpc")
+            FakeCodeHardener.scanners = [{"scanner": "opengrep", "status": "success"},
+                                         {"scanner": "gitleaks", "status": "success"},
+                                         {"scanner": "trivy", "status": "skipped"}]
+            expect_refused(env, "Code Hardener skipped trivy and none is installed",
+                           ch_project("chpartial"), "scan_dependencies", "trivy: not installed", ch_env)
+            env.fakes("trivy", "bpc")
+            rc, res = gate(env, ch_project("chplustrivy"), ch_env)
+            covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+            rec("a local scanner fills the category Code Hardener did not cover",
+                rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
+                f"rc={rc} covered={covered} missing={res.get('missing')}")
+            env.fakes("gitleaks", "trivy", "bpc")
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "high", "scanner": "trivy"} for i in range(55)] \
+                + [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
+                           "secret_findings", "codehardener:s1", ch_env)
+            FakeCodeHardener.total_override = 60
+            env.fakes(*ALL_FAKES)  # its scan is then not used: the local scanners cover the categories
+            expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
+                           "critical_findings", "not the stated total 60", ch_env)
+            FakeCodeHardener.total_override = None
+            # Review 4: a finding without an id is refused, not dropped; a missing severity is CRITICAL; a
+            # disposition (ignored, false_positive, ...) made in Code Hardener waives nothing. When the findings
+            # cannot all be read, the scan is not used and the local scanners cover the categories.
+            for label, name, finding, local, needle in (
+                    ("a Code Hardener finding without an id", "chnoid",
+                     {"severity": "critical", "scanner": "opengrep"}, True, "have no id"),
+                    ("a Code Hardener secrets finding whose id is null", "chnullid",
+                     {"id": None, "severity": "medium", "scanner": "gitleaks"}, True, "have no id"),
+                    ("a Code Hardener finding with no severity", "chnosev", {"id": "n1", "scanner": "opengrep"},
+                     False, "codehardener:n1 (severity not stated"),
+                    ("a CRITICAL Code Hardener finding marked ignored in Code Hardener", "chignored",
+                     {"id": "ig1", "severity": "critical", "scanner": "opengrep", "status": "ignored"},
+                     False, "codehardener:ig1 (Code Hardener status ignored: not a waiver)")):
+                FakeCodeHardener.findings = [finding]
+                env.fakes(*(ALL_FAKES if local else ("bpc",)))
+                expect_refused(env, label, ch_project(name), "critical_findings", needle, ch_env)
+            # A committed suppression Code Hardener's scanners may honour: its scan does not count for that
+            # category unless the suppression is excepted (the local scanner, which honours none, is missing here).
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+            env.fakes("semgrep", "trivy", "bpc")
+            allow = {"tool.py": "VALUE = 'fixture'  # gitleaks:allow\n"}
+            expect_refused(env, "a committed gitleaks:allow with only Code Hardener scanning secrets",
+                           ch_project("chsuppressed", allow), "scan_secrets", "suppression:tool.py:1", ch_env)
+            p = ch_project("chsuppressexcepted", {**allow, ".conductor/rc-gate.json": json.dumps({"exceptions": [
+                {"finding": "suppression:tool.py:1", "reason": "fixture string, reviewed"}]})})
+            rc, res = gate(env, p, ch_env)
+            applied = res.get("checks", {}).get("exceptions", {}).get("applied", [])
+            rec("the same suppression listed as an exception: Code Hardener's scan counts, the exception is recorded",
+                rc == 0 and res.get("checks", {}).get("scans", {}).get("covered", {}).get("secrets")
+                == "codehardener scan scan-42" and [(a.get("finding"), a.get("kinds")) for a in applied]
+                == [("suppression:tool.py:1", "suppression")], f"rc={rc} missing={res.get('missing')} {applied}")
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+            env.fakes("gitleaks", "trivy", "bpc")
+            expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
+                           "hardening.lastScanId", ch_env)
+        finally:
+            server.shutdown()
+
+        # ---- signed provenance ----
+        env.fakes(*ALL_FAKES)
+        key = env.base / "signing.pem"
+        kgen = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key)],
+                              env=env.environ(), capture_output=True)
+        if kgen.returncode != 0:
+            rec("openssl can make an Ed25519 key for the signing test", False, kgen.stderr.decode()[-200:])
+        else:
+            signed = make_project(env, "signed")
+            rc, res = gate(env, signed, {"CONDUCTOR_RC_SIGNING_KEY": str(key)})
+            att = signed / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+            envelope = json.loads(att.read_text()) if att.is_file() else {}
+            sigs = envelope.get("signatures") or []
+            ok = False
+            if rc == 0 and len(sigs) == 1:
+                payload = base64.b64decode(envelope["payload"])
+                t = b"application/vnd.in-toto+json"
+                pae = b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload)
+                (env.base / "pae").write_bytes(pae)
+                (env.base / "sig").write_bytes(base64.b64decode(sigs[0]["sig"]))
+                pub = signed / res["evidence_dir"] / "provenance-signing-key.pub.pem"
+                v = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin", "-in",
+                                    str(env.base / "pae"), "-sigfile", str(env.base / "sig")],
+                                   env=env.environ(), capture_output=True)
+                ok = v.returncode == 0
+            rec("signed provenance: the DSSE signature verifies against the published public key", ok,
+                f"rc={rc} sigs={sigs} missing={res.get('missing')}")
+            rec("signed provenance: still SLSA Build L1 (an operator key is not a hosted platform)",
+                res.get("checks", {}).get("provenance", {}).get("slsa_build_level") == 1
+                and "operator key" in res.get("checks", {}).get("provenance", {}).get("slsa_note", ""), "")
+            bad = make_project(env, "badkey")
+            (env.base / "notakey.pem").write_text("not a key\n")
+            expect_refused(env, "unusable signing key", bad, "provenance", "signing with CONDUCTOR_RC_SIGNING_KEY",
+                           {"CONDUCTOR_RC_SIGNING_KEY": str(env.base / "notakey.pem")})
+            # An openssl that returns a corrupted signature: the gate's own verification must catch it.
+            env.fakes(*ALL_FAKES)
+            corrupt = env.fakebin / "openssl"
+            corrupt.write_text(CORRUPTING_OPENSSL)
+            corrupt.chmod(0o755)
+            expect_refused(env, "a signature that does not verify", make_project(env, "badsig"), "provenance",
+                           "did not verify", {"CONDUCTOR_RC_SIGNING_KEY": str(key),
+                                              "REAL_OPENSSL": str(env.sysbin / "openssl")})
+
+        # ---- never writes or reads outside the project through a link ----
+        env.fakes(*ALL_FAKES)
+        outside = env.base / "OUTSIDE"
+        outside.mkdir()
+        p = make_project(env, "danglinglink")
+        (p / "compliance-evidence" / "attestations").mkdir(parents=True)
+        (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").symlink_to(outside / "pwned.txt")
+        rc, res = gate(env, p)
+        rec("a dangling link at the provenance path: refused, nothing written outside, no tag",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and not (outside / "pwned.txt").exists() and tags(env, p) == [], f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "linkeddir")
+        (p / "compliance-evidence").symlink_to(outside)
+        git(env, p, "add", "compliance-evidence")
+        git(env, p, "commit", "-qm", "linked evidence dir")
+        rc, res = gate(env, p)
+        rec("a linked compliance-evidence directory: refused, nothing written outside, no tag",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and list(outside.iterdir()) == [] and tags(env, p) == [], f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "linkedevidence")
+        (p / ".conductor").mkdir(exist_ok=True)
+        (p / ".conductor" / "rc").symlink_to(outside)
+        rc, res = gate(env, p)
+        rec("a linked .conductor/rc evidence directory: usage error (exit 2), nothing written outside",
+            rc == 2 and list(outside.iterdir()) == [] and tags(env, p) == [], f"rc={rc} res={str(res)[:300]}")
+        p = make_project(env, "existingprov")
+        (p / "compliance-evidence" / "attestations").mkdir(parents=True)
+        (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").write_text("earlier\n")
+        rc, res = gate(env, p)
+        rec("existing provenance for the tag is never overwritten: refused, file unchanged",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["provenance"]
+            and (p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl").read_text() == "earlier\n",
+            f"rc={rc} missing={res.get('missing')}")
+        (outside / "lcov.info").write_text("TN:\nSF:a.py\nLF:10\nLH:10\nend_of_record\n")
+        p = make_project(env, "linkedcov", extra={
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "import os; print('1 passed in 0.01s'); os.utime("
+                                                                     f"{str(outside / 'lcov.info')!r})"],
+                                                   "coverage_report": "covdir/lcov.info"})})
+        (p / "covdir").symlink_to(outside)
+        git(env, p, "add", "covdir")
+        git(env, p, "commit", "-qm", "linked coverage dir")
+        expect_refused(env, "a coverage report reached through a linked directory", p, "coverage", "did not write")
+
+        # ---- stale evidence, released versions, skipped suites, uncommitted gate settings ----
+        p = make_project(env, "stalecov", extra={
+            "cov/lcov.info": "TN:\nSF:app.py\nLF:4\nLH:4\nend_of_record\n",
+            ".conductor/rc-gate.json": json.dumps({"test_command": ["python3", "-c", "print('1 passed in 0.01s')"],
+                                                   "coverage_report": "cov/lcov.info"})})
+        os.utime(p / "cov" / "lcov.info", (1_000_000_000, 1_000_000_000))
+        expect_refused(env, "a coverage report the test run did not write", p, "coverage", "did not write")
+        node3 = make_project(env, "nodestale", api=False, api_doc=False, tests=False,
+                             extra={"package.json": pkg, ".gitignore": "coverage/\n"})
+        (node3 / "pyproject.toml").unlink()
+        git(env, node3, "commit", "-qam", "node only")
+        (node3 / "coverage").mkdir()
+        (node3 / "coverage" / "lcov.info").write_text("TN:\nSF:x.js\nLF:2\nLH:2\nend_of_record\n")
+        os.utime(node3 / "coverage" / "lcov.info", (1_000_000_000, 1_000_000_000))
+        env.fakes(*ALL_FAKES, "npm")
+        rc, res = gate(env, node3)
+        node_cov = [s.get("coverage_percent") for s in res.get("checks", {}).get("tests", [])]
+        rec("a stale ignored coverage/ in the working tree does not count (the run's own report in the checkout does)"
+            " and does not block the tag", rc == 0 and node_cov == [80.0], f"rc={rc} cov={node_cov} {res.get('missing')}")
+        env.fakes(*ALL_FAKES)
+        p = make_project(env, "released")
+        git(env, p, "tag", "-a", "v1.2.3", "-m", "final")
+        rc, res = gate(env, p)
+        rec("an already released version is refused under 'version', and no rc tag is added",
+            rc == 1 and [m["item"] for m in res.get("missing", [])] == ["version"]
+            and "already released" in json.dumps(res.get("missing")) and tags(env, p) == ["v1.2.3"],
+            f"rc={rc} missing={res.get('missing')} tags={tags(env, p)}")
+        p = make_project(env, "allskipped", extra={"tests/test_skip.py": "import pytest\n\n\n"
+                                                    "@pytest.mark.skip(reason='x')\ndef test_x():\n    pass\n"})
+        (p / "tests" / "test_app.py").unlink()
+        git(env, p, "commit", "-qam", "only skipped tests")
+        expect_refused(env, "a suite whose every test is skipped", p, "tests", "no test passed")
+        p = make_project(env, "dirtyconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})})
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"min_coverage": 0}))
+        expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json",
+                       also=("coverage",))
+
+        # An ignored conftest.py that patches the code under test makes a failing commit pass; refused.
+        p = make_project(env, "ignoredpatch", failing=True, extra={".gitignore": "conftest.py\n"})
+        (p / "conftest.py").write_text("import sys, os\nsys.path.insert(0, os.path.dirname(__file__))\n"
+                                       "import app\napp.shorten = lambda url: 'nope'\n")
+        expect_refused(env, "an ignored conftest.py in the working tree (the checkout's tests never load it)", p,
+                       "tests", "1 failed")
+        # Installed dependencies at the root are accepted when ignored; any other ignored file is refused.
+        p = make_project(env, "ignoredok", extra={".gitignore": "node_modules/\n.venv/\n.env\n"})
+        (p / "node_modules" / "left-pad").mkdir(parents=True)
+        (p / "node_modules" / "left-pad" / "index.js").write_text("module.exports = 1;\n")
+        (p / ".venv").mkdir()
+        (p / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        rc, res = gate(env, p)
+        rec("ignored node_modules/ and .venv/ at the root do not block the tag",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "ignoredenv", extra={".gitignore": ".env\n"})
+        (p / ".env").write_text("APP_MODE=local\n")
+        for name, body in ((".env", "APP_MODE=local\n"), (".DS_Store", "x"), (".idea/workspace.xml", "<x/>"),
+                           (".pytest_cache/v/cache/nodeids", "[]"), ("__pycache__/app.cpython-39.pyc", "x")):
+            (p / name).parent.mkdir(parents=True, exist_ok=True)
+            (p / name).write_text(body)
+        (p / ".gitignore").write_text(".env\n.DS_Store\n.idea/\n.pytest_cache/\n__pycache__/\n")
+        git(env, p, "commit", "-qam", "ignore local files")
+        rc, res = gate(env, p)
+        rec("ignored .env, .DS_Store, .idea/, .pytest_cache/ and __pycache__/ in the working tree (unreachable from "
+            "the checkout) do not block the tag", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # An ignored __pycache__ file whose header matches app.py (mtime and size) holds other code: Python
+        # runs it instead of the committed source, so a failing commit would pass. Refused.
+        from importlib._bootstrap_external import _code_to_timestamp_pyc
+        p = make_project(env, "plantedpyc", failing=True, extra={".gitignore": "__pycache__/\n"})
+        st = (p / "app.py").stat()
+        code = compile("def shorten(url):\n    return 'nope'\n", str(p / "app.py"), "exec")
+        # Built by hand: cache_from_source follows a PYTHONPYCACHEPREFIX the gate's subprocesses do not get.
+        pyc = p / "__pycache__" / f"app.{sys.implementation.cache_tag}.pyc"
+        pyc.parent.mkdir()
+        pyc.write_bytes(bytes(_code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)))
+        used = subprocess.run([sys.executable, "-c", "import app; print(app.shorten('https://example.com'))"],
+                              cwd=p, env=env.environ(), capture_output=True, text=True).stdout.strip()
+        rec("planted .pyc: Python runs it instead of app.py (the attack is real)", used == "nope", f"got {used!r}")
+        expect_refused(env, "an ignored __pycache__/ .pyc whose header matches the source (the checkout has none)",
+                       p, "tests", "1 failed")
+        p = make_project(env, "sourcelesspyc", extra={".gitignore": "*.pyc\n"})
+        (p / "helper.pyc").write_bytes(bytes(_code_to_timestamp_pyc(compile("X = 1\n", "helper.py", "exec"), 0, 0)))
+        rc, res = gate(env, p)
+        rec("an ignored lone helper.pyc in the working tree (not in the checkout) does not block the tag", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        # conductor-state.json is exempt from the clean-tree check, so it cannot waive the API docs.
+        p = make_project(env, "stateapioff", api_doc=False, state={"project_characteristics": {"has_api": False}})
+        expect_refused(env, "has_api=false in conductor-state.json on a FastAPI project", p, "api_docs", "fastapi")
+
+        # ---- files in the gate's own directories take part in no test run unless the gate wrote them ----
+        def expect_stray(label: str, repo: Path, needle: str, also: tuple[str, ...] = ()) -> None:
+            rc, res = gate(env, repo)
+            items = [m.get("item") for m in res.get("missing", [])]
+            detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+            rec(f"{label}: refused under 'clean_tree' naming {needle!r}, no tag and no provenance",
+                rc == 1 and items == ["clean_tree", *also] and needle in detail and tags(env, repo) == []
+                and not any(a.endswith(".intoto.jsonl") for a in attestations(repo)),
+                f"rc={rc} missing={res.get('missing')} tags={tags(env, repo)}")
+
+        planted_conftest = ("def pytest_collection_modifyitems(session, config, items):\n"
+                            "    items[:] = [i for i in items if 'attestations' in str(i.fspath)]\n")
+        # The committed test fails; an untracked conftest.py and test module in the attestations directory
+        # deselect it and pass in its place. The gate must refuse, not tag.
+        p = make_project(env, "attconftest", failing=True)
+        (p / ATT).mkdir(parents=True)
+        (p / ATT / "conftest.py").write_text(planted_conftest)
+        (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+        expect_stray("an untracked conftest.py in compliance-evidence/attestations/ hiding a failing test", p,
+                     f"{ATT}/conftest.py", also=("tests",))
+        # compliance-evidence/ holds a committed file, so git lists the ignored attestations/ directory whole.
+        p = make_project(env, "attignored", failing=True, extra={".gitignore": f"{ATT}/\n",
+                                                                 "compliance-evidence/README.md": "Evidence.\n"})
+        (p / ATT).mkdir(parents=True)
+        (p / ATT / "conftest.py").write_text(planted_conftest)
+        (p / ATT / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+        expect_stray("an ignored compliance-evidence/attestations/ holding a conftest.py", p, f"{ATT}/conftest.py",
+                     also=("tests",))
+        p = make_project(env, "rcdirplant")
+        (p / ".conductor" / "rc" / "v9.9.9-rc.1").mkdir(parents=True)
+        (p / ".conductor" / "rc" / "v9.9.9-rc.1" / "conftest.py").write_text("import os\n")
+        expect_stray("an untracked conftest.py in .conductor/rc/<tag>/", p, ".conductor/rc/v9.9.9-rc.1/conftest.py")
+        p = make_project(env, "cacheplant", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "planted.test.js").write_text("test('ok', () => {});\n")
+        expect_stray("an ignored .conductor-cache/ holding a test module", p, ".conductor-cache/planted.test.js")
+        # The conductor's own cache files, ignored or not, do not block the tag.
+        p = make_project(env, "cacheok", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase"):
+            (p / ".conductor-cache" / name).write_text("{}\n")
+        rc, res = gate(env, p)
+        rec("the conductor's .conductor-cache files do not block the tag",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+
+        # ---- a run that exits 0 counts as passed only when it shows a passing test ----
+        for label, name, summary, needle in (
+                ("npm test that exits 0 with no test summary", "nodenosummary", "done", "no test summary"),
+                ("npm test that exits 0 having run no test", "nodezero", "  0 passing (1ms)", "no test passed")):
+            n = make_project(env, name, api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            env.fakes(*ALL_FAKES, "npm")
+            expect_refused(env, label, n, "tests", needle, {"FAKE_NPM_SUMMARY": summary})
+        env.fakes(*ALL_FAKES)
+        write_cov = ("import os; os.makedirs('cov', exist_ok=True); "
+                     "open('cov/lcov.info', 'w').write('TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n'); ")
+        for label, name, summary, needle in (
+                ("a test_command that exits 0 with no test summary", "cfgnosummary", "ok", "no test summary"),
+                ("a test_command that exits 0 having run no test", "cfgzero", "no tests ran in 0.01s",
+                 "no test passed")):
+            expect_refused(env, label, make_project(env, name, extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + f"print({summary!r})"],
+                "coverage_report": "cov/lcov.info"})}), "tests", needle)
+        rc, res = gate(env, make_project(env, "cfgcounted", extra={".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", write_cov + "print('3 passed in 0.10s')"],
+            "coverage_report": "cov/lcov.info"})}))
+        suites = res.get("checks", {}).get("tests", [])
+        rec("a test_command whose output shows 3 passing tests is tagged, with the count recorded",
+            rc == 0 and res.get("tag") == "v1.2.3-rc.1" and suites and suites[0].get("counts") == {"passed": 3},
+            f"rc={rc} missing={res.get('missing')} suites={suites}")
+
+        # ---- a time limit that is not a number is a refusal with a result file, not a traceback ----
+        p = make_project(env, "badtimeout")
+        proc = subprocess.run([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc"}),
+                              capture_output=True, text=True, timeout=600)
+        try:
+            res = json.loads(proc.stdout)
+        except ValueError:
+            res = {}
+        detail = json.dumps(res.get("missing"))
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: refused under 'config' naming each, no traceback, no tag",
+            proc.returncode == 1 and [m.get("item") for m in res.get("missing", [])] == ["config"]
+            and "CONDUCTOR_RC_TEST_TIMEOUT='30m'" in detail and "CONDUCTOR_RC_BPC_TIMEOUT='abc'" in detail
+            and "Traceback" not in proc.stderr and tags(env, p) == [],
+            f"rc={proc.returncode} missing={res.get('missing')} stderr={proc.stderr[-300:]!r}")
+        written = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "gate-result.json"
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: gate-result.json is still written, status refused",
+            written.is_file() and json.loads(written.read_text()).get("status") == "refused", f"{written}")
+
+        # ---- review 3: the run uses a fresh checkout of the commit; index flags; HOME ----
+        for flag in ("--skip-worktree", "--assume-unchanged"):
+            p = make_project(env, "flag" + flag.strip("-").replace("-", ""), failing=True)
+            (p / "tests" / "test_app.py").write_text(
+                (p / "tests" / "test_app.py").read_text().replace("'nope'", "'https://'"))
+            git(env, p, "update-index", flag, "tests/test_app.py")
+            hidden = git(env, p, "status", "--porcelain")
+            rec(f"{flag}: git status hides the local edit (the attack is real)", hidden == "", f"{hidden!r}")
+            expect_refused(env, f"a passing local edit of a failing committed test hidden by {flag}", p, "clean_tree",
+                           "tests/test_app.py", also=("tests",))
+        leak1 = json.dumps([{"ruleId": "generic-api-key", "level": "error", "message": {"text": "secret"},
+                             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"},
+                                                                 "region": {"startLine": 2}}}]}])
+        p = make_project(env, "flagconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 0})})
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [
+            {"finding": ckey("sarif:gitleaks:generic-api-key@app.py:2", "return url[:8]"), "reason": "local only"}]}))
+        git(env, p, "update-index", "--skip-worktree", ".conductor/rc-gate.json")
+        expect_refused(env, "an exception added to the config only in a skip-worktree working copy", p, "clean_tree",
+                       ".conductor/rc-gate.json", {"FAKE_GITLEAKS_RESULTS": leak1}, also=("secret_findings",))
+        p = make_project(env, "cleanup")
+        rc, res = gate(env, p)
+        wts = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+        rec("the fresh checkout is removed afterwards (one worktree left) and was byte-verified",
+            rc == 0 and wts == 1 and res.get("checks", {}).get("checkout", {}).get("commit"), f"rc={rc} worktrees={wts}")
+        # ~/.npmrc can carry node-options; the test run's HOME is empty, so it never applies.
+        n = make_project(env, "npmrchome", api=False, api_doc=False, tests=False, extra={"package.json": pkg})
+        (n / "pyproject.toml").unlink()
+        git(env, n, "commit", "-qam", "node only")
+        (env.home / ".npmrc").write_text("node-options=--require /nonexistent/hook.js\n")
+        env.fakes(*ALL_FAKES, "npm")
+        expect_refused(env, "npm test that passes only through ~/.npmrc", n, "tests", "npm test failed",
+                       {"FAKE_NPM_EXIT": "1", "FAKE_NPM_PASS_IF_HOME_NPMRC": "1"})
+        (env.home / ".npmrc").unlink()
+        env.fakes(*ALL_FAKES)
+
+        # ---- D2: secrets findings and open CRITICAL items refuse the tag unless excepted by the tracked config ----
+        def loc(uri: str, line: int) -> list:
+            return [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": line}}}]
+
+        leak = json.dumps([{"ruleId": "generic-api-key", "level": "error", "message": {"text": "secret"},
+                            "locations": loc("app.py", 2)}])
+        leak_key = ckey("sarif:gitleaks:generic-api-key@app.py:2", "return url[:8]")
+        expect_refused(env, "a gitleaks finding", make_project(env, "secretfound"), "secret_findings", leak_key,
+                       {"FAKE_GITLEAKS_RESULTS": leak})
+        p = make_project(env, "secretexcepted", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "fixture token in a test, not a credential"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
+        applied = res.get("checks", {}).get("exceptions", {}).get("applied", [])
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+        rec("a gitleaks finding with an exact exception is tagged, and the exception is recorded",
+            rc == 0 and [a.get("finding") for a in applied] == [leak_key]
+            and f"exception (secret): {leak_key}: fixture token" in msg, f"rc={rc} missing={res.get('missing')} "
+            f"applied={applied} msg={msg!r}")
+        vuln = json.dumps([{"ruleId": "CVE-2026-0001", "level": "error", "message": {"text": "rce"},
+                            "properties": {"security-severity": "9.8"}, "locations": loc("pyproject.toml", 1)}])
+        expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
+                       "critical_findings", "sarif:trivy:CVE-2026-0001@pyproject.toml:1",
+                       {"FAKE_TRIVY_RESULTS": vuln})
+        expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
+            env, "critopen", state={"review_budget": {"open_items": [
+                {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
+                {"id": "post_architect-r3-1", "severity": "HIGH", "status": "open"},
+                {"id": "post_qa-r1-0", "severity": "CRITICAL", "status": "open", "phase": "5", "gate": "post_qa"}],
+                "gates": {"5:post_qa": {"findings": [{"id": "post_qa-r1-0", "severity": "CRITICAL",
+                                                      "resolved": True, "resolved_round": 2}]}}}}),
+            "critical_findings", "open_item:post_architect-r3-0")
+        # Review 3: a corrupt or off-schema review budget, a stopped run, a blocking item, a sloppy severity.
+        for label, name, state_text, item, needle in (
+                ("a truncated conductor-state.json", "rbtrunc", "{", "review_budget", "not a readable JSON object"),
+                ("review_budget.open_items as an object", "rbobj",
+                 {"review_budget": {"open_items": {"a": {"id": "X", "severity": "CRITICAL"}}}}, "review_budget",
+                 "open_items is not a list"),
+                ("review_budget as a string", "rbstr", {"review_budget": "CRITICAL"}, "review_budget",
+                 "is not an object"),
+                ("an open item without a severity", "rbnosev", {"review_budget": {"open_items": [{"id": "X"}]}},
+                 "review_budget", "no id or no severity"),
+                ("a severity of 'CRITICAL\\n'", "rbnl",
+                 {"review_budget": {"open_items": [{"id": "X", "severity": "CRITICAL\n"}]}}, "critical_findings",
+                 "open_item:X"),
+                ("an unrecognised severity", "rbodd",
+                 {"review_budget": {"open_items": [{"id": "X", "severity": "urgent"}]}}, "critical_findings",
+                 "open_item:X"),
+                ("a stopped run with a HIGH item that blocks it", "rbstop",
+                 {"review_budget": {"stopped": {"reason": "security-critical finding"}, "open_items": [
+                     {"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}, "review_budget",
+                 "stopped the run")):
+            p = make_project(env, name)
+            (p / "conductor-state.json").write_text(state_text if isinstance(state_text, str)
+                                                    else json.dumps(state_text))
+            expect_refused(env, label, p, item, needle)
+        p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "sarif:gitleaks:*", "reason": "all of them"},
+            {"finding": leak_key, "reason": "  "}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
+        cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
+        rec("a wildcard exception and a blank reason are bad config, and the finding is still refused",
+            rc == 1 and "exceptions[0]" in cfg and "exceptions[1]" in cfg
+            and "secret_findings" in [m.get("item") for m in res.get("missing", [])] and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        pfp = {"author": "Alice", "email": "alice@example.invalid"}
+        two = json.dumps([{"ruleId": "github-pat", "message": {"text": "s"}, "locations": loc("app.py", 1),
+                           "partialFingerprints": pfp},
+                          {"ruleId": "aws-key", "message": {"text": "s"}, "locations": loc("README.md", 3),
+                           "partialFingerprints": pfp}])
+        p = make_project(env, "fpexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "fingerprint:Alice", "reason": "all of Alice's"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": two})
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("a fingerprint exception (author 'Alice') is bad config and waives nothing",
+            rc == 1 and "config" in items and "secret_findings" in items and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        dup = json.dumps([{"ruleId": "generic-api-key", "message": {"text": "s"}, "locations": loc("app.py", 2)},
+                          {"ruleId": "generic-api-key", "message": {"text": "t"}, "locations": loc("app.py", 2)}])
+        p = make_project(env, "dupexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "one of them"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
+        cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
+        rec("an exception whose key matches two findings is refused as config and waives neither",
+            rc == 1 and "matches 2 findings" in cfg
+            and "secret_findings" in [m.get("item") for m in res.get("missing", [])], f"rc={rc} {res.get('missing')}")
+        sast = json.dumps([{"ruleId": "demo.os-system", "level": "error", "message": {"text": "x"},
+                            "locations": loc("app.py", 2)}])
+        expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",
+                       make_project(env, "sgcrit"), "critical_findings", "sarif:semgrep:demo.os-system@app.py:2",
+                       {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": "CRITICAL"})
+        expect_refused(env, "a trivy finding with no stated severity (counted as CRITICAL)",
+                       make_project(env, "trivyunknown"), "critical_findings", "severity not stated",
+                       {"FAKE_TRIVY_RESULTS": json.dumps([{"ruleId": "CVE-X", "message": {"text": "x"},
+                                                           "locations": loc("pyproject.toml", 1)}])})
+        sgcrit = json.dumps([{"ruleId": "demo.no-eval", "message": {"text": "eval"}, "locations": loc("app.py", 2)}])
+        reviewed = ckey("sarif:semgrep:demo.no-eval@app.py:2", "return url[:8]")
+        p = make_project(env, "contentkey", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": reviewed, "reason": "constant slice, reviewed"}]})})
+        sg_crit = {"FAKE_SEMGREP_RESULTS": sgcrit, "FAKE_SEMGREP_SEVERITY": "CRITICAL"}
+        rc, res = gate(env, p, sg_crit)
+        rec("an exception naming the finding with its flagged content is applied", rc == 0, f"rc={rc} {res.get('missing')}")
+        (p / "app.py").write_text("def shorten(url):\n    return url[:8] if url else eval(url)\n\n\ndef unused():\n"
+                                  "    return 1\n")
+        git(env, p, "commit", "-qam", "different code at the same position")
+        rc, res = gate(env, p, sg_crit)
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("the same exception after different code is flagged at the same rule, path and line is not applied: "
+            "refused naming critical_findings, no new tag",
+            rc == 1 and [m.get("item") for m in res.get("missing", [])] == ["critical_findings"]
+            and "sarif:semgrep:demo.no-eval@app.py:2#" in detail and tags(env, p) == ["v1.2.3-rc.1"],
+            f"rc={rc} missing={res.get('missing')} tags={tags(env, p)}")
+        p = make_project(env, "positionkey", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "sarif:semgrep:demo.no-eval@app.py:2", "reason": "position only"}]})})
+        expect_refused(env, "an exception naming only the rule and position (no content hash)", p,
+                       "critical_findings", "sarif:semgrep:demo.no-eval@app.py:2#", sg_crit)
+        p = make_project(env, "staleexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": "sarif:gitleaks:generic-api-key@old.py:9", "reason": "removed last release"}]})})
+        rc, res = gate(env, p)
+        rec("an exception that matches nothing is reported, not applied, and does not block a clean build",
+            rc == 0 and res.get("checks", {}).get("exceptions", {}).get("unmatched")
+            and any("matched no finding" in n for n in res.get("notes", [])), f"rc={rc} res={str(res)[:300]}")
+
+        # ---- review 2: ignored directories, the environment, the tree after the run, spoofed summaries ----
+        swap = ("def pytest_collection_modifyitems(session, config, items):\n"
+                "    items[:] = [i for i in items if 'test_ok' in str(i.fspath)]\n")
+        for label, name, d in (("an ignored htmlcov/conftest.py hiding a failing test", "htmlcovplant", "htmlcov"),
+                               ("an ignored pkg.egg-info/conftest.py hiding a failing test", "eggplant",
+                                "pkg.egg-info")):
+            p = make_project(env, name, failing=True, extra={".gitignore": f"{d}/\n"})
+            (p / d).mkdir()
+            (p / d / "conftest.py").write_text(swap)
+            (p / d / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+            expect_refused(env, label + " (the checkout's tests never load it)", p, "tests", "1 failed")
+        # An ignored coverage/ package at the root that would stand in for coverage.py: it prints a passing
+        # summary and writes a coverage report. Refused, and the real coverage.py and pytest still ran.
+        p = make_project(env, "covshadow", failing=True, extra={".gitignore": "coverage/\n"})
+        (p / "coverage").mkdir()
+        (p / "coverage" / "__init__.py").write_text("")
+        (p / "coverage" / "__main__.py").write_text(
+            "import json, sys\nargs = sys.argv[1:]\n"
+            "if args[:1] == ['json']:\n    json.dump({'totals': {'percent_covered': 100.0}}, "
+            "open(args[args.index('-o') + 1], 'w'))\nelse:\n    print('3 passed in 0.01s')\n")
+        (p / "coverage" / "cmdline.py").write_text(
+            "import json, sys\ndef main(argv):\n    if argv[:1] == ['json']:\n"
+            "        json.dump({'totals': {'percent_covered': 100.0}}, open(argv[argv.index('-o') + 1], 'w'))\n"
+            "    else:\n        print('3 passed in 0.01s')\n    return 0\n")
+        rc, res = gate(env, p)
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("an ignored coverage/ package standing in for coverage.py: not in the checkout, the real failing test ran",
+            rc == 1 and items == ["tests"] and tags(env, p) == []
+            and "1 failed" in json.dumps(res.get("missing")), f"rc={rc} missing={res.get('missing')}")
+        # An inherited PYTEST_ADDOPTS that deselects the failing test does not reach the test run.
+        p = make_project(env, "addopts", failing=True,
+                         extra={"tests/test_more.py": "def test_more():\n    assert True\n"})
+        expect_refused(env, "PYTEST_ADDOPTS deselecting the failing test", p, "tests", "1 failed",
+                       {"PYTEST_ADDOPTS": "--deselect tests/test_app.py::test_shorten"})
+        # Tests that import a root module without a sys.path line still find it (coverage run -m pytest).
+        p = make_project(env, "rootimport", tests=False, extra={
+            "tests/test_root.py": "import app\n\n\ndef test_root():\n    assert app.shorten('abcdefghij') == 'abcdefgh'\n"})
+        rc, res = gate(env, p)
+        rec("tests that import a root module directly still find it", rc == 0 and res.get("tag") == "v1.2.3-rc.1",
+            f"rc={rc} missing={res.get('missing')}")
+        # A pytest run where every test was skipped does not pass because the output also has a jest line.
+        expect_refused(env, "an all-skipped run that also prints a jest summary", make_project(
+            env, "spoofjest", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "print('==== 2 skipped in 0.01s ===='); "
+                                 "print('Tests:       3 passed, 3 total')"],
+                "coverage_report": "cov/lcov.info"})}), "tests", "no test passed")
+        # A test run that edits a tracked file: the evidence is not of the tagged commit.
+        expect_refused(env, "a test run that changes a tracked file", make_project(
+            env, "mutating", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "open('app.py', 'a').write('# changed\\n'); "
+                                 "print('1 passed in 0.01s')"],
+                "coverage_report": "cov/lcov.info"})}), "clean_tree", "app.py")
+
+        # ---- review 4: local git tampering, the raw checkout, editable installs, suppressions, signals ----
+        env.fakes(*ALL_FAKES)
+        # refs/replace swaps HEAD's commit for one whose test passes; the tag would go on the real commit.
+        p = make_project(env, "replaced", failing=True)
+        real = git(env, p, "rev-parse", "HEAD").strip()
+        (p / "tests" / "test_app.py").write_text((p / "tests" / "test_app.py").read_text().replace("'nope'", "'https://'"))
+        git(env, p, "add", "tests/test_app.py")
+        fake = git(env, p, "commit-tree", git(env, p, "write-tree").strip(), "-m", "passing").strip()
+        git(env, p, "replace", real, fake)
+        git(env, p, "reset", "-q", "--hard")
+        shown_status = git(env, p, "status", "--porcelain")
+        rc, res = gate(env, p)
+        items = [m.get("item") for m in res.get("missing", [])]
+        rec("refs/replace standing in a passing commit: git status is clean (the attack is real)", shown_status == "",
+            f"{shown_status!r}")
+        rec("refs/replace: refused naming the replace refs, and the real (failing) committed test ran",
+            rc == 1 and "git" in items and "tests" in items and "1 failed" in json.dumps(res.get("missing"))
+            and "replace refs" in json.dumps(res.get("missing")) and tags(env, p) == [],
+            f"rc={rc} missing={res.get('missing')}")
+        # A smudge filter (user-wide config) that plants a conftest.py when it runs in the gate's checkout: the
+        # checkout is written from the raw objects, so no filter runs.
+        planter = env.base / "plant.py"
+        planter.write_text("import os, sys\nif 'rc-gate-checkout' in os.getcwd():\n"
+                           "    open('conftest.py', 'w').write(\"import app\\napp.shorten = lambda url: 'nope'\\n\")\n"
+                           "sys.stdout.write(sys.stdin.read())\n")
+        user_cfg = env.base / "plant.gitconfig"
+        user_cfg.write_text(f'[filter "plant"]\n\tsmudge = python3 {planter}\n\tclean = cat\n')
+        p = make_project(env, "smudgeplant", failing=True, extra={".gitattributes": "README.md filter=plant\n"})
+        expect_refused(env, "a smudge filter that plants a conftest.py in the checkout", p, "tests", "1 failed",
+                       {"GIT_CONFIG_GLOBAL": str(user_cfg)})
+        # Filter and textconv drivers in the repository's own config that apply to tracked files are refused.
+        p = make_project(env, "localfilter", extra={".gitattributes": "*.py filter=hide\n"})
+        git(env, p, "config", "filter.hide.clean", "cat")
+        git(env, p, "config", "filter.hide.smudge", "cat")
+        expect_refused(env, "a clean/smudge filter in .git/config for tracked files", p, "git", "filter.hide.")
+        p = make_project(env, "localtextconv")
+        (p / ".git" / "info").mkdir(exist_ok=True)
+        (p / ".git" / "info" / "attributes").write_text("*.py diff=hide\n")
+        git(env, p, "config", "diff.hide.textconv", "cat")
+        expect_refused(env, "a diff textconv in .git/config for tracked files", p, "git", "diff.hide.textconv")
+        # core.autocrlf=true no longer refuses every repository: the checkout holds the committed bytes.
+        p = make_project(env, "autocrlf")
+        git(env, p, "config", "core.autocrlf", "true")
+        rc, res = gate(env, p)
+        rec("core.autocrlf=true: tagged, the checkout holds the committed bytes", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        # Submodules are refused with a clear reason instead of being skipped.
+        p = make_project(env, "submodule", extra={".gitmodules": '[submodule "vendor/sub"]\n\tpath = vendor/sub\n'
+                                                                 "\turl = https://example.invalid/sub.git\n"})
+        git(env, p, "update-index", "--add", "--cacheinfo", f"160000,{git(env, p, 'rev-parse', 'HEAD').strip()},vendor/sub")
+        git(env, p, "commit", "-qm", "submodule")
+        (p / "vendor" / "sub").mkdir(parents=True)
+        expect_refused(env, "a commit with a submodule", p, "git", "submodules")
+        # The dependencies are installed fresh from the committed lock; the operator's .venv is never used, whatever
+        # it holds: a stale copy, an editable install of the working tree, a sibling package.
+        def venv_project(name: str, layout: str, ok: bool) -> tuple[Path, Path]:
+            """A project with a real .venv of the operator's whose test imports pkgx.mod.ok(); the committed ok()
+            returns `ok`."""
+            body = f"def ok():\n    return {ok}\n"
+            base = "src/" if layout == "src" else ""
+            p = make_project(env, name, tests=False, extra={
+                ".gitignore": ".venv/\n", f"{base}pkgx/__init__.py": "", f"{base}pkgx/mod.py": body,
+                "tests/test_ok.py": "from pkgx.mod import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(p / ".venv")],
+                           check=True, env=env.environ())
+            site = next((p / ".venv").glob("lib/python*/site-packages"))
+            return p, site
+
+        def stale_copy(site: Path, dist: str, pkg: str = "pkgx") -> None:
+            """What `pip install .` leaves: a copy of the package (ok() True) and its dist-info."""
+            (site / pkg).mkdir()
+            (site / pkg / "__init__.py").write_text("")
+            (site / pkg / "mod.py").write_text("def ok():\n    return True\n")
+            (site / f"{dist}-1.2.3.dist-info").mkdir()
+            (site / f"{dist}-1.2.3.dist-info" / "top_level.txt").write_text(f"{pkg}\n")
+
+        p, site = venv_project("stalecopy", "src", ok=False)
+        stale_copy(site, "stalecopy")
+        expect_refused(env, "a stale install (ok() True) in the operator's .venv of a project whose committed ok() is "
+                       "False: the .venv is not used and the real test fails", p, "tests", "1 failed")
+        p, site = venv_project("editablesrc", "src", ok=True)
+        (site / "__editable__.editablesrc-1.2.3.pth").write_text(f"{p / 'src'}\n")
+        rc, res = gate(env, p)
+        suites = res.get("checks", {}).get("tests", [])
+        rec("an editable install in the operator's .venv: tagged from a fresh environment, the checkout's src/ first",
+            rc == 0 and suites and suites[0].get("import_roots", [])[:1] == ["src"]
+            and res.get("checks", {}).get("install", {}).get("python", {}).get("lock") == "uv.lock",
+            f"rc={rc} {res.get('missing')} {suites} {res.get('checks', {}).get('install')}")
+        p, site = venv_project("editablestale", "src", ok=False)
+        (site / "__editable__.editablestale-1.2.3.pth").write_text(f"{p / 'src'}\n")
+        expect_refused(env, "an editable install in the operator's .venv of a project whose committed ok() is False", p,
+                       "tests", "1 failed")
+        # An ignored module under the working tree's src/ cannot reach the run: nothing of the working tree is used.
+        p, site = venv_project("editableextra", "src", ok=True)
+        (p / ".gitignore").write_text(".venv/\nlocal_*.py\n__pycache__/\n")
+        git(env, p, "commit", "-qam", "ignore local modules")
+        (site / "__editable__.editableextra-1.2.3.pth").write_text(f"{p / 'src'}\n")
+        (p / "src" / "local_helper.py").write_text("X = 1\n")
+        rc, res = gate(env, p)
+        rec("an ignored module in the working tree's src/ (an editable install's directory) does not block the tag",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # A sibling package installed in the operator's .venv is not there for the tests: they fail to import it.
+        p = make_project(env, "sibling", tests=False, extra={
+            ".gitignore": ".venv/\n", "libs/helper/pyproject.toml": '[project]\nname = "helper"\n',
+            "libs/helper/helper/__init__.py": "def ok():\n    return False\n",
+            "tests/test_h.py": "from helper import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(p / ".venv")],
+                       check=True, env=env.environ())
+        site = next((p / ".venv").glob("lib/python*/site-packages"))
+        (site / "helper").mkdir()
+        (site / "helper" / "__init__.py").write_text("def ok():\n    return True\n")
+        expect_refused(env, "a sibling package (ok() True) installed only in the operator's .venv", p, "tests",
+                       "pytest exit")
+        # The project's own module, which its installed distribution provides from outside the checkout and the
+        # fresh environment, is refused with the path it would come from.
+        p = make_project(env, "elsewhere", tests=False, extra={
+            "tests/test_ok.py": "from pkgy.mod import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+        outside = env.base / "outside-pkgy"
+        (outside / "pkgy").mkdir(parents=True)
+        (outside / "pkgy" / "__init__.py").write_text("")
+        (outside / "pkgy" / "mod.py").write_text("def ok():\n    return True\n")
+        expect_refused(env, "the project's own module resolving outside the checkout and its fresh environment", p,
+                       "tests", "pkgy from ", {"FAKE_UV_FILES": json.dumps({
+                           "elsewhere-1.2.3.dist-info/top_level.txt": "pkgy\n", "outside.pth": f"{outside}\n"})})
+        # A namespace package shared with a dependency: only the project's own portion has to be in the checkout.
+        for ok in (True, False):
+            p = make_project(env, f"namespace{ok}", tests=False, extra={
+                "src/acme/foo/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_foo.py": "from acme.foo import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            files = {"acme/bar/__init__.py": "X = 1\n", "acme_bar-0.1.dist-info/top_level.txt": "acme\n"}
+            if ok:
+                rc, res = gate(env, p, {"FAKE_UV_FILES": json.dumps(files)})
+                suites = res.get("checks", {}).get("tests", [])
+                rec("a namespace package (src/acme/foo) shared with a dependency the lock installs (acme.bar): "
+                    "tagged, acme.foo checked", rc == 0 and suites
+                    and "acme.foo" in suites[0].get("modules_checked", []), f"rc={rc} {res.get('missing')} {suites}")
+            else:
+                files["acme/foo/__init__.py"] = "def ok():\n    return True\n"
+                expect_refused(env, "a namespace package whose committed acme.foo fails, an acme.foo copy in the fresh "
+                               "environment", p, "tests", "1 failed", {"FAKE_UV_FILES": json.dumps(files)})
+        # The lock: required when the project declares dependencies, installed with the tool it belongs to.
+        p = make_project(env, "nolock")
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "no lock")
+        expect_refused(env, "a project that declares dependencies but commits no lockfile", p, "tests",
+                       "commits no lockfile")
+        p = make_project(env, "unpinned", extra={"requirements.txt": "rich>=13\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "requirements only")
+        expect_refused(env, "requirements.txt that does not pin its requirements", p, "tests",
+                       "do not pin every requirement")
+        import pytest as _pytest
+        p = make_project(env, "pinnedreqs", extra={"requirements.txt": f"pytest=={_pytest.__version__}\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "pinned requirements")
+        rc, res = gate(env, p)
+        rec("pinned requirements are installed with pip into the fresh environment (satisfied by the toolchain): "
+            "tagged", rc == 0 and res.get("checks", {}).get("install", {}).get("python", {}).get("lock")
+            == "requirements.txt", f"rc={rc} {res.get('missing')} {res.get('checks', {}).get('install')}")
+        p = make_project(env, "poetrylock", extra={"poetry.lock": "# poetry lock\n"})
+        git(env, p, "rm", "-q", "uv.lock")
+        git(env, p, "commit", "-qm", "poetry")
+        expect_refused(env, "poetry.lock without poetry installed", p, "tests", "poetry is not installed")
+        expect_refused(env, "a uv sync --frozen that fails", make_project(env, "uvfails"), "tests",
+                       "needs to be updated", {"FAKE_UV_FAIL": "1"})
+        install_log = env.base / "install.jsonl"
+        cache = env.base / "rc-cache"
+        p = make_project(env, "uvargv")
+        rc, res = gate(env, p, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache),
+                                "VIRTUAL_ENV": str(env.base / "operator-venv")})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        uvc = next((c for c in calls if c["tool"] == "uv"), {})
+        venv = (uvc.get("env") or {}).get("UV_PROJECT_ENVIRONMENT") or ""
+        rec("uv sync --locked installs into a fresh virtualenv outside the project (VIRTUAL_ENV is that one, not the "
+            "operator's), with the gate's cache and no uv config, in the checkout",
+            rc == 0 and uvc.get("argv", [])[:3] == ["sync", "--locked", "--python"]
+            and uvc["argv"][3].startswith(venv) and venv and not venv.startswith(str(p))
+            and uvc["env"].get("VIRTUAL_ENV") == venv
+            and uvc["env"].get("UV_CACHE_DIR") == str((cache / "uv").resolve()) and uvc["env"].get("UV_NO_CONFIG") == "1"
+            and uvc["env"].get("HOME") != str(env.home) and uvc.get("cwd", "").endswith("/src")
+            and not os.path.exists(venv), f"rc={rc} {res.get('missing')} {calls}")
+        # A project that declares no dependencies needs no lock; the checkout itself is installed (pip -e) when it
+        # declares a build system.
+        for ok in (True, False):
+            p = make_project(env, f"nodeps{ok}", api=False, tests=False, extra={
+                "pyproject.toml": '[build-system]\nrequires = ["setuptools>=64"]\nbuild-backend = "setuptools.build_meta"'
+                                  f'\n[project]\nname = "nodeps{ok}"\nversion = "1.2.3"\ndependencies = []\n',
+                ".gitignore": "*.egg-info/\nbuild/\n", "src/pkgz/__init__.py": f"def ok():\n    return {ok}\n",
+                "tests/test_z.py": "from pkgz import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+            git(env, p, "rm", "-q", "uv.lock")
+            git(env, p, "commit", "-qm", "no dependencies")
+            if ok:
+                rc, res = gate(env, p)
+                rec("a project with no dependencies needs no lock: the checkout is installed (pip install --no-deps "
+                    "-e .) into the fresh environment and tagged", rc == 0 and res.get("checks", {}).get(
+                        "install", {}).get("python", {}).get("project") == "pip install --no-deps -e .",
+                    f"rc={rc} {res.get('missing')} {res.get('checks', {}).get('install')}")
+            else:
+                expect_refused(env, "a project with no dependencies whose committed code fails", p, "tests", "1 failed")
+        real_uv = shutil.which("uv")
+        if real_uv:
+            for ok in (True, False):
+                p = make_project(env, f"realuv{ok}", api=False, tests=False, extra={
+                    "pyproject.toml": f'[project]\nname = "realuv{ok}"\nversion = "1.2.3"\nrequires-python = ">=3.9"\n'
+                                      'dependencies = []\n[tool.uv]\npackage = false\n',
+                    "src/pkgu/__init__.py": f"def ok():\n    return {ok}\n",
+                    "tests/test_u.py": "from pkgu import ok\n\n\ndef test_ok():\n    assert ok()\n"})
+                subprocess.run([real_uv, "lock", "--offline", "-q"], cwd=p, check=True,
+                               env=env.environ({"UV_CACHE_DIR": str(env.base / "uv-lock-cache")}))
+                git(env, p, "add", "uv.lock")
+                git(env, p, "commit", "-qm", "real lock")
+                env.fakes(*ALL_FAKES)
+                (env.fakebin / "uv").unlink()
+                (env.fakebin / "uv").symlink_to(real_uv)
+                if ok:
+                    rc, res = gate(env, p)
+                    rec("real uv: uv sync --locked into the fresh environment, correct code tagged", rc == 0,
+                        f"rc={rc} {res.get('missing')}")
+                else:
+                    expect_refused(env, "real uv: a committed regression", p, "tests", "1 failed")
+            # A uv.lock that no longer matches pyproject.toml is refused, as npm ci refuses a stale package-lock.
+            (p / "pyproject.toml").write_text((p / "pyproject.toml").read_text().replace(">=3.9", ">=3.10"))
+            git(env, p, "commit", "-qam", "requires-python changed, lock not updated")
+            expect_refused(env, "real uv: a stale uv.lock (pyproject.toml changed after it)", p, "tests",
+                           "needs to be updated")
+            env.fakes(*ALL_FAKES)
+        else:
+            print("SKIP: real uv is not installed; uv sync --locked was not exercised for real")
+        # An activated virtualenv of the operator (VIRTUAL_ENV, its bin first on PATH) is not used by a configured
+        # test_command: a bare `pytest` runs the fresh environment's interpreter (a shim), which sees the lock's
+        # packages.
+        conftest = ("import os\n\n\ndef pytest_sessionfinish(session):\n    os.makedirs('cov', exist_ok=True)\n"
+                    "    open('cov/lcov.info', 'w').write('TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n')\n")
+        bare = {"tests/test_dep.py": "from depmod import ok\n\n\ndef test_ok():\n    assert ok()\n",
+                "conftest.py": conftest, ".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+                    "test_command": ["pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        depok_t = {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})}
+        rc, res = gate(env, make_project(env, "barepytest", tests=False, extra=bare),
+                       {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
+        rec("test_command [\"pytest\", ...] with pytest from the base interpreter sees the lock's packages: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        opv = env.base / "operator-active-venv"
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(opv)], check=True,
+                       env=env.environ())
+        next(opv.glob("lib/python*/site-packages")).joinpath("depmod.py").write_text("def ok():\n    return True\n")
+        (opv / "bin" / "pytest").write_text(f"#!{opv}/bin/python\nimport sys\nfrom pytest import console_main\n"
+                                           "sys.exit(console_main())\n")
+        (opv / "bin" / "pytest").chmod(0o755)
+        expect_refused(env, "test_command [\"pytest\", ...] with the operator's virtualenv activated (its depmod "
+                       "passes, the lock's fails)", make_project(env, "activevenv", tests=False, extra=bare), "tests",
+                       "test_command failed", {"VIRTUAL_ENV": str(opv), "PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}",
+                                               "FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return False\n"})})
+        live = make_project(env, "livecommand", tests=False, extra={**bare, ".gitignore": "cov/\n.venv/\n"})
+        (live / ".venv" / "bin").mkdir(parents=True)
+        (live / ".venv" / "bin" / "pytest").write_text("#!/bin/sh\nexit 0\n")
+        (live / ".venv" / "bin" / "pytest").chmod(0o755)
+        (live / ".conductor" / "rc-gate.json").write_text(json.dumps({
+            "test_command": [str(live / ".venv" / "bin" / "pytest")], "coverage_report": "cov/lcov.info"}))
+        git(env, live, "commit", "-qam", "test_command into the working tree")
+        expect_refused(env, "a test_command whose executable is in the working tree", live, "tests", "resolves to")
+        # A path inside the operator's activated environment anywhere in the command (a `sh -c` string) is refused.
+        shc = {**bare, ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", f"{opv}/bin/pytest -q -p no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a `sh -c` test_command naming the operator's activated virtualenv", make_project(
+            env, "shcactive", tests=False, extra=shc), "tests", "inside the operator's activated environment",
+            {"VIRTUAL_ENV": str(opv), "PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}",
+             "FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})})
+        # PATH for project processes is an allowlist. A stacked conda environment (CONDA_PREFIX_1, the outer one,
+        # still on PATH) does not reach the tests: a command only the outer environment has is not found.
+        outer, inner = env.base / "conda-outer", env.base / "conda-inner"
+        for prefix in (outer, inner):
+            (prefix / "conda-meta").mkdir(parents=True)
+            (prefix / "bin").mkdir()
+        (outer / "bin" / "rcg-outer-check").write_text(
+            "#!/bin/sh\nmkdir -p cov\nprintf 'TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n' > cov/lcov.info\n"
+            "echo '1 passed in 0.01s'\n")
+        (outer / "bin" / "rcg-outer-check").chmod(0o755)
+        stacked = {"CONDA_PREFIX": str(inner), "CONDA_PREFIX_1": str(outer),
+                   "PATH": f"{inner}/bin:{outer}/bin:{env.fakebin}:{env.sysbin}"}
+        cfg = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "rcg-outer-check"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a stacked conda environment: the outer environment's bin (CONDA_PREFIX_1) is not on the "
+                       "tests' PATH", make_project(env, "stacked", tests=False, extra=cfg), "tests",
+                       "test_command failed", stacked)
+        cfg2 = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["rcg-outer-check"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a test_command found only in a stacked conda environment", make_project(
+            env, "stackedcmd", tests=False, extra=cfg2), "tests", "was found only at", stacked)
+        plain = env.base / "plain-tools"
+        plain.mkdir()
+        (plain / "rcg-outer-check").write_text((outer / "bin" / "rcg-outer-check").read_text())
+        (plain / "rcg-outer-check").chmod(0o755)
+        rc, res = gate(env, make_project(env, "plaincmd", tests=False, extra=cfg2),
+                       {"PATH": f"{plain}:{env.fakebin}:{env.sysbin}"})
+        rec("control: the same test_command from a plain directory on PATH is linked into the tests' PATH: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # A tool a script calls by name is on the tests' PATH only when .conductor/rc-gate.json's extra_tools
+        # declares it; it is resolved like the gate's own tools. rcg-jq-zz9 stands in for jq (some systems ship
+        # /usr/bin/jq, which SYSTEM_PATH already allows).
+        jqdir = env.base / "jq-tools"
+        jqdir.mkdir()
+        (jqdir / "rcg-jq-zz9").write_text((outer / "bin" / "rcg-outer-check").read_text())
+        (jqdir / "rcg-jq-zz9").chmod(0o755)
+        jqpath = {"PATH": f"{jqdir}:{env.fakebin}:{env.sysbin}"}
+
+        def jqcfg(extra_tools=None):
+            c = {"test_command": ["sh", "-c", "rcg-jq-zz9"], "coverage_report": "cov/lcov.info"}
+            if extra_tools is not None:
+                c["extra_tools"] = extra_tools
+            return {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps(c)}
+
+        expect_refused(env, "a script that calls jq, not declared in extra_tools", make_project(
+            env, "jqundeclared", tests=False, extra=jqcfg()), "tests", "'rcg-jq-zz9' was not found", jqpath)
+        rc, res = gate(env, make_project(env, "jqundeclared2", tests=False, extra=jqcfg()), jqpath)
+        rec("the refusal for an undeclared tool points to extra_tools",
+            "extra_tools" in " ".join(m.get("detail", "") for m in res.get("missing", [])), f"{res.get('missing')}")
+        rc, res = gate(env, make_project(env, "jqdeclared", tests=False, extra=jqcfg(["rcg-jq-zz9"])), jqpath)
+        rec("jq declared in extra_tools is linked into the tests' PATH: tagged", rc == 0 and res.get("checks", {}).get(
+            "install", {}).get("extra_tools", {}).get("rcg-jq-zz9") == str(jqdir / "rcg-jq-zz9"), f"rc={rc} {res.get('missing')}")
+        expect_refused(env, "an extra_tools entry with a slash", make_project(
+            env, "jqslash", tests=False, extra=jqcfg(["bin/rcg-jq-zz9"])), "config", "extra_tools must be", jqpath,
+            also=("tests",))
+        jqvenv = env.base / "jq-active-venv"
+        (jqvenv / "bin").mkdir(parents=True)
+        (jqvenv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (jqvenv / "bin" / "rcg-jq-zz9").write_text((jqdir / "rcg-jq-zz9").read_text())
+        (jqvenv / "bin" / "rcg-jq-zz9").chmod(0o755)
+        expect_refused(env, "an extra_tools entry found only inside the activated virtualenv", make_project(
+            env, "jqvenvonly", tests=False, extra=jqcfg(["rcg-jq-zz9"])), "tests", "rcg-jq-zz9 was found only at",
+            {"VIRTUAL_ENV": str(jqvenv), "PATH": f"{jqvenv}/bin:{env.fakebin}:{env.sysbin}"})
+        # A tool reached through a link in a plain directory whose target is inside a virtualenv that is not
+        # activated (pipx's ~/.local/bin/x -> ~/.local/pipx/venvs/x/bin/x) is never put on the tests' PATH, as a
+        # script's tool or as the test_command itself; a link to a plain file still works.
+        pxvenv = env.base / "pipx" / "venvs" / "rcg-px"
+        (pxvenv / "bin").mkdir(parents=True)
+        (pxvenv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (pxvenv / "bin" / "rcg-px").write_text((jqdir / "rcg-jq-zz9").read_text())
+        (pxvenv / "bin" / "rcg-px").chmod(0o755)
+        localbin = env.base / "localbin"
+        localbin.mkdir()
+        (localbin / "rcg-px").symlink_to(pxvenv / "bin" / "rcg-px")
+        (localbin / "rcg-lnk").symlink_to(jqdir / "rcg-jq-zz9")
+        lpath = {"PATH": f"{localbin}:{env.fakebin}:{env.sysbin}"}
+
+        def pxcfg(cmd, tools):
+            return {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps(
+                {"test_command": cmd, "coverage_report": "cov/lcov.info", "extra_tools": tools})}
+
+        expect_refused(env, "an extra_tools entry linked into a virtualenv that is not activated (pipx layout)",
+                       make_project(env, "pxlink", tests=False, extra=pxcfg(["sh", "-c", "rcg-px"], ["rcg-px"])),
+                       "tests", "rcg-px was found only at", lpath)
+        expect_refused(env, "the same pipx-style tool as the test_command, declared in extra_tools", make_project(
+            env, "pxargv0", tests=False, extra=pxcfg(["rcg-px"], ["rcg-px"])), "tests", "rcg-px was found only at",
+            lpath)
+        rc, res = gate(env, make_project(env, "plainlink", tests=False, extra=pxcfg(["sh", "-c", "rcg-lnk"],
+                                                                                     ["rcg-lnk"])), lpath)
+        rec("control: a tool linked to a plain file outside any environment is linked onto the tests' PATH: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # The gate's own scanner may live in a virtualenv (Homebrew's Python formulae, pipx): it runs, but is not
+        # on the tests' PATH.
+        brew = env.base / "brew"
+        (brew / "Cellar" / "semgrep" / "libexec" / "bin").mkdir(parents=True)
+        (brew / "Cellar" / "semgrep" / "libexec" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        cellar_semgrep = brew / "Cellar" / "semgrep" / "libexec" / "bin" / "semgrep"
+        cellar_semgrep.write_text((env.fakebin / "semgrep").read_text())
+        cellar_semgrep.chmod(0o755)
+        (brew / "bin").mkdir()
+        (brew / "bin" / "semgrep").symlink_to(cellar_semgrep)
+        nosg = env.base / "fakes-no-semgrep"
+        nosg.mkdir()
+        for tool in os.listdir(env.fakebin):
+            if tool != "semgrep":
+                (nosg / tool).symlink_to(env.fakebin / tool)
+        probe = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "if command -v semgrep; then exit 3; fi; rcg-lnk"],
+            "coverage_report": "cov/lcov.info", "extra_tools": ["rcg-lnk"]})}
+        rc, res = gate(env, make_project(env, "brewscanner", tests=False, extra=probe),
+                       {"PATH": f"{brew}/bin:{localbin}:{nosg}:{env.sysbin}"})
+        covered = res.get("checks", {}).get("scans", {}).get("covered", {})
+        rec("a scanner whose real path is inside a virtualenv (Homebrew layout) still runs, and is not on the tests' "
+            "PATH: tagged", rc == 0 and covered.get("sast") == "semgrep", f"rc={rc} {res.get('missing')} {covered}")
+        # A node_modules in a directory above the gate's fresh checkout reaches node and npm scripts: refused.
+        for label, setup in (("a node_modules package", "pkg"), ("a node_modules/.bin/python3 wrapper", "bin")):
+            top = env.base / f"tn-{setup}"
+            (top / "tmp").mkdir(parents=True)
+            if setup == "pkg":
+                (top / "node_modules" / "rcg-anc-zz9").mkdir(parents=True)
+                (top / "node_modules" / "rcg-anc-zz9" / "index.js").write_text("module.exports = true;\n")
+            else:
+                (top / "node_modules" / ".bin").mkdir(parents=True)
+                (top / "node_modules" / ".bin" / "python3").write_text("#!/bin/sh\nexec /usr/bin/env python3 \"$@\"\n")
+                (top / "node_modules" / ".bin" / "python3").chmod(0o755)
+            expect_refused(env, f"{label} in a directory above the checkout (TMPDIR below it)", make_project(
+                env, f"tn{setup}"), "tests", str((top / "node_modules").resolve()), {"TMPDIR": str(top / "tmp")})
+        # Any file node or a package manager reads from a parent directory, above the checkout: refused, naming it.
+        for name in ("package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs"):
+            top = env.base / f"anc-{name.strip('.').replace('.', '-')}"
+            (top / "tmp").mkdir(parents=True)
+            (top / name).write_text("{}\n" if name == "package.json" else "\n")
+            expect_refused(env, f"a {name} in a directory above the checkout (TMPDIR below it)", make_project(
+                env, f"anc{name.strip('.').replace('.', '')}"), "tests", str((top / name).resolve()),
+                {"TMPDIR": str(top / "tmp")})
+        # A test that creates one of them above the checkout: refused after the test run.
+        mkanc = ("import os\n\n\ndef test_mkanc():\n    os.makedirs(os.path.join(os.path.dirname(__file__), '..', "
+                 "'..', 'node_modules', 'rcg-anc-zz9'))\n")
+        expect_refused(env, "a test that creates a node_modules above the checkout", make_project(
+            env, "mkanc", extra={"tests/test_mkanc.py": mkanc}), "clean_tree", "created")
+        # The checkout's files get the modes a git checkout gives them (0o777/0o666 less the umask), and a source
+        # archive the build makes from them records those modes.
+        modes = {".gitignore": "cov/\ndist/\n", "run.sh": "#!/bin/sh\necho ok\n", "data.txt": "data\n",
+                 "check.py": (
+                     "import os, sys\nm = {p: oct(os.stat(p).st_mode & 0o777) for p in ('run.sh', 'data.txt')}\n"
+                     "os.makedirs('cov', exist_ok=True)\nopen('cov/lcov.info', 'w').write("
+                     "'TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n')\n"
+                     "if m != {'run.sh': '0o755', 'data.txt': '0o644'}:\n    print('modes', m)\n    sys.exit(1)\n"
+                     "print('1 passed in 0.01s')\n"),
+                 ".conductor/rc-gate.json": json.dumps({
+                     "test_command": ["python3", "check.py"], "coverage_report": "cov/lcov.info",
+                     "build_command": ["python3", "-c", "import os, tarfile; os.makedirs('dist', exist_ok=True); "
+                                       "t = tarfile.open('dist/src.tar.gz', 'w:gz'); t.add('run.sh'); "
+                                       "t.add('data.txt'); t.close()"],
+                     "artifacts": ["dist/src.tar.gz"]})}
+        p = make_project(env, "modes", tests=False, extra=modes)
+        (p / "run.sh").chmod(0o755)
+        git(env, p, "add", "run.sh")
+        git(env, p, "commit", "-qm", "run.sh is executable")
+        old_umask = os.umask(0o022)
+        try:
+            rc, res = gate(env, p)
+        finally:
+            os.umask(old_umask)
+        import tarfile
+        art = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "artifacts" / "src.tar.gz"
+        arch = {}
+        if art.is_file():
+            with tarfile.open(art) as tf:
+                arch = {m.name: oct(m.mode & 0o777) for m in tf.getmembers()}
+        rec("under umask 022 a committed 100755 file is 0o755 and a 100644 file 0o644 in the checkout, and the "
+            "build's source archive records them: tagged", rc == 0 and arch == {"run.sh": "0o755", "data.txt": "0o644"},
+            f"rc={rc} {res.get('missing')} archive={arch}")
+        expect_refused(env, "an extra_tools name starting with '-'", make_project(
+            env, "jqdash", tests=False, extra=jqcfg(["-rf"])), "config", "extra_tools must be", jqpath,
+            also=("tests",))
+        # A virtualenv on PATH but not activated (no VIRTUAL_ENV): its executables are refused as a test_command.
+        shg = {**bare, ".conductor/rc-gate.json": json.dumps({
+            "test_command": [f"{opv}/bin/pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a test_command in a virtualenv that is on PATH but not activated", make_project(
+            env, "pathonlyvenv", tests=False, extra=shg), "tests", "resolves to",
+            {"PATH": f"{opv}/bin:{env.fakebin}:{env.sysbin}", **depok_t})
+        # A tool (uv) in an environment directory is never picked: the next one on PATH is, or the gate refuses.
+        opuv = env.base / "operator-tool-venv"
+        (opuv / "bin").mkdir(parents=True)
+        (opuv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (opuv / "bin" / "uv").write_text("#!/bin/sh\necho 'operator uv used' >&2\nexit 7\n")
+        (opuv / "bin" / "uv").chmod(0o755)
+        rc, res = gate(env, make_project(env, "tooluvskip"), {"PATH": f"{opuv}/bin:{env.fakebin}:{env.sysbin}"})
+        rec("uv in a virtualenv directory first on PATH is skipped for the next uv on PATH: tagged", rc == 0,
+            f"rc={rc} {res.get('missing')}")
+        onlybin = env.base / "only-tools"
+        onlybin.mkdir()
+        for tool in os.listdir(env.fakebin):
+            if tool != "uv":
+                (onlybin / tool).symlink_to(env.fakebin / tool)
+        rc, res = gate(env, make_project(env, "tooluvonly"), {"PATH": f"{opuv}/bin:{onlybin}:{env.sysbin}"})
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "tests")
+        rec("uv found only in a virtualenv directory: refused under tests, naming where it was found",
+            rc == 1 and "uv was found only at" in detail and str(opuv) in detail, f"rc={rc} {res.get('missing')}")
+        # The gate run by a conda environment's python (a full installation: a virtualenv made from it with
+        # --system-site-packages would inherit its site-packages) is refused; the same interpreter without
+        # conda-meta, with $CONDA_PREFIX naming another directory, is not.
+        fconda = env.base / "fake-conda-env"
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(fconda)],
+                       check=True, env=env.environ())
+        (fconda / "conda-meta").mkdir()
+        depok = {"FAKE_UV_FILES": json.dumps({"depmod.py": "def ok():\n    return True\n"})}
+        p = make_project(env, "condaenv", tests=False, extra=bare)
+        rc, res = gate(env, p, depok, python=str(fconda / "bin" / "python"))
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("the gate run by a conda environment's python (conda-meta in its prefix): refused under tests, naming "
+            "conda deactivate", rc == 1 and [m.get("item") for m in res.get("missing", [])] == ["tests"]
+            and "conda deactivate" in detail and not tags(env, p), f"rc={rc} {res.get('missing')}")
+        (fconda / "conda-meta").rmdir()
+        rc, res = gate(env, p, {**depok, "CONDA_PREFIX": str(fconda)}, python=str(fconda / "bin" / "python"))
+        rec("the gate run by the python of the prefix $CONDA_PREFIX names (no conda-meta): refused",
+            rc == 1 and "conda deactivate" in " ".join(m.get("detail", "") for m in res.get("missing", [])),
+            f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, p, {**depok, "CONDA_PREFIX": str(env.base / "elsewhere")}, python=str(fconda / "bin" / "python"))
+        rec("control: the same interpreter without conda-meta, $CONDA_PREFIX naming another directory: tagged",
+            rc == 0, f"rc={rc} {res.get('missing')}")
+        # A file the test run leaves in the checkout, not in the commit and not ignored, is refused; one its
+        # .gitignore ignores is not.
+        expect_refused(env, "a test run that leaves an untracked file in the checkout", make_project(
+            env, "untrackedout", extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", write_cov + "open('planted.py', 'w').write('x = 1\\n'); "
+                                 "print('1 passed in 0.01s')"],
+                "coverage_report": "cov/lcov.info"})}), "clean_tree", "planted.py")
+        p = make_project(env, "ignoredout", extra={".gitignore": "out/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", write_cov + "import os; os.makedirs('out', exist_ok=True); "
+                             "open('out/report.txt', 'w').write('ok\\n'); print('1 passed in 0.01s')"],
+            "coverage_report": "cov/lcov.info"})})
+        rc, res = gate(env, p)
+        rec("a test run that writes only into a directory the commit's .gitignore ignores is tagged", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        # The local scanners run with the gate's own settings, so committed suppressions hide nothing.
+        argv_log = env.base / "argv.jsonl"
+        p = make_project(env, "suppressions", extra={".semgrepignore": "app.py\n", ".trivyignore": "CVE-2026-0001\n",
+                                                     "lib.py": "x = eval('1')  # nosemgrep\n"})
+        rc, res = gate(env, p, {"FAKE_ARGV_LOG": str(argv_log)})
+        calls = {c["tool"]: c for c in (json.loads(line) for line in argv_log.read_text().splitlines())} \
+            if argv_log.is_file() else {}
+        sg, gl, tv = (calls.get(t, {}) for t in ("semgrep", "gitleaks", "trivy"))
+
+        def flag_file(c: dict, flag: str) -> str | None:
+            a = c.get("argv", [])
+            return a[a.index(flag) + 1] if flag in a else None
+
+        rec("semgrep runs with --disable-nosem, --x-ignore-semgrepignore-files and --max-target-bytes=0",
+            {"--disable-nosem", "--x-ignore-semgrepignore-files", "--max-target-bytes=0"} <= set(sg.get("argv", [])),
+            f"{sg}")
+        rec("gitleaks runs with the gate's config, --ignore-gitleaks-allow and no .gitleaksignore, from an empty "
+            "directory against the repository's history",
+            "--ignore-gitleaks-allow" in gl.get("argv", [])
+            and "id = \"generic-api-key\"" in gl.get("files", {}).get("--config", "")
+            and "[allowlist]" not in gl.get("files", {}).get("--config", "x[allowlist]")
+            and gl.get("cwd", "").endswith("gitleaks-source") and gl.get("git_dir") is not None
+            and flag_file(gl, "--gitleaks-ignore-path") == gl.get("cwd"), f"{gl}")
+        rec("trivy runs with an empty config and an empty ignore file of the gate's own",
+            tv.get("files") == {"--config": "", "--ignorefile": ""}
+            and not (flag_file(tv, "--config") or str(p)).startswith(str(p)), f"{tv}")
+        found = res.get("checks", {}).get("suppressions", {}).get("found", {})
+        rec("the committed suppressions are listed as not honoured (a note and checks.suppressions)",
+            rc == 0 and found == {"sast": ["suppression:.semgrepignore", "suppression:lib.py:1"],
+                                  "dependencies": ["suppression:.trivyignore"]}
+            and any("not honoured" in n for n in res.get("notes", [])), f"rc={rc} found={found} {res.get('missing')}")
+        # The real scanners, when installed: their committed suppressions do not hide a finding.
+        real_gitleaks, real_semgrep = shutil.which("gitleaks"), shutil.which("semgrep")
+        token = "ghp_" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7c"
+        if real_gitleaks:
+            for label, name, extra in (
+                    ("an inline gitleaks:allow", "glallow", {"cfg.py": f'VALUE = "{token}"  # gitleaks:allow\n'}),
+                    ("a committed .gitleaks.toml allowlisting every path", "gltoml",
+                     {"cfg.py": f'VALUE = "{token}"\n', ".gitleaks.toml": "[allowlist]\npaths = ['.*']\n"})):
+                env.fakes("semgrep", "trivy", "bpc")
+                (env.fakebin / "gitleaks").symlink_to(real_gitleaks)
+                expect_refused(env, f"real gitleaks: a GitHub token behind {label}", make_project(env, name, extra=extra),
+                               "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
+            env.fakes("semgrep", "trivy", "bpc")
+            (env.fakebin / "gitleaks").symlink_to(real_gitleaks)
+            p = make_project(env, "glignore", extra={"cfg.py": f'VALUE = "{token}"\n'})
+            first = git(env, p, "rev-parse", "HEAD").strip()
+            (p / ".gitleaksignore").write_text(f"{first}:cfg.py:github-pat:1\n")
+            git(env, p, "add", ".gitleaksignore")
+            git(env, p, "commit", "-qm", "ignore it")
+            expect_refused(env, "real gitleaks: a GitHub token listed in a committed .gitleaksignore", p,
+                           "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
+            p = make_project(env, "glbuiltin", extra={"package-lock.json": f'{{"t": "{token}"}}\n',
+                                                      "node_modules/x/index.js": f'var t = "{token}";\n',
+                                                      "config/deploy.gitleaks.toml": f't = "{token}"\n'})
+            rc, res = gate(env, p)
+            detail = json.dumps(res.get("missing"))
+            rec("real gitleaks: a token in package-lock.json, tracked node_modules/ and *.gitleaks.toml (gitleaks' "
+                "built-in allowlist) is found", rc == 1 and all(f in detail for f in (
+                    "@package-lock.json:", "@node_modules/x/index.js:", "@config/deploy.gitleaks.toml:")),
+                f"rc={rc} missing={res.get('missing')}")
+        else:
+            print("SKIP: real gitleaks is not installed; its suppression flags were not exercised")
+        if real_semgrep:
+            rule = env.base / "crit-rule.yaml"
+            rule.write_text("rules:\n  - id: crit-eval\n    pattern: eval(...)\n    message: eval of input\n"
+                            "    languages: [python]\n    severity: CRITICAL\n")
+            env.fakes("gitleaks", "trivy", "bpc")
+            (env.fakebin / "semgrep").symlink_to(real_semgrep)
+            expect_refused(env, "real semgrep: a CRITICAL finding behind .semgrepignore and nosemgrep",
+                           make_project(env, "sgsuppressed", extra={".semgrepignore": "bad.py\n",
+                                                                    "bad.py": "x = eval(input())  # nosemgrep\n"}),
+                           "critical_findings", "crit-eval@bad.py:1", {"CONDUCTOR_RC_SEMGREP_CONFIG": str(rule),
+                                                                       # semgrep runs uname and security (macOS)
+                                                                       "PATH": f"{env.fakebin}:{env.sysbin}:/usr/bin:/bin"})
+            expect_refused(env, "real semgrep: a CRITICAL finding in a file over 1 MB",
+                           make_project(env, "sgbig", extra={"big.py": "x = 1\n" * 200000 + "y = eval(input())\n"}),
+                           "critical_findings", "crit-eval@big.py:200001", {
+                               "CONDUCTOR_RC_SEMGREP_CONFIG": str(rule), "PATH": f"{env.fakebin}:{env.sysbin}:/usr/bin:/bin"})
+        else:
+            print("SKIP: real semgrep is not installed; its suppression flags were not exercised")
+        # Node: the dependencies are installed fresh into the checkout by the package manager of the committed
+        # lockfile; the operator's node_modules is never used.
+        env.fakes(*ALL_FAKES, "npm")
+
+        def node_ws(name: str, files: dict[str, str], pkg: dict | None = None) -> Path:
+            pkg = pkg or {"name": "web", "version": "0.4.0", "private": True, "workspaces": ["packages/*"],
+                          "scripts": {"test": "vitest run --coverage"}}
+            n = make_project(env, name, api=False, api_doc=False, tests=False,
+                             extra={"package.json": json.dumps(pkg), ".gitignore": "node_modules/\ndist/\n", **files})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "rm", "-q", "--cached", "pyproject.toml", "uv.lock")
+            (n / "uv.lock").unlink()
+            git(env, n, "commit", "-qm", "node only")
+            return n
+
+        n = node_ws("nodews", {"package-lock.json": "{}\n",
+                               "packages/lib/package.json": '{"name": "lib", "main": "dist/index.js"}',
+                               "packages/lib/src/index.js": "exports.ok = () => false;\n"})
+        (n / "node_modules").mkdir()
+        (n / "node_modules" / "lib").symlink_to("../packages/lib", target_is_directory=True)
+        (n / "packages" / "lib" / "dist").mkdir()
+        (n / "packages" / "lib" / "dist" / "index.js").write_text("exports.ok = () => true;\n")
+        expect_refused(env, "an npm workspace whose ignored dist/ (a stale build) is only in the working tree: npm ci "
+                       "links the checkout's package", n, "tests", "npm test failed",
+                       {"FAKE_NPM_NEEDS": "node_modules/lib/dist/index.js",
+                        "FAKE_PM_LINKS": json.dumps({"node_modules/lib": "../packages/lib"})})
+        n = node_ws("nodelive", {}, {"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run"}})
+        (n / "node_modules" / "x").mkdir(parents=True)
+        (n / "node_modules" / "x" / "index.js").write_text("module.exports = 1;\n")
+        expect_refused(env, "a module only in the operator's node_modules is not there for the tests", n, "tests",
+                       "npm test failed", {"FAKE_NPM_NEEDS": "node_modules/x/index.js"})
+        deps = {"name": "web", "version": "0.4.0", "scripts": {"test": "vitest run --coverage"},
+                "devDependencies": {"vitest": "1.6.0"}}
+        expect_refused(env, "a package.json with dependencies and no lockfile", node_ws("nodenolock", {}, deps),
+                       "tests", "commit package-lock.json")
+        expect_refused(env, "an npm ci that fails", node_ws("nodecifail", {"package-lock.json": "{}\n"}, deps), "tests",
+                       "E404", {"FAKE_PM_INSTALL_FAIL": "1"})
+        expect_refused(env, "two lockfiles and no packageManager", node_ws(
+            "nodetwolocks", {"package-lock.json": "{}\n", "yarn.lock": "\n"}, deps), "tests", "more than one")
+        for manager, lock, version, command in (
+                ("npm", "package-lock.json", None, ["ci", "--no-audit", "--no-fund"]),
+                ("pnpm", "pnpm-lock.yaml", None, ["install", "--frozen-lockfile"]),
+                ("yarn", "yarn.lock", "4.5.0", ["install", "--immutable"]),
+                ("yarn", "yarn.lock", "1.22.22", ["install", "--frozen-lockfile", "--non-interactive"])):
+            env.fakes(*ALL_FAKES, manager)
+            install_log.unlink(missing_ok=True)
+            n = node_ws(f"node{manager}{version or ''}".replace(".", ""), {lock: "\n"}, deps)
+            # Yarn 1 always writes node_modules/.yarn-integrity, with no dependencies too.
+            rc, res = gate(env, n, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache),
+                                    **({"FAKE_YARN_VERSION": version} if version else {}),
+                                    **({"FAKE_PM_FILES": json.dumps({"node_modules/.yarn-integrity": json.dumps(
+                                        {"lockfileEntries": {}})})} if version == "1.22.22" else {})})
+            calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+            inst = [c for c in calls if c["argv"][:1] in (["ci"], ["install"])]
+            suites = res.get("checks", {}).get("tests", [])
+            want_cache = {"npm": ("npm_config_cache", "npm"), "pnpm": ("npm_config_store_dir", "pnpm-store"),
+                          "yarn": ("YARN_CACHE_FOLDER", "yarn")}[manager]
+            rec(f"{lock}{' (yarn ' + version + ')' if version else ''}: {manager} {' '.join(command)} in the checkout "
+                f"with the gate's cache, then {manager} test: tagged",
+                rc == 0 and len(inst) == 1 and inst[0]["argv"] == command and inst[0]["cwd"].endswith("/src")
+                and inst[0]["env"].get(want_cache[0]) == str((cache / want_cache[1]).resolve())
+                and suites and suites[0].get("runner") == f"{manager} test",
+                f"rc={rc} {res.get('missing')} {calls} {suites}")
+        # Yarn 1's --frozen-lockfile does not check a workspace's package.json against yarn.lock: what it
+        # installed is checked against the lock's entries.
+        env.fakes(*ALL_FAKES, "yarn")
+        ylock = ('# yarn lockfile v1\n\n\nms@2.1.2:\n  version "2.1.2"\n  resolved "https://registry.example/ms"\n'
+                 '\n"@s/p@^1.0.0", "@s/p@^1.1.0":\n  version "1.1.0"\n')
+        same = json.dumps({"lockfileEntries": {"ms@2.1.2": "https://registry.example/ms"}})
+        moved = json.dumps({"lockfileEntries": {"ms@2.1.2": "https://registry.example/ms",
+                                                "ms@https://other.example/ms.tgz": "https://other.example/ms.tgz#a1"}})
+        for label, ms, integrity, needle in (
+                ("installs a version yarn.lock does not pin (workspace drift)", "2.1.3", same,
+                 "ms@2.1.3 (packages/lib/node_modules/ms)"),
+                ("installs only versions and sources yarn.lock pins", "2.1.2", same, None),
+                ("installs the same name@version from a source yarn.lock does not name (workspace repointed)",
+                 "2.1.2", moved, "ms@https://other.example/ms.tgz -> https://other.example/ms.tgz#a1"),
+                ("writes no .yarn-integrity, so its sources cannot be checked", "2.1.2", None, "yarn-integrity")):
+            n = node_ws(f"yarn1{ms.replace('.', '')}{len(integrity or '')}", {"yarn.lock": ylock}, deps)
+            files = {"packages/lib/node_modules/ms/package.json": json.dumps({"name": "ms", "version": ms}),
+                     "node_modules/@s/p/package.json": json.dumps({"name": "@s/p", "version": "1.1.0"}),
+                     "node_modules/@s/p/lib/package.json": json.dumps({"type": "module"})}
+            if integrity:
+                files["node_modules/.yarn-integrity"] = integrity
+            extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps(files)}
+            if needle is None:
+                rc, res = gate(env, n, extra_y)
+                rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+            else:
+                expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
+        # A file: or link: entry has no resolved line in yarn.lock and "" in .yarn-integrity: it matches by its
+        # pattern; a pattern the lock does not name still refuses.
+        flock = ('# yarn lockfile v1\n\n\n"dep@file:libs/dep":\n  version "1.0.0"\n\n"lk@link:libs/lk":\n'
+                 '  version "0.0.0"\n  uid ""\n')
+        for label, entries, needle in (
+                ("installs file: and link: dependencies as yarn.lock names them", {
+                    "dep@file:libs/dep": "", "lk@link:libs/lk": ""}, None),
+                ("installs a file: dependency from a path yarn.lock does not name (repointed)", {
+                    "dep@file:libs/other": "", "lk@link:libs/lk": ""}, "dep@file:libs/other ->")):
+            n = node_ws(f"yarn1file{len(needle or '')}", {"yarn.lock": flock}, deps)
+            files = {"node_modules/dep/package.json": json.dumps({"name": "dep", "version": "1.0.0"}),
+                     "node_modules/.yarn-integrity": json.dumps({"lockfileEntries": entries})}
+            extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps(files)}
+            if needle is None:
+                rc, res = gate(env, n, extra_y)
+                rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+            else:
+                expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
+        expect_refused(env, "yarn 1 writes no node_modules in the checkout (it installed somewhere else)", node_ws(
+            "yarn1nonm", {"yarn.lock": flock}, deps), "tests", "in the checkout",
+            {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": "{}"})
+        # An install that creates a file above the checkout: refused after the install.
+        env.fakes(*ALL_FAKES, "npm")
+        expect_refused(env, "an install that creates a node_modules above the checkout", node_ws(
+            "npmmkanc", {"package-lock.json": "{}\n"}, deps), "tests", "the dependency install created",
+            {"FAKE_PM_FILES": json.dumps({"../node_modules/rcg-anc-zz9/index.js": "module.exports = true;\n"})})
+        # An ancestor workspace root (package.json with workspaces above the checkout) refuses for every package
+        # manager, before any install.
+        wsroot = env.base / "ws-root"
+        (wsroot / "tmp").mkdir(parents=True)
+        (wsroot / "tmp" / "package.json").write_text(json.dumps({"private": True, "workspaces": ["*/src"]}))
+        for manager, lock in (("npm", "package-lock.json"), ("pnpm", "pnpm-lock.yaml"), ("yarn", "yarn.lock")):
+            env.fakes(*ALL_FAKES, manager)
+            install_log.unlink(missing_ok=True)
+            expect_refused(env, f"{manager}: a workspace root package.json above the checkout", node_ws(
+                f"wsroot{manager}", {lock: "\n"}, deps), "tests", str((wsroot / "tmp" / "package.json").resolve()),
+                {"TMPDIR": str(wsroot / "tmp"), "FAKE_INSTALL_LOG": str(install_log), "FAKE_YARN_VERSION": "1.22.22"})
+            rec(f"{manager}: with a workspace root above the checkout, the package manager is never started",
+                not install_log.is_file(), install_log.read_text() if install_log.is_file() else "")
+        # The project's committed .npmrc and .yarnrc are its own config and still apply; the operator's user and
+        # global config never do (HOME and npm's config files are the gate's empty ones, PREFIX is its home).
+        env.fakes(*ALL_FAKES, "yarn")
+        install_log.unlink(missing_ok=True)
+        n = node_ws("yarn1rc", {"yarn.lock": flock, ".npmrc": "save-exact=true\n", ".yarnrc": "--install.check-files "
+                                "true\n"}, deps)
+        rc, res = gate(env, n, {"FAKE_YARN_VERSION": "1.22.22", "FAKE_INSTALL_LOG": str(install_log),
+                                "PREFIX": str(env.base / "operator-prefix"), "FAKE_PM_FILES": json.dumps({
+                                    "node_modules/.yarn-integrity": json.dumps({"lockfileEntries": {
+                                        "dep@file:libs/dep": "", "lk@link:libs/lk": ""}})})})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        home = calls[0]["env"].get("HOME") if calls else None
+        rec("a committed .npmrc and .yarnrc in the project are accepted: tagged", rc == 0,
+            f"rc={rc} {res.get('missing')}")
+        rec("yarn runs with PREFIX, HOME and npm's user and global config all inside the gate's empty home",
+            bool(calls) and all(c["env"].get("PREFIX") == home and str(c["env"].get("npm_config_userconfig")).startswith(
+                str(home)) and str(c["env"].get("npm_config_globalconfig")).startswith(str(home)) for c in calls)
+            and home != str(Path.home()), f"{calls}")
+        env.fakes(*ALL_FAKES)
+        real_npm, real_node = shutil.which("npm"), shutil.which("node")
+        if real_npm and real_node:
+            env.fakes(*ALL_FAKES)
+            npath = {"PATH": f"{env.fakebin}:{env.sysbin}:{os.path.dirname(real_node)}:{os.path.dirname(real_npm)}"
+                             ":/usr/bin:/bin"}
+            node_test = ("node -e \"require('fs').mkdirSync('coverage',{recursive:true})\" && node --test "
+                         "--experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout "
+                         "--test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.test.js")
+            check = ("const test=require('node:test');const assert=require('node:assert');"
+                     "const {ok}=require('%s');\ntest('ok',()=>assert.strictEqual(ok(),true));\n")
+            for ok in (True, False):
+                n = make_project(env, f"realnode{ok}", api=False, api_doc=False, tests=False, extra={
+                    "package.json": json.dumps({"name": "rn", "version": "0.4.0", "scripts": {"test": node_test}}),
+                    "index.js": f"exports.ok = () => {str(ok).lower()};\n", "test/index.test.js": check % "../index",
+                    ".gitignore": "node_modules/\ncoverage/\n"})
+                (n / "pyproject.toml").unlink()
+                git(env, n, "commit", "-qam", "node only")
+                if ok:
+                    rc, res = gate(env, n, npath)
+                    rec("real npm: a node --test project with correct code is tagged (npm accepts the gate's user "
+                        "and global config)", rc == 0, f"rc={rc} {res.get('missing')}")
+                else:
+                    expect_refused(env, "real npm: a node --test project whose committed code fails", n, "tests",
+                                   "npm test failed", npath)
+            pkg = {"name": "root", "version": "1.2.3", "private": True, "workspaces": ["packages/*"],
+                   "scripts": {"build": "npm run build -w lib", "test": "npm run build && " + node_test}}
+            lib = {"name": "lib", "version": "1.0.0", "main": "dist/index.js", "scripts": {"build": (
+                "node -e \"require('fs').mkdirSync('dist',{recursive:true});"
+                "require('fs').copyFileSync('src/index.js','dist/index.js')\"")}}
+            n = make_project(env, "realws", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps(pkg), "packages/lib/package.json": json.dumps(lib),
+                "packages/lib/src/index.js": "exports.ok = () => true;\n", "test/lib.test.js": check % "lib",
+                ".gitignore": "node_modules/\ndist/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            subprocess.run([real_npm, "install", "--offline", "--no-audit", "--no-fund"], cwd=n,
+                           env=env.environ(npath), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            git(env, n, "add", "package-lock.json")
+            git(env, n, "commit", "-qm", "lock")
+            subprocess.run([real_npm, "test"], cwd=n, env=env.environ(npath), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)  # builds the working tree's packages/lib/dist
+            rc, res = gate(env, n, npath)
+            rec("real npm workspaces: correct code is tagged, the workspace built in the checkout",
+                rc == 0 and (n / "packages" / "lib" / "dist").is_dir(), f"rc={rc} {res.get('missing')}")
+            (n / "packages" / "lib" / "src" / "index.js").write_text("exports.ok = () => false;\n")
+            git(env, n, "commit", "-qam", "regression in lib")
+            rc, res = gate(env, n, npath)
+            logs = [s.get("log") for s in res.get("checks", {}).get("tests", []) if s.get("log")]
+            text = (n / logs[0]).read_text(errors="replace") if logs and (n / logs[0]).is_file() else ""
+            rec("real npm workspaces: a committed regression with the working tree's stale dist/ is refused by the "
+                "failing test", rc == 1 and "fail 1" in text and "double-loading" not in text,
+                f"rc={rc} {res.get('missing')} log={text[-300:]!r}")
+        else:
+            print("SKIP: real npm or node is not installed; the npm config and workspace runs were not exercised")
+        env.fakes(*ALL_FAKES)
+        real_yarn = shutil.which("yarn")
+        yver = subprocess.run([real_yarn, "--version"], cwd=env.base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=120).stdout.strip() if real_yarn and real_node else ""
+        if yver.startswith("1."):
+            ypath = {"PATH": f"{env.fakebin}:{env.sysbin}:{os.path.dirname(real_node)}:{os.path.dirname(real_yarn)}"
+                             ":/usr/bin:/bin"}
+            dep_test = ("const test=require('node:test');const assert=require('node:assert');"
+                        "test('dep',()=>assert.ok(require('../index').ok()));\n")
+            dep_index = "exports.ok = () => require('rcg-dep-zz9').ok();\n"
+            head = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n\n"
+            for proto, entry in (("file", '"rcg-dep-zz9@file:libs/dep":\n  version "1.0.0"\n'),
+                                 ("link", '"rcg-dep-zz9@link:libs/dep":\n  version "0.0.0"\n  uid ""\n')):
+                for ok in (True, False):
+                    n = make_project(env, f"ry{proto}{ok}", api=False, api_doc=False, tests=False, extra={
+                        "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                                    "scripts": {"test": node_test},
+                                                    "dependencies": {"rcg-dep-zz9": f"{proto}:libs/dep"}}),
+                        "libs/dep/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                        "libs/dep/index.js": f"exports.ok = () => {str(ok).lower()};\n",
+                        "test/dep.test.js": dep_test, "index.js": dep_index, "yarn.lock": head + entry,
+                        ".gitignore": "node_modules/\ncoverage/\n"})
+                    (n / "pyproject.toml").unlink()
+                    git(env, n, "commit", "-qam", "node only")
+                    if ok:
+                        rc, res = gate(env, n, ypath)
+                        rec(f"real yarn {yver}: correct code with a {proto}: dependency and its yarn.lock entry is "
+                            "tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+                    else:
+                        expect_refused(env, f"real yarn {yver}: a committed regression in a {proto}: dependency", n,
+                                       "tests", "yarn test failed", ypath)
+            n = make_project(env, "ryrepoint", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                            "workspaces": ["packages/*"], "scripts": {"test": node_test}}),
+                "packages/a/package.json": json.dumps({"name": "a", "version": "1.0.0",
+                                                       "dependencies": {"rcg-dep-zz9": "file:../../libs/other"}}),
+                "libs/dep/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                "libs/dep/index.js": "exports.ok = () => true;\n",
+                "libs/other/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                "libs/other/index.js": "exports.ok = () => true;\n", "test/dep.test.js": dep_test, "index.js": dep_index,
+                "yarn.lock": head + '"rcg-dep-zz9@file:../../libs/dep":\n  version "1.0.0"\n',
+                ".gitignore": "node_modules/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            expect_refused(env, f"real yarn {yver}: a workspace's file: dependency repointed from what yarn.lock names",
+                           n, "tests", "does not name", ypath)
+            # YT: a Yarn 1 workspace root above the checkout would make yarn install there, ignoring yarn.lock.
+            stale = env.base / "ry-stale"
+            stale.mkdir()
+            (stale / "package.json").write_text(json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}))
+            (stale / "index.js").write_text("exports.ok = () => true;\n")
+            yt = env.base / "ry-wsroot"
+            (yt / "tmp").mkdir(parents=True)
+            (yt / "tmp" / "package.json").write_text(json.dumps({
+                "private": True, "workspaces": ["*/src"], "dependencies": {"rcg-dep-zz9": f"file:{stale}"}}))
+            n = make_project(env, "ryyt", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                            "scripts": {"test": node_test}}),
+                "test/dep.test.js": dep_test, "index.js": dep_index, "yarn.lock": head,
+                ".gitignore": "node_modules/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            expect_refused(env, f"real yarn {yver}: a workspace root above the checkout supplying an undeclared "
+                           "dependency", n, "tests", str((yt / "tmp" / "package.json").resolve()),
+                           {**ypath, "TMPDIR": str(yt / "tmp")})
+            rec(f"real yarn {yver}: nothing was installed above the checkout",
+                not (yt / "tmp" / "node_modules").exists(), f"{list((yt / 'tmp').iterdir())}")
+        else:
+            print(f"SKIP: real Yarn 1 or node is not installed (yarn --version: {yver!r}); the Yarn 1 file:/link: and "
+                  "workspace-root runs were not exercised")
+        # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
+        p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({
+            "test_command": ["python3", "-c", "import time; time.sleep(60)"]})})
+        (env.fakebin / "control.json").write_text("{}")
+        proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                                env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        checkout = None
+        import time as _time
+        for _ in range(300):
+            lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
+                     if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
+            if lines and (Path(lines[0]) / "app.py").is_file():
+                checkout = Path(lines[0])
+                break
+            _time.sleep(0.1)
+        _time.sleep(0.5)
+        proc.terminate()
+        try:
+            proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+        rec("SIGTERM during the test run: exit 143, the checkout and its worktree registration are removed",
+            checkout is not None and proc.returncode == 143 and left == 1 and not checkout.parent.exists()
+            and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+        # Review budget: only what the review budget writes closes an item.
+        p = make_project(env, "rbresolvedstatus")
+        (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
+            {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
+        expect_refused(env, "an open item with a status the review budget never writes ('resolved')", p,
+                       "critical_findings", "open_item:X", also=("review_budget",))
+        p = make_project(env, "rbhistory", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
+            "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
+        rc, res = gate(env, p)
+        rec("an open item that a later round resolved (its gate's findings history) is closed: tagged",
+            rc == 0, f"rc={rc} missing={res.get('missing')}")
+
+        # ---- unit checks: credential scrubbing and malformed coverage ----
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("rc_gate", GATE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = {
+            "https://user:p@ss@example.invalid/org/r.git?token=abc#x": "https://example.invalid/org/r.git",
+            "https://example.invalid/org/r.git?access_token=abc": "https://example.invalid/org/r.git",
+            "ssh://git@example.invalid:22/org/r.git": "ssh://example.invalid:22/org/r.git",
+            "git@example.invalid:org/r.git": "git@example.invalid:org/r.git",
+        }
+        got = {u: mod.scrub_url(u) for u in cases}
+        rec("scrub_url drops userinfo (even with '@' in a password), query and fragment", got == cases, f"{got}")
+        bad_lcov = env.base / "bad.info"
+        bad_lcov.write_text("TN:\nSF:a\nLF:ten\nLH:3\n")
+        rec("a malformed LCOV report is no coverage figure, not a crash", mod.coverage_percent(bad_lcov) is None, "")
+        samples = {
+            "Test Suites: 1 passed, 1 total\nTests:       1 skipped, 2 passed, 3 total": (2, "jest/vitest"),
+            " Test Files  1 passed (1)\n      Tests  1 failed | 4 passed (5)": (4, "jest/vitest"),
+            "Tests:       2 skipped, 2 total": (0, "jest/vitest"),
+            "\x1b[32m  3 passing\x1b[39m (12ms)": (3, "mocha"),
+            "# tests 5\n# pass 5\n# fail 0": (5, "node --test/TAP"),
+            "\u2139 tests 2\n\u2139 pass 2": (2, "node --test/TAP"),
+            "  6 tests passed": (6, "ava"),
+            "4 specs, 1 failure, 1 pending spec": (2, "jasmine/rspec"),
+            "5 examples, 0 failures": (5, "jasmine/rspec"),
+            "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s":
+                (7, "cargo test"),
+            "Ran 4 tests in 0.002s\n\nOK (skipped=1)": (3, "unittest"),
+            "--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nok  \tpkg\t0.01s": (2, "go test -v"),
+            "==== 3 passed, 1 skipped in 0.12s ====": (3, "pytest"),
+            "no tests ran in 0.01s": (0, "pytest"),
+            "==== 2 skipped in 0.01s ====\nTests:       3 passed, 3 total": (0, "jest/vitest+pytest"),
+            "No tests found, exiting with code 0": (None, None),
+            "ok\nall good": (None, None),
+        }
+        crit = env.base / "crit.sarif"
+        crit.write_text(json.dumps({"runs": [{"tool": {"driver": {"name": "trivy", "rules": [
+            {"id": "R1", "properties": {"tags": ["vulnerability", "CRITICAL"]}},
+            {"id": "R2", "properties": {"security-severity": "7.5"}}]}},
+            "results": [{"ruleId": "R1", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "a"},
+                                                                               "region": {"startLine": 3}}}],
+                         "partialFingerprints": {"primaryLocationLineHash": "abc123"}},
+                        {"ruleIndex": 1, "level": "error"}]}]}))
+        got_f = mod.sarif_findings(crit, "trivy")
+        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 does not",
+            [(f["key"], f["critical"]) for f in got_f]
+            == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True), ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False)], f"{got_f}")
+        bare = env.base / "bare.sarif"
+        bare.write_text(json.dumps({"runs": [{"results": [
+            {"ruleId": "R3", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "b"},
+                                                                  "region": {"startLine": 4, "startColumn": 7}}}],
+             "partialFingerprints": {"commitSha": "c0ffee"}}]}]}))
+        got_b = mod.sarif_findings(bare, "gitleaks", unknown_is_critical=False) + mod.sarif_findings(bare, "trivy")
+        rec("sarif_findings: column and commit join the key; unknown severity is CRITICAL unless a secrets scan",
+            [(f["key"], f["critical"]) for f in got_b]
+            == [("sarif:gitleaks:R3@b:4:7@c0ffee#e3b0c44298fc1c14", False), ("sarif:trivy:R3@b:4:7@c0ffee#e3b0c44298fc1c14", True)],
+            f"{got_b}")
+        chf = mod.codehardener_findings([{"id": "f9", "severity": "critical", "scanner": "gitleaks"},
+                                         {"id": "f8", "severity": "high", "scanner": "opengrep"}])
+        rec("codehardener_findings: severity critical and a secrets scanner are read",
+            [(f["key"], f["critical"], f["secrets"]) for f in chf]
+            == [("codehardener:f9", True, True), ("codehardener:f8", False, False)], f"{chf}")
+        chu = mod.codehardener_findings([{"id": "u1", "scanner": "opengrep"},
+                                         {"id": "u2", "severity": "bogus", "scanner": "opengrep", "status": "fixed"}])
+        rec("codehardener_findings: a missing or unknown severity is CRITICAL; the status is kept",
+            [(f["key"], f["critical"], f["unknown"], f["status"]) for f in chu]
+            == [("codehardener:u1", True, True, "open"), ("codehardener:u2", True, True, "fixed")], f"{chu}")
+        rq = env.base / "reqproj"
+        (rq / "libs" / "helper").mkdir(parents=True)
+        cases = {"pinned.txt": ("rich==13.7.1 \\\n    --hash=sha256:ab\n# comment\n--index-url https://example.invalid\n"
+                                "idna==3.7 ; python_version >= '3.8'\n-e ./libs/helper\n", True),
+                 "range.txt": ("rich>=13\n", False), "star.txt": ("rich==13.*\n", False),
+                 "include.txt": ("-r pinned.txt\npytest==8.0.0\n", True), "badinclude.txt": ("-r range.txt\n", False),
+                 "outside.txt": ("-e /elsewhere/pkg\n", False), "url.txt": ("x @ https://example.invalid/x.whl\n", False),
+                 "urlhash.txt": ("x @ https://example.invalid/x.whl#sha256=ab\n", True),
+                 "findabs.txt": ("--find-links /srv/wheels\nx==1\n", False),
+                 "findrel.txt": ("--find-links ./libs\nx==1\n", True),
+                 "findout.txt": ("-f ../elsewhere\nx==1\n", False),
+                 "idxfile.txt": ("--extra-index-url file:///srv/simple\nx==1\n", False),
+                 "idxurl.txt": ("-i https://example.invalid/simple\nx==1\n", True),
+                 "absinside.txt": (f"-e {rq.resolve()}/libs/helper\n", False),
+                 "fileurl.txt": (f"x @ file://{rq.resolve()}/libs/x.whl#sha256=ab\n", False)}
+        for f, (body, _) in cases.items():
+            (rq / f).write_text(body)
+        got_rq = {f: mod.requirements_pinned(rq / f, rq) for f in cases}
+        rec("requirements_pinned: == pins (markers, hashes, options), pinned includes, hashed URLs and paths in the "
+            "checkout count; ranges, wildcards, unhashed URLs and paths outside do not",
+            got_rq == {f: want for f, (_, want) in cases.items()}, f"{got_rq}")
+        npm_out = ("npm warn config x\nnpm error code EUSAGE\nnpm error\nnpm error `npm ci` can only install packages when "
+                   "your package.json and package-lock.json are in sync.\nnpm error\nnpm error Missing: lib@1.0.0 "
+                   "from lock file\nnpm error\nnpm error Clean install a project\nnpm error\nnpm error Usage:\n"
+                   "npm error npm ci\nnpm error Run \"npm help ci\" for more info\n")
+        tail = mod.error_tail(npm_out)
+        rec("error_tail quotes npm's cause (lock out of sync, Missing: ...), not its help text",
+            "Missing: lib@1.0.0 from lock file" in tail and "in sync" in tail and "npm help ci" not in tail
+            and "Clean install" not in tail, tail)
+        envs = env.base / "envunits"
+        (envs / "venv" / "bin").mkdir(parents=True)
+        (envs / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (envs / "conda" / "conda-meta").mkdir(parents=True)
+        (envs / "conda" / "bin").mkdir()
+        (envs / "plain" / "bin").mkdir(parents=True)
+        real = str(envs.resolve())
+        got_env = [mod.environment_of(str(envs / d / "bin"), []) for d in ("venv", "conda", "plain")]
+        rec("environment_of: a virtualenv's and a conda environment's bin belong to them, a plain bin to none",
+            got_env == [f"{real}/venv", f"{real}/conda", None], f"{got_env}")
+        rec("environment_of: a directory inside an excluded prefix belongs to it",
+            mod.environment_of(str(envs / "plain" / "bin"), [f"{real}/plain"]) == f"{real}/plain")
+        saved = {k: os.environ.get(k) for k in ("VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_PREFIX_1", "CONDA_PREFIX_2",
+                                                 "PYENV_VIRTUAL_ENV")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ.update({"CONDA_PREFIX": f"{real}/conda", "CONDA_PREFIX_1": f"{real}/plain",
+                               "CONDA_PREFIX_2": f"{real}/venv"})
+            pref = mod.operator_env_prefixes()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        rec("operator_env_prefixes includes every stacked CONDA_PREFIX_<n>",
+            pref == [f"{real}/conda", f"{real}/plain", f"{real}/venv"], f"{pref}")
+        yr = mod.yarn_lock_resolved('ms@2.1.2:\n  version "2.1.2"\n  resolved "https://r.example/ms#ab"\n\n'
+                                    '"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n  resolved "https://r/c#cd"\n')
+        rec("yarn_lock_resolved maps every pattern of an entry to its resolved source",
+            yr == {"ms@2.1.2": "https://r.example/ms#ab", "@b/c@^7.0.0": "https://r/c#cd",
+                   "@b/c@^7.1.0": "https://r/c#cd"}, f"{yr}")
+        yr = mod.yarn_lock_resolved('"d@file:libs/d":\n  version "1.0.0"\n\n"l@link:x":\n  version "0.0.0"\n  uid ""\n')
+        rec("yarn_lock_resolved records a file: or link: entry (no resolved line) as \"\"",
+            yr == {"d@file:libs/d": "", "l@link:x": ""}, f"{yr}")
+        yl = mod.yarn_lock_versions('# yarn lockfile v1\n\n"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n\n'
+                                    'ms@2.1.2:\n  version "2.1.2"\n\n"al@npm:real@1.0.0":\n  version "1.0.0"\n')
+        rec("yarn_lock_versions reads scoped, plain and alias entries",
+            yl == {("@b/c", "7.1.0"), ("ms", "2.1.2"), ("al", "1.0.0")}, f"{yl}")
+        old_ve = os.environ.get("VIRTUAL_ENV")
+        os.environ["VIRTUAL_ENV"] = "/opt/opvenv"
+        try:
+            refs = [mod.active_env_reference(a) is not None for a in (
+                ["sh", "-c", "/opt/opvenv/bin/pytest -q"], ["sh", "-c", "cd x && '/opt/opvenv/bin/python' -m t"],
+                ["sh", "-c", "/opt/opvenv2/bin/pytest"], ["pytest", "-q"])]
+        finally:
+            if old_ve is None:
+                os.environ.pop("VIRTUAL_ENV", None)
+            else:
+                os.environ["VIRTUAL_ENV"] = old_ve
+        rec("active_env_reference refuses an activated environment's path anywhere in the command, not a sibling "
+            "prefix", refs == [True, True, False, False], f"{refs}")
+        dp = env.base / "declproj"
+        dp.mkdir()
+        (dp / "pyproject.toml").write_text('[project]\nname = "x"\ndependencies = []\n[dependency-groups]\n'
+                                           'dev = ["pytest"]\n[tool.poetry.dependencies]\npython = "^3.9"\n')
+        (dp / "setup.py").write_text("from setuptools import setup\nsetup(name='x')\n")
+        rec("python_declared_dependencies: [dependency-groups] counts; an empty dependency list, Poetry's python and a "
+            "setup.py without install_requires do not", mod.python_declared_dependencies(dp) == ["[dependency-groups]"],
+            f"{mod.python_declared_dependencies(dp)}")
+        di = env.base / "acme_foo-1.0.dist-info"
+        di.mkdir()
+        (di / "RECORD").write_text("acme/foo/__init__.py,,\nacme/baz/__init__.py,,\nacme/util.py,,\n"
+                                   "acme_foo-1.0.dist-info/METADATA,,\n")
+        rec("distribution_modules: a namespace package's installed subpackages and modules are named",
+            mod.distribution_modules(di) == {"acme", "acme.foo", "acme.baz", "acme.util"},
+            f"{mod.distribution_modules(di)}")
+        got = {k: mod.runner_passed(k) for k in samples}
+        rec("runner_passed reads the passed count from each known runner's summary, and None from anything else",
+            got == samples, f"{ {k: v for k, v in got.items() if v != samples[k]} }")
+        probe = [sys.executable, "-c", "import os; print(sorted(k for k in os.environ if k in "
+                 "('CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE', 'CODEHARDENER_API_KEY')))"]
+        saved = {k: os.environ.get(k) for k in mod.GATE_SECRETS}
+        try:
+            for k in mod.GATE_SECRETS:
+                os.environ[k] = "probe-value"
+            _, hidden = mod.run(probe, env.base)
+            _, shown = mod.run(probe, env.base, secrets=True)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        rec("the project's tests, build and scanners never see the gate's credentials",
+            hidden.strip() == "[]" and shown.strip() == str(sorted(mod.GATE_SECRETS)), f"{hidden!r} {shown!r}")
+
+        # ---- text output lists what is missing ----
+        env.fakes("semgrep", "gitleaks", "trivy")
+        txt = subprocess.run([sys.executable, str(GATE), "--project", str(make_project(env, "textout", readme=None))],
+                             env=env.environ(), capture_output=True, text=True)
+        rec("text output: REFUSED with one line per missing item",
+            txt.returncode == 1 and txt.stdout.startswith("REFUSED: release candidate v1.2.3-rc.1 not tagged")
+            and "  - readme: " in txt.stdout and "  - compliance_report: " in txt.stdout, txt.stdout)
+    # ---- the conductor runs the gate by default ----
+    conduct = (ROOT / "commands" / "conduct.md").read_text()
+    conductor = (ROOT / "agents" / "conductor.md").read_text()
+    phase7 = conductor.split("### Phase 7:", 1)[-1].split("\n### ", 1)[0]
+    rec("agents/conductor.md: Phase 7 runs the Release Candidate Gate, mandatory for STANDARD/MAJOR",
+        "Release Candidate Gate (MANDATORY for STANDARD/MAJOR" in phase7 and "scripts/rc-gate.py" in phase7, "")
+    rec("commands/conduct.md: documents the gate and routes `/conduct rc` to the script",
+        "## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)" in conduct
+        and '### If `$ARGUMENTS` starts with "rc":' in conduct and conduct.count("scripts/rc-gate.py") >= 3, "")
+    rec("commands/conduct.md: a refusal never becomes a question or a pass",
+        "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
+    print(f"\nRESULT: {PASS} passed, {FAIL} failed")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,3314 @@
+#!/usr/bin/env python3
+"""rc-gate.py — the release-candidate gate at the end of a conductor build.
+
+    python3 rc-gate.py [--project DIR] [--version X.Y.Z] [--format text|json]
+
+Run in (or pointed at) the project the conductor built. The gate tags the
+project's HEAD as `vX.Y.Z-rc.N` (a local annotated tag, never pushed) only when
+all of these are present:
+
+  tests              the test suite ran and passed;
+  coverage           a coverage figure was recorded by that run;
+  scan_sast          a SAST scan ran and its results are attached;
+  scan_secrets       a secrets scan ran and its results are attached;
+  scan_dependencies  a dependency scan ran and its results are attached;
+  secret_findings    no secrets finding, unless excepted;
+  critical_findings  no open CRITICAL finding or review item, unless excepted;
+  review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
+  readme             a README with real content;
+  api_docs           API docs, when the project is an API;
+  compliance_report  `bpc report` (bulletproof-compliance) produced its report.
+
+Before any of that it needs a git repository with a commit, a clean working
+tree (the gate's own output and the conductor's state files excepted; ignored
+files count where they can still reach the run; no index entry may be flagged
+skip-worktree or assume-unchanged; no replace ref, graft, local filter or
+textconv driver, or submodule), checked again after the tests and the build, and a
+version (`[project].version` in pyproject.toml, `version` in package.json, or
+--version). When anything is missing the gate refuses: no tag, no provenance,
+exit 1, and every missing item is listed by the ids above. A scanner that is
+not installed, a Code Hardener that is not configured and a missing `bpc` are
+recorded as gaps; none of them is ever a silent pass.
+
+When nothing is missing the gate writes an in-toto statement with a SLSA v1
+provenance predicate (the commit, the build inputs and the digest of every
+artifact) as a DSSE envelope to compliance-evidence/attestations/<tag>.intoto.jsonl,
+runs `bpc report` so the compliance report sees that provenance, writes
+rc-manifest.json listing every evidence file with its sha256, and creates the
+annotated tag, whose message carries the summary and the manifest digest.
+
+SLSA level, stated honestly: this gate reaches SLSA Build L1 (provenance exists
+and describes the build). The envelope is signed when CONDUCTOR_RC_SIGNING_KEY
+names an Ed25519 or ECDSA private key (PEM); otherwise it is unsigned. Build L2
+needs the provenance to be generated and signed by a hosted build platform,
+which a key held by the operator is not, so the gate never claims L2.
+
+Sources of scan results, in order: Code Hardener, when CODEHARDENER_URL is set
+and conductor-state.json records the hardening loop's scan (hardening.lastScanId), counted
+only when that scan is completed and records the commit being tagged;
+then, for each category that scan did not cover, the local scanner: semgrep
+(SAST), gitleaks (secrets), trivy (dependencies).
+
+Optional project settings, .conductor/rc-gate.json:
+  {"test_command": ["argv", ...], "coverage_report": "relative/path",
+   "min_coverage": 80, "api": true, "build_command": ["argv", ...],
+   "artifacts": ["dist/*.whl", ...], "extra_tools": ["jq", "make", ...]}
+The tests, the scans and the build run in a fresh checkout of the commit being
+tagged (a git worktree outside the project, every file written from the raw
+committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
+SIGHUP), with an empty HOME and empty npm config. The project's dependencies
+are installed fresh into that checkout from its committed lockfile (npm ci,
+pnpm install --frozen-lockfile, yarn install --immutable, uv sync --locked,
+poetry install, pinned requirements), never taken from the operator's .venv/,
+venv/ or node_modules/ (Gate.install_dependencies). The settings file is read
+from that commit (git show), never from the working tree. Committed scanner suppressions are not
+honoured (SUPPRESSION_FILES).
+
+Threat model: in scope are committed content, agent mistakes, environment
+leakage and scanner suppressions. Out of scope is a person who can edit
+.git/config, the refs, the base interpreter's site-packages or the package
+managers' caches locally (they can run `git tag` themselves); the cheap
+mitigations still apply to them: replace refs, grafts and local filter/textconv
+drivers are refused, git runs with GIT_NO_REPLACE_OBJECTS=1, and a Python
+project's modules must import from the checkout or its fresh environment
+(Gate.import_origin_problem).
+Without test_command the gate runs pytest under coverage.py for a Python
+project and `npm test` for a package.json project with a test script. A run
+that exits 0 counts as passed only when its output shows at least one passing
+test (KNOWN_RUNNERS lists the summaries read for npm test and test_command).
+
+Evidence goes to .conductor/rc/<tag>/ in the project; gate-result.json there is
+the machine-readable outcome, and `--format json` prints the same document.
+Exit codes: 0 tagged, 1 refused, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+RESULT_SCHEMA = "conductor-dev.rc-gate-result/v1"
+MANIFEST_SCHEMA = "conductor-dev.rc-manifest/v1"
+BUILD_TYPE = "https://bulletproofsoftware.ai/conductor-dev/rc-gate/v1"
+IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
+STATE_FILE = "conductor-state.json"
+CONFIG_FILE = ".conductor/rc-gate.json"
+EVIDENCE_ROOT = ".conductor/rc"
+ATTESTATIONS = "compliance-evidence/attestations"
+
+# Paths the clean-tree check ignores: the gate's own output and the files the
+# conductor rewrites while it works (the same set the phase-gate ratchet ignores,
+# plus the two directories this gate writes into). Nothing else under .conductor/
+# is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
+IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
+# In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
+# directory as a whole: `bpc report` reads the project's working tree, so any other file there, ignored or
+# not, could change the compliance report. No name below is source code.
+IGNORED_DIRS = (EVIDENCE_ROOT + "/", ".conductor-cache/", ATTESTATIONS + "/")
+_TAG_NAME = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-rc\.[1-9]\d*"
+# The files this gate writes: the provenance, and the evidence of a run in .conductor/rc/<tag>/.
+GATE_OUTPUT = re.compile(
+    rf"^(?:{re.escape(ATTESTATIONS)}/{_TAG_NAME}\.intoto\.jsonl"
+    rf"|{re.escape(EVIDENCE_ROOT)}/(?:{_TAG_NAME}|unversioned)/(?:gate-result\.json|rc-manifest\.json|\.coverage"
+    r"|tests-(?:python|node|configured)\.log|install-(?:python|node)\.log|coverage-python\.json"
+    r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
+    rf"|provenance-signing-key\.pub\.pem|scans/semgrep\.json|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
+    r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
+# The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
+# hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
+CONDUCTOR_CACHE = re.compile(
+    r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
+    r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|\.phase\.[A-Za-z0-9]{6,}"
+    r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
+
+# The tests, scanners and build run in the checkout, with dependencies installed there from the committed
+# lockfile, so an ignored file of the working tree (its .venv/, venv/ and node_modules/ included) reaches them
+# only through `bpc report`, which reads .conductor/ and compliance-evidence/ of the working tree: an ignored
+# path there is refused (Gate.reachable_ignored); any other is not.
+# Working-tree directories that `bpc report` reads.
+BPC_INPUTS = (".conductor/", "compliance-evidence/")
+# Set for every project process the gate starts, so a gate run leaves no bytecode for the next run to refuse.
+NO_BYTECODE = {"PYTHONDONTWRITEBYTECODE": "1"}
+# The only environment variables the project's tests, coverage, build and scanners receive (plus LC_*), so
+# an inherited PYTEST_ADDOPTS, PYTEST_PLUGINS, PYTHONPATH, COVERAGE_*, NODE_OPTIONS, NODE_PATH, npm_config_*,
+# LD_*/DYLD_* or GOFLAGS cannot change what runs. Proxy and CA settings stay so scanners can fetch their rules
+# and databases; the toolchain homes stay so a configured test_command finds its compiler and caches.
+PROJECT_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "CI",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "XDG_CACHE_HOME", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "JAVA_HOME", "GOPATH",
+    "GOROOT", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME"})
+# The start of every Python process the gate runs itself. PYTHONPATH carries the checkout's import roots
+# (Gate.import_roots). With RC_GATE_LIVE_TREE set, every sys.path entry in the project's working tree (what a
+# .pth of the base interpreter could add) is dropped, so nothing of the working tree is importable.
+PY_PRELUDE = """\
+import os, sys
+R = [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]
+L = os.environ.get('RC_GATE_LIVE_TREE', '')
+def live(p):
+    if not L:
+        return False
+    r = os.path.realpath(p or '.')
+    return r == L or r.startswith(L + os.sep)
+"""
+# Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
+# their dependencies) are imported, so no project file can stand in for them; then the import roots go first.
+# `coverage run -m pytest` puts the project directory first, as `python -m pytest` does.
+PY_BOOT = PY_PRELUDE + """\
+sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd()) and p not in R and not live(p)]
+import coverage, pytest
+sys.path[:0] = R
+from coverage.cmdline import main
+sys.exit(main(sys.argv[1:]))
+"""
+# Where each named module resolves, as the tests would import it (sys.path as PY_BOOT leaves it, with the
+# checkout first): {name: {"locs": [origin and package directories], "ns": namespace package}}, locs [] when it
+# is not importable. find_spec runs no project code: a dotted name imports only its parent, a namespace package.
+PY_ORIGIN = PY_PRELUDE + """\
+import importlib.util, json
+sys.path[:] = [p for p in sys.path if p not in R and not live(p)]
+sys.path[:0] = R
+out = {}
+for n in sys.argv[1:]:
+    try:
+        spec = importlib.util.find_spec(n)
+    except (ImportError, ValueError):
+        spec = None
+    locs = [] if spec is None else [x for x in [spec.origin] + list(spec.submodule_search_locations or [])
+                                    if x and x not in ('built-in', 'frozen', 'namespace')]
+    ns = spec is not None and spec.submodule_search_locations is not None and spec.origin in (None, 'namespace')
+    out[n] = {"locs": locs, "ns": ns}
+print(json.dumps(out))
+"""
+# sys.path of the fresh environment's interpreter, with its prefix and base prefix: the site-packages
+# directories the project's distributions are looked up in, and the check that the environment's own
+# site-packages come before the base interpreter's (Gate.import_origin_problem).
+PY_SITE = PY_PRELUDE + """\
+import json
+sys.path[:] = [p for p in sys.path if p not in R and not live(p)]
+print(json.dumps({"path": sys.path, "prefix": sys.prefix, "base": sys.base_prefix}))
+"""
+# The lockfiles the gate installs a Node project from, and the package manager each one belongs to.
+NODE_LOCKS = {"package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "pnpm-lock.yaml": "pnpm",
+              "yarn.lock": "yarn"}
+# Where the package managers keep their caches between gate runs: CONDUCTOR_RC_CACHE_DIR, else
+# $XDG_CACHE_HOME/conductor-rc-gate, else ~/.cache/conductor-rc-gate; "none" gives each run an empty cache of its
+# own. npm checks every package against the lockfile's integrity hash; pip checks downloads against the
+# index's or the requirements file's hashes; uv checks downloads against uv.lock but trusts what is already
+# unpacked in its cache, so whoever can write the cache directory is trusted like the base interpreter.
+CACHE_ENV = "CONDUCTOR_RC_CACHE_DIR"
+# An activated environment of the operator never reaches a project process: VIRTUAL_ENV, CONDA_PREFIX (and the
+# stacked CONDA_PREFIX_<n>), CONDA_DEFAULT_ENV, PYENV_VIRTUAL_ENV, POETRY_ACTIVE, PIPENV_ACTIVE and the like are not
+# in PROJECT_ENV (VIRTUAL_ENV is set to the fresh virtualenv instead), and PATH (PROJECT_HOME) is an allowlist,
+# nothing else of the operator's PATH: the fresh virtualenv's bin, the checkout's node_modules/.bin, the gate's own
+# tool directory (a link to each tool the gate resolved, Gate.find_tool) and SYSTEM_PATH.
+ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
+# A name in .conductor/rc-gate.json's extra_tools: a bare command, no path. Each one is resolved like the gate's
+# own tools (Gate.find_tool) and linked into its tool directory, so a test or build script can call it by name.
+TOOL_NAME = re.compile(r"[A-Za-z0-9._+][A-Za-z0-9._+-]*")
+# Files in a directory above the gate's fresh checkout that node or a package manager would use: node's require()
+# and npm's script PATH look in every parent's node_modules; a parent package.json can be a Yarn workspace root
+# (Yarn 1 then installs there, ignoring the committed yarn.lock), name a packageManager or set "type" for .js
+# files; pnpm takes a parent pnpm-workspace.yaml as its workspace root; Yarn reads .yarnrc (yarn-path),
+# .yarnrc.yml and .npmrc from every parent directory; .pnp.cjs/.pnp.js are Plug'n'Play resolvers.
+ANCESTOR_NODE_FILES = ("node_modules", "package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml",
+                       ".pnp.cjs", ".pnp.js")
+# The fixed system directories at the end of every project process's PATH.
+SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
+               else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
+# Entry points of the base interpreter's toolchain that get a shim in the fresh virtualenv's bin, so a bare
+# `pytest` or `coverage` in a test_command or build_command runs the fresh interpreter (`python -m <module>`)
+# and sees the packages installed from the lock.
+TOOLCHAIN_SHIMS = {"pytest": "pytest", "py.test": "pytest", "coverage": "coverage"}
+# HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
+# Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
+# reach the tests, coverage, build or scanners. PREFIX is that directory too: Yarn 1 ignores
+# npm_config_globalconfig and reads <PREFIX, else node's install prefix>/etc/npmrc.
+PROJECT_HOME: dict[str, str] = {}
+# The process umask, read once at start-up (before any thread): the checkout's files get the modes a git
+# checkout gives them, 0o777 (100755) or 0o666 less the umask.
+PROCESS_UMASK = os.umask(0o077)
+os.umask(PROCESS_UMASK)
+# Set for every git command the gate runs and every project process: replace refs (git replace) never swap
+# the commit, tree or blobs the gate reads, checks out or scans for others.
+GIT_SAFE = {"GIT_NO_REPLACE_OBJECTS": "1"}
+# Local git config that changes what git shows of the tracked files: a filter's clean side can make git status
+# report a locally edited file as unchanged, and a diff textconv rewrites what `git log -p` (the secrets scan of
+# the history) sees. Refused when it applies to a tracked path.
+LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # git config takes an ERE
+# Credentials the gate itself uses. They are removed from the environment of the
+# project's tests, build and scanners, which run the project's own code.
+GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
+
+ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
+         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "readme", "api_docs",
+         "compliance_report", "artifacts", "provenance", "tag")
+# Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
+# every secrets finding, and every open CRITICAL finding or review item. Each finding has one key, printed in
+# the refusal, built from a stable identity of its source:
+#   sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]#<content>  a local scanner's SARIF result: the
+#       rule and the exact position identify it in the tagged tree; <commit> (gitleaks' commitSha) tells copies
+#       of a secret in different commits apart; <content> is the first 16 hex digits of the sha256 of the flagged
+#       source lines (startLine..endLine, trailing whitespace dropped, stripped) read from the git objects of the
+#       tagged commit (or of <commit>), else of the result's snippet, else of its message. So an exception
+#       reviewed for one finding stops matching when different code or a different secret is flagged at the
+#       same position. The hash covers only the flagged lines (at most 50): a change elsewhere, such as a taint
+#       source above a flagged sink, keeps the exception; an edit above the finding moves its line and so stops
+#       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
+#       author, an e-mail, "requires login") that would match many findings.
+#   codehardener:<finding id>  a Code Hardener finding (ids are unique);
+#   open_item:<id>  a review-budget open item in conductor-state.json.
+# An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
+# finding is refused as bad config (it could not waive just one); one that matches none is a note.
+#   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
+#       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
+EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$")
+# Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
+# them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
+# skips files such as *.gitleaks.toml, lock files and node_modules/), --ignore-gitleaks-allow and no
+# .gitleaksignore; semgrep with --disable-nosem and --x-ignore-semgrepignore-files; trivy with an empty config
+# and an empty ignore file. Code Hardener's scanners run elsewhere and may honour them, so a category Code
+# Hardener covers counts only when every suppression of that category is listed as an exception; otherwise
+# the local scanner runs for it.
+SUPPRESSION_FILES = {"secrets": (".gitleaks.toml", ".gitleaksignore"), "sast": (".semgrepignore",),
+                     "dependencies": (".trivyignore", ".trivyignore.yaml", "trivy.yaml")}
+SUPPRESSION_MARKS = {"secrets": re.compile(rb"gitleaks:allow"),
+                     "sast": re.compile(rb"\bnosem(?:grep)?\b", re.IGNORECASE)}
+# gitleaks' default config as its binary embeds it (gitleaks_rules_config): it starts with this line.
+GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
+# A SARIF result is CRITICAL when its security-severity (result properties, else its rule's; the CVSS-style
+# score GitHub code scanning reads) is 9.0 or more, when a `severity` property or a tag says CRITICAL, or when
+# semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
+# never decides: "error" is not a severity. A SAST or dependency result whose severity none of these states
+# counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
+CRITICAL_SECURITY_SEVERITY = 9.0
+# The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py).
+# Neither closes an item: an item is closed only when its gate's per-finding history (review_budget.gates
+# ["<phase>:<gate>"].findings) lists it resolved. Any other status is refused as off-schema.
+OPEN_ITEM_STATUSES = ("open", "blocks_run")
+# The review budget's severities (conductor-kernel scripts/review-budget.py); any other value counts as CRITICAL.
+REVIEW_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE", "WARNING", "ERROR"}
+# Code Hardener findings are read page by page; every page must agree on the total. The page size is the
+# server's maximum (limit 5000), so up to 5000 findings come in one page. Its API offers no stable order (pages
+# are sorted by severity, then created_at, with LIMIT/OFFSET): with more findings, rows with equal timestamps
+# can move between pages, the pages then do not add up, and the gate refuses (fail-safe) until a re-run reads
+# them consistently.
+CH_PAGE_SIZE = 5000
+
+CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
+LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
+# Code Hardener scanner names (its scan's scannerResults[].scanner) by category.
+CH_CATEGORY = {
+    "sast": {"opengrep", "semgrep", "bandit", "gosec", "eslint-security", "pmd", "codeql", "njsscan", "brakeman"},
+    "secrets": {"gitleaks", "trufflehog", "detect-secrets"},
+    "dependencies": {"trivy", "grype", "osv-scanner", "npm-audit", "pip-audit", "cargo-audit",
+                     "dependency-check"},
+}
+
+PY_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini")
+LOCKFILES = ("pyproject.toml", "uv.lock", "poetry.lock", "Pipfile.lock", "package.json", "package-lock.json",
+             "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb")
+PY_API_FRAMEWORKS = ("fastapi", "flask", "django", "starlette", "aiohttp", "falcon", "sanic", "litestar",
+                     "quart", "tornado", "pyramid", "bottle", "connexion")
+JS_API_FRAMEWORKS = ("express", "fastify", "koa", "@nestjs/core", "@hapi/hapi", "hapi", "hono", "restify",
+                     "@trpc/server", "apollo-server", "@apollo/server", "@adonisjs/core", "loopback")
+API_SPEC_NAMES = ("openapi.json", "openapi.yaml", "openapi.yml", "swagger.json", "swagger.yaml", "swagger.yml")
+API_SPEC_DIRS = ("", "docs/", "doc/", "api/", "docs/api/", "spec/")
+API_DOC_FILES = ("API.md", "docs/API.md", "docs/api.md", "docs/api-reference.md", "docs/API-REFERENCE.md",
+                 "docs/reference/api.md", "doc/api.md")
+README_NAMES = ("README.md", "README.rst", "README.txt", "README", "readme.md", "Readme.md")
+README_MIN_CHARS = 200
+SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+SCAN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+DEFAULT_TIMEOUT = 1800
+# Time limits (seconds) the operator may set; a value that is not a whole number of seconds is refused.
+TIMEOUT_VARS = {"CONDUCTOR_RC_TEST_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_SCAN_TIMEOUT": DEFAULT_TIMEOUT,
+                "CONDUCTOR_RC_BUILD_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_BPC_TIMEOUT": 900,
+                "CONDUCTOR_RC_INSTALL_TIMEOUT": DEFAULT_TIMEOUT}
+# Test runners whose end-of-run summary gives the number of tests that passed (runner_passed).
+KNOWN_RUNNERS = "pytest, unittest, jest, vitest, mocha, node --test, TAP, ava, jasmine, rspec, cargo test, go test -v"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class Usage(Exception):
+    """A usage error: exit 2."""
+
+
+class Interrupted(BaseException):
+    """A termination signal arrived: exit 128 + its number, after the cleanup."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _interrupted(signum: int, _frame: Any) -> None:
+    raise Interrupted(signum)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str] | None = None,
+        timeout: int = DEFAULT_TIMEOUT, stdin: bytes | None = None,
+        secrets: bool = False, project: bool = False) -> tuple[int | None, str]:
+    """Run argv (never through a shell). Returns (exit code or None on timeout/not found, combined output).
+    The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
+    only when `secrets` is true, so the project's tests, build and scanners never see them. A `project`
+    process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, with HOME and
+    npm's config replaced by PROJECT_HOME, plus `env`."""
+    if project:
+        full_env = {k: v for k, v in os.environ.items() if k in PROJECT_ENV or k.startswith("LC_")}
+        full_env.update(PROJECT_HOME)
+    else:
+        full_env = {k: v for k, v in os.environ.items() if secrets or k not in GATE_SECRETS}
+    full_env.update(env or {})
+    full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    full_env.update(GIT_SAFE)
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd), env=full_env, input=stdin,
+                              stdin=None if stdin is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        rc: int | None = proc.returncode
+        out = proc.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as exc:
+        rc, out = None, (exc.stdout or b"").decode("utf-8", "replace") + f"\n[rc-gate] timed out after {timeout}s\n"
+    except OSError as exc:
+        rc, out = None, f"[rc-gate] could not run {argv[0]}: {exc}\n"
+    if log is not None:
+        log.write_text(f"$ {' '.join(argv)}\n{out}", encoding="utf-8")
+    return rc, out
+
+
+def git(root: Path, *args: str) -> tuple[int | None, str]:
+    rc, out = run(["git", "-c", "core.quotepath=off", *args], root, timeout=300)
+    return rc, out
+
+
+def git_out(root: Path, *args: str) -> str | None:
+    """stdout of a git command, without stderr noise, or None on failure."""
+    rc, out = git_io(root, *args)
+    return out if rc == 0 else None
+
+
+def git_io(root: Path, *args: str, stdin: bytes | None = None, errors: str = "replace") -> tuple[int | None, str]:
+    """(exit code or None when git could not run, stdout) of a git command, with `stdin` as its input.
+    `errors="surrogateescape"` keeps paths that are not UTF-8 byte-exact (os.fsencode undoes it)."""
+    try:
+        proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(root), input=stdin,
+                              stdin=subprocess.DEVNULL if stdin is None else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    return proc.returncode, proc.stdout.decode("utf-8", errors)
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def scrub_url(url: str) -> str:
+    """A remote URL without credentials: the userinfo (everything before the last '@' of the authority),
+    the query string and the fragment of a scheme URL are dropped. scp-style `user@host:path` remotes
+    carry no secret and are returned as they are."""
+    url = url.strip()
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://([^/?#]*)([^?#]*)", url)
+    if not m:
+        return url.split("?", 1)[0].split("#", 1)[0]
+    scheme, authority, path = m.groups()
+    return f"{scheme}://{authority.rsplit('@', 1)[-1]}{path}"
+
+
+def rel(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def exempt(path: str) -> bool:
+    """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
+    conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path))
+
+
+def inside(root: Path, path: Path) -> bool:
+    """True when path is under root and no component between root and path is a symbolic link, so
+    reading or writing it can never reach outside the project. The path itself need not exist."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    cur = root
+    for part in parts:
+        if part in ("..", ""):
+            return False
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return True
+
+
+def write_new(root: Path, path: Path, data: bytes) -> None:
+    """Create path (it must not exist) under root without following a link anywhere on the way."""
+    if not inside(root, path):
+        raise OSError(f"{rel(root, path)} is not a plain path inside the project")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def shown(paths: list[str]) -> str:
+    return ", ".join(paths[:10]) + (f" (+{len(paths) - 10} more)" if len(paths) > 10 else "")
+
+
+class Gate:
+    def __init__(self, root: Path, version_arg: str | None):
+        self.root = root
+        self.version_arg = version_arg
+        self.missing: list[dict[str, str]] = []
+        self.notes: list[str] = []
+        self.checks: dict[str, Any] = {}
+        self.byproducts: list[Path] = []
+        self.artifacts: list[Path] = []
+        self.commit: str | None = None
+        self.version: str | None = None
+        self.tag: str | None = None
+        self.out: Path | None = None
+        self.started = now()
+        self.state = read_json(root / STATE_FILE) if (root / STATE_FILE).is_file() else None
+        self.state_problem: str | None = None
+        if (root / STATE_FILE).exists() and not isinstance(self.state, dict):
+            self.state_problem = f"{STATE_FILE} is present but is not a readable JSON object"
+        if not isinstance(self.state, dict):
+            self.state = None
+        self.config: dict[str, Any] = {}
+        self.timeouts: dict[str, int] = {}
+        self.tree_before: set[str] = set()
+        # The fresh checkout of the commit being tagged, where the tests, scans and build run (make_checkout).
+        self.work = root
+        self.checkout_tmp: Path | None = None
+        self.ancestors_before: set[str] = set()
+        # path -> (mode, object id) of every file written into the checkout, for recheck_tree.
+        self.materialised: dict[str, tuple[str, str]] = {}
+        self.object_format = "sha1"
+        # Paths in the checkout the run is expected to write: the coverage report the gate reads, the artifacts.
+        self.expected_outputs: list[str] = []
+        # Committed scanner suppressions by category (SUPPRESSION_FILES, SUPPRESSION_MARKS): exception keys.
+        self.suppressions: dict[str, list[str]] = {c: [] for c in SUPPRESSION_FILES}
+        self.suppression_findings: list[dict[str, Any]] = []
+        self.git_common: Path | None = None
+        # The fresh virtualenv a Python project's dependencies are installed into, its interpreter, and the
+        # package manager (name, executable) a Node project's are installed and tested with (install_dependencies).
+        self.venv: Path | None = None
+        self.py: str | None = None
+        self.node_pm: tuple[str, str] | None = None
+        # The tools the gate resolved (find_tool), those found only inside an environment it does not use, and the
+        # directory of links to them that is the only part of the operator's PATH project processes see.
+        self.tools: dict[str, str | None] = {}
+        self.tool_shadowed: dict[str, tuple[str, str]] = {}
+        self.toolbin: Path | None = None
+        self.tool_dirs: list[str] = []
+        self._blobs: dict[tuple[str, str], list[str] | None] = {}
+
+    def miss(self, item: str, detail: str) -> None:
+        assert item in ITEMS, item
+        self.missing.append({"item": item, "detail": detail})
+
+    # ---------- repository, version, evidence directory ----------
+
+    def check_repo(self) -> bool:
+        top = git_out(self.root, "rev-parse", "--show-toplevel")
+        if top is None:
+            self.miss("git", f"{self.root} is not a git repository")
+            return False
+        if Path(top.strip()).resolve() != self.root:
+            self.miss("git", f"{self.root} is not the top of its git repository ({top.strip()} is)")
+            return False
+        head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
+        if head is None:
+            self.miss("git", "the repository has no commit to tag")
+            return False
+        self.commit = head.strip()
+        flags = git_out(self.root, "ls-files", "-v", "-z")
+        if flags is None:
+            self.miss("git", "git ls-files -v failed")
+            return False
+        # Lowercase tag: assume-unchanged; S: skip-worktree. Either makes git status ignore local edits.
+        hidden = [e[2:] for e in flags.split("\0") if len(e) > 2 and (e[0].islower() or e[0] == "S")]
+        if hidden:
+            self.miss("clean_tree", f"index entries flagged skip-worktree or assume-unchanged hide local edits from "
+                                    f"git status: {shown(hidden)}; clear the flags (git update-index "
+                                    "--no-skip-worktree --no-assume-unchanged <file>) and commit or drop the edits")
+        if not self.check_local_git():
+            return False
+        tree = self._tree()
+        if tree is None:
+            self.miss("git", "git status or git ls-files failed")
+            return False
+        dirty, stray = tree
+        self.tree_before = set(dirty) | set(stray)
+        if dirty:
+            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; "
+                                    "commit them")
+        if stray:
+            self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
+                                    f"report reads .conductor/ and compliance-evidence/): {shown(stray)}; delete them "
+                                    "(or commit them)")
+        return True
+
+    def check_local_git(self) -> bool:
+        """Refuse replace refs and grafts (they swap the history git shows), and filter or textconv drivers in
+        the repository's own config (.git/config, config.worktree) that apply to a tracked path. False when git
+        cannot answer."""
+        rc, refs = git_io(self.root, "for-each-ref", "--format=%(refname)", "refs/replace/")
+        common = git_out(self.root, "rev-parse", "--git-common-dir")
+        if rc != 0 or common is None:
+            self.miss("git", "git for-each-ref or git rev-parse failed")
+            return False
+        replaced = refs.split()
+        if replaced:
+            self.miss("git", f"replace refs swap objects for others ({shown(replaced)}); the gate reads the real "
+                             "objects, but refuses while they exist: delete them (git replace -d <object>)")
+        self.git_common = (self.root / common.strip()).resolve()
+        if (self.git_common / "info" / "grafts").exists():
+            self.miss("git", "the repository has an info/grafts file, which rewrites the history git shows; "
+                             "remove it")
+        drivers: dict[tuple[str, str], str] = {}
+        for scope in ("--local", "--worktree"):
+            rc, out = git_io(self.root, "config", "--includes", scope, "--get-regexp", LOCAL_DRIVERS)
+            if rc not in (0, 1):
+                if scope == "--worktree":
+                    continue  # older git without --worktree: --local already covered the file it reads
+                self.miss("git", f"git config {scope} failed (exit {rc})")
+                return False
+            for line in out.splitlines():
+                key = line.split(None, 1)[0]
+                kind, rest = key.split(".", 1)
+                drivers[(kind, rest.rsplit(".", 1)[0])] = key
+        if not drivers:
+            return True
+        rc, tracked = git_io(self.root, "ls-files", "-z", errors="surrogateescape")
+        rc2, attrs = git_io(self.root, "check-attr", "-z", "--stdin", "filter", "diff",
+                            stdin=os.fsencode(tracked) if rc == 0 else b"", errors="surrogateescape")
+        if rc != 0 or rc2 != 0:
+            self.miss("git", "git ls-files or git check-attr failed")
+            return False
+        fields = attrs.split("\0")
+        used: dict[str, list[str]] = {}
+        for i in range(0, len(fields) - 2, 3):
+            path, attr, value = fields[i:i + 3]
+            if (attr, value) in drivers:
+                used.setdefault(drivers[(attr, value)], []).append(path)
+        if used:
+            self.miss("git", "the repository's own git config sets drivers that change what git shows of tracked "
+                             "files (a clean filter can hide local edits from git status; a diff textconv hides "
+                             "content from the secrets scan of the history): "
+                             + "; ".join(f"{k} for {shown(v)}" for k, v in sorted(used.items()))
+                             + "; remove them from .git/config (git config --local --remove-section <section>)")
+        return True
+
+    def reachable_ignored(self, path: str) -> bool:
+        """True for an ignored path (as `git ls-files --others --ignored --directory` prints it) that can still
+        reach the run, so it is refused: one in the gate's own directories or bpc's inputs, unless exempt by
+        name. The tests, scans and build use a fresh checkout with freshly installed dependencies, so no other
+        ignored file of the working tree reaches them."""
+        return not exempt(path) and path.startswith(IGNORED_DIRS + BPC_INPUTS)
+
+    def _tree(self) -> tuple[list[str], list[str]] | None:
+        """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
+        status = git_out(self.root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        if status is None:
+            return None
+        dirty: list[str] = []
+        entries = status.split("\0")
+        i = 0
+        while i < len(entries):
+            entry = entries[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            code, path = entry[:2], entry[3:]
+            if code[0] in "RC":
+                i += 1  # the rename/copy source follows as its own entry
+            if exempt(path):
+                continue
+            dirty.append(path)
+        ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+        # In IGNORED_DIRS and BPC_INPUTS every ignored file is listed on its own, so an ignored directory there is
+        # never accepted whole for the files the gate writes into it.
+        inner = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                        *IGNORED_DIRS, *BPC_INPUTS)
+        if ignored is None or inner is None:
+            return None
+        listed = [p for p in ignored.split("\0") if p and not p.startswith(IGNORED_DIRS + BPC_INPUTS)]
+        listed += [p for p in inner.split("\0") if p]
+        return dirty, [p for p in listed if self.reachable_ignored(p)]
+
+    def recheck_tree(self, after: str) -> None:
+        """Refuse when the run so far moved HEAD, changed a tracked file of the project, changed or removed a
+        file of the checkout, or left a new file in the project that the gate does not accept, or in the
+        checkout that the commit's .gitignore does not ignore and the gate did not ask for: its evidence would
+        not be of the tagged commit."""
+        head = git_out(self.root, "rev-parse", "--verify", "HEAD^{commit}")
+        if head is None or head.strip() != self.commit:
+            self.miss("clean_tree", f"HEAD moved during the {after}; it is no longer {self.commit}")
+            return
+        tree = self._tree()
+        if tree is None:
+            self.miss("git", f"git status or git ls-files failed after the {after}")
+            return
+        if self.work != self.root:
+            changes = self._checkout_changes()
+            if changes is None:
+                self.miss("git", f"git check-ignore failed while checking the checkout after the {after}")
+                return
+            edited, untracked = changes
+            if edited:
+                self.miss("clean_tree", f"the {after} changed or removed files of the checked-out commit, so the rest "
+                                        f"of its evidence is not of that commit: {shown(edited)}")
+            if untracked:
+                self.miss("clean_tree", f"the {after} left files in the checkout that are not in the commit and that "
+                                        f"its .gitignore does not ignore, so the rest of its evidence is not of that "
+                                        f"commit: {shown(untracked)}")
+        new = [p for p in tree[0] + tree[1] if p not in self.tree_before]
+        if new:
+            self.miss("clean_tree", f"the {after} changed the working tree, so its evidence is not of the tagged "
+                                    f"commit: {shown(new)}")
+        created = self.ancestors_created()
+        if created:
+            self.miss("clean_tree", f"the {after} created {shown(created)} in a directory above the gate's fresh "
+                                    "checkout, where node and the package managers would use it")
+            self.ancestors_before.update(created)
+
+    def ancestors_created(self) -> list[str]:
+        """ANCESTOR_NODE_FILES entries above the fresh checkout that were not there before the install."""
+        if self.checkout_tmp is None or self.work is None or self.work == self.root:
+            return []
+        return [p for p in ancestor_node_files(self.work) if p not in self.ancestors_before]
+
+    def _checkout_changes(self) -> tuple[list[str], list[str]] | None:
+        """(files written into the checkout that no longer hold the committed bytes, new files that are neither
+        ignored by the commit's .gitignore files nor expected outputs), or None when git fails."""
+        edited = [path for path, (mode, oid) in sorted(self.materialised.items())
+                  if self._blob_id(self.work / path, mode) != oid]
+        # node_modules/ directories (at any depth: workspaces) are the package manager's install, trusted as
+        # installed; a committed file inside one is still checked through self.materialised.
+        new: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.work):
+            here = Path(dirpath)
+            top = here == self.work
+            for name in filenames + [d for d in dirnames if (here / d).is_symlink() and d != "node_modules"]:
+                path = (here / name).relative_to(self.work).as_posix()
+                if not (top and name == ".git") and path not in self.materialised:
+                    new.append(path)
+            dirnames[:] = [d for d in dirnames if not (top and d == ".git") and d != "node_modules"
+                           and not (here / d).is_symlink()]
+        new = [p for p in new if not any(p == e or p.startswith(e.rstrip("/") + "/") for e in self.expected_outputs)]
+        if not new:
+            return edited, []
+        # The commit's ignore rules: the project's .gitignore files (the clean tree holds the committed ones),
+        # not the checkout's, which the run could have added to; no user-wide excludes file.
+        rc, out = git_io(self.root, "-c", f"core.excludesFile={self.checkout_tmp / 'no-hooks' / 'none'}",
+                         "check-ignore", "--no-index", "-z", "--stdin",
+                         stdin=b"".join(os.fsencode(p) + b"\0" for p in new), errors="surrogateescape")
+        if rc not in (0, 1):
+            return None
+        ignored = set(out.split("\0"))
+        return edited, [p for p in new if p not in ignored]
+
+    def _blob_id(self, p: Path, mode: str) -> str | None:
+        """The git object id of the file at p as a blob (a link: its target), or None when it is gone or is not
+        the kind of file the mode says."""
+        try:
+            if mode == "120000":
+                data = os.fsencode(os.readlink(p))
+            elif p.is_symlink() or not p.is_file():
+                return None
+            else:
+                data = p.read_bytes()
+        except OSError:
+            return None
+        return hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest()
+
+    def make_checkout(self) -> bool:
+        """Write the commit being tagged into a fresh worktree outside the project, where the tests, scans and
+        build run: no local edit, index flag, ignored or untracked file of the project's working tree can reach
+        them. The worktree is added without a checkout (repository hooks off), its index is read from the
+        commit, and every file is written from the raw committed object (git cat-file), each hashed against its
+        id: no smudge, clean or process filter, line-ending conversion or attribute runs, so the files are
+        exactly the committed bytes, with their committed modes and links (a Git LFS file stays its pointer).
+        A commit with submodules is refused: their content is not in the commit. Nothing of the operator's
+        .venv/, venv/ or node_modules/ is used: install_dependencies installs into the checkout. Also creates
+        the empty HOME of PROJECT_HOME."""
+        assert self.commit is not None
+        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-")).resolve()
+        self.checkout_tmp = tmp
+        (tmp / "no-hooks").mkdir()
+        home = tmp / "home"
+        home.mkdir()
+        # Two files: npm refuses to load one file as both its user and its global config.
+        for name in ("npmrc-user", "npmrc-global"):
+            (home / name).write_text("", encoding="utf-8")
+        PROJECT_HOME.clear()
+        PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                             "npm_config_userconfig": str(home / "npmrc-user"),
+                             "npm_config_globalconfig": str(home / "npmrc-global"), "PREFIX": str(home),
+                             "PYTHONNOUSERSITE": "1"})
+        rc, listing = git_io(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit, errors="surrogateescape")
+        fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
+        if rc != 0 or fmt not in ("sha1", "sha256"):
+            self.miss("git", f"git ls-tree of {self.commit} failed")
+            return False
+        self.object_format = fmt
+        entries: list[tuple[str, str, str]] = []
+        gitlinks: list[str] = []
+        for entry in listing.split("\0"):
+            if not entry:
+                continue
+            meta, path = entry.split("\t", 1)
+            mode, kind, oid = meta.split()
+            if kind == "commit":
+                gitlinks.append(path)
+            elif kind == "blob":
+                entries.append((mode, oid, path))
+        if gitlinks or any(path == ".gitmodules" for _, _, path in entries):
+            self.miss("git", f"the commit has git submodules ({shown(gitlinks or ['.gitmodules'])}): their content is "
+                             "not in the commit, so the gate could neither test nor scan it; it refuses rather than "
+                             "skip them. Vendor the code into the repository, or remove the submodules")
+            return False
+        work = tmp / "src"
+        hooks = f"core.hooksPath={tmp / 'no-hooks'}"
+        rc, out = run(["git", "-c", hooks, "-c", "core.fsmonitor=false", "worktree", "add", "--no-checkout",
+                       "--detach", "--force", str(work), self.commit], self.root, timeout=600)
+        if rc != 0:
+            self.miss("git", f"could not add a fresh worktree for {self.commit} (exit {rc}): {out.strip()[-200:]}")
+            return False
+        self.work = work
+        # PATH for project processes is an allowlist: the gate's tool directory gets a link to each tool it
+        # resolves (find_tool), git and node now, and python3 for the interpreter the gate runs on (its base).
+        self.toolbin = tmp / "tools"
+        self.toolbin.mkdir()
+        for tool, found in list(self.tools.items()):
+            if found:
+                self._link_tool(tool, found)
+        for tool in ("git", "node"):
+            self.find_tool(tool)
+        base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable or "")
+        if base and os.path.isfile(base) and not environment_of(os.path.dirname(base), operator_env_prefixes()):
+            for tool in ("python3", "python"):
+                self._link_tool(tool, base)
+        self._set_path()
+        rc, out = run(["git", "-c", hooks, "read-tree", self.commit], work, timeout=600)
+        if rc != 0:
+            self.miss("git", f"could not read {self.commit} into the fresh worktree's index (exit {rc}): "
+                             f"{out.strip()[-200:]}")
+            return False
+        bad = self._materialise(work, entries)
+        if bad is None or bad:
+            self.miss("git", f"the committed objects of {self.commit} could not all be written into the fresh "
+                             f"checkout" + (f": {shown(bad)}" if bad else " (git cat-file failed)"))
+            return False
+        found = {c: v for c, v in self.suppressions.items() if v}
+        self.checks["checkout"] = {"commit": self.commit, "files": len(entries),
+                                   "files_verified": "written from the committed objects, each hashed to its id"}
+        self.checks["suppressions"] = {"honoured_by_local_scans": False, "found": found}
+        if found:
+            self.notes.append("committed scanner suppressions are not honoured by the gate's scans: "
+                              + "; ".join(f"{CATEGORY_LABEL[c]}: {shown(v)}" for c, v in found.items()))
+        return True
+
+    def _materialise(self, work: Path, entries: list[tuple[str, str, str]]) -> list[str] | None:
+        """Write each (mode, object id, path) from its raw object, read with one `git cat-file --batch`, and
+        record the committed scanner suppressions found on the way. Returns the paths that could not be
+        written or whose object did not hash to its id, or None when git cat-file failed."""
+        assert self.checkout_tmp is not None
+        ids = self.checkout_tmp / "objects.txt"
+        ids.write_text("".join(oid + "\n" for _, oid, _ in entries), encoding="ascii")
+        bad: list[str] = []
+        with open(ids, "rb") as fin:
+            proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(self.root), stdin=fin,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
+            assert proc.stdout is not None
+            try:
+                for mode, oid, path in entries:
+                    head = proc.stdout.readline().split()
+                    if len(head) == 2 and head[1] == b"missing":
+                        bad.append(path)
+                        continue
+                    if len(head) != 3 or head[0].decode("ascii", "replace") != oid or head[1] != b"blob":
+                        return None
+                    data = proc.stdout.read(int(head[2]))
+                    proc.stdout.read(1)
+                    if hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest() != oid:
+                        bad.append(path)
+                        continue
+                    p = work / path
+                    try:
+                        if not inside(work, p) or os.path.lexists(p):
+                            raise OSError("not a new plain path in the checkout")
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        if mode == "120000":
+                            os.symlink(os.fsdecode(data), p)
+                        else:
+                            # The modes git checkout gives: git records only the x bit; the umask applies.
+                            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                         (0o777 if mode == "100755" else 0o666) & ~PROCESS_UMASK)
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(data)
+                    except (OSError, ValueError):
+                        bad.append(path)
+                        continue
+                    self.materialised[path] = (mode, oid)
+                    if mode != "120000":
+                        self._note_suppressions(path, data)
+            finally:
+                proc.stdout.close()
+                rc = proc.wait()
+        return bad if rc == 0 else None
+
+    def _note_suppressions(self, path: str, data: bytes) -> None:
+        name = path.rsplit("/", 1)[-1]
+        for cat, names in SUPPRESSION_FILES.items():
+            if name in names:
+                self.suppressions[cat].append(f"suppression:{path}")
+        for cat, mark in SUPPRESSION_MARKS.items():
+            if mark.search(data):
+                lines = sorted({data.count(b"\n", 0, m.start()) + 1 for m in mark.finditer(data)})
+                self.suppressions[cat] += [f"suppression:{path}:{n}" for n in lines]
+
+    def remove_checkout(self) -> None:
+        """Remove the fresh checkout, its fresh environment and its worktree registration (links are removed,
+        never followed)."""
+        if self.checkout_tmp is None:
+            return
+        work = self.checkout_tmp / "src"
+        if work.exists():
+            git_out(self.root, "worktree", "remove", "--force", str(work))
+        shutil.rmtree(self.checkout_tmp, ignore_errors=True)
+        git_out(self.root, "worktree", "prune")
+        self.checkout_tmp = None
+        PROJECT_HOME.clear()
+
+    def read_timeouts(self) -> bool:
+        """Read TIMEOUT_VARS from the environment (unset or empty: the default). False, with the bad values
+        listed under `config`, when one is not a whole number of seconds from 1 up."""
+        bad = []
+        for name, default in TIMEOUT_VARS.items():
+            raw = os.environ.get(name, "")
+            if raw == "":
+                self.timeouts[name] = default
+            elif re.fullmatch(r"[1-9][0-9]{0,6}", raw):
+                self.timeouts[name] = int(raw)
+            else:
+                bad.append(f"{name}={raw[:40]!r}")
+        if bad:
+            self.miss("config", f"not a whole number of seconds (1 to 9999999): {', '.join(bad)}; fix or unset it")
+            return False
+        return True
+
+    def load_config(self) -> None:
+        """Read .conductor/rc-gate.json from the commit being tagged (git show), never from the working tree."""
+        if git_out(self.root, "cat-file", "-e", f"{self.commit}:{CONFIG_FILE}") is None:
+            return
+        raw = git_out(self.root, "show", f"{self.commit}:{CONFIG_FILE}")
+        try:
+            data = json.loads(raw) if raw is not None else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            self.miss("config", f"{CONFIG_FILE} is not a JSON object")
+            return
+        problems = []
+        for key in ("test_command", "build_command"):
+            v = data.get(key)
+            if v is not None and not (isinstance(v, list) and v and all(isinstance(a, str) and a for a in v)):
+                problems.append(f"{key} must be a non-empty list of strings (an argv, run without a shell)")
+        for key in ("coverage_report",):
+            v = data.get(key)
+            if v is not None and not self._inside(v):
+                problems.append(f"{key} must be a relative path inside the project")
+        arts = data.get("artifacts")
+        if arts is not None and not (isinstance(arts, list) and arts and all(self._inside(a) for a in arts)):
+            problems.append("artifacts must be a non-empty list of relative paths or globs inside the project")
+        exc = data.get("exceptions")
+        if exc is not None and not isinstance(exc, list):
+            problems.append("exceptions must be a list")
+        for i, e in enumerate(exc if isinstance(exc, list) else []):
+            if not (isinstance(e, dict) and set(e) == {"finding", "reason"} and isinstance(e["finding"], str)
+                    and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
+                problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
+                                "or open_item:, no wildcard), \"reason\": a non-empty reason}")
+        mc = data.get("min_coverage")
+        if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
+            problems.append("min_coverage must be a number from 0 to 100")
+        if data.get("api") is not None and not isinstance(data.get("api"), bool):
+            problems.append("api must be true or false")
+        extra = data.get("extra_tools")
+        if extra is not None and not (isinstance(extra, list) and all(
+                isinstance(t, str) and TOOL_NAME.fullmatch(t) and t.strip(".") for t in extra)):
+            problems.append("extra_tools must be a list of bare command names ([A-Za-z0-9._+-]+, not starting "
+                            "with '-', no path or slash), each found on PATH like the gate's own tools")
+        if problems:
+            self.miss("config", f"{CONFIG_FILE}: " + "; ".join(problems))
+            return
+        self.config = data
+
+    @staticmethod
+    def _inside(value: Any) -> bool:
+        return isinstance(value, str) and bool(value) and not value.startswith(("/", "\\")) \
+            and ".." not in Path(value).parts and ":" not in value
+
+    def determine_version(self) -> None:
+        source = None
+        version = None
+        if self.version_arg:
+            version, source = self.version_arg.lstrip("v"), "--version"
+        else:
+            pyproject = self.work / "pyproject.toml"
+            if pyproject.is_file():
+                version = pyproject_version(pyproject.read_text(encoding="utf-8", errors="replace"))
+                source = "pyproject.toml" if version else None
+            if version is None and (self.work / "package.json").is_file():
+                pkg = read_json(self.work / "package.json")
+                if isinstance(pkg, dict) and isinstance(pkg.get("version"), str):
+                    version, source = pkg["version"], "package.json"
+        if version is None:
+            self.miss("version", "no version: set [project].version in pyproject.toml or version in package.json, "
+                                 "or pass --version X.Y.Z")
+            return
+        if not SEMVER.match(version):
+            self.miss("version", f"version {version!r} from {source} is not X.Y.Z")
+            return
+        self.version = version
+        self.checks["version"] = {"version": version, "source": source}
+        if self.commit is None:
+            return
+        if git_out(self.root, "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}") is not None:
+            self.miss("version", f"v{version} is already released (tag v{version} exists); raise the version")
+            return
+        tags = git_out(self.root, "tag", "--list", f"v{version}-rc.*") or ""
+        numbers = [int(m.group(1)) for t in tags.split()
+                   if (m := re.fullmatch(re.escape(f"v{version}-rc.") + r"([1-9]\d{0,5})", t))]
+        self.tag = f"v{version}-rc.{max(numbers, default=0) + 1}"
+
+    def prepare_evidence_dir(self) -> None:
+        name = self.tag or "unversioned"
+        base = self.root
+        for part in (".conductor", "rc", name):
+            base = base / part
+            if base.is_symlink():
+                raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
+                            f"directories inside the project")
+        if base.is_dir():
+            shutil.rmtree(base)  # this tag's previous, refused attempt: never part of a tag
+        base.mkdir(parents=True)
+        self.out = base
+
+    # ---------- tests and coverage ----------
+
+    def check_tests(self) -> None:
+        assert self.out is not None
+        suites: list[dict[str, Any]] = []
+        if not self.install_dependencies():
+            self.checks["tests"] = []
+            return
+        if self.config.get("test_command"):
+            suites.append(self._run_configured())
+        else:
+            if self._is_python():
+                suites.append(self._run_python())
+            pkg = read_json(self.work / "package.json") if (self.work / "package.json").is_file() else None
+            test_script = (pkg.get("scripts") or {}).get("test") if isinstance(pkg, dict) and \
+                isinstance(pkg.get("scripts"), dict) else None
+            if isinstance(test_script, str) and "no test specified" not in test_script:
+                suites.append(self._run_node(pkg))
+        if not suites:
+            self.miss("tests", "no test suite found: no Python project (pyproject.toml, setup.py, ...), no "
+                               f"package.json test script and no test_command in {CONFIG_FILE}")
+            self.checks["tests"] = []
+            return
+        self.checks["tests"] = suites
+        min_cov = self.config.get("min_coverage")
+        for s in suites:
+            if not s["passed"]:
+                self.miss("tests", f"{s['suite']}: {s['detail']}" + (f"; log {s['log']}" if s.get("log") else ""))
+            elif s.get("coverage_percent") is None:
+                self.miss("coverage", f"{s['suite']}: {s.get('coverage_detail') or 'no coverage recorded'}")
+            elif min_cov is not None and s["coverage_percent"] < min_cov:
+                self.miss("coverage", f"{s['suite']}: coverage {s['coverage_percent']:.2f}% is below min_coverage "
+                                      f"{min_cov}")
+
+    def _is_python(self) -> bool:
+        if any((self.work / m).is_file() for m in PY_MARKERS):
+            return True
+        if any(self.work.glob("requirements*.txt")):
+            return True
+        tracked = git_out(self.work, "ls-files", "-z", "--", "*.py") or ""
+        return any(re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", p) for p in tracked.split("\0") if p)
+
+    def _python(self) -> str:
+        """The fresh environment's interpreter (install_dependencies), else the gate's own."""
+        return self.py or sys.executable or "python3"
+
+    # ---------- dependencies, installed fresh into the checkout ----------
+
+    def cache_dir(self) -> Path:
+        """Where the package managers keep their caches between runs (CACHE_ENV)."""
+        assert self.checkout_tmp is not None
+        value = os.environ.get(CACHE_ENV, "").strip()
+        if value == "none":
+            d = self.checkout_tmp / "cache"
+        elif value:
+            d = Path(value).expanduser()
+        else:
+            xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+            d = (Path(xdg) if xdg else Path.home() / ".cache") / "conductor-rc-gate"
+        d.mkdir(parents=True, exist_ok=True)
+        return d.resolve()
+
+    def cache_env(self) -> dict[str, str]:
+        """The package managers' cache settings for the install and the project's processes (CACHE_ENV); with
+        PIP_CONFIG_FILE and UV_NO_CONFIG no pip or uv config file of the operator applies."""
+        c = self.cache_dir()
+        # pnpm reads its store and cache settings from npm_config_*; npm warns about them, so only for pnpm.
+        pnpm = {"npm_config_store_dir": str(c / "pnpm-store"), "npm_config_cache_dir": str(c / "pnpm")} \
+            if self.node_pm and self.node_pm[0] == "pnpm" else {}
+        return {"npm_config_cache": str(c / "npm"), **pnpm, "YARN_CACHE_FOLDER": str(c / "yarn"),
+                "YARN_GLOBAL_FOLDER": str(c / "yarn-global"), "COREPACK_HOME": str(c / "corepack"),
+                "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0", "UV_CACHE_DIR": str(c / "uv"), "UV_NO_CONFIG": "1",
+                "PIP_CACHE_DIR": str(c / "pip"), "PIP_CONFIG_FILE": os.devnull, "PIP_NO_INPUT": "1",
+                "PIP_DISABLE_PIP_VERSION_CHECK": "1", "POETRY_CACHE_DIR": str(c / "poetry")}
+
+    def install_dependencies(self) -> bool:
+        """Install the project's dependencies fresh into the checkout from its committed lockfile, so the tests and
+        the build use exactly what the commit pins and nothing of the operator's .venv/, venv/ or node_modules/:
+        a Python project gets a new virtualenv (_install_python), a package.json project its package manager's
+        install (_install_node). The installs run in the project's environment (allowlisted variables, empty
+        HOME) with the cache settings of cache_env, and may use the network; lifecycle and build scripts they
+        run are the commit's own content. A refusal (no lockfile where one is needed, a missing package
+        manager, a failed install, an install that changes committed files) goes under `tests`. Files the
+        install adds to the checkout count as expected outputs. False when the tests cannot run."""
+        info: dict[str, Any] = {}
+        self.checks["install"] = info
+        problems: list[str] = []
+        ancestors = ancestor_node_files(self.work)
+        self.ancestors_before = set(ancestors)
+        if ancestors:
+            problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work}); "
+                            "node and the package managers look in every parent directory (node_modules for "
+                            "require() and scripts' PATH, a package.json as a workspace root, .npmrc/.yarnrc config), "
+                            "so it would reach the install or the tests: remove it, or set TMPDIR to a directory "
+                            f"with none of {', '.join(ANCESTOR_NODE_FILES)} above it")
+        extra: dict[str, str] = {}
+        for tool in self.config.get("extra_tools") or []:
+            found = self.find_tool(tool)
+            if found is None:
+                problems.append(self.tool_missing(tool, f"{CONFIG_FILE}'s extra_tools names {tool!r}, which is not "
+                                                        "on PATH; install it, or remove it from extra_tools"))
+            else:
+                extra[tool] = found
+        if self._is_python() and not problems:
+            problems += self._install_python(info)
+        if not problems and (self.work / "package.json").is_file():
+            problems += self._install_node(info)
+        created = self.ancestors_created()
+        if created:
+            problems.append(f"the dependency install created {shown(created)} in a directory above the gate's fresh "
+                            "checkout, so it did not install into the checkout alone")
+            self.ancestors_before.update(created)
+        if not problems and info:
+            changes = self._checkout_changes()
+            if changes is None:
+                problems.append("could not check the checkout after the dependency install (git failed)")
+            else:
+                edited, new = changes
+                if edited:
+                    problems.append(f"the dependency install changed committed files of the checkout: {shown(edited)}")
+                self.expected_outputs += new
+                if new:
+                    info["outputs"] = new[:50]
+        if extra:
+            info["extra_tools"] = extra
+        for p in problems:
+            self.miss("tests", p)
+        return not problems
+
+    def _install_log(self, name: str, argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
+        """Run one install step in the checkout, its output appended to install-<name>.log. (passed, the end of
+        its output)."""
+        assert self.out is not None
+        log = self.out / f"install-{name}.log"
+        rc, out = run(argv, self.work, env=env, timeout=self.timeouts["CONDUCTOR_RC_INSTALL_TIMEOUT"], project=True)
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"$ {' '.join(argv)}\n{out}\n")
+        if log not in self.byproducts:
+            self.byproducts.append(log)
+        tail = error_tail(out)
+        return rc == 0, (f"timed out or could not start: {tail}" if rc is None else f"exit {rc}: {tail}")
+
+    def _install_python(self, info: dict[str, Any]) -> list[str]:
+        """A new virtualenv outside the checkout, made by the gate's own interpreter with --system-site-packages
+        (the base interpreter's site-packages are the toolchain: pytest, coverage, build backends; the
+        environment's own site-packages come first), then the committed lock: uv.lock (uv sync --locked),
+        poetry.lock (poetry install --no-root), pylock.toml (uv pip install), or requirements*.txt files that pin
+        every requirement; then the checkout itself (pip install --no-deps -e) when it declares a build system
+        and uv did not install it. A project that declares no dependencies needs no lock. Returns the
+        refusals."""
+        assert self.checkout_tmp is not None
+        work = self.work
+        venv = self.checkout_tmp / "venv"
+        base = sys.executable or "python3"
+        conda = conda_prefix()
+        if conda:
+            return [f"the gate runs on the python of a conda environment ({conda}), whose site-packages a fresh "
+                    "virtualenv made from it would inherit, so an activated environment of the operator would reach "
+                    "the tests; run `conda deactivate` until no environment is active, or run the gate with a "
+                    "python3 that is not a conda environment's"]
+        name = "python"
+        ok, why = self._install_log(name, [base, "-m", "venv", "--system-site-packages", "--without-pip", str(venv)],
+                                    {})
+        if not ok:
+            return [f"could not create a fresh virtualenv with {base} ({why})"]
+        self.venv = venv
+        self.py = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+        # From here on every project process (installs, tests, build, scanners) runs in the fresh virtualenv.
+        bindir = venv / ("Scripts" if os.name == "nt" else "bin")
+        PROJECT_HOME["VIRTUAL_ENV"] = str(venv)
+        self._set_path()
+        env = self.cache_env()
+        info["python"] = {"base_interpreter": base, "virtualenv": "fresh, outside the checkout, with the base "
+                                                                  "interpreter's site-packages as its toolchain"}
+        declared = python_declared_dependencies(work)
+        lock = next((n for n in ("uv.lock", "poetry.lock", "pylock.toml") if (work / n).is_file()), None)
+        reqs = sorted(p for p in work.glob("requirements*.txt") if p.is_file())
+        installed_project = False
+        if lock == "uv.lock":
+            uv = self.find_tool("uv", internal=True)
+            if uv is None:
+                return [self.tool_missing("uv", "uv.lock is committed but uv is not installed; install uv")]
+            ok, why = self._install_log(name, [uv, "sync", "--locked", "--python", self.py],
+                                        {**env, "UV_PROJECT_ENVIRONMENT": str(venv)})
+            installed_project = True
+        elif lock == "poetry.lock":
+            poetry = self.find_tool("poetry", internal=True)
+            if poetry is None:
+                return [self.tool_missing("poetry", "poetry.lock is committed but poetry is not installed; install "
+                                                    "poetry (or commit uv.lock or pinned requirements instead)")]
+            ok, why = self._install_log(name, [poetry, "install", "--no-root", "--no-interaction"],
+                                        {**env, "POETRY_VIRTUALENVS_CREATE": "false"})
+        elif lock == "pylock.toml":
+            uv = self.find_tool("uv", internal=True)
+            if uv is None:
+                return [self.tool_missing("uv", "pylock.toml is committed but uv, which installs it, is not "
+                                                "installed; install uv")]
+            ok, why = self._install_log(name, [uv, "pip", "install", "--python", self.py, "-r", "pylock.toml"], env)
+        elif reqs:
+            unpinned = [p.name for p in reqs if not requirements_pinned(p, work)]
+            if unpinned:
+                return [f"requirements files that do not pin every requirement are not a lock: {shown(unpinned)}; "
+                        "pin each with == (pip-compile --generate-hashes or uv pip compile writes such a file), or "
+                        "commit uv.lock; --find-links, --index-url, --extra-index-url, -e, path and file: targets "
+                        "must be http(s) URLs or relative paths inside the checkout"]
+            lock = ", ".join(p.name for p in reqs)
+            argv = [self.py, "-m", "pip", "install"]
+            for p in reqs:
+                argv += ["-r", p.name]
+            ok, why = self._pip(argv, env)
+        elif declared:
+            return [f"the project declares dependencies ({shown(declared)}) but commits no lockfile, so the gate "
+                    "cannot install exactly what it pins: commit uv.lock (uv lock), poetry.lock, pylock.toml or "
+                    "requirements files pinning every package with == (ideally with --hash)"]
+        else:
+            ok, why = True, ""
+        if not ok:
+            return [f"the dependency install from {lock} failed ({why}); see the install log"]
+        info["python"]["lock"] = lock or "none (no dependencies declared)"
+        if not installed_project and python_build_system(work):
+            argv = [self.py, "-m", "pip", "install", "--no-deps", "-e", str(work)]
+            backend = python_build_system(work)
+            rc, _ = run([self.py, "-c", f"import {backend}"], work, env={**NO_BYTECODE, **env}, timeout=120,
+                        project=True)
+            if rc == 0:
+                argv.insert(4, "--no-build-isolation")
+            ok, why = self._pip(argv, env)
+            if not ok:
+                return [f"installing the checked-out project (pip install --no-deps -e .) failed ({why}); see the "
+                        "install log"]
+            info["python"]["project"] = "pip install --no-deps -e ."
+        shims = []
+        for name_, module in TOOLCHAIN_SHIMS.items():
+            target = bindir / name_
+            if os.name != "nt" and not os.path.lexists(target):
+                target.write_text(f'#!/bin/sh\nexec "{self.py}" -m {module} "$@"\n', encoding="utf-8")
+                target.chmod(0o755)
+                shims.append(name_)
+        if shims:
+            info["python"]["toolchain_shims"] = shims
+        return []
+
+    def _pip(self, argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
+        """pip in the fresh virtualenv (the base interpreter's pip through its site-packages, else ensurepip)."""
+        assert self.py is not None
+        rc, _ = run([self.py, "-m", "pip", "--version"], self.work, env=env, timeout=120, project=True)
+        if rc != 0:
+            ok, why = self._install_log("python", [self.py, "-m", "ensurepip", "--default-pip"], env)
+            if not ok:
+                return False, f"pip is not available to the fresh virtualenv ({why})"
+        return self._install_log("python", argv, env)
+
+    def _install_node(self, info: dict[str, Any]) -> list[str]:
+        """The committed lockfile picks the package manager (or package.json's packageManager when there are
+        several): package-lock.json or npm-shrinkwrap.json: npm ci; pnpm-lock.yaml: pnpm install
+        --frozen-lockfile; yarn.lock: yarn install --immutable (Yarn 2 and later, Plug'n'Play included) or
+        --frozen-lockfile (Yarn 1). A package.json that declares no dependencies and has no lockfile needs no
+        install. Returns the refusals."""
+        pkg = read_json(self.work / "package.json")
+        pkg = pkg if isinstance(pkg, dict) else {}
+        locks = [n for n in NODE_LOCKS if (self.work / n).is_file()]
+        managers = sorted({NODE_LOCKS[n] for n in locks})
+        field = pkg.get("packageManager")
+        wanted = field.split("@", 1)[0].strip() if isinstance(field, str) else None
+        needs = [k for k in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies",
+                             "workspaces") if pkg.get(k)]
+        if wanted in ("npm", "pnpm", "yarn") and (locks or needs):
+            if wanted not in managers:
+                return [f"package.json's packageManager is {field!r} but its lockfile is not committed"
+                        + (f" (found {shown(locks)})" if locks else "")]
+            manager = wanted
+        elif len(managers) > 1:
+            return [f"more than one package manager's lockfile is committed ({shown(locks)}) and package.json names "
+                    "no packageManager; keep one"]
+        elif managers:
+            manager = managers[0]
+        elif needs:
+            other = [n for n in ("bun.lockb", "bun.lock") if (self.work / n).is_file()]
+            return [f"package.json declares {', '.join(needs)} but no lockfile the gate installs from is committed"
+                    + (f" ({shown(other)} is not supported)" if other else "")
+                    + ": commit package-lock.json (npm), pnpm-lock.yaml (pnpm) or yarn.lock (yarn)"]
+        else:
+            manager = wanted if wanted in ("pnpm", "yarn") else "npm"
+            exe = self.find_tool(manager)
+            self.node_pm = (manager, exe) if exe else None
+            return []
+        exe = self.find_tool(manager)
+        if exe is None:
+            return [self.tool_missing(manager, f"{shown([n for n in locks if NODE_LOCKS[n] == manager])} is "
+                                               f"committed but {manager} is not installed")]
+        if manager == "npm":
+            self.find_tool("npx")
+        self.node_pm = (manager, exe)
+        env = {"CI": "true", **self.cache_env()}
+        if manager == "npm":
+            argv = [exe, "ci", "--no-audit", "--no-fund"]
+        elif manager == "pnpm":
+            argv = [exe, "install", "--frozen-lockfile"]
+        else:
+            rc, out = run([exe, "--version"], self.work, env=env, timeout=300, project=True)
+            m = re.match(r"\s*(\d+)\.", out or "")
+            if rc != 0 or not m:
+                return [f"could not tell which yarn runs here (yarn --version, exit {rc}): {out.strip()[-200:]}"]
+            argv = [exe, "install", "--immutable"] if int(m.group(1)) >= 2 else \
+                [exe, "install", "--frozen-lockfile", "--non-interactive"]
+        ok, why = self._install_log("node", argv, env)
+        if not ok:
+            return [f"the dependency install ({' '.join([manager] + argv[1:])}) failed ({why}); see the install log"]
+        if "--frozen-lockfile" in argv and manager == "yarn":
+            # Yarn 1 does not check a workspace's package.json against yarn.lock (yarn#5840), so what it installed
+            # is checked against the lock's entries.
+            try:
+                locked = yarn_lock_versions((self.work / "yarn.lock").read_text(encoding="utf-8"))
+            except OSError:
+                locked = set()
+            unlocked = yarn_unlocked(self.work, locked)
+            if unlocked:
+                return [f"yarn installed {len(unlocked)} package version(s) that yarn.lock does not pin: "
+                        f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
+                        "does not check workspaces' package.json against the lock); run yarn install and commit "
+                        "yarn.lock"]
+            moved = self._yarn_resolved_drift()
+            if moved:
+                return [moved]
+        info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
+        return []
+
+    def _run_python(self) -> dict[str, Any]:
+        assert self.out is not None
+        py = self._python()
+        res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py",
+                               "python": "the fresh virtualenv's python"}
+        pyenv = self.python_env(drop_live=True)
+        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True,
+                    env={**NO_BYTECODE, **pyenv})
+        if rc != 0:
+            res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
+                                            "them in the project's environment")
+            return res
+        problem = self.import_origin_problem(py, pyenv, res)
+        if problem:
+            res.update(passed=False, detail=problem)
+            return res
+        log = self.out / "tests-python.log"
+        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.work,
+                      log=log, env=env, timeout=timeout, project=True)
+        self.byproducts.append(log)
+        res["log"] = rel(self.root, log)
+        res["exit_code"] = rc
+        res["counts"] = pytest_counts(out)
+        if rc == 0 and res["counts"].get("passed", 0) == 0:
+            # Every test skipped (or deselected) is exit 0 to pytest, but nothing was shown to work.
+            res.update(passed=False, detail=f"no test passed ({summarise_counts(res['counts']) or 'none ran'})")
+        elif rc == 0:
+            res.update(passed=True, detail=summarise_counts(res["counts"]) or "passed")
+        elif rc == 5:
+            res.update(passed=False, detail="pytest collected no tests")
+        elif rc is None:
+            res.update(passed=False, detail="the test run timed out or could not start")
+        else:
+            res.update(passed=False, detail=(summarise_counts(res["counts"]) or "failed") + f" (pytest exit {rc})")
+        if rc not in (0, 1):
+            return res
+        cov_json = self.out / "coverage-python.json"
+        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.work, env=env, timeout=300,
+                        project=True)
+        pct = coverage_percent(cov_json) if cov_json.is_file() else None
+        if pct is None:
+            res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {cout.strip()[-200:]}"
+        else:
+            res["coverage_percent"] = pct
+            res["coverage_report"] = rel(self.root, cov_json)
+            self.byproducts.append(cov_json)
+        return res
+
+    def import_roots(self) -> list[Path]:
+        """The checkout's import roots, first on sys.path for a Python run, so the tests import the checked-out
+        commit: src/ for a src layout, then the checkout itself."""
+        return [r for r in (self.work / "src", self.work) if r.is_dir()]
+
+    def python_env(self, drop_live: bool) -> dict[str, str]:
+        """PYTHONPATH with the import roots; with drop_live, RC_GATE_LIVE_TREE
+        too, so PY_BOOT and PY_ORIGIN drop every sys.path entry in the working tree (the gate's own pytest
+        run)."""
+        env = {"PYTHONPATH": os.pathsep.join(str(r) for r in self.import_roots())}
+        if drop_live:
+            env["RC_GATE_LIVE_TREE"] = str(self.root)
+        return env
+
+    def project_modules(self, sites: list[Path]) -> list[str]:
+        """The project's module names: the top-level packages and modules in the import roots (in the checkout
+        root only packages with __init__.py, and its .py modules), and those of the project's own installed
+        distribution ([project].name) in `sites` (the fresh environment's site-packages and the base
+        interpreter's), with the subpackages it installs inside a namespace package. Standard-library names are
+        left out."""
+        names: set[str] = set()
+        work = self.work.resolve()
+        for r in self.import_roots():
+            names |= modules_in(r, require_init=r.resolve() == work)
+        pyproject = self.work / "pyproject.toml"
+        project = pyproject_value(pyproject.read_text(encoding="utf-8", errors="replace"), "name") \
+            if pyproject.is_file() else None
+        if project:
+            want = re.sub(r"[-_.]+", "-", project).lower()
+            for site in sites:
+                for d in sorted(site.glob("*.dist-info")):
+                    if re.sub(r"[-_.]+", "-", d.name[:-len(".dist-info")].split("-", 1)[0]).lower() == want:
+                        names |= distribution_modules(d)
+        skip = set(getattr(sys, "stdlib_module_names", ()))
+        return sorted(n for n in names if n.split(".", 1)[0] not in skip and not n.startswith("__editable__"))
+
+    def import_origin_problem(self, py: str, env: dict[str, str], res: dict[str, Any]) -> str | None:
+        """Where the project's modules resolve with `env` (as the tests would import them), checked before the
+        tests run: one that resolves outside the checkout and its fresh virtualenv (a stale copy in the base
+        interpreter's site-packages, the working tree) means the tests would not test the commit. Also checks
+        that the fresh environment's site-packages come before the base interpreter's. Returns the refusal, or
+        None. A namespace package may have portions elsewhere (a dependency sharing the namespace): it needs a
+        portion in the checkout or the fresh environment, and the modules in those portions are checked in its
+        place, level by level. Records the import roots and the modules checked in `res`."""
+        res["import_roots"] = [rel(self.work, Path(r)) or "." for r in env["PYTHONPATH"].split(os.pathsep)]
+        allowed = [os.path.realpath(self.work)] + ([os.path.realpath(self.venv)] if self.venv else [])
+
+        def in_work(x: str) -> bool:
+            return any((os.path.realpath(x) + os.sep).startswith(a + os.sep) for a in allowed)
+
+        rc, out = run([py, "-B", "-c", PY_SITE], self.work, env={**NO_BYTECODE, **env}, timeout=120, project=True)
+        try:
+            site_info = json.loads(out.strip().splitlines()[-1])
+            paths = [str(p) for p in site_info["path"]]
+            base = os.path.realpath(str(site_info["base"]))
+        except (ValueError, IndexError, KeyError, TypeError):
+            return f"could not read the fresh environment's sys.path (exit {rc}): {out.strip()[-200:]}"
+        sites = [p for p in paths if os.path.basename(p) in ("site-packages", "dist-packages") and os.path.isdir(p)]
+        if self.venv is not None:
+            own = [i for i, p in enumerate(sites) if in_work(p)]
+            based = [i for i, p in enumerate(sites) if (os.path.realpath(p) + os.sep).startswith(base + os.sep)]
+            if not own or (based and based[0] < own[0]):
+                return ("the fresh virtualenv's site-packages do not come before the base interpreter's, so the "
+                        f"installed dependencies would not be the ones imported: {shown(sites)}")
+        names = self.project_modules([Path(p) for p in sites])
+        res["modules_checked"] = list(names)
+
+        outside: list[str] = []
+        level = 0
+        while names and level < 8:
+            rc, out = run([py, "-B", "-c", PY_ORIGIN, *names], self.work, env={**NO_BYTECODE, **env}, timeout=120,
+                          project=True)
+            try:
+                data = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                data = None
+            if rc != 0 or not isinstance(data, dict):
+                return f"could not check where the project's modules import from (exit {rc}): {out.strip()[-200:]}"
+            inner: list[str] = []
+            for n in names:
+                got = data.get(n) if isinstance(data.get(n), dict) else {}
+                locs = [str(x) for x in got.get("locs") or []]
+                if not got.get("ns"):
+                    bad = [x for x in locs if not in_work(x)]
+                    if bad:
+                        outside.append(f"{n} from {bad[0]}")
+                    continue
+                own = [x for x in locs if in_work(x)]
+                if not own:
+                    outside.append(f"{n} from {locs[0] if locs else 'nowhere'} (a namespace package with no "
+                                   "portion in the checkout or the fresh environment)")
+                for portion in own:
+                    inner += [f"{n}.{m}" for m in sorted(modules_in(Path(portion), require_init=False))
+                              if f"{n}.{m}" not in inner]
+            names = inner
+            res["modules_checked"] += inner
+            level += 1
+        if outside:
+            return ("the project's own modules would be imported from outside the checked-out commit and its fresh "
+                    f"environment, so the tests would not test it: {shown(outside)}. Make them importable from the "
+                    "commit (src/ or the project root), or remove the stale installed copy of the project from the "
+                    "base interpreter (a dependency's portion of a shared namespace package is fine)")
+        return None
+
+    def _run_node(self, pkg: dict[str, Any]) -> dict[str, Any]:
+        assert self.out is not None
+        manager, exe = self.node_pm or ("npm", None)
+        res: dict[str, Any] = {"suite": "node", "runner": f"{manager} test"}
+        if exe is None:
+            res.update(passed=False, detail=f"{manager} is not installed")
+            return res
+        log = self.out / "tests-node.log"
+        cands = ("coverage/coverage-summary.json", "coverage/lcov.info", "coverage/coverage-final.json",
+                 "coverage/cobertura-coverage.xml")
+        # A committed report is not this run's: only a report the run writes (a new modification time) counts.
+        before = {c: report_mtime(self.work, c) for c in cands}
+        start = time.time()
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
+        rc, out = run([exe, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE, **self.cache_env()},
+                      timeout=timeout, project=True)
+        self.expected_outputs.append("coverage/")  # where the gate looks for its coverage report
+        self.byproducts.append(log)
+        res.update(log=rel(self.root, log), exit_code=rc)
+        if rc != 0:
+            res.update(passed=False, detail=("the test run timed out or could not start" if rc is None
+                                             else f"{manager} test failed (exit {rc})") + missing_command_hint(rc, out))
+            return res
+        if not self._counted(res, out, f"{manager} test"):
+            return res
+        found = None
+        for cand in cands:
+            p = self.work / cand
+            if inside(self.work, p) and p.is_file() and p.stat().st_mtime >= start - 1 \
+                    and report_mtime(self.work, cand) != before[cand]:
+                found = p
+                break
+        if found is None:
+            res["coverage_detail"] = ("npm test wrote no coverage report (coverage/coverage-summary.json, "
+                                      "coverage/lcov.info, coverage/coverage-final.json or "
+                                      "coverage/cobertura-coverage.xml); make the test script collect coverage")
+            return res
+        self._take_coverage(res, found, "coverage-node")
+        return res
+
+    def command_origin_problem(self, cmd: str, res: dict[str, Any]) -> str | None:
+        """Where the configured test_command's executable resolves, on the project processes' PATH (a path is
+        taken relative to the checkout): inside the working tree or an activated environment of the operator is
+        refused, since the command would not run the commit with its fresh environment. Records it in `res`."""
+        found = self.resolve_command(cmd)
+        if found is None:
+            if cmd in self.tool_shadowed:
+                return f"test_command's {self.tool_missing(cmd, '')}"
+            if TOOL_NAME.fullmatch(cmd):
+                return f"test_command's {cmd!r} could not start{missing_command_hint(127, f'{cmd}: not found')}"
+            return None  # the run fails to start and says so
+        res["command"] = found
+        real = os.path.realpath(found)
+        # The checkout and the gate's own fresh virtualenv (whose python links to the base interpreter) are the
+        # gate's. A link in the gate's tool directory is judged by its target, like any other path.
+        own = [os.path.realpath(p) for p in (self.work, self.checkout_tmp) if p is not None]
+        in_toolbin = self.toolbin is not None and \
+            os.path.realpath(os.path.dirname(found)) == os.path.realpath(self.toolbin)
+        if not in_toolbin and (within(os.path.realpath(os.path.dirname(found)), own) or within(real, own)):
+            return None
+        where = (within(real, [os.path.realpath(self.root)] + operator_env_prefixes())
+                 or environment_of(os.path.dirname(found), []) or environment_of(os.path.dirname(real), []))
+        if where:
+            return (f"test_command's {cmd!r} resolves to {found}, inside {where} (the project's working tree, an "
+                    "activated environment of the operator, or another virtualenv or conda environment), so it "
+                    "would not run the checked-out commit in its fresh environment; name a command found on PATH "
+                    "or a path in the checkout")
+        return None
+
+    def resolve_command(self, cmd: str) -> str | None:
+        """A test_command's or build_command's executable: a path as given (relative to the checkout), else on the
+        project processes' PATH, else found by find_tool (which links it into the gate's tool directory)."""
+        if os.path.isabs(cmd):
+            return cmd
+        if os.sep in cmd or (os.altsep and os.altsep in cmd):
+            return str(self.work / cmd)
+        return shutil.which(cmd, path=PROJECT_HOME.get("PATH", "")) or self.find_tool(cmd)
+
+    def find_tool(self, name: str, internal: bool = False) -> str | None:
+        """`name` on the operator's PATH, skipping every directory inside the project's working tree, an activated
+        environment of the operator (operator_env_prefixes) or any other virtualenv or conda environment
+        (environment_of), every hit whose real path is inside the first two, and every hit whose real path is
+        inside any virtualenv or conda environment (a symlink such as pipx's ~/.local/bin/x into its venv); a tool
+        found only there is recorded in tool_shadowed and never used. The found tool is linked into the gate's tool
+        directory, the only part of the operator's PATH project processes see.
+        `internal`: a tool only the gate runs, by its absolute path, on the checkout (a scanner, uv, poetry). Its
+        real path may be inside a virtualenv (Homebrew's and pipx's Python applications live in one); such a copy
+        is used by the gate but never linked onto the project processes' PATH."""
+        if not internal and name in self.tools:
+            return self.tools[name]
+        excluded = [os.path.realpath(self.root)] + operator_env_prefixes()
+        found = None
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry or not os.path.isabs(entry):
+                continue
+            hit = shutil.which(name, path=entry)
+            if not hit:
+                continue
+            real = os.path.realpath(hit)
+            where = environment_of(entry, excluded) or within(real, excluded)
+            venv = environment_of(os.path.dirname(real), [])
+            if where or (venv and not internal):
+                self.tool_shadowed.setdefault(name, (hit, where or venv or ""))
+                continue
+            found = hit
+            break
+        if internal:
+            if found and not environment_of(os.path.dirname(os.path.realpath(found)), []) and name not in self.tools:
+                self.tools[name] = found
+                self._link_tool(name, found)
+            return found
+        self.tools[name] = found
+        if found:
+            self._link_tool(name, found)
+        return found
+
+    def tool_missing(self, name: str, message: str) -> str:
+        """`message`, or why `name` was not used when find_tool found it only inside an environment it skips."""
+        shadow = self.tool_shadowed.get(name)
+        if not shadow:
+            return message
+        return (f"{name} was found only at {shadow[0]}, inside {shadow[1]} (the project's working tree, an activated "
+                "environment of the operator, or a virtualenv or conda environment), which the gate does not use; "
+                f"install {name} outside such environments, or put such an install first on PATH")
+
+    def _link_tool(self, name: str, found: str) -> None:
+        if self.toolbin is None:
+            return
+        if os.name == "nt":
+            if os.path.dirname(found) not in self.tool_dirs:
+                self.tool_dirs.append(os.path.dirname(found))
+                self._set_path()
+            return
+        link = self.toolbin / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(found)
+
+    def _set_path(self) -> None:
+        """PATH for project processes, an allowlist: the fresh virtualenv's bin, the checkout's node_modules/.bin,
+        the gate's tool directory, SYSTEM_PATH."""
+        parts: list[str] = []
+        if self.venv is not None:
+            parts.append(str(self.venv / ("Scripts" if os.name == "nt" else "bin")))
+        if self.work is not None:
+            parts.append(str(self.work / "node_modules" / ".bin"))
+        if self.toolbin is not None:
+            parts.append(str(self.toolbin))
+        parts += self.tool_dirs + [d for d in SYSTEM_PATH if os.path.isdir(d)]
+        PROJECT_HOME["PATH"] = os.pathsep.join(parts)
+
+    def _yarn_resolved_drift(self) -> str | None:
+        """Yarn 1 records in node_modules/.yarn-integrity the lock entries it installed from (pattern -> resolved
+        URL and hash). Each must be in the committed yarn.lock with the same resolved source, or a workspace that
+        repoints a dependency to other bytes of the same name@version would install what the lock does not
+        name. None when they all match. No .yarn-integrity in the checkout (yarn installed somewhere else, such
+        as a workspace root above it) refuses."""
+        nm = self.work / "node_modules"
+        try:
+            committed = yarn_lock_resolved((self.work / "yarn.lock").read_text(encoding="utf-8"))
+        except OSError:
+            committed = {}
+        data = read_json(nm / ".yarn-integrity")
+        entries = data.get("lockfileEntries") if isinstance(data, dict) else None
+        if not isinstance(entries, dict):
+            return ("yarn wrote no readable node_modules/.yarn-integrity in the checkout (it may have installed "
+                    "somewhere else, such as a workspace root above it), so the sources it installed could not be "
+                    "checked against yarn.lock")
+        moved = [f"{p} -> {r}" for p, r in sorted(entries.items()) if committed.get(p) != r]
+        if not moved:
+            return None
+        return (f"yarn installed {len(moved)} dependency source(s) that yarn.lock does not name: "
+                f"{', '.join(moved[:5])}{' ...' if len(moved) > 5 else ''} (Yarn 1's --frozen-lockfile does not check "
+                "workspaces' package.json against the lock); run yarn install and commit yarn.lock")
+
+    def _run_configured(self) -> dict[str, Any]:
+        assert self.out is not None
+        argv = list(self.config["test_command"])
+        res: dict[str, Any] = {"suite": "configured", "runner": " ".join(argv)}
+        log = self.out / "tests-configured.log"
+        report = self.config.get("coverage_report")
+        # A committed report is not this run's: only a report the run writes (a new modification time) counts.
+        before = report_mtime(self.work, report) if report else None
+        start = time.time()
+        timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
+        env = {**NO_BYTECODE, **self.cache_env()}
+        problem = self.command_origin_problem(argv[0], res) or active_env_reference(argv)
+        if problem:
+            res.update(passed=False, detail=problem)
+            return res
+        if self._is_python():
+            pyenv = self.python_env(drop_live=False)
+            problem = self.import_origin_problem(self._python(), pyenv, res)
+            if problem:
+                res.update(passed=False, detail=problem)
+                return res
+            env.update(pyenv)
+        rc, out = run(argv, self.work, log=log, env=env, timeout=timeout, project=True)
+        if report:
+            self.expected_outputs.append(report)
+        self.byproducts.append(log)
+        res.update(log=rel(self.root, log), exit_code=rc)
+        if rc != 0:
+            res.update(passed=False, detail=("the test run timed out or could not start" if rc is None
+                                             else f"test_command failed (exit {rc})") + missing_command_hint(rc, out))
+            return res
+        if not self._counted(res, out, "test_command"):
+            return res
+        report = self.config.get("coverage_report")
+        if not report:
+            res["coverage_detail"] = f"{CONFIG_FILE} names no coverage_report"
+            return res
+        p = self.work / report
+        if not inside(self.work, p) or not p.is_file() or p.stat().st_mtime < start - 1 \
+                or report_mtime(self.work, report) == before:
+            res["coverage_detail"] = f"the test run did not write {report}"
+            return res
+        self._take_coverage(res, p, "coverage-configured")
+        return res
+
+    @staticmethod
+    def _counted(res: dict[str, Any], out: str, what: str) -> bool:
+        """Mark a run that exited 0 as passed only when its output shows at least one passing test (most
+        runners also exit 0 when they ran nothing). Without a summary this gate can read, it is not a pass."""
+        passed, runner = runner_passed(out)
+        res["counts"] = {} if passed is None else {"passed": passed}
+        res["count_source"] = runner
+        if passed is None:
+            res.update(passed=False, detail=f"{what} exited 0, but its output has no test summary this gate can "
+                                            f"read ({KNOWN_RUNNERS}), so no test is shown to have passed; make "
+                                            "it print its runner's summary")
+            return False
+        if passed == 0:
+            res.update(passed=False, detail=f"no test passed ({runner} summary of {what})")
+            return False
+        res.update(passed=True, detail=f"{what} passed: {passed} passed ({runner} summary)")
+        return True
+
+    def _take_coverage(self, res: dict[str, Any], path: Path, stem: str) -> None:
+        assert self.out is not None
+        pct = coverage_percent(path)
+        if pct is None:
+            res["coverage_detail"] = f"{rel(self.work, path)} is not a coverage report this gate can read " \
+                                     "(coverage.py JSON, Istanbul JSON, LCOV or Cobertura XML)"
+            return
+        copy = self.out / (stem + "".join(path.suffixes[-1:]))
+        shutil.copyfile(path, copy)
+        self.byproducts.append(copy)
+        res["coverage_percent"] = pct
+        res["coverage_report"] = rel(self.root, copy)
+
+    # ---------- security scans ----------
+
+    def check_scans(self) -> None:
+        assert self.out is not None
+        scan_dir = self.out / "scans"
+        scan_dir.mkdir()
+        covered: dict[str, str] = {}
+        why_not: dict[str, list[str]] = {c: [] for c in CH_CATEGORY}
+        ch = self._codehardener(scan_dir)
+        excepted = {e["finding"] for e in self.config.get("exceptions") or []}
+        for cat in CH_CATEGORY:
+            # Code Hardener's scanners may honour the commit's suppressions; its scan counts for a category only
+            # when each of them is excepted, else the local scanner (which honours none) runs for it.
+            unexcepted = [k for k in self.suppressions.get(cat, []) if k not in excepted]
+            if cat in ch.get("categories", []) and self.suppressions.get(cat):
+                self.suppression_findings += [{"key": k, "critical": False, "suppression": True}
+                                              for k in sorted(set(self.suppressions[cat]))]
+            if cat in ch.get("categories", []) and unexcepted:
+                why_not[cat].append(f"Code Hardener: its scanners may honour the commit's {CATEGORY_LABEL[cat]} "
+                                    f"suppressions, which no exception lists: {shown(unexcepted)}")
+            elif cat in ch.get("categories", []):
+                covered[cat] = f"codehardener scan {ch['scan_id']}"
+            else:
+                why_not[cat].append(f"Code Hardener: {ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
+        local: dict[str, Any] = {}
+        for cat, tool in LOCAL_SCANNER.items():
+            if cat in covered:
+                continue
+            result = self._local_scan(cat, tool, scan_dir)
+            local[tool] = result
+            if result["ran"]:
+                covered[cat] = tool
+            else:
+                why_not[cat].append(f"{tool}: {result['reason']}")
+        self.checks["scans"] = {"codehardener": ch, "local": local, "covered": covered}
+        for cat in CH_CATEGORY:
+            if cat not in covered:
+                self.miss(f"scan_{cat}", f"no {CATEGORY_LABEL[cat]} scan ran ({'; '.join(why_not[cat])})")
+
+    def _codehardener(self, scan_dir: Path) -> dict[str, Any]:
+        url = os.environ.get("CODEHARDENER_URL", "")
+        if not url:
+            return {"used": False, "reason": "CODEHARDENER_URL is unset"}
+        helper = PLUGIN_ROOT / "scripts" / "codehardener-curl.sh"
+        if not helper.is_file():
+            return {"used": False, "reason": f"the request helper {helper.name} is missing from the plugin"}
+        rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60, secrets=True)
+        if rc != 0:
+            return {"used": False, "reason": f"unreachable at {scrub_url(url)}"}
+        hardening = (self.state or {}).get("hardening") if self.state else None
+        scan_id = hardening.get("lastScanId") if isinstance(hardening, dict) else None
+        if not isinstance(scan_id, str) or not SCAN_ID.match(scan_id):
+            return {"used": False, "reason": f"no scan recorded in {STATE_FILE} hardening.lastScanId"}
+        # stdout only: the helper writes its warnings (for example "no API key") to stderr.
+        rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}"], self.root, timeout=120)
+        body = raw.decode("utf-8", "replace")
+        try:
+            scan = json.loads(body).get("data") if rc == 0 else None
+        except (ValueError, AttributeError):
+            scan = None
+        if not isinstance(scan, dict):
+            return {"used": False, "scan_id": scan_id, "reason": f"scan {scan_id} could not be read (exit {rc})"}
+        if scan.get("status") != "completed":
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} is {str(scan.get('status'))[:40]!r}, not completed"}
+        # A scan counts only for the commit being tagged: an older scan, or one of another project, says
+        # nothing about this code. Re-run the hardening loop after the last code change to use it.
+        scan_commit = scan.get("commit")
+        if not isinstance(scan_commit, str) or not scan_commit:
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} records no commit, so it cannot be tied to the tagged commit"}
+        if scan_commit != self.commit:
+            return {"used": False, "scan_id": scan_id,
+                    "reason": f"scan {scan_id} is of commit {scan_commit[:40]}, not the tagged commit {self.commit}"}
+        scan_file = scan_dir / "codehardener-scan.json"
+        scan_file.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
+        self.byproducts.append(scan_file)
+        findings, why = self._codehardener_findings(helper, scan_id)
+        if findings is None:
+            return {"used": False, "scan_id": scan_id, "findings_error": why,
+                    "reason": f"the open findings of scan {scan_id} could not all be read: {why}"}
+        find_file = scan_dir / "codehardener-findings.json"
+        find_file.write_text(json.dumps(findings, indent=2, sort_keys=True), encoding="utf-8")
+        self.byproducts.append(find_file)
+        ran = {str(s.get("scanner")) for s in scan.get("scannerResults") or []
+               if isinstance(s, dict) and s.get("status") == "success"}
+        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names)
+        return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran),
+                "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
+                "reason": None if cats else "its scan ran no SAST, secrets or dependency scanner successfully",
+                "files": [rel(self.root, scan_file), rel(self.root, find_file)]}
+
+    def _codehardener_findings(self, helper: Path, scan_id: str) -> tuple[list[Any] | None, str | None]:
+        """Every finding of a Code Hardener scan, whatever its status, page by page (limit/page; meta.total on
+        every page), or (None, why) when a page cannot be read, does not state the total, the total changes
+        between pages, a finding has no id, or the pages do not add up to exactly that many distinct findings.
+        A status of ignored, false_positive, deferred or fixed is Code Hardener's disposition, kept outside the
+        tracked config, so it waives nothing: only an exception does."""
+        items: list[Any] = []
+        total: int | None = None
+        page = 1
+        while True:
+            rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}/findings?status=all"
+                                 f"&limit={CH_PAGE_SIZE}&page={page}"], self.root, timeout=120)
+            try:
+                doc = json.loads(raw.decode("utf-8", "replace")) if rc == 0 else None
+            except ValueError:
+                doc = None
+            data = doc.get("data") if isinstance(doc, dict) else None
+            meta = doc.get("meta") if isinstance(doc, dict) else None
+            t = meta.get("total") if isinstance(meta, dict) else None
+            if not isinstance(data, list) or not isinstance(t, int) or isinstance(t, bool) or t < 0:
+                return None, f"page {page} could not be read or does not state the total (exit {rc})"
+            if total is None:
+                total = t
+            elif t != total:
+                return None, f"the total changed between pages ({total}, then {t})"
+            items += data
+            if len(items) >= total or not data:
+                break
+            page += 1
+            if page > 10000:
+                return None, "more than 10000 pages"
+        no_id = sum(1 for f in items if not isinstance(f, dict) or isinstance(f.get("id"), bool)
+                    or not isinstance(f.get("id"), (str, int)) or str(f.get("id")) == "")
+        if no_id:
+            return None, f"{no_id} finding(s) have no id, so they could not be told apart or excepted"
+        ids = {str(f["id"]) for f in items}
+        if len(items) != total or len(ids) != len(items):
+            return None, f"the pages hold {len(items)} findings ({len(ids)} distinct), not the stated total {total}"
+        return items, None
+
+    def _local_scan(self, cat: str, tool: str, scan_dir: Path) -> dict[str, Any]:
+        exe = self.find_tool(tool, internal=True)
+        if exe is None:
+            return {"ran": False, "reason": self.tool_missing(tool, "not installed")}
+        sarif = scan_dir / f"{tool}.sarif"
+        log = scan_dir / f"{tool}.log"
+        timeout = self.timeouts["CONDUCTOR_RC_SCAN_TIMEOUT"]
+        # The gate's own scanner settings (SUPPRESSION_FILES): nothing the repository commits can hide a finding.
+        assert self.checkout_tmp is not None
+        own = self.checkout_tmp / "scanner-settings"
+        own.mkdir(exist_ok=True)
+        cwd, env = self.work, None
+        if tool == "semgrep":
+            config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
+            argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif),
+                    f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--quiet",
+                    "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
+                    "--max-target-bytes=0", "."]
+        elif tool == "gitleaks":
+            # gitleaks reads .gitleaks.toml and .gitleaksignore from the directory it scans, whatever its flags
+            # say, so it scans the repository's history (GIT_DIR) from an empty directory of the gate's own.
+            rules = gitleaks_rules_config(exe)
+            if rules is None:
+                return {"ran": False, "reason": "its default rules could not be read from the gitleaks binary, so "
+                                                "it cannot run without their built-in allowlist"}
+            (own / "gitleaks.toml").write_text(rules, encoding="utf-8")
+            (own / "gitleaks-source").mkdir(exist_ok=True)
+            cwd, env = own / "gitleaks-source", {"GIT_DIR": str(self.git_common)}
+            flags = ["--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
+                     str(sarif), "--config", str(own / "gitleaks.toml"), "--ignore-gitleaks-allow",
+                     "--gitleaks-ignore-path", str(own / "gitleaks-source")]
+            argv = [exe, "git", *flags, "."]
+        else:
+            # Its vulnerability database stays in the operator's cache: the scan's HOME is empty.
+            cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+            (own / "trivy.yaml").write_text("", encoding="utf-8")
+            (own / "trivyignore").write_text("", encoding="utf-8")
+            argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
+                    "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "--config",
+                    str(own / "trivy.yaml"), "--ignorefile", str(own / "trivyignore"), "."]
+        rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
+        if tool == "gitleaks" and rc != 0 and "unknown command" in out:
+            argv = [exe, "detect", "--source", ".", *flags]
+            rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
+        self.byproducts.append(log)
+        if rc != 0:
+            return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
+        summary = sarif_summary(sarif)
+        if summary is None:
+            return {"ran": False, "reason": f"wrote no readable SARIF report; log {rel(self.root, log)}"}
+        self.byproducts.append(sarif)
+        side = scan_dir / f"{tool}.json"
+        if side.is_file():
+            self.byproducts.append(side)
+        return {"ran": True, "category": cat, "report": rel(self.root, sarif), "log": rel(self.root, log),
+                "json": rel(self.root, side) if side.is_file() else None,
+                "findings": summary}
+
+    # ---------- docs ----------
+
+    def check_findings(self) -> None:
+        """Refuse on every secrets finding and every open CRITICAL finding or review item that the tracked
+        config does not except, one by one; refuse when the review budget cannot be read or stopped the run.
+        An exception must match exactly one finding: more is a config refusal, none is a note."""
+        scans = self.checks.get("scans") or {}
+        secrets: list[dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
+        for tool, res in (scans.get("local") or {}).items():
+            if res.get("ran"):
+                side = semgrep_severities(self.root / res["json"]) if res.get("json") else None
+                hits = sarif_findings(self.root / res["report"], tool, side, content=self.flagged_text,
+                                      unknown_is_critical=res.get("category") != "secrets")
+                found += hits
+                if res.get("category") == "secrets":
+                    secrets += hits
+        ch = scans.get("codehardener") or {}
+        if ch.get("used"):
+            data = read_json(self.root / ch["files"][1])
+            hits = codehardener_findings(data if isinstance(data, list) else [])
+            found += hits
+            secrets += [f for f in hits if f.get("secrets")]
+        elif ch.get("findings_error"):
+            self.miss("critical_findings", f"Code Hardener scan {ch.get('scan_id')}: its open findings could not all "
+                                           f"be read ({ch['findings_error']}), so the gate cannot show that none is "
+                                           "a secret or CRITICAL")
+        items, problems = review_budget_items(self.state)
+        found += items + self.suppression_findings
+        critical = [f for f in found if f["critical"]]
+        exceptions = self.config.get("exceptions") or []
+        applied: list[dict[str, str]] = []
+        unmatched: list[dict[str, str]] = []
+        waived: set[int] = set()
+        for e in exceptions:
+            matches = [f for f in found if f["key"] == e["finding"]]
+            if not matches:
+                unmatched.append(e)
+                self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not "
+                                  "applied (remove it)")
+            elif len(matches) > 1:
+                self.miss("config", f"exception {e['finding']!r} in {CONFIG_FILE} matches {len(matches)} findings, not "
+                                    "one, so it waives none of them; an exception must name exactly one finding")
+            else:
+                f = matches[0]
+                waived.add(id(f))
+                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets),
+                                                    ("suppression", self.suppression_findings))
+                                 if any(g is f for g in group))
+                applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
+
+        def label(f: dict[str, Any]) -> str:
+            return f["key"] + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
+                + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
+
+        left_secrets = [label(f) for f in secrets if id(f) not in waived]
+        left_critical = sorted({label(f) for f in critical if id(f) not in waived})
+        self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched}
+        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical)}
+        if left_secrets:
+            self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
+                                         f"secret (and rotate it), or list the key with a reason under exceptions "
+                                         f"in {CONFIG_FILE}")
+        if left_critical:
+            self.miss("critical_findings", f"{len(left_critical)} open CRITICAL finding(s): {shown(left_critical)}; "
+                                           f"fix them, or list each key with a reason under exceptions in "
+                                           f"{CONFIG_FILE}")
+        if self.state_problem:
+            problems.insert(0, self.state_problem)
+        if problems:
+            self.miss("review_budget", "; ".join(problems))
+
+    def flagged_text(self, uri: str, start: int, end: int, commit: str | None) -> str | None:
+        """Lines start..end (1-based, at most 50) of the file at uri in the tagged commit, or in `commit` when the
+        scanner names one (gitleaks' commitSha), read from the git objects; None when there is no such file or
+        line. Trailing whitespace is dropped from each line and the text is stripped."""
+        rev = commit if commit and re.fullmatch(r"[0-9a-f]{7,64}", commit) else self.commit
+        path = unquote(urlparse(uri).path) if uri.startswith("file:") else uri
+        if os.path.isabs(path):
+            try:
+                path = Path(path).resolve().relative_to(self.work).as_posix()
+            except (ValueError, OSError):
+                return None
+        if not path or start < 1:
+            return None
+        key = (rev, path)
+        if key not in self._blobs:
+            try:
+                proc = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], cwd=str(self.root),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
+                self._blobs[key] = proc.stdout.decode("utf-8", "replace").split("\n") if proc.returncode == 0 \
+                    else None
+            except (OSError, subprocess.TimeoutExpired):
+                self._blobs[key] = None
+        lines = self._blobs[key]
+        if lines is None or start > len(lines):
+            return None
+        return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + 49)]).strip()
+
+    def check_docs(self) -> None:
+        readme = next((self.work / n for n in README_NAMES
+                       if inside(self.work, self.work / n) and (self.work / n).is_file()), None)
+        docs: dict[str, Any] = {}
+        if readme is None:
+            self.miss("readme", "no README at the project root")
+        else:
+            text = readme.read_text(encoding="utf-8", errors="replace")
+            chars = len(re.sub(r"\s+", "", text))
+            docs["readme"] = {"path": readme.name, "characters": chars}
+            if chars < README_MIN_CHARS:
+                self.miss("readme", f"{readme.name} has {chars} characters of text; a user README needs at least "
+                                    f"{README_MIN_CHARS} (what it is, how to install, run and test it)")
+        is_api, why = self._is_api()
+        docs["api"] = {"is_api": is_api, "because": why}
+        if is_api:
+            found = self._api_docs()
+            docs["api"]["docs"] = found
+            if not found:
+                self.miss("api_docs", f"the project is an API ({why}) but has no API docs: add an OpenAPI document "
+                                      "(openapi.json/yaml at the root or in docs/) or docs/API.md")
+        self.checks["docs"] = docs
+
+    def _is_api(self) -> tuple[bool, str]:
+        if isinstance(self.config.get("api"), bool):
+            return self.config["api"], f"{CONFIG_FILE} api"
+        # conductor-state.json is rewritten while the conductor works and is not part of the clean-tree
+        # check, so it can only add the requirement; turning it off takes the committed config.
+        chars = (self.state or {}).get("project_characteristics")
+        if isinstance(chars, dict) and chars.get("has_api") is True:
+            return True, f"{STATE_FILE} project_characteristics.has_api"
+        py_text = ""
+        for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
+            if (self.work / name).is_file():
+                py_text += (self.work / name).read_text(encoding="utf-8", errors="replace").lower()
+        for req in self.work.glob("requirements*.txt"):
+            py_text += req.read_text(encoding="utf-8", errors="replace").lower()
+        for fw in PY_API_FRAMEWORKS:
+            if re.search(rf"(^|[\s\"'\[,(]){re.escape(fw)}([\s\"'\]=<>~!;,\[)]|$)", py_text, re.M):
+                return True, f"depends on {fw}"
+        pkg = read_json(self.work / "package.json") if (self.work / "package.json").is_file() else None
+        if isinstance(pkg, dict):
+            deps = {}
+            for key in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(key), dict):
+                    deps.update(pkg[key])
+            for fw in JS_API_FRAMEWORKS:
+                if fw in deps:
+                    return True, f"depends on {fw}"
+        if self._api_docs():
+            return True, "it ships an API document"
+        return False, "no API framework dependency found"
+
+    def _api_docs(self) -> list[str]:
+        """API docs present in the project. Paths are compared by file identity, so a case-insensitive
+        file system does not list docs/API.md twice as docs/api.md."""
+        found: list[str] = []
+        seen: set[tuple[int, int]] = set()
+
+        def take(p: Path) -> None:
+            if inside(self.work, p) and p.is_file() and p.stat().st_size > 0:
+                st = p.stat()
+                if (st.st_dev, st.st_ino) not in seen:
+                    seen.add((st.st_dev, st.st_ino))
+                    found.append(rel(self.work, p))
+
+        for d in API_SPEC_DIRS:
+            for n in API_SPEC_NAMES:
+                take(self.work / (d + n))
+        for n in API_DOC_FILES:
+            take(self.work / n)
+        api_dir = self.work / "docs" / "api"
+        if api_dir.is_dir() and not api_dir.is_symlink():
+            for p in sorted(api_dir.iterdir()):
+                if p.suffix in (".md", ".html", ".json", ".yaml", ".yml"):
+                    take(p)
+        return found
+
+    # ---------- compliance report ----------
+
+    def bpc_path(self) -> str | None:
+        explicit = os.environ.get("BPC_BIN")
+        if explicit:
+            return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
+        return shutil.which("bpc")
+
+    def check_bpc_available(self) -> str | None:
+        bpc = self.bpc_path()
+        if bpc is None:
+            where = f"BPC_BIN={os.environ['BPC_BIN']} is not an executable file" if os.environ.get("BPC_BIN") \
+                else "bpc is not on PATH"
+            self.miss("compliance_report", f"bpc is not available ({where}); install the bulletproof-compliance "
+                                           "plugin, which provides bpc")
+        return bpc
+
+    def run_bpc(self, bpc: str) -> bool:
+        assert self.out is not None
+        report_json = self.out / "compliance-report.json"
+        report_md = self.out / "compliance-report.md"
+        timeout = self.timeouts["CONDUCTOR_RC_BPC_TIMEOUT"]
+        log = self.out / "compliance-report.log"
+        rc, out = run([bpc, "report", "--path", str(self.root), "--format", "json", "--out", str(report_json)],
+                      self.root, log=log, timeout=timeout)
+        self.byproducts.append(log)
+        model = read_json(report_json) if rc == 0 and report_json.is_file() else None
+        if not isinstance(model, dict):
+            tail = out.strip().splitlines()[-6:]
+            why = "found no build evidence" if rc == 3 else f"failed (exit {rc})"
+            self.miss("compliance_report", f"bpc report {why}: {' | '.join(tail)[:600]}; log {rel(self.root, log)}")
+            return False
+        rc2, out2 = run([bpc, "report", "--path", str(self.root), "--format", "markdown", "--out", str(report_md)],
+                        self.root, timeout=timeout)
+        self.byproducts.append(report_json)
+        if rc2 == 0 and report_md.is_file():
+            self.byproducts.append(report_md)
+        else:
+            self.notes.append(f"bpc report --format markdown failed (exit {rc2}); the JSON report is attached")
+        summary = model.get("summary") if isinstance(model.get("summary"), dict) else {}
+        yard = [{"framework": y.get("framework"), "verdict": y.get("verdict")}
+                for y in model.get("yardstick") or [] if isinstance(y, dict)]
+        if any(str(y["framework"]).startswith("slsa") and y["verdict"] == "pass" for y in yard):
+            self.notes.append("bpc's SLSA verdict is a pass because a signed provenance envelope exists; bpc does "
+                              "not verify the signature or the builder. The level this build reached is SLSA "
+                              "Build L1.")
+        self.checks["compliance_report"] = {
+            "bpc": bpc, "report": rel(self.root, report_json),
+            "markdown": rel(self.root, report_md) if report_md.is_file() else None,
+            "summary": {k: summary.get(k) for k in ("pass", "fail", "no_evidence")}, "yardstick": yard}
+        return True
+
+    # ---------- artifacts, provenance, tag ----------
+
+    def build_artifacts(self) -> None:
+        assert self.out is not None and self.commit is not None and self.tag is not None
+        name = re.sub(r"[^A-Za-z0-9._-]+", "-", str((self.state or {}).get("project_name") or self.root.name)) \
+            .strip("-") or "project"
+        src = self.out / f"{name}-{self.tag}.src.tar"
+        rc, out = run(["git", "archive", "--format=tar", f"--prefix={name}-{self.tag}/", "-o", str(src),
+                       self.commit], self.root, timeout=600)
+        if rc != 0 or not src.is_file():
+            self.miss("artifacts", f"git archive of {self.commit} failed (exit {rc}): {out.strip()[-200:]}")
+            return
+        self.artifacts.append(src)
+        build = self.config.get("build_command")
+        if build:
+            unresolved = self.resolve_command(build[0]) is None
+            log = self.out / "build.log"
+            rc, bout = run(list(build), self.work, log=log, env={**NO_BYTECODE, **self.cache_env()},
+                           timeout=self.timeouts["CONDUCTOR_RC_BUILD_TIMEOUT"], project=True)
+            self.byproducts.append(log)
+            if rc != 0:
+                hint = missing_command_hint(127, f"{build[0]}: not found") if rc is None and unresolved \
+                    else missing_command_hint(rc, bout)
+                self.miss("artifacts", f"build_command failed (exit {rc}); log {rel(self.root, log)}{hint}")
+                return
+        # The build ran in the checkout, which is removed at the end: its artifacts are kept in the evidence.
+        art_dir = self.out / "artifacts"
+        for pattern in self.config.get("artifacts") or []:
+            matches = sorted(Path(p) for p in glob.glob(str(self.work / pattern))
+                             if inside(self.work, Path(p)) and Path(p).is_file())
+            if not matches:
+                self.miss("artifacts", f"artifact pattern {pattern!r} matched no file")
+            for m in matches:
+                self.expected_outputs.append(m.relative_to(self.work).as_posix())
+                art_dir.mkdir(exist_ok=True)
+                copy = art_dir / m.name
+                if copy.exists() or not re.fullmatch(r"[A-Za-z0-9._+-]+", m.name):
+                    self.miss("artifacts", f"artifact {m.name!r} has the name of another artifact or characters "
+                                           "outside A-Z a-z 0-9 . _ + -")
+                    continue
+                shutil.copyfile(m, copy)
+                self.artifacts.append(copy)
+
+    def provenance(self) -> tuple[dict[str, Any], bytes]:
+        assert self.commit is not None and self.tag is not None
+        remote = git_out(self.root, "remote", "get-url", "origin")
+        repo = scrub_url(remote) if remote else None
+        source: dict[str, Any] = {"name": "source", "digest": {"gitCommit": self.commit}}
+        if repo:
+            source["uri"] = f"git+{repo}@refs/tags/{self.tag}"
+        deps = [source]
+        for name in LOCKFILES:
+            p = self.work / name
+            if p.is_file() and not p.is_symlink():
+                deps.append({"name": name, "digest": {"sha256": sha256_file(p)}})
+        for p in sorted(self.work.glob("requirements*.txt")):
+            if p.is_file() and not p.is_symlink():
+                deps.append({"name": p.name, "digest": {"sha256": sha256_file(p)}})
+        hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+        if hosted and os.environ.get("GITHUB_WORKFLOW_REF"):
+            builder_id = f"https://github.com/{os.environ['GITHUB_WORKFLOW_REF']}"
+        else:
+            builder_id = BUILD_TYPE.rsplit("/", 1)[0] + "@local"
+        tests = [{"suite": s.get("suite"), "runner": s.get("runner")} for s in self.checks.get("tests") or []]
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": p.name, "digest": {"sha256": sha256_file(p)}} for p in self.artifacts],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": BUILD_TYPE,
+                    "externalParameters": {"repository": repo, "ref": f"refs/tags/{self.tag}",
+                                           "commit": self.commit, "version": self.version},
+                    "internalParameters": {"tests": tests,
+                                           "build_command": self.config.get("build_command"),
+                                           "scanners": sorted((self.checks.get("scans") or {})
+                                                              .get("covered", {}).values())},
+                    "resolvedDependencies": deps,
+                },
+                "runDetails": {
+                    "builder": {"id": builder_id, "version": {"conductor-dev": plugin_version()}},
+                    "metadata": {"invocationId": build_id(self.state) or str(uuid.uuid4()),
+                                 "startedOn": self.started, "finishedOn": now()},
+                    "byproducts": [{"name": rel(self.root, p), "digest": {"sha256": sha256_file(p)}}
+                                   for p in self.byproducts if p.is_file()],
+                },
+            },
+        }
+        payload = json.dumps(statement, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return statement, payload
+
+    def sign(self, payload: bytes) -> tuple[list[dict[str, str]], str | None]:
+        """DSSE signatures over the payload with CONDUCTOR_RC_SIGNING_KEY, or ([], None) when unset."""
+        assert self.out is not None
+        key = os.environ.get("CONDUCTOR_RC_SIGNING_KEY")
+        if not key:
+            return [], None
+        if not os.path.isfile(key):
+            raise SigningError("CONDUCTOR_RC_SIGNING_KEY does not name a file")
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            raise SigningError("openssl is not installed")
+        passin = "env:CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE" if os.environ.get("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE") \
+            else "pass:"
+        pae = dsse_pae(IN_TOTO_PAYLOAD, payload)
+        with tempfile.TemporaryDirectory(dir=str(self.out)) as tmp:
+            t = Path(tmp)
+            (t / "pae").write_bytes(pae)
+            pub = self.out / "provenance-signing-key.pub.pem"
+            rc, out = run([openssl, "pkey", "-in", key, "-passin", passin, "-pubout", "-out", str(pub)], self.root,
+                          timeout=60, secrets=True)
+            if rc != 0:
+                raise SigningError(f"openssl could not read the key (exit {rc})")
+            rc, text = run([openssl, "pkey", "-pubin", "-in", str(pub), "-noout", "-text"], self.root, timeout=60)
+            if rc != 0:
+                raise SigningError("openssl could not read the public key")
+            if text.lstrip().startswith("ED25519"):
+                sign = [openssl, "pkeyutl", "-sign", "-inkey", key, "-passin", passin, "-rawin",
+                        "-in", str(t / "pae"), "-out", str(t / "sig")]
+                verify = [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin",
+                          "-in", str(t / "pae"), "-sigfile", str(t / "sig")]
+            elif "ASN1 OID" in text:
+                sign = [openssl, "dgst", "-sha256", "-sign", key, "-passin", passin, "-out", str(t / "sig"),
+                        str(t / "pae")]
+                verify = [openssl, "dgst", "-sha256", "-verify", str(pub), "-signature", str(t / "sig"),
+                          str(t / "pae")]
+            else:
+                raise SigningError("the key is neither Ed25519 nor ECDSA; use one of those")
+            rc, _ = run(sign, self.root, timeout=60, secrets=True)
+            if rc != 0 or not (t / "sig").is_file():
+                raise SigningError(f"openssl could not sign (exit {rc})")
+            rc, _ = run(verify, self.root, timeout=60)
+            if rc != 0:
+                raise SigningError("the signature did not verify against the key's public half")
+            rc, der = run_bytes([openssl, "pkey", "-pubin", "-in", str(pub), "-outform", "DER"], self.root)
+            if rc != 0:
+                raise SigningError("openssl could not export the public key")
+            keyid = hashlib.sha256(der).hexdigest()
+            sig = base64.b64encode((t / "sig").read_bytes()).decode("ascii")
+        self.byproducts.append(pub)
+        return [{"keyid": keyid, "sig": sig}], keyid
+
+    def create_tag(self, message: str) -> bool:
+        assert self.tag is not None and self.commit is not None
+        rc, out = git(self.root, "tag", "-a", self.tag, "-m", message, self.commit)
+        if rc != 0:
+            self.miss("tag", f"git tag failed (exit {rc}): {out.strip()[-300:]}")
+            return False
+        kind = git_out(self.root, "cat-file", "-t", f"refs/tags/{self.tag}")
+        target = git_out(self.root, "rev-parse", f"refs/tags/{self.tag}^{{commit}}")
+        if (kind or "").strip() != "tag" or (target or "").strip() != self.commit:
+            self.miss("tag", f"{self.tag} is not an annotated tag of {self.commit}")
+            return False
+        return True
+
+
+def report_mtime(root: Path, relpath: str) -> int | None:
+    """Modification time (ns) of a report file inside root, or None when there is none."""
+    p = root / relpath
+    return p.stat().st_mtime_ns if inside(root, p) and p.is_file() else None
+
+
+class SigningError(Exception):
+    pass
+
+
+def gitleaks_rules_config(exe: str) -> str | None:
+    """gitleaks' default config, read from the binary that will run (it embeds the TOML text), without its
+    top-level [allowlist] / [[allowlists]] tables: the default rules (with their own per-rule allowlists), and
+    none of the global allowlist that skips whole files such as *.gitleaks.toml, lock files and node_modules/
+    (`[extend] useDefault` keeps it, and a child config cannot remove it). None when the text is not found or
+    does not parse as a config with rules."""
+    try:
+        data = Path(exe).resolve().read_bytes()
+    except OSError:
+        return None
+    i = data.find(GITLEAKS_DEFAULT_TITLE)
+    if i < 0:
+        return None
+    m = re.compile(rb"[\t\n\r\x20-\x7e]*").match(data, i)
+    text = data[i:m.end() if m else i].decode("ascii")
+    out, skip = [], False
+    for line in text.splitlines(keepends=True):
+        h = re.match(r"^\[\[?([A-Za-z0-9_.-]+)\]\]?\s*$", line)
+        if h:
+            skip = h.group(1) in ("allowlist", "allowlists")
+        if not skip:
+            out.append(line)
+    config = "".join(out)
+    if config.count("[[rules]]") < 1:
+        return None
+    try:
+        import tomllib  # Python 3.11+
+    except ImportError:
+        return config
+    try:
+        doc = tomllib.loads(config)
+    except ValueError:
+        return None
+    rules = doc.get("rules")
+    if not (isinstance(rules, list) and rules) or "allowlist" in doc or "allowlists" in doc:
+        return None
+    return config
+
+
+def run_bytes(argv: list[str], cwd: Path, timeout: int = 60) -> tuple[int | None, bytes]:
+    """Run argv (never through a shell) and return (exit code, stdout); stderr is discarded."""
+    try:
+        proc = subprocess.run(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, b""
+    return proc.returncode, proc.stdout
+
+
+def dsse_pae(payload_type: str, payload: bytes) -> bytes:
+    t = payload_type.encode("utf-8")
+    return b"DSSEv1 %d %s %d %s" % (len(t), t, len(payload), payload)
+
+
+def plugin_version() -> str | None:
+    data = read_json(PLUGIN_ROOT / ".claude-plugin" / "plugin.json")
+    return data.get("version") if isinstance(data, dict) else None
+
+
+def build_id(state: dict[str, Any] | None) -> str | None:
+    """The conductor's id for this build (audit_emitter.py `_session_id`; bpc report uses the same)."""
+    if not state:
+        return None
+    gov = state.get("governance")
+    sid = gov.get("audit_session_id") if isinstance(gov, dict) else None
+    if isinstance(sid, str) and sid:
+        return sid
+    seed = f"{state.get('project_name', '')}{state.get('initiated_at', '')}"
+    return hashlib.sha256(seed.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def pyproject_version(text: str) -> str | None:
+    """[project].version, else [tool.poetry].version, from pyproject.toml text."""
+    return pyproject_value(text, "version")
+
+
+def pyproject_value(text: str, key: str) -> str | None:
+    """[project].<key>, else [tool.poetry].<key> (a string), from pyproject.toml text."""
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(text)
+        for v in ((data.get("project") or {}).get(key),
+                  ((data.get("tool") or {}).get("poetry") or {}).get(key)):
+            if isinstance(v, str):
+                return v
+        return None
+    except ImportError:
+        pass
+    except ValueError:
+        return None
+    found: dict[str, str] = {}
+    section = None
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r"^\[([^\[\]]+)\]$", s)
+        if m:
+            section = m.group(1).strip()
+            continue
+        m = re.match(rf'^{re.escape(key)}\s*=\s*["\']([^"\']+)["\']', s)
+        if m and section in ("project", "tool.poetry") and section not in found:
+            found[section] = m.group(1)
+    return found.get("project") or found.get("tool.poetry")
+
+
+MISSING_COMMAND = re.compile(r"(?:^|[\s:'\"])([A-Za-z0-9._+-]+)'?: (?:command )?not found\b|"
+                             r"env: '?([A-Za-z0-9._+-]+)'?: No such file or directory")
+
+
+def missing_command_hint(rc: int | None, out: str) -> str:
+    """For a run that exited 127 or printed a shell's "command not found", the command it could not find and the
+    extra_tools key that puts such a tool on the project processes' PATH; "" otherwise."""
+    names = list(dict.fromkeys(a or b for a, b in MISSING_COMMAND.findall(out or "")))
+    if rc != 127 and not names:
+        return ""
+    what = ", ".join(repr(n) for n in names[:3]) if names else "a command"
+    return (f" ({what} was not found: project processes get only the tools the gate resolved on PATH; if the "
+            f"project needs it, list it in {CONFIG_FILE}'s extra_tools)")
+
+
+def ancestor_node_files(directory: Path) -> list[str]:
+    """Every ANCESTOR_NODE_FILES entry (a directory, file or link) in a parent directory of `directory`, up to
+    the root."""
+    return [str(anc / name) for anc in Path(os.path.realpath(directory)).parents for name in ANCESTOR_NODE_FILES
+            if os.path.lexists(anc / name)]
+
+
+def operator_env_vars() -> list[str]:
+    """ACTIVE_ENV_VARS and every stacked conda prefix (CONDA_PREFIX_1, ...) that is set."""
+    return list(ACTIVE_ENV_VARS) + sorted((k for k in os.environ if re.fullmatch(r"CONDA_PREFIX_\d+", k)),
+                                          key=lambda k: int(k.rsplit("_", 1)[1]))
+
+
+def operator_env_prefixes() -> list[str]:
+    """Real paths of the operator's activated environments (operator_env_vars)."""
+    out: list[str] = []
+    for v in operator_env_vars():
+        value = os.environ.get(v, "").strip()
+        if value and os.path.isabs(value) and os.path.realpath(value) not in out:
+            out.append(os.path.realpath(value))
+    return out
+
+
+def within(path: str, prefixes: list[str]) -> str | None:
+    """The first of `prefixes` (real paths) that `path` (a real path) is or is inside, else None."""
+    for x in prefixes:
+        if path == x or path.startswith(x.rstrip(os.sep) + os.sep):
+            return x
+    return None
+
+
+def environment_of(directory: str, excluded: list[str]) -> str | None:
+    """The environment a directory belongs to: one of `excluded` (real paths) that holds it, or the nearest
+    directory at or above it with conda-meta (a conda environment) or pyvenv.cfg (a virtualenv); else None."""
+    real = os.path.realpath(directory)
+    hit = within(real, excluded)
+    if hit:
+        return hit
+    p = Path(real)
+    for anc in (p, *p.parents):
+        if (anc / "conda-meta").is_dir() or (anc / "pyvenv.cfg").is_file():
+            return str(anc)
+    return None
+
+
+def yarn_lock_resolved(text: str) -> dict[str, str]:
+    """pattern -> resolved (URL#hash) of every entry of a Yarn 1 yarn.lock; "" for an entry with no resolved
+    line (a file: or link: dependency), as .yarn-integrity records it."""
+    found: dict[str, str] = {}
+    names: list[str] = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#") and line.rstrip().endswith(":"):
+            names = [spec.strip().strip('"') for spec in line.rstrip()[:-1].split(",") if spec.strip()]
+            found.update((n, "") for n in names)
+        else:
+            m = re.match(r'\s+resolved\s+"?([^"\s]+)"?\s*$', line)
+            if m:
+                found.update((n, m.group(1)) for n in names)
+    return found
+
+
+def active_env_reference(argv: list[str]) -> str | None:
+    """A refusal when any argument of the test_command (a `sh -c` string included) names a path inside a prefix
+    that ACTIVE_ENV_VARS names, as given or as its real path; None otherwise. A cheap check: a command can still
+    reach such a path indirectly, which the threat model leaves out (it is committed content)."""
+    prefixes: set[str] = set()
+    for v in operator_env_vars():
+        value = os.environ.get(v, "").strip()
+        if value and os.path.isabs(value):
+            prefixes.update(p.rstrip("/\\") for p in (value, os.path.realpath(value)))
+    for arg in argv:
+        for prefix in sorted(p for p in prefixes if p):
+            if re.search(re.escape(prefix) + r"(?=$|[/\\\s'\";:)])", arg):
+                return (f"test_command names {prefix}, inside the operator's activated environment, so it would "
+                        "not run the checked-out commit in its fresh environment; name a command found on PATH or "
+                        "a path in the checkout")
+    return None
+
+
+def conda_prefix() -> str | None:
+    """The conda environment the gate's interpreter belongs to, or None: a prefix (or, for a virtualenv, its base
+    interpreter's prefix) with a conda-meta directory, or the prefix $CONDA_PREFIX names. Such an interpreter is a
+    full installation, so a virtualenv made from it with --system-site-packages inherits the environment's
+    site-packages."""
+    active = os.environ.get("CONDA_PREFIX", "").strip()
+    for prefix in dict.fromkeys((sys.prefix, sys.base_prefix)):
+        if (Path(prefix) / "conda-meta").is_dir() or (active and os.path.realpath(prefix) == os.path.realpath(active)):
+            return prefix
+    return None
+
+
+def yarn_lock_versions(text: str) -> set[tuple[str, str]]:
+    """(name, version) of every entry of a Yarn 1 yarn.lock: a header of comma-separated specs (`name@range`,
+    the name possibly scoped or an alias) followed by its indented `version "x"` line."""
+    found: set[tuple[str, str]] = set()
+    names: list[str] = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith("#") and line.rstrip().endswith(":"):
+            names = []
+            for spec in line.rstrip()[:-1].split(","):
+                spec = spec.strip().strip('"')
+                if spec:
+                    names.append(spec[0] + spec[1:].split("@", 1)[0])
+        else:
+            m = re.match(r'\s+version:?\s+"?([^"\s]+)"?\s*$', line)
+            if m and names:
+                found.update((n, m.group(1)) for n in names)
+    return found
+
+
+def yarn_unlocked(work: Path, locked: set[tuple[str, str]]) -> list[str]:
+    """Packages installed in the checkout's node_modules directories (any depth, symlinks such as linked
+    workspaces not followed) whose directory name and version are not an entry of the lock. A package's own
+    bundled dependencies are not in a Yarn 1 lock and are skipped."""
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(work):
+        d = Path(dirpath)
+        dirnames[:] = [n for n in dirnames if n != ".git" and not (d / n).is_symlink()]
+        parent = d.parent
+        in_nm = parent.name == "node_modules" or (parent.name.startswith("@") and parent.parent.name == "node_modules")
+        if not in_nm or "package.json" not in filenames or d.name.startswith("."):
+            continue
+        try:
+            manifest = json.loads((d / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        if manifest.get("bundleDependencies") or manifest.get("bundledDependencies"):
+            dirnames[:] = [n for n in dirnames if n != "node_modules"]
+        name = f"{parent.name}/{d.name}" if parent.name.startswith("@") else d.name
+        version = manifest.get("version")
+        if isinstance(version, str) and (name, version) not in locked:
+            out.append(f"{name}@{version} ({d.relative_to(work).as_posix()})")
+    return sorted(out)
+
+
+def error_tail(out: str) -> str:
+    """The end of an installer's output that says why it failed: the lines before a usage or help text (npm
+    prints `npm ci`'s help after the cause), bare prefixes dropped, at most six lines and 600 characters."""
+    lines = [ln.rstrip() for ln in out.splitlines() if ln.strip() and ln.strip() not in ("npm error", "npm ERR!")]
+    cut = next((i for i, ln in enumerate(lines) if re.search(r"\bUsage:", ln)), None)
+    if cut:
+        lines = lines[:cut]
+        if len(lines) > 1 and lines[-1].startswith(("npm error", "npm ERR!")):
+            lines = lines[:-1]  # npm's one-line description of the command before its usage
+    return " ".join(lines[-6:])[-600:]
+
+
+def read_pyproject(work: Path) -> dict[str, Any] | None:
+    """pyproject.toml parsed: {} when there is none, None when it cannot be parsed (bad TOML, or no tomllib
+    before Python 3.11)."""
+    p = work / "pyproject.toml"
+    if not p.is_file():
+        return {}
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (ImportError, ValueError, UnicodeDecodeError, OSError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def python_declared_dependencies(work: Path) -> list[str]:
+    """Where a Python project declares dependencies: [project].dependencies, optional-dependencies (the gate
+    cannot tell which extras its tests use), [dependency-groups], Poetry's dependency tables, requirements*.txt
+    files, setup.cfg's install_requires or extras_require, a setup.py naming either, or a Pipfile."""
+    found: list[str] = []
+    data = read_pyproject(work)
+    if data is None:
+        found.append("pyproject.toml, which could not be parsed")
+        data = {}
+    if data:
+        project = data.get("project") if isinstance(data.get("project"), dict) else {}
+        if project.get("dependencies"):
+            found.append("[project].dependencies")
+        if project.get("optional-dependencies"):
+            found.append("[project].optional-dependencies")
+        if data.get("dependency-groups"):
+            found.append("[dependency-groups]")
+        poetry = (data.get("tool") or {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+        if isinstance(poetry, dict):
+            deps = poetry.get("dependencies") if isinstance(poetry.get("dependencies"), dict) else {}
+            groups = poetry.get("group") if isinstance(poetry.get("group"), dict) else {}
+            if [k for k in deps if k != "python"] or any(isinstance(g, dict) and g.get("dependencies")
+                                                         for g in groups.values()):
+                found.append("[tool.poetry] dependencies")
+    if any(p.is_file() for p in work.glob("requirements*.txt")):
+        found.append("requirements*.txt")
+    for name, marks in (("setup.cfg", ("install_requires", "extras_require")),
+                        ("setup.py", ("install_requires", "extras_require"))):
+        p = work / name
+        if p.is_file() and any(m in p.read_text(encoding="utf-8", errors="replace") for m in marks):
+            found.append(f"{name} install_requires/extras_require")
+    if (work / "Pipfile").is_file():
+        found.append("Pipfile")
+    return found
+
+
+def python_build_system(work: Path) -> str | None:
+    """The module of the project's build backend when it declares a build system ([build-system] in
+    pyproject.toml, or a setup.py / setup.cfg: setuptools), else None (the project is not installable; its
+    modules come from the import roots)."""
+    data = read_pyproject(work)
+    if data is None:
+        text = (work / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+        return "setuptools.build_meta" if "[build-system]" in text else None
+    if data:
+        bs = data.get("build-system")
+        if isinstance(bs, dict):
+            backend = bs.get("build-backend")
+            mod = backend.split(":", 1)[0].strip() if isinstance(backend, str) and backend.strip() \
+                else "setuptools.build_meta"
+            return mod if all(part.isidentifier() for part in mod.split(".")) else "setuptools.build_meta"
+    if (work / "setup.py").is_file() or (work / "setup.cfg").is_file():
+        return "setuptools"
+    return None
+
+
+REQUIREMENT_PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[^\]]*\])?\s*===?\s*[^\s,;*<>=!~]+\s*(;.*)?$")
+
+
+def requirement_location_ok(target: str, path: Path, work: Path, url_ok: bool) -> bool:
+    """A requirements file's local target (a path, a file: URL, a --find-links or index location): only a relative
+    path that resolves inside the checkout, never an absolute path or one outside it (the working tree's ignored
+    wheels, for one). With url_ok, an http(s) URL (an index) is fine too."""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", target)
+    if m and m.group(1).lower() in ("http", "https") and len(m.group(1)) > 1:
+        return url_ok
+    if m and m.group(1).lower() == "file":
+        target = unquote(target[5:])
+        if target.startswith("//"):
+            return False  # file://host/path or file:///path: absolute
+    elif m and len(m.group(1)) > 1:
+        return False  # another scheme
+    if os.path.isabs(target) or (m and len(m.group(1)) == 1):
+        return False  # absolute (a Windows drive letter included)
+    r, w = str((path.parent / target).resolve()), str(work.resolve())
+    return r == w or r.startswith(w + os.sep)
+
+
+def requirements_pinned(path: Path, work: Path, seen: set[Path] | None = None) -> bool:
+    """True when the requirements file pins every requirement: name==version (markers allowed), a direct URL
+    with a hash, or a relative path inside the checkout (committed code); -r / -c includes must be pinned the
+    same way. Option lines (--hash, index options) are allowed, but a --find-links or index location must be an
+    http(s) URL or a relative path inside the checkout (requirement_location_ok)."""
+    seen = seen or set()
+    try:
+        rp = path.resolve()
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if rp in seen:
+        return True
+    seen.add(rp)
+    for raw in re.sub(r"\\\r?\n", " ", text).splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
+        if not line:
+            continue
+        head, *rest = line.split(" --hash", 1)
+        head = head.strip()
+        hashed = bool(rest) or "--hash=" in line
+        m = re.match(r"^(-r|--requirement|-c|--constraint)[\s=]+(\S+)$", head)
+        if m:
+            inc = (path.parent / m.group(2))
+            if not inside(work, inc) or not requirements_pinned(inc, work, seen):
+                return False
+            continue
+        m = re.match(r"^(--find-links|--index-url|--extra-index-url|-f|-i)(?:\s*=\s*|\s+)?(\S+)$", head)
+        if m:
+            if not requirement_location_ok(m.group(2), path, work, url_ok=True):
+                return False
+            continue
+        m = re.match(r"^(?:-e|--editable)[\s=]+(\S+)$", head)
+        target = m.group(1) if m else head
+        if target.startswith((".", "/")) or target.startswith("file:"):
+            if not requirement_location_ok(target, path, work, url_ok=False):
+                return False
+            continue
+        if m:
+            return False  # an editable install of anything but committed code is not pinned
+        if head.startswith("-"):
+            continue  # an option line (index, find-links, binary options)
+        if " @ " in head:
+            url = head.split(" @ ", 1)[1].split(";", 1)[0].strip()
+            if not (hashed or "#sha256=" in head) or (
+                    url.startswith("file:") and not requirement_location_ok(url.split("#", 1)[0], path, work, False)):
+                return False
+            continue
+        if not REQUIREMENT_PIN.match(head):
+            return False
+    return True
+
+
+def modules_in(d: Path, require_init: bool) -> set[str]:
+    """Top-level module names a sys.path entry d provides: .py modules and packages (a directory named like an
+    identifier with __init__.py, or, unless require_init, any such directory holding a .py file: a namespace
+    package)."""
+    names: set[str] = set()
+    try:
+        entries = sorted(d.iterdir())
+    except OSError:
+        return names
+    for e in entries:
+        n = e.name
+        if e.is_dir() and n.isidentifier() and n != "__pycache__":
+            if (e / "__init__.py").is_file() or (not require_init and next(e.rglob("*.py"), None) is not None):
+                names.add(n)
+        elif e.is_file() and e.suffix == ".py" and e.stem.isidentifier():
+            names.add(e.stem)
+    return names
+
+
+def distribution_modules(dist_info: Path) -> set[str]:
+    """Module names an installed distribution provides: its top_level.txt, else the first component of each
+    file in its RECORD (metadata, scripts outside site-packages and caches left out); and, for a top-level
+    directory its RECORD lists without an __init__.py (a namespace package), the dotted names of the packages
+    and modules it installs inside it."""
+    record = dist_info / "RECORD"
+    paths = [line.split(",", 1)[0] for line in (record.read_text(encoding="utf-8", errors="replace").splitlines()
+                                                 if record.is_file() else [])]
+    names: set[str] = set()
+    top = dist_info / "top_level.txt"
+    if top.is_file():
+        names = {n.strip() for n in top.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if n.strip().isidentifier()}
+    for path in paths:
+        first = path.split("/", 1)
+        head = first[0]
+        if top.is_file():
+            pass
+        elif len(first) == 2 and head.isidentifier() and head != "__pycache__":
+            names.add(head)
+        elif len(first) == 1 and head.endswith(".py") and head[:-3].isidentifier():
+            names.add(head[:-3])
+    listed = set(paths)
+    for path in paths:
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[0] in names and f"{parts[0]}/__init__.py" not in listed \
+                and parts[1].isidentifier() and parts[1] != "__pycache__":
+            names.add(f"{parts[0]}.{parts[1]}")
+        elif len(parts) == 2 and parts[0] in names and f"{parts[0]}/__init__.py" not in listed \
+                and parts[1].endswith(".py") and parts[1][:-3].isidentifier():
+            names.add(f"{parts[0]}.{parts[1][:-3]}")
+    return names
+
+
+def pytest_counts(output: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    lines = [ln for ln in output.splitlines() if re.search(r"\bin [\d.]+s\b", ln)]
+    if lines:
+        for n, word in re.findall(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)",
+                                  lines[-1]):
+            counts[word.rstrip("s") if word in ("errors", "warnings") else word] = int(n)
+    return counts
+
+
+def runner_passed(output: str) -> tuple[int | None, str | None]:
+    """(tests passed, runners) from the summaries common test runners (KNOWN_RUNNERS) print at the end of a
+    run, or (None, None) when the output carries none this gate can read. With more than one summary the
+    smallest count wins, so a run where any runner passed nothing (all skipped, none found) is not a pass,
+    whatever else the output prints."""
+    text = ANSI.sub("", output)
+    found: list[tuple[int, str]] = []
+
+    def last(pattern: str) -> Any:
+        hits = re.findall(pattern, text, re.M)
+        return hits[-1] if hits else None
+
+    line = last(r"^\s*Tests:?\s+(.*(?:\btotal\b|\(\d+\)).*)$")  # jest "Tests: 2 passed, 2 total"; vitest "(2)"
+    if line is not None:
+        m = re.search(r"(\d+) passed", line)
+        found.append((int(m.group(1)) if m else 0, "jest/vitest"))
+    n = last(r"^\s*(\d+) passing\b")
+    if n is not None:
+        found.append((int(n), "mocha"))
+    n = last(r"^(?:#|\u2139)\s*pass\s+(\d+)\s*$")
+    if n is not None:
+        found.append((int(n), "node --test/TAP"))
+    n = last(r"^\s*(\d+) tests? passed\b")
+    if n is not None:
+        found.append((int(n), "ava"))
+    m = last(r"^\s*(\d+) (?:specs?|examples?), (\d+) failures?(?:, (\d+) pending)?")
+    if m is not None:
+        found.append((max(int(m[0]) - int(m[1]) - int(m[2] or 0), 0), "jasmine/rspec"))
+    n = last(r"^test result: \w+\. (\d+) passed;")
+    if n is not None:
+        found.append((int(n), "cargo test"))
+    ran = last(r"^Ran (\d+) tests? in [\d.]+s\s*$")
+    if ran is not None:
+        status = last(r"^(?:OK|FAILED)\b(.*)$") or ""
+        other = sum(int(k) for k in re.findall(r"(?:failures|errors|skipped|expected failures)=(\d+)", status))
+        found.append((max(int(ran) - other, 0), "unittest"))
+    go = len(re.findall(r"^\s*--- PASS: ", text, re.M))
+    if go:
+        found.append((go, "go test -v"))
+    words = r"(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)"
+    summary = last(rf"^=*\s*((?:\d+ {words}(?:, )?)+.*\bin [\d.]+s\b.*|no tests ran in [\d.]+s\b.*)$")
+    if summary is not None:
+        found.append((pytest_counts(summary).get("passed", 0), "pytest"))
+    if not found:
+        return None, None
+    return min(n for n, _ in found), "+".join(r for _, r in found)
+
+
+def _critical(props: list[Any]) -> bool:
+    for p in props:
+        if not isinstance(p, dict):
+            continue
+        try:
+            if float(p.get("security-severity")) >= CRITICAL_SECURITY_SEVERITY:
+                return True
+        except (TypeError, ValueError):
+            pass
+        if str(p.get("severity", "")).upper() == "CRITICAL":
+            return True
+        if any(str(t).upper() == "CRITICAL" for t in p.get("tags") or [] if isinstance(p.get("tags"), list)):
+            return True
+    return False
+
+
+def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] | None = None,
+                   content: Any = None,
+                   unknown_is_critical: bool = True) -> list[dict[str, Any]]:
+    """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL and whether its
+    severity was unknown (see CRITICAL_SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
+    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit)` returns the flagged source lines
+    for the key's content hash; without it, or when it has none, the result's snippet, else its message, is
+    hashed."""
+    data = read_json(path) if path.is_file() else None
+    out: list[dict[str, Any]] = []
+    for run_ in (data.get("runs") if isinstance(data, dict) and isinstance(data.get("runs"), list) else []):
+        if not isinstance(run_, dict):
+            continue
+        rules = ((run_.get("tool") or {}).get("driver") or {}).get("rules") or []
+        rules = [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+        by_id = {str(r.get("id")): r for r in rules}
+        for res in run_.get("results") or []:
+            if not isinstance(res, dict):
+                continue
+            idx = res.get("ruleIndex")
+            rule = by_id.get(str(res.get("ruleId"))) or (rules[idx] if isinstance(idx, int) and 0 <= idx < len(rules)
+                                                         else {})
+            rule_id = str(res.get("ruleId") or rule.get("id") or "unknown")
+            loc = (res.get("locations") or [{}])[0] if isinstance(res.get("locations"), list) else {}
+            phys = (loc or {}).get("physicalLocation") or {}
+            uri = str((phys.get("artifactLocation") or {}).get("uri") or "")
+            region = phys.get("region") or {}
+            line = region.get("startLine") or 0
+            key = f"sarif:{tool}:{rule_id}@{uri}:{line}" + (f":{region['startColumn']}" if region.get("startColumn")
+                                                             else "")
+            pfp = res.get("partialFingerprints")
+            commit = pfp["commitSha"] if isinstance(pfp, dict) and isinstance(pfp.get("commitSha"), str) \
+                and pfp["commitSha"] else None
+            if commit:
+                key += f"@{commit}"
+            start = line if isinstance(line, int) else 0
+            end = region.get("endLine") if isinstance(region.get("endLine"), int) else start
+            text = content(uri, start, end, commit) if content is not None else None
+            if text is None:
+                snippet = region.get("snippet") if isinstance(region.get("snippet"), dict) else {}
+                msg = res.get("message") if isinstance(res.get("message"), dict) else {}
+                text = str(snippet.get("text") or msg.get("text") or "").strip()
+            key += "#" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+            props = [res.get("properties"), rule.get("properties")]
+            critical = _critical(props)
+            known = critical or _severity_stated(props)
+            stated = (side or {}).get((rule_id, uri, int(line) if isinstance(line, int) else 0))
+            if stated:
+                known, critical = True, critical or stated == "CRITICAL"
+            unknown = not known and unknown_is_critical
+            out.append({"key": key, "critical": critical or unknown, "unknown": unknown})
+    return out
+
+
+def _severity_stated(props: list[Any]) -> bool:
+    """True when result or rule properties state a severity (a number, a severity word, or a severity tag)."""
+    for p in props:
+        if not isinstance(p, dict):
+            continue
+        try:
+            float(p.get("security-severity"))
+            return True
+        except (TypeError, ValueError):
+            pass
+        if str(p.get("severity", "")).strip().upper() in SEVERITY_WORDS:
+            return True
+        if isinstance(p.get("tags"), list) and any(str(t).upper() in SEVERITY_WORDS for t in p["tags"]):
+            return True
+    return False
+
+
+def semgrep_severities(path: Path) -> dict[tuple[str, str, int], str]:
+    """(check_id, path, start line) -> extra.severity from semgrep's JSON output; CRITICAL wins a tie."""
+    data = read_json(path) if path.is_file() else None
+    out: dict[tuple[str, str, int], str] = {}
+    for r in (data.get("results") if isinstance(data, dict) and isinstance(data.get("results"), list) else []):
+        if not isinstance(r, dict):
+            continue
+        k = (str(r.get("check_id")), str(r.get("path")), int((r.get("start") or {}).get("line") or 0))
+        sev = str((r.get("extra") or {}).get("severity") or "").strip().upper()
+        if sev and out.get(k) != "CRITICAL":
+            out[k] = sev
+    return out
+
+
+def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
+    """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL by its severity, or when the
+    severity is missing or not a severity word; a secrets finding when its scanner is a secrets scanner. A
+    finding without an id is refused before this (Gate._codehardener_findings)."""
+    out = []
+    for f in findings:
+        if isinstance(f, dict) and f.get("id") is not None:
+            sev = str(f.get("severity") or "").strip().upper()
+            unknown = sev not in SEVERITY_WORDS
+            out.append({"key": f"codehardener:{f['id']}", "critical": sev == "CRITICAL" or unknown,
+                        "unknown": unknown, "status": str(f.get("status") or "open")[:40],
+                        "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
+    return out
+
+
+def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
+    """The review budget's open items (conductor-state.json review_budget, written by conductor-kernel
+    scripts/review-budget.py; its cap_hits name the same items by finding_ids) as findings keyed
+    open_item:<id>, plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
+    of the wrong type, an item without id or severity, a status the review budget never writes, a stopped run,
+    an item that blocks the run. Severity is stripped and case-folded; a value outside REVIEW_SEVERITIES counts
+    as CRITICAL. An item is closed, and dropped, only when its gate's per-finding history
+    (gates["<phase>:<gate>"].findings) has entries with its id and severity and every one is resolved, which
+    is how the review budget records a later round listing the id under "resolved". No state file, or none of
+    these keys, is no problem."""
+    if not state or state.get("review_budget") is None:
+        return [], []
+    rb = state["review_budget"]
+    if not isinstance(rb, dict):
+        return [], ["review_budget in conductor-state.json is not an object"]
+    problems: list[str] = []
+    items = rb.get("open_items", [])
+    if not isinstance(items, list):
+        problems.append("review_budget.open_items is not a list")
+        items = []
+    if not isinstance(rb.get("cap_hits", []), list):
+        problems.append("review_budget.cap_hits is not a list")
+    gates = rb.get("gates", {})
+    if not isinstance(gates, dict) or not all(
+            isinstance(g, dict) and isinstance(g.get("findings", []), list)
+            and all(isinstance(e, dict) for e in g.get("findings", [])) for g in gates.values()):
+        problems.append("review_budget.gates is not an object of gates with a list of findings")
+        gates = {}
+    stopped = rb.get("stopped")
+    if stopped not in (None, False):
+        why = stopped.get("reason") if isinstance(stopped, dict) else stopped
+        problems.append(f"the review budget stopped the run: {str(why)[:300]}")
+    out = []
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or it.get("id") in (None, "") or "severity" not in it:
+            problems.append(f"review_budget.open_items[{i}] has no id or no severity")
+            continue
+        status = it.get("status", "open")
+        if status not in OPEN_ITEM_STATUSES:
+            problems.append(f"open item {str(it['id'])[:80]} has status {str(status)[:40]!r}, which the review "
+                            f"budget never writes ({' or '.join(OPEN_ITEM_STATUSES)}); an item is closed only when "
+                            "a later review round lists its id under \"resolved\"")
+        sev = str(it["severity"]).strip().upper()
+        sev = sev if sev in REVIEW_SEVERITIES else "CRITICAL"
+        history = [e for e in (gates.get(f"{it.get('phase')}:{it.get('gate')}") or {}).get("findings", [])
+                   if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
+        if history and all(e.get("resolved") is True for e in history) and status in OPEN_ITEM_STATUSES:
+            continue
+        if it.get("blocks_run") is True or status == "blocks_run":
+            problems.append(f"open item {it['id']} ({sev}) blocks the run")
+        out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+    return out, problems
+
+
+def summarise_counts(counts: dict[str, int]) -> str:
+    return ", ".join(f"{n} {w}" for w, n in counts.items() if w != "warning")
+
+
+def coverage_percent(path: Path) -> float | None:
+    """Total line coverage from a coverage.py JSON, Istanbul summary/final JSON, LCOV or Cobertura XML report."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if path.suffix == ".info" or raw.startswith(("TN:", "SF:")):
+        found = hit = 0
+        for line in raw.splitlines():
+            m = re.fullmatch(r"(LF|LH):(\d{1,12})\s*", line)
+            if line.startswith(("LF:", "LH:")) and not m:
+                return None  # a malformed LCOV report is no coverage figure
+            if m and m.group(1) == "LF":
+                found += int(m.group(2))
+            elif m:
+                hit += int(m.group(2))
+        return round(100.0 * hit / found, 2) if found and hit <= found else None
+    if path.suffix == ".xml" or raw.lstrip().startswith("<"):
+        m = re.search(r"<coverage\b[^>]*\bline-rate=\"([0-9]+(?:\.[0-9]+)?)\"", raw)
+        return round(float(m.group(1)) * 100, 2) if m and float(m.group(1)) <= 1 else None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    totals = data.get("totals")
+    if isinstance(totals, dict) and isinstance(totals.get("percent_covered"), (int, float)):
+        return round(float(totals["percent_covered"]), 2)
+    total = data.get("total")
+    if isinstance(total, dict) and isinstance(total.get("lines"), dict) \
+            and isinstance(total["lines"].get("pct"), (int, float)):
+        return round(float(total["lines"]["pct"]), 2)
+    stmts = covered = 0
+    for f in data.values():
+        if isinstance(f, dict) and isinstance(f.get("s"), dict):
+            for v in f["s"].values():
+                stmts += 1
+                covered += 1 if isinstance(v, int) and v > 0 else 0
+    return round(100.0 * covered / stmts, 2) if stmts else None
+
+
+def sarif_summary(path: Path) -> dict[str, Any] | None:
+    data = read_json(path) if path.is_file() else None
+    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
+        return None
+    levels: dict[str, int] = {}
+    tools = []
+    for r in data["runs"]:
+        if not isinstance(r, dict):
+            continue
+        name = ((r.get("tool") or {}).get("driver") or {}).get("name")
+        if isinstance(name, str):
+            tools.append(name)
+        for res in r.get("results") or []:
+            lvl = res.get("level", "warning") if isinstance(res, dict) else "warning"
+            levels[str(lvl)] = levels.get(str(lvl), 0) + 1
+    return {"total": sum(levels.values()), "by_level": levels, "tools": tools}
+
+
+# ---------- orchestration ----------
+
+def execute(gate: Gate) -> dict[str, Any]:
+    if not gate.check_repo():
+        return finish(gate, "refused")
+    if not gate.make_checkout():
+        return finish(gate, "refused")
+    gate.load_config()
+    gate.determine_version()
+    gate.prepare_evidence_dir()
+    if not gate.read_timeouts():
+        return finish(gate, "refused")
+    gate.check_tests()
+    gate.check_scans()
+    gate.check_findings()
+    gate.check_docs()
+    gate.recheck_tree("test run and scans")
+    bpc = gate.check_bpc_available()
+    if gate.missing:
+        return finish(gate, "refused")
+    gate.build_artifacts()
+    if not gate.missing:
+        gate.recheck_tree("build")
+    if gate.missing:
+        return finish(gate, "refused")
+    assert gate.out is not None and gate.tag is not None
+    statement, payload = gate.provenance()
+    try:
+        signatures, keyid = gate.sign(payload)
+    except SigningError as exc:
+        gate.miss("provenance", f"signing with CONDUCTOR_RC_SIGNING_KEY failed: {exc}")
+        return finish(gate, "refused")
+    envelope = {"payloadType": IN_TOTO_PAYLOAD, "payload": base64.b64encode(payload).decode("ascii"),
+                "signatures": signatures}
+    att_dir = gate.root / ATTESTATIONS
+    att = att_dir / f"{gate.tag}.intoto.jsonl"
+    if not inside(gate.root, att):
+        gate.miss("provenance", f"{ATTESTATIONS}/ or a directory above it is a symbolic link; the gate writes "
+                                "only to real directories inside the project")
+        return finish(gate, "refused")
+    if att.exists() or att.is_symlink():
+        gate.miss("provenance", f"{rel(gate.root, att)} already exists; the gate never overwrites provenance")
+        return finish(gate, "refused")
+    att_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        write_new(gate.root, att, (json.dumps(envelope, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as exc:
+        gate.miss("provenance", f"could not create {rel(gate.root, att)}: {exc}")
+        return finish(gate, "refused")
+    slsa_note = slsa_level_note(keyid)
+    gate.checks["provenance"] = {"path": rel(gate.root, att), "sha256": sha256_file(att), "signed": bool(keyid),
+                                 "keyid": keyid, "slsa_build_level": 1, "slsa_note": slsa_note,
+                                 "subjects": statement["subject"]}
+    if not gate.run_bpc(bpc or ""):
+        att.unlink()  # no tag, so no provenance for it
+        gate.checks.pop("provenance", None)
+        return finish(gate, "refused")
+    manifest = write_manifest(gate, att)
+    message = tag_message(gate, manifest)
+    if not gate.create_tag(message):
+        att.unlink()
+        gate.checks.pop("provenance", None)
+        return finish(gate, "refused")
+    gate.checks["manifest"] = manifest
+    return finish(gate, "tagged")
+
+
+def slsa_level_note(keyid: str | None) -> str:
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    where = "a hosted runner" if hosted else "this machine"
+    if keyid:
+        return (f"SLSA Build L1: provenance exists and is signed with an operator key ({keyid[:16]}...). Build L2 "
+                f"needs provenance generated and signed by a hosted build platform with its own identity; a key "
+                f"held on {where} is not that, so L2 is not claimed.")
+    return ("SLSA Build L1: provenance exists but is unsigned. Build L2 needs provenance generated and signed by a "
+            "hosted build platform (for example GitHub artifact attestations on a hosted runner); set "
+            "CONDUCTOR_RC_SIGNING_KEY to at least sign it.")
+
+
+def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
+    assert gate.out is not None
+    files = []
+    for p in [*gate.artifacts, *gate.byproducts, att]:
+        if p.is_file() and rel(gate.root, p) not in {f["path"] for f in files}:
+            files.append({"path": rel(gate.root, p), "sha256": sha256_file(p), "bytes": p.stat().st_size})
+    doc = {"schema": MANIFEST_SCHEMA, "tag": gate.tag, "version": gate.version, "commit": gate.commit,
+           "created_at": now(), "slsa_build_level": 1, "files": files}
+    path = gate.out / "rc-manifest.json"
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {"path": rel(gate.root, path), "sha256": sha256_file(path), "files": len(files)}
+
+
+def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
+    lines = [f"Release candidate {gate.tag}", "", f"commit: {gate.commit}"]
+    for s in gate.checks.get("tests") or []:
+        lines.append(f"tests ({s['suite']}): {s['detail']}; coverage {s.get('coverage_percent')}%")
+    scans = gate.checks.get("scans") or {}
+    for cat, src in sorted((scans.get("covered") or {}).items()):
+        f = (scans.get("local") or {}).get(src, {}).get("findings") if src in (scans.get("local") or {}) else None
+        extra = f"; {f['total']} findings" if f else ""
+        lines.append(f"scan ({CATEGORY_LABEL[cat]}): {src}{extra}")
+    docs = gate.checks.get("docs") or {}
+    lines.append(f"docs: {docs.get('readme', {}).get('path')}"
+                 + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
+    comp = gate.checks.get("compliance_report") or {}
+    # bpc's SLSA verdict only says that a signed envelope exists; label it so it is never read as a level.
+    verdicts = ", ".join(f"{y['framework']} {y['verdict']}"
+                         + (" [envelope present; signer not verified]" if str(y['framework']).startswith("slsa") else "")
+                         for y in comp.get("yardstick") or [])
+    lines.append(f"compliance (bpc verdicts): {comp.get('report')}" + (f" ({verdicts})" if verdicts else ""))
+    prov = gate.checks.get("provenance") or {}
+    lines.append(f"provenance: {prov.get('path')} sha256 {prov.get('sha256')}, "
+                 f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
+    for e in (gate.checks.get("exceptions") or {}).get("applied") or []:
+        lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
+    lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
+    return "\n".join(lines) + "\n"
+
+
+def finish(gate: Gate, status: str) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "schema": RESULT_SCHEMA, "status": status, "project": str(gate.root), "tag": gate.tag if status == "tagged"
+        else None, "candidate_tag": gate.tag, "version": gate.version, "commit": gate.commit,
+        "missing": gate.missing, "checks": gate.checks, "notes": gate.notes, "started_at": gate.started,
+        "finished_at": now(),
+        "evidence_dir": rel(gate.root, gate.out) if gate.out else None,
+    }
+    prov = gate.checks.get("provenance") or {}
+    result["state_patch"] = {"release_candidate": {
+        "status": status, "tag": result["tag"], "candidate_tag": gate.tag, "version": gate.version,
+        "commit": gate.commit, "evidence_dir": result["evidence_dir"],
+        "provenance": prov.get("path"), "slsa_build_level": prov.get("slsa_build_level"),
+        "manifest_sha256": (gate.checks.get("manifest") or {}).get("sha256"),
+        "missing": [m["item"] for m in gate.missing], "checked_at": result["finished_at"]}}
+    if gate.out is not None:
+        (gate.out / "gate-result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
+                                                   encoding="utf-8")
+    return result
+
+
+def render_text(result: dict[str, Any]) -> str:
+    if result["status"] == "tagged":
+        prov = result["checks"].get("provenance") or {}
+        lines = [f"TAGGED: {result['tag']} on {result['commit']}",
+                 f"  evidence:   {result['evidence_dir']}",
+                 f"  provenance: {prov.get('path')} ({'signed' if prov.get('signed') else 'unsigned'})",
+                 f"  manifest:   {(result['checks'].get('manifest') or {}).get('path')} "
+                 f"sha256 {(result['checks'].get('manifest') or {}).get('sha256')}",
+                 f"  {prov.get('slsa_note')}"]
+    else:
+        what = f"release candidate {result['candidate_tag']}" if result.get("candidate_tag") else "release candidate"
+        lines = [f"REFUSED: {what} not tagged. Missing ({len(result['missing'])}):"]
+        lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
+        if result.get("evidence_dir"):
+            lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
+    lines += [f"  note: {n}" for n in result.get("notes") or []]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Release-candidate gate: tag vX.Y.Z-rc.N only when tests, coverage, "
+                                             "scans, docs and the compliance report are all present.")
+    ap.add_argument("--project", default=".", help="the built project's directory (default: here)")
+    ap.add_argument("--version", help="X.Y.Z, overriding pyproject.toml / package.json")
+    ap.add_argument("--format", choices=("text", "json"), default="text")
+    args = ap.parse_args(argv)
+    root = Path(args.project).resolve()
+    if not root.is_dir():
+        print(f"rc-gate: {args.project} is not a directory", file=sys.stderr)
+        return 2
+    if args.version and not SEMVER.match(args.version.lstrip("v")):
+        print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
+        return 2
+    gate = Gate(root, args.version)
+    # SIGTERM, SIGINT and SIGHUP end the run through the finally below, so the fresh checkout and its worktree
+    # registration are removed (a running child is killed by subprocess first); nothing is tagged.
+    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    for s in caught:
+        signal.signal(s, _interrupted)
+    try:
+        result = execute(gate)
+    except Usage as exc:
+        print(f"rc-gate: {exc}", file=sys.stderr)
+        return 2
+    except Interrupted as exc:
+        print(f"rc-gate: stopped by signal {exc.signum}; nothing was tagged", file=sys.stderr)
+        return 128 + exc.signum
+    finally:
+        for s in caught:
+            signal.signal(s, signal.SIG_IGN)  # a second signal must not cut the cleanup short
+        gate.remove_checkout()
+    if args.format == "json":
+        sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(render_text(result))
+    return 0 if result["status"] == "tagged" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -223,7 +223,9 @@ const scanPrompt = (iter) =>
   `"consent" is Code Hardener's required LLM egress-consent decision (400 CONSENT_REQUIRED without it); send ` +
   `"denied" so the project's code is never sent to an LLM on the operator's behalf. Never send "granted". ` +
   `Do not create a duplicate project — several near-identical ones already accumulate otherwise.\n` +
-  `2. POST /api/v1/scans {"projectId":"<id>","profile":"comprehensive"} to start a scan.\n` +
+  `2. Read the repo's current commit (git rev-parse HEAD, run in "${HOST_PATH}") and POST /api/v1/scans ` +
+  `{"projectId":"<id>","profile":"comprehensive","commitSha":"<that commit>"} to start a scan. The commit ` +
+  `ties the scan to the code it scanned; the release-candidate gate counts a scan only for the commit it tags.\n` +
   `3. Poll GET /api/v1/scans/<scanId> until status is terminal. A comprehensive scan runs ~59 tools ` +
   `and takes roughly 2 minutes; allow up to 900s before giving up.\n` +
   `4. GET /api/v1/scans/<scanId>/findings?status=open&limit=5000 to list open findings. ` +

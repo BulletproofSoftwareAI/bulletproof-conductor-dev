@@ -299,6 +299,11 @@ run_suite "tests/test-session-start-preflight.sh (Code Hardener preflight)" bash
 run_suite "tests/test-adoption-default.py (adoption work defaults to tier MINOR)" python3 tests/test-adoption-default.py
 run_suite "tests/test-prd-intake.py (/conduct new --prd: section check, refused inputs, hook)" python3 tests/test-prd-intake.py
 run_suite "tests/test-review-budget-state.py (review budget state, gate mapping, cap-hit events)" python3 tests/test-review-budget-state.py
+if python3 -c "import pytest, coverage" 2>/dev/null; then
+    run_suite "tests/test-rc-gate.py (release-candidate gate tags only a complete build)" python3 tests/test-rc-gate.py
+else
+    skip "pytest or coverage missing — tests/test-rc-gate.py not run (pip install pytest coverage)"
+fi
 run_suite "tests/test-memory-mcp-manifest.py (memory tool references exist in the pinned bulletproof-memory manifest)" python3 tests/test-memory-mcp-manifest.py
 run_suite "tests/test-unattended-mode.py (unattended runs derive a missing intent; interactive still asks)" python3 tests/test-unattended-mode.py
 run_suite "tests/test-unattended-ask-points.py (every ask point has an unattended behaviour)" python3 tests/test-unattended-ask-points.py
