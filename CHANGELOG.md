@@ -6,8 +6,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 Patch release. Mirrors conductor-kernel 0.2.15: the review budget's finding identity is no longer reported as a secret, and
 a jump over an optional Phase 6 that never ran no longer blocks. Requires conductor-kernel `0.2.15` or a later 0.2.x (was
-`^0.2.14`). This plugin's own marketplace pin (`.claude-plugin/marketplace.json`) moves to `conductor-kernel--v0.2.15` in
-its own change once that tag exists.
+`^0.2.14`).
 
 ### Fixed
 
@@ -20,6 +19,8 @@ its own change once that tag exists.
 ### Changed
 
 - **The conductor-kernel dependency is now `^0.2.15` (was `^0.2.14`)** in `.claude-plugin/plugin.json` and the root `plugin.json`. Both fixes need the kernel side too: the state hook runs from both plugins on every state write, so a 5 -> 7 skip passes only once both copies have the change. README, CLAUDE.md, `docs/INSTALL.md` and `docs/OVERVIEW.md` name the new minimum.
+- **The marketplace pin moves to conductor-kernel 0.2.15.** `.claude-plugin/marketplace.json` pins `conductor-kernel--v0.2.15` at `e0966d754e8ce9920b51e6feb8e3dbd45d7c8bde` (was `conductor-kernel--v0.2.14` at `810cd487700bd1d36de3c7b3499c9ff85f4c16d7`), and the repository variable `CONDUCTOR_KERNEL_SHA` that CI's pin check compares against is set to the same commit.
+- **Version 1.3.0 -> 1.3.1** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json` and README.
 
 ## 1.3.0 — 2026-12-14
 
