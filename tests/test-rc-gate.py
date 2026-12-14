@@ -126,7 +126,8 @@ if opt("FAKE_INSTALL_LOG"):
     with open(opt("FAKE_INSTALL_LOG"), "a") as fh:
         fh.write(json.dumps({"tool": name, "argv": sys.argv[1:], "cwd": os.getcwd(), "env": {
             k: os.environ.get(k) for k in ("npm_config_cache", "npm_config_store_dir", "YARN_CACHE_FOLDER",
-                                           "COREPACK_HOME", "HOME")}}) + "\n")
+                                           "COREPACK_HOME", "HOME", "PREFIX", "npm_config_userconfig",
+                                           "npm_config_globalconfig")}}) + "\n")
 if sys.argv[1:2] == ["--version"]:
     print(opt("FAKE_YARN_VERSION", "4.5.0")); sys.exit(0)
 if sys.argv[1:2] in (["ci"], ["install"]):
@@ -1496,6 +1497,52 @@ def main() -> int:
                 (top / "node_modules" / ".bin" / "python3").chmod(0o755)
             expect_refused(env, f"{label} in a directory above the checkout (TMPDIR below it)", make_project(
                 env, f"tn{setup}"), "tests", str((top / "node_modules").resolve()), {"TMPDIR": str(top / "tmp")})
+        # Any file node or a package manager reads from a parent directory, above the checkout: refused, naming it.
+        for name in ("package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs"):
+            top = env.base / f"anc-{name.strip('.').replace('.', '-')}"
+            (top / "tmp").mkdir(parents=True)
+            (top / name).write_text("{}\n" if name == "package.json" else "\n")
+            expect_refused(env, f"a {name} in a directory above the checkout (TMPDIR below it)", make_project(
+                env, f"anc{name.strip('.').replace('.', '')}"), "tests", str((top / name).resolve()),
+                {"TMPDIR": str(top / "tmp")})
+        # A test that creates one of them above the checkout: refused after the test run.
+        mkanc = ("import os\n\n\ndef test_mkanc():\n    os.makedirs(os.path.join(os.path.dirname(__file__), '..', "
+                 "'..', 'node_modules', 'rcg-anc-zz9'))\n")
+        expect_refused(env, "a test that creates a node_modules above the checkout", make_project(
+            env, "mkanc", extra={"tests/test_mkanc.py": mkanc}), "clean_tree", "created")
+        # The checkout's files get the modes a git checkout gives them (0o777/0o666 less the umask), and a source
+        # archive the build makes from them records those modes.
+        modes = {".gitignore": "cov/\ndist/\n", "run.sh": "#!/bin/sh\necho ok\n", "data.txt": "data\n",
+                 "check.py": (
+                     "import os, sys\nm = {p: oct(os.stat(p).st_mode & 0o777) for p in ('run.sh', 'data.txt')}\n"
+                     "os.makedirs('cov', exist_ok=True)\nopen('cov/lcov.info', 'w').write("
+                     "'TN:\\nSF:app.py\\nLF:4\\nLH:4\\nend_of_record\\n')\n"
+                     "if m != {'run.sh': '0o755', 'data.txt': '0o644'}:\n    print('modes', m)\n    sys.exit(1)\n"
+                     "print('1 passed in 0.01s')\n"),
+                 ".conductor/rc-gate.json": json.dumps({
+                     "test_command": ["python3", "check.py"], "coverage_report": "cov/lcov.info",
+                     "build_command": ["python3", "-c", "import os, tarfile; os.makedirs('dist', exist_ok=True); "
+                                       "t = tarfile.open('dist/src.tar.gz', 'w:gz'); t.add('run.sh'); "
+                                       "t.add('data.txt'); t.close()"],
+                     "artifacts": ["dist/src.tar.gz"]})}
+        p = make_project(env, "modes", tests=False, extra=modes)
+        (p / "run.sh").chmod(0o755)
+        git(env, p, "add", "run.sh")
+        git(env, p, "commit", "-qm", "run.sh is executable")
+        old_umask = os.umask(0o022)
+        try:
+            rc, res = gate(env, p)
+        finally:
+            os.umask(old_umask)
+        import tarfile
+        art = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "artifacts" / "src.tar.gz"
+        arch = {}
+        if art.is_file():
+            with tarfile.open(art) as tf:
+                arch = {m.name: oct(m.mode & 0o777) for m in tf.getmembers()}
+        rec("under umask 022 a committed 100755 file is 0o755 and a 100644 file 0o644 in the checkout, and the "
+            "build's source archive records them: tagged", rc == 0 and arch == {"run.sh": "0o755", "data.txt": "0o644"},
+            f"rc={rc} {res.get('missing')} archive={arch}")
         expect_refused(env, "an extra_tools name starting with '-'", make_project(
             env, "jqdash", tests=False, extra=jqcfg(["-rf"])), "config", "extra_tools must be", jqpath,
             also=("tests",))
@@ -1687,8 +1734,11 @@ def main() -> int:
             env.fakes(*ALL_FAKES, manager)
             install_log.unlink(missing_ok=True)
             n = node_ws(f"node{manager}{version or ''}".replace(".", ""), {lock: "\n"}, deps)
+            # Yarn 1 always writes node_modules/.yarn-integrity, with no dependencies too.
             rc, res = gate(env, n, {"FAKE_INSTALL_LOG": str(install_log), "CONDUCTOR_RC_CACHE_DIR": str(cache),
-                                    **({"FAKE_YARN_VERSION": version} if version else {})})
+                                    **({"FAKE_YARN_VERSION": version} if version else {}),
+                                    **({"FAKE_PM_FILES": json.dumps({"node_modules/.yarn-integrity": json.dumps(
+                                        {"lockfileEntries": {}})})} if version == "1.22.22" else {})})
             calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
             inst = [c for c in calls if c["argv"][:1] in (["ci"], ["install"])]
             suites = res.get("checks", {}).get("tests", [])
@@ -1727,6 +1777,63 @@ def main() -> int:
                 rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
             else:
                 expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
+        # A file: or link: entry has no resolved line in yarn.lock and "" in .yarn-integrity: it matches by its
+        # pattern; a pattern the lock does not name still refuses.
+        flock = ('# yarn lockfile v1\n\n\n"dep@file:libs/dep":\n  version "1.0.0"\n\n"lk@link:libs/lk":\n'
+                 '  version "0.0.0"\n  uid ""\n')
+        for label, entries, needle in (
+                ("installs file: and link: dependencies as yarn.lock names them", {
+                    "dep@file:libs/dep": "", "lk@link:libs/lk": ""}, None),
+                ("installs a file: dependency from a path yarn.lock does not name (repointed)", {
+                    "dep@file:libs/other": "", "lk@link:libs/lk": ""}, "dep@file:libs/other ->")):
+            n = node_ws(f"yarn1file{len(needle or '')}", {"yarn.lock": flock}, deps)
+            files = {"node_modules/dep/package.json": json.dumps({"name": "dep", "version": "1.0.0"}),
+                     "node_modules/.yarn-integrity": json.dumps({"lockfileEntries": entries})}
+            extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps(files)}
+            if needle is None:
+                rc, res = gate(env, n, extra_y)
+                rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+            else:
+                expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
+        expect_refused(env, "yarn 1 writes no node_modules in the checkout (it installed somewhere else)", node_ws(
+            "yarn1nonm", {"yarn.lock": flock}, deps), "tests", "in the checkout",
+            {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": "{}"})
+        # An install that creates a file above the checkout: refused after the install.
+        env.fakes(*ALL_FAKES, "npm")
+        expect_refused(env, "an install that creates a node_modules above the checkout", node_ws(
+            "npmmkanc", {"package-lock.json": "{}\n"}, deps), "tests", "the dependency install created",
+            {"FAKE_PM_FILES": json.dumps({"../node_modules/rcg-anc-zz9/index.js": "module.exports = true;\n"})})
+        # An ancestor workspace root (package.json with workspaces above the checkout) refuses for every package
+        # manager, before any install.
+        wsroot = env.base / "ws-root"
+        (wsroot / "tmp").mkdir(parents=True)
+        (wsroot / "tmp" / "package.json").write_text(json.dumps({"private": True, "workspaces": ["*/src"]}))
+        for manager, lock in (("npm", "package-lock.json"), ("pnpm", "pnpm-lock.yaml"), ("yarn", "yarn.lock")):
+            env.fakes(*ALL_FAKES, manager)
+            install_log.unlink(missing_ok=True)
+            expect_refused(env, f"{manager}: a workspace root package.json above the checkout", node_ws(
+                f"wsroot{manager}", {lock: "\n"}, deps), "tests", str((wsroot / "tmp" / "package.json").resolve()),
+                {"TMPDIR": str(wsroot / "tmp"), "FAKE_INSTALL_LOG": str(install_log), "FAKE_YARN_VERSION": "1.22.22"})
+            rec(f"{manager}: with a workspace root above the checkout, the package manager is never started",
+                not install_log.is_file(), install_log.read_text() if install_log.is_file() else "")
+        # The project's committed .npmrc and .yarnrc are its own config and still apply; the operator's user and
+        # global config never do (HOME and npm's config files are the gate's empty ones, PREFIX is its home).
+        env.fakes(*ALL_FAKES, "yarn")
+        install_log.unlink(missing_ok=True)
+        n = node_ws("yarn1rc", {"yarn.lock": flock, ".npmrc": "save-exact=true\n", ".yarnrc": "--install.check-files "
+                                "true\n"}, deps)
+        rc, res = gate(env, n, {"FAKE_YARN_VERSION": "1.22.22", "FAKE_INSTALL_LOG": str(install_log),
+                                "PREFIX": str(env.base / "operator-prefix"), "FAKE_PM_FILES": json.dumps({
+                                    "node_modules/.yarn-integrity": json.dumps({"lockfileEntries": {
+                                        "dep@file:libs/dep": "", "lk@link:libs/lk": ""}})})})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        home = calls[0]["env"].get("HOME") if calls else None
+        rec("a committed .npmrc and .yarnrc in the project are accepted: tagged", rc == 0,
+            f"rc={rc} {res.get('missing')}")
+        rec("yarn runs with PREFIX, HOME and npm's user and global config all inside the gate's empty home",
+            bool(calls) and all(c["env"].get("PREFIX") == home and str(c["env"].get("npm_config_userconfig")).startswith(
+                str(home)) and str(c["env"].get("npm_config_globalconfig")).startswith(str(home)) for c in calls)
+            and home != str(Path.home()), f"{calls}")
         env.fakes(*ALL_FAKES)
         real_npm, real_node = shutil.which("npm"), shutil.which("node")
         if real_npm and real_node:
@@ -1783,6 +1890,75 @@ def main() -> int:
         else:
             print("SKIP: real npm or node is not installed; the npm config and workspace runs were not exercised")
         env.fakes(*ALL_FAKES)
+        real_yarn = shutil.which("yarn")
+        yver = subprocess.run([real_yarn, "--version"], cwd=env.base, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=120).stdout.strip() if real_yarn and real_node else ""
+        if yver.startswith("1."):
+            ypath = {"PATH": f"{env.fakebin}:{env.sysbin}:{os.path.dirname(real_node)}:{os.path.dirname(real_yarn)}"
+                             ":/usr/bin:/bin"}
+            dep_test = ("const test=require('node:test');const assert=require('node:assert');"
+                        "test('dep',()=>assert.ok(require('../index').ok()));\n")
+            dep_index = "exports.ok = () => require('rcg-dep-zz9').ok();\n"
+            head = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n\n"
+            for proto, entry in (("file", '"rcg-dep-zz9@file:libs/dep":\n  version "1.0.0"\n'),
+                                 ("link", '"rcg-dep-zz9@link:libs/dep":\n  version "0.0.0"\n  uid ""\n')):
+                for ok in (True, False):
+                    n = make_project(env, f"ry{proto}{ok}", api=False, api_doc=False, tests=False, extra={
+                        "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                                    "scripts": {"test": node_test},
+                                                    "dependencies": {"rcg-dep-zz9": f"{proto}:libs/dep"}}),
+                        "libs/dep/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                        "libs/dep/index.js": f"exports.ok = () => {str(ok).lower()};\n",
+                        "test/dep.test.js": dep_test, "index.js": dep_index, "yarn.lock": head + entry,
+                        ".gitignore": "node_modules/\ncoverage/\n"})
+                    (n / "pyproject.toml").unlink()
+                    git(env, n, "commit", "-qam", "node only")
+                    if ok:
+                        rc, res = gate(env, n, ypath)
+                        rec(f"real yarn {yver}: correct code with a {proto}: dependency and its yarn.lock entry is "
+                            "tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+                    else:
+                        expect_refused(env, f"real yarn {yver}: a committed regression in a {proto}: dependency", n,
+                                       "tests", "yarn test failed", ypath)
+            n = make_project(env, "ryrepoint", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                            "workspaces": ["packages/*"], "scripts": {"test": node_test}}),
+                "packages/a/package.json": json.dumps({"name": "a", "version": "1.0.0",
+                                                       "dependencies": {"rcg-dep-zz9": "file:../../libs/other"}}),
+                "libs/dep/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                "libs/dep/index.js": "exports.ok = () => true;\n",
+                "libs/other/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                "libs/other/index.js": "exports.ok = () => true;\n", "test/dep.test.js": dep_test, "index.js": dep_index,
+                "yarn.lock": head + '"rcg-dep-zz9@file:../../libs/dep":\n  version "1.0.0"\n',
+                ".gitignore": "node_modules/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            expect_refused(env, f"real yarn {yver}: a workspace's file: dependency repointed from what yarn.lock names",
+                           n, "tests", "does not name", ypath)
+            # YT: a Yarn 1 workspace root above the checkout would make yarn install there, ignoring yarn.lock.
+            stale = env.base / "ry-stale"
+            stale.mkdir()
+            (stale / "package.json").write_text(json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}))
+            (stale / "index.js").write_text("exports.ok = () => true;\n")
+            yt = env.base / "ry-wsroot"
+            (yt / "tmp").mkdir(parents=True)
+            (yt / "tmp" / "package.json").write_text(json.dumps({
+                "private": True, "workspaces": ["*/src"], "dependencies": {"rcg-dep-zz9": f"file:{stale}"}}))
+            n = make_project(env, "ryyt", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                            "scripts": {"test": node_test}}),
+                "test/dep.test.js": dep_test, "index.js": dep_index, "yarn.lock": head,
+                ".gitignore": "node_modules/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            expect_refused(env, f"real yarn {yver}: a workspace root above the checkout supplying an undeclared "
+                           "dependency", n, "tests", str((yt / "tmp" / "package.json").resolve()),
+                           {**ypath, "TMPDIR": str(yt / "tmp")})
+            rec(f"real yarn {yver}: nothing was installed above the checkout",
+                not (yt / "tmp" / "node_modules").exists(), f"{list((yt / 'tmp').iterdir())}")
+        else:
+            print(f"SKIP: real Yarn 1 or node is not installed (yarn --version: {yver!r}); the Yarn 1 file:/link: and "
+                  "workspace-root runs were not exercised")
         # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
         p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({
             "test_command": ["python3", "-c", "import time; time.sleep(60)"]})})
@@ -1952,6 +2128,9 @@ def main() -> int:
         rec("yarn_lock_resolved maps every pattern of an entry to its resolved source",
             yr == {"ms@2.1.2": "https://r.example/ms#ab", "@b/c@^7.0.0": "https://r/c#cd",
                    "@b/c@^7.1.0": "https://r/c#cd"}, f"{yr}")
+        yr = mod.yarn_lock_resolved('"d@file:libs/d":\n  version "1.0.0"\n\n"l@link:x":\n  version "0.0.0"\n  uid ""\n')
+        rec("yarn_lock_resolved records a file: or link: entry (no resolved line) as \"\"",
+            yr == {"d@file:libs/d": "", "l@link:x": ""}, f"{yr}")
         yl = mod.yarn_lock_versions('# yarn lockfile v1\n\n"@b/c@^7.0.0", "@b/c@^7.1.0":\n  version "7.1.0"\n\n'
                                     'ms@2.1.2:\n  version "2.1.2"\n\n"al@npm:real@1.0.0":\n  version "1.0.0"\n')
         rec("yarn_lock_versions reads scoped, plain and alias entries",

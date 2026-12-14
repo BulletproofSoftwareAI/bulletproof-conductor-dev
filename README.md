@@ -274,8 +274,8 @@ shows at least one passing test. The tests, scans and build run in a fresh check
 commit being tagged, outside the project, removed afterwards (also when the gate is stopped by
 SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object and hashed
 against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
-with their committed modes and links, `core.autocrlf` changes nothing, and a Git LFS file stays
-its pointer. A commit with submodules is refused, because their content is not in the commit.
+with the modes a `git checkout` gives them (the committed executable bit, less the umask) and
+their links, `core.autocrlf` changes nothing, and a Git LFS file stays its pointer. A commit with submodules is refused, because their content is not in the commit.
 The operator's `.venv/`, `venv/` and `node_modules/` are never used: the dependencies are installed
 fresh into the checkout from the committed lockfile, so the tests and the build get exactly what the
 commit pins and nothing of the working tree.
@@ -286,7 +286,7 @@ commit pins and nothing of the working tree.
   --immutable` (Yarn 2 and later, Plug'n'Play included) or `yarn install --frozen-lockfile`
   (Yarn 1, which does not check a workspace's package.json against the lock, so a package it
   installs at a version `yarn.lock` does not pin, or from a source the lock does not name, is
-  refused). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
+  refused; a `file:` or `link:` dependency, which has no `resolved` line, matches by its pattern). The tests then run with the same tool (`npm test`, `pnpm test`, `yarn test`).
   Workspace packages are linked inside the checkout, so build them in the `test` script (or
   before it in the same run). A package.json with dependencies but no such lockfile is refused.
 - Python: a new virtualenv outside the checkout, made by the interpreter running the gate with
@@ -311,17 +311,22 @@ commit pins and nothing of the working tree.
   `PIPENV_ACTIVE` and the like are not passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH`
   for every install, test, build and scan is an allowlist, nothing else of the operator's `PATH`:
   the fresh virtualenv's bin, the checkout's `node_modules/.bin`, a directory of the gate's own
-  with a link to each tool it resolved (git, node, the package manager, uv or poetry, the
-  scanners, the `test_command`'s and `build_command`'s executable, and `python3` for the
-  interpreter running the gate), then `/usr/bin:/bin:/usr/sbin:/sbin`. Each tool is looked up on
+  with a link to each tool it resolved (git, node, the package manager, uv, poetry and the
+  scanners unless they live in a virtualenv, see below, the `test_command`'s and
+  `build_command`'s executable, and `python3` for the interpreter running the gate), then `/usr/bin:/bin:/usr/sbin:/sbin`. Each tool is looked up on
   the operator's `PATH` skipping every directory inside the working tree, an activated
   environment, or any other virtualenv or conda environment (a `pyvenv.cfg` or `conda-meta` at or
   above it, for the `PATH` entry and for the tool's real path, so a pipx-style link into a
   virtualenv is skipped too); a tool found only there is refused, naming where it was found. The
   gate's own scanners, uv and poetry may live in such an environment (Homebrew and pipx install
-  them so): the gate runs them, but does not link them onto the tests' `PATH`. A `node_modules` in
-  any directory above the gate's fresh checkout is refused, naming it: node's `require()` and
-  npm's script `PATH` look in every parent directory (set `TMPDIR` elsewhere if one is there). A script that calls
+  them so): the gate runs them, but does not link them onto the tests' `PATH`. A `node_modules`, `package.json`, `pnpm-workspace.yaml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml` or `.pnp.cjs`/`.pnp.js` in
+  any directory above the gate's fresh checkout is refused before the install, naming it: node's
+  `require()` and npm's script `PATH` look in every parent's `node_modules`, a parent `package.json`
+  can be a Yarn workspace root (Yarn 1 would install there and ignore the committed `yarn.lock`),
+  pnpm takes a parent `pnpm-workspace.yaml` as its workspace, and Yarn reads `.yarnrc` (`yarn-path`),
+  `.yarnrc.yml` and `.npmrc` from every parent (set `TMPDIR` elsewhere if one is there). One that the
+  install, the tests or the build create there is refused too, and a Yarn 1 install must write
+  `node_modules/.yarn-integrity` in the checkout. A script that calls
   another tool by name gets only these: list such tools (bare names, e.g. `jq`, `make`,
   `docker`) in `.conductor/rc-gate.json`'s `extra_tools`, and each is resolved and linked the
   same way (a name with a path is a config error). A test or build that exits 127 or prints
@@ -355,8 +360,10 @@ copy in the base interpreter's site-packages) is refused with its path. For a na
 only the project's own portion must be there; a dependency's portion of the same namespace
 elsewhere is fine, and the modules of the project's portion, and those its installed
 distribution lists, are checked in its place. The gate's own pytest run also drops every
-working-tree entry from `sys.path`. The run gets an empty `HOME` and empty npm config, so `~/.npmrc` cannot
-add `node-options`. `.conductor/rc-gate.json` is read from the commit, never from the working
+working-tree entry from `sys.path`. The run gets an empty `HOME`, empty npm user and global config, and
+`PREFIX` set to that home (Yarn 1 ignores npm's `globalconfig` and reads `<prefix>/etc/npmrc`), so
+neither `~/.npmrc` (`node-options`), `~/.yarnrc` (`yarn-path`) nor the node installation's global
+`npmrc` reaches the install or the tests; the project's committed `.npmrc` and `.yarnrc` still apply. `.conductor/rc-gate.json` is read from the commit, never from the working
 tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
 an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
 that apply to tracked files. It also refuses index entries flagged skip-worktree or
@@ -409,7 +416,7 @@ and the import-origin check refuses a project module that resolves elsewhere), e
 (inherited variables, `HOME` config, user site-packages) and scanner suppressions. The lifecycle
 scripts an install runs are committed content, as is a `test_command` that reaches an
 environment indirectly (a `sh -c` string that builds the path, quotes it apart, encodes it or goes
-through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Likewise the operator's own wrapper scripts that start an environment's interpreter (pyenv- or asdf-style shims named in `extra_tools`) are not detected; real binaries inside a virtualenv, conda or pipx environment are refused. Out of scope: a person who can edit `.git/config`,
+through a symlink): it needs the operator's absolute path committed, and only the literal path is checked. Out of scope: the operator's own wrapper scripts that start an environment's interpreter (pyenv- or asdf-style shims named in `extra_tools`), which are not detected (real binaries inside a virtualenv, conda or pipx environment are refused); system-wide package-manager config (Yarn 1's `/etc/yarnrc`, npm's built-in `npmrc` in its install directory); and a person who can edit `.git/config`,
 the refs, the base interpreter's site-packages or the package managers' cache directory locally,
 who can run `git tag` directly anyway. The cheap mitigations that still apply to them are the
 replace-ref, graft and filter-driver refusals, `GIT_NO_REPLACE_OBJECTS=1`, the raw-object

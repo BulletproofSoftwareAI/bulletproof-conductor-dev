@@ -223,6 +223,13 @@ ACTIVE_ENV_VARS = ("VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_VIRTUAL_ENV")
 # A name in .conductor/rc-gate.json's extra_tools: a bare command, no path. Each one is resolved like the gate's
 # own tools (Gate.find_tool) and linked into its tool directory, so a test or build script can call it by name.
 TOOL_NAME = re.compile(r"[A-Za-z0-9._+][A-Za-z0-9._+-]*")
+# Files in a directory above the gate's fresh checkout that node or a package manager would use: node's require()
+# and npm's script PATH look in every parent's node_modules; a parent package.json can be a Yarn workspace root
+# (Yarn 1 then installs there, ignoring the committed yarn.lock), name a packageManager or set "type" for .js
+# files; pnpm takes a parent pnpm-workspace.yaml as its workspace root; Yarn reads .yarnrc (yarn-path),
+# .yarnrc.yml and .npmrc from every parent directory; .pnp.cjs/.pnp.js are Plug'n'Play resolvers.
+ANCESTOR_NODE_FILES = ("node_modules", "package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml",
+                       ".pnp.cjs", ".pnp.js")
 # The fixed system directories at the end of every project process's PATH.
 SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
                else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
@@ -232,8 +239,13 @@ SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Syste
 TOOLCHAIN_SHIMS = {"pytest": "pytest", "py.test": "pytest", "coverage": "coverage"}
 # HOME and npm's user and global config for project processes: an empty directory of the gate's own (set by
 # Gate.make_checkout), so ~/.npmrc (node-options), user site-packages, ~/.config files and the like never
-# reach the tests, coverage, build or scanners.
+# reach the tests, coverage, build or scanners. PREFIX is that directory too: Yarn 1 ignores
+# npm_config_globalconfig and reads <PREFIX, else node's install prefix>/etc/npmrc.
 PROJECT_HOME: dict[str, str] = {}
+# The process umask, read once at start-up (before any thread): the checkout's files get the modes a git
+# checkout gives them, 0o777 (100755) or 0o666 less the umask.
+PROCESS_UMASK = os.umask(0o077)
+os.umask(PROCESS_UMASK)
 # Set for every git command the gate runs and every project process: replace refs (git replace) never swap
 # the commit, tree or blobs the gate reads, checks out or scans for others.
 GIT_SAFE = {"GIT_NO_REPLACE_OBJECTS": "1"}
@@ -507,6 +519,7 @@ class Gate:
         # The fresh checkout of the commit being tagged, where the tests, scans and build run (make_checkout).
         self.work = root
         self.checkout_tmp: Path | None = None
+        self.ancestors_before: set[str] = set()
         # path -> (mode, object id) of every file written into the checkout, for recheck_tree.
         self.materialised: dict[str, tuple[str, str]] = {}
         self.object_format = "sha1"
@@ -693,6 +706,17 @@ class Gate:
         if new:
             self.miss("clean_tree", f"the {after} changed the working tree, so its evidence is not of the tagged "
                                     f"commit: {shown(new)}")
+        created = self.ancestors_created()
+        if created:
+            self.miss("clean_tree", f"the {after} created {shown(created)} in a directory above the gate's fresh "
+                                    "checkout, where node and the package managers would use it")
+            self.ancestors_before.update(created)
+
+    def ancestors_created(self) -> list[str]:
+        """ANCESTOR_NODE_FILES entries above the fresh checkout that were not there before the install."""
+        if self.checkout_tmp is None or self.work is None or self.work == self.root:
+            return []
+        return [p for p in ancestor_node_files(self.work) if p not in self.ancestors_before]
 
     def _checkout_changes(self) -> tuple[list[str], list[str]] | None:
         """(files written into the checkout that no longer hold the committed bytes, new files that are neither
@@ -760,7 +784,8 @@ class Gate:
         PROJECT_HOME.clear()
         PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
                              "npm_config_userconfig": str(home / "npmrc-user"),
-                             "npm_config_globalconfig": str(home / "npmrc-global"), "PYTHONNOUSERSITE": "1"})
+                             "npm_config_globalconfig": str(home / "npmrc-global"), "PREFIX": str(home),
+                             "PYTHONNOUSERSITE": "1"})
         rc, listing = git_io(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit, errors="surrogateescape")
         fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
         if rc != 0 or fmt not in ("sha1", "sha256"):
@@ -858,9 +883,9 @@ class Gate:
                         if mode == "120000":
                             os.symlink(os.fsdecode(data), p)
                         else:
-                            # Owner-only: the checkout is the gate's private copy; git records only the x bit.
+                            # The modes git checkout gives: git records only the x bit; the umask applies.
                             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                                         0o700 if mode == "100755" else 0o600)
+                                         (0o777 if mode == "100755" else 0o666) & ~PROCESS_UMASK)
                             with os.fdopen(fd, "wb") as fh:
                                 fh.write(data)
                     except (OSError, ValueError):
@@ -1099,12 +1124,14 @@ class Gate:
         info: dict[str, Any] = {}
         self.checks["install"] = info
         problems: list[str] = []
-        ancestors = ancestor_node_modules(self.work)
+        ancestors = ancestor_node_files(self.work)
+        self.ancestors_before = set(ancestors)
         if ancestors:
             problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work}); "
-                            "node's require() and npm's script PATH look in every parent directory's node_modules, so "
-                            "it would reach the tests: remove it, or set TMPDIR to a directory with no node_modules "
-                            "above it")
+                            "node and the package managers look in every parent directory (node_modules for "
+                            "require() and scripts' PATH, a package.json as a workspace root, .npmrc/.yarnrc config), "
+                            "so it would reach the install or the tests: remove it, or set TMPDIR to a directory "
+                            f"with none of {', '.join(ANCESTOR_NODE_FILES)} above it")
         extra: dict[str, str] = {}
         for tool in self.config.get("extra_tools") or []:
             found = self.find_tool(tool)
@@ -1117,6 +1144,11 @@ class Gate:
             problems += self._install_python(info)
         if not problems and (self.work / "package.json").is_file():
             problems += self._install_node(info)
+        created = self.ancestors_created()
+        if created:
+            problems.append(f"the dependency install created {shown(created)} in a directory above the gate's fresh "
+                            "checkout, so it did not install into the checkout alone")
+            self.ancestors_before.update(created)
         if not problems and info:
             changes = self._checkout_changes()
             if changes is None:
@@ -1640,10 +1672,9 @@ class Gate:
         """Yarn 1 records in node_modules/.yarn-integrity the lock entries it installed from (pattern -> resolved
         URL and hash). Each must be in the committed yarn.lock with the same resolved source, or a workspace that
         repoints a dependency to other bytes of the same name@version would install what the lock does not
-        name. None when they all match."""
+        name. None when they all match. No .yarn-integrity in the checkout (yarn installed somewhere else, such
+        as a workspace root above it) refuses."""
         nm = self.work / "node_modules"
-        if not nm.is_dir():
-            return None
         try:
             committed = yarn_lock_resolved((self.work / "yarn.lock").read_text(encoding="utf-8"))
         except OSError:
@@ -1651,7 +1682,8 @@ class Gate:
         data = read_json(nm / ".yarn-integrity")
         entries = data.get("lockfileEntries") if isinstance(data, dict) else None
         if not isinstance(entries, dict):
-            return ("yarn wrote no readable node_modules/.yarn-integrity, so the sources it installed could not be "
+            return ("yarn wrote no readable node_modules/.yarn-integrity in the checkout (it may have installed "
+                    "somewhere else, such as a workspace root above it), so the sources it installed could not be "
                     "checked against yarn.lock")
         moved = [f"{p} -> {r}" for p, r in sorted(entries.items()) if committed.get(p) != r]
         if not moved:
@@ -2441,10 +2473,11 @@ def missing_command_hint(rc: int | None, out: str) -> str:
             f"project needs it, list it in {CONFIG_FILE}'s extra_tools)")
 
 
-def ancestor_node_modules(directory: Path) -> list[str]:
-    """Every node_modules entry (a directory, file or link) in a parent directory of `directory`, up to the root."""
-    return [str(anc / "node_modules") for anc in Path(os.path.realpath(directory)).parents
-            if os.path.lexists(anc / "node_modules")]
+def ancestor_node_files(directory: Path) -> list[str]:
+    """Every ANCESTOR_NODE_FILES entry (a directory, file or link) in a parent directory of `directory`, up to
+    the root."""
+    return [str(anc / name) for anc in Path(os.path.realpath(directory)).parents for name in ANCESTOR_NODE_FILES
+            if os.path.lexists(anc / name)]
 
 
 def operator_env_vars() -> list[str]:
@@ -2486,12 +2519,14 @@ def environment_of(directory: str, excluded: list[str]) -> str | None:
 
 
 def yarn_lock_resolved(text: str) -> dict[str, str]:
-    """pattern -> resolved (URL#hash) of every entry of a Yarn 1 yarn.lock that has a resolved line."""
+    """pattern -> resolved (URL#hash) of every entry of a Yarn 1 yarn.lock; "" for an entry with no resolved
+    line (a file: or link: dependency), as .yarn-integrity records it."""
     found: dict[str, str] = {}
     names: list[str] = []
     for line in text.splitlines():
         if line and not line[0].isspace() and not line.startswith("#") and line.rstrip().endswith(":"):
             names = [spec.strip().strip('"') for spec in line.rstrip()[:-1].split(",") if spec.strip()]
+            found.update((n, "") for n in names)
         else:
             m = re.match(r'\s+resolved\s+"?([^"\s]+)"?\s*$', line)
             if m:
