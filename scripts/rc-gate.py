@@ -135,7 +135,7 @@ GATE_OUTPUT = re.compile(
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
-    r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|\.phase\.[A-Za-z0-9]{6,}"
+    r"|audit-sink-migration-noticed|conductor_last_phase|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
 # The tests, scanners and build run in the checkout, with dependencies installed there from the committed

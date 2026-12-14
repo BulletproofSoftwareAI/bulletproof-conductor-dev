@@ -841,7 +841,8 @@ def main() -> int:
         # The conductor's own cache files, ignored or not, do not block the tag.
         p = make_project(env, "cacheok", extra={".gitignore": ".conductor-cache/\n"})
         (p / ".conductor-cache").mkdir()
-        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase"):
+        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase",
+                     "phase_entered_6"):
             (p / ".conductor-cache" / name).write_text("{}\n")
         rc, res = gate(env, p)
         rec("the conductor's .conductor-cache files do not block the tag",
