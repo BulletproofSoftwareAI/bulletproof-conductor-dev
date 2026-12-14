@@ -2,7 +2,13 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.3.0 — 2026-12-14
+
+Minor release. A workflow can start from a PRD file, runs unattended without stalling, has capped review loops and
+time-boxed validations, and a STANDARD or MAJOR build ends at a tagged release candidate (`scripts/rc-gate.py`). Requires
+conductor-kernel `0.2.14` or a later 0.2.x (was `^0.2.0`): the review budget runs the kernel's `scripts/review-budget.py`,
+which first shipped in 0.2.14. This plugin's own marketplace pins `conductor-kernel--v0.2.14`. The aggregate marketplace
+(bulletproof-marketplace) moves its pins in its own change.
 
 ### Added
 
@@ -57,6 +63,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ### Changed
 
+- **The conductor-kernel dependency is now `^0.2.14` (was `^0.2.0`)** in `.claude-plugin/plugin.json` and the root `plugin.json`. With an older kernel installed, Claude Code keeps conductor-dev disabled and `claude plugin list` names the mismatch; update the kernel with the plugin.
 - **A PRD without Section 3.6 (Intent Engineering) warns, then the intent is derived or asked; the PRD is never refused for it.** In both run modes, a missing or empty `3.6` or `3.6.1`–`3.6.4` is a `PRD-INTENT-MISSING` warning line in `scripts/prd-intake.py`, counted in the `PRD-CHECK PASS` line, and the check exits `0` when nothing else is missing; the `UserPromptSubmit` hook no longer blocks the prompt for it, including `/conduct --interactive new --prd <path>`. Unattended runs are otherwise unchanged (`PRD-INTENT-TO-DERIVE`, `prd_intake.intent_to_derive`, derived at Phase 1 step 4b for sign-off). Interactive runs record the parts in the new `prd_intake.intent_to_ask`, and at step 4b `scripts/intent-intake.py` returns action `ask` and the conductor asks the operator for them. Before, interactive mode exited `1` and the hook blocked the prompt. Every other required section still fails the check when missing or empty, and input refusals (exit `2`) are unchanged.
 
 ## 1.2.15 — 2026-12-11

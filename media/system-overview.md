@@ -15,7 +15,7 @@ Version 1.2.10 introduces essential security remediations, behavioral hardening,
 ## Detailed Analysis of Key Themes
 
 ### 1. What It Is & System Architecture
-`bulletproof-conductor-dev` provides 18 domain-specific development agents and 1 primary dispatcher agent (`conductor.md`). It functions as the domain-specific layer of a two-plugin architecture alongside `conductor-kernel` (declared as a required dependency `^0.2.0`).
+`bulletproof-conductor-dev` provides 18 domain-specific development agents and 1 primary dispatcher agent (`conductor.md`). It functions as the domain-specific layer of a two-plugin architecture alongside `conductor-kernel` (declared as a required dependency `^0.2.14`).
 
 *   **Dev-Domain Responsibilities**: Supplies specialized agents for architecture, implementation, code review, quality assurance, database management, API design/documentation, DevOps, observability, and workflow integrations.
 *   **Kernel Responsibilities**: All core orchestration primitives—including request tier classification, validation logic, gate contract enforcement (`schemas/gate-contract.json`), state persistence, 19 kernel agents (such as `critic`, `ciso`, `gemini-validator`, and `completeness-validator`), and 14 foundational skills—reside in `conductor-kernel`.
@@ -77,7 +77,7 @@ Agent self-reporting is untrusted. Following agent dispatches, the orchestrator 
 ### 4. Installation & Requirements
 
 #### Installation Routes
-`bulletproof-conductor-dev` requires `conductor-kernel` (`^0.2.0`). Installing `conductor-dev` automatically pulls and installs `conductor-kernel`.
+`bulletproof-conductor-dev` requires `conductor-kernel` (`^0.2.14`). Installing `conductor-dev` automatically pulls and installs `conductor-kernel`.
 
 *   **Recommended (Umbrella Marketplace)**:
     *   `/plugin marketplace add BulletproofSoftwareAI/bulletproof-marketplace`

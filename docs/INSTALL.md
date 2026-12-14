@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **[Claude Code](https://claude.com/claude-code)** — this is a Claude Code plugin.
-- **[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) 0.2.x** — the required orchestration engine. conductor-dev 1.2.x declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.0`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
+- **[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) 0.2.14 or a later 0.2.x** — the required orchestration engine. conductor-dev 1.3.x declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.14`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
 - **POSIX shell + `jq`** — the hooks are bash and use `jq`. Present on macOS and Linux by default (install `jq` if missing).
 - **Python 3** — for the schema-validation and helper scripts (standard library only at runtime). The state-write hook uses `jsonschema` for schema validation when it is installed and otherwise falls back to a jq required-field check. The test suite additionally uses `pyyaml` and `jsonschema`.
 
@@ -29,7 +29,7 @@ The `conductor-kernel` dependency in `.claude-plugin/plugin.json` names no marke
 /plugin install conductor-dev@conductor-dev
 ```
 
-The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the repository name. Use one route: the kernel's id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev` on the second. The `^0.2.0` constraint resolves against `conductor-kernel--v<version>` git tags on the kernel repository.
+The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the repository name. Use one route: the kernel's id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev` on the second. The `^0.2.14` constraint resolves against `conductor-kernel--v<version>` git tags on the kernel repository.
 
 ## Updates
 
