@@ -3,7 +3,7 @@
   "name": "conductor-dev",
   "description": "Dev-domain orchestrator plugin built on conductor-kernel.",
   "requires": {
-    "conductor-kernel": "^0.2.14"
+    "conductor-kernel": "^0.2.15"
   },
   "services": {
     "codehardener": {

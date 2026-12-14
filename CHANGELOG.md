@@ -2,6 +2,24 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.3.1 — 2026-12-14
+
+Patch release. Mirrors conductor-kernel 0.2.15: the review budget's finding identity is no longer reported as a secret, and
+a jump over an optional Phase 6 that never ran no longer blocks. Requires conductor-kernel `0.2.15` or a later 0.2.x (was
+`^0.2.14`). This plugin's own marketplace pin (`.claude-plugin/marketplace.json`) moves to `conductor-kernel--v0.2.15` in
+its own change once that tag exists.
+
+### Fixed
+
+- **gitleaks no longer reports the review budget's finding identity as an API key.** `schemas/conductor-state.schema.json` names the SHA-256 of a finding's full id `id_digest` (was `id_key`) in `review_budget.gates.*.findings` and `review_budget.open_items`, as kernel 0.2.15's `scripts/review-budget.py` now writes it. gitleaks' default `generic-api-key` rule matched every `id_key` entry (a name containing `key` followed by a 64-hex value), so a release candidate built from such a state was refused for secrets findings.
+  - **Backward compatible.** `id_key` stays in the schema as a deprecated string property, so a state written by kernel 0.2.14 still validates; the kernel still reads it and rewrites each entry as `id_digest` on its next write. `tests/test-review-budget-state.py` case 6 checks the block still equals the kernel's apart from descriptions.
+  - A state file already committed with `id_key` keeps those values in git history, and gitleaks scans history: a project that ran with kernel 0.2.14 and committed its `conductor-state.json` needs a gitleaks baseline or allowlist entry for those commits.
+- **The post_deployment (Phase 6) gate no longer blocks a 5 -> 7 transition when Phase 6 was never entered.** `hooks/scripts/post-state-write.sh` (dual-land with the kernel's, identical apart from its `SCHEMA_FILE=` line) enforced every phase's exit gates on a multi-phase jump, so 5 -> 7 demanded `verification_status.post_deployment` even when deployment was skipped. The hook now drops an optional phase's exit gates from a jump that passes over it only when nothing shows the phase ran, and fails closed on any signal that it did: a write the hook saw at phase 6 (sticky `.conductor-cache/phase_entered_6` marker), `phase_6_completed_at`, `verification_status_phase_6`, 6 in `phases_completed` / `completed_phases`, or any recorded `post_deployment` status. 6 -> 7 is enforced as before, and 4 -> 7 still enforces the phase-4 and phase-5 gates. The skip is reported (`OPTIONAL PHASE SKIPPED` system message; `optional_phase_skipped` audit event when phase auditing is enabled). `tests/test-gate-contract.py` (byte-identical with the kernel's) adds the `OPT6/*` cases.
+
+### Changed
+
+- **The conductor-kernel dependency is now `^0.2.15` (was `^0.2.14`)** in `.claude-plugin/plugin.json` and the root `plugin.json`. Both fixes need the kernel side too: the state hook runs from both plugins on every state write, so a 5 -> 7 skip passes only once both copies have the change. README, CLAUDE.md, `docs/INSTALL.md` and `docs/OVERVIEW.md` name the new minimum.
+
 ## 1.3.0 — 2026-12-14
 
 Minor release. A workflow can start from a PRD file, runs unattended without stalling, has capped review loops and
