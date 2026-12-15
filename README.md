@@ -328,8 +328,15 @@ commit pins and nothing of the working tree.
   pnpm takes a parent `pnpm-workspace.yaml` as its workspace, and Yarn reads `.yarnrc` (`yarn-path`),
   `.yarnrc.yml` and `.npmrc` from every parent (set `TMPDIR` elsewhere if one is there). The
   package-manager config among them (`pnpm-workspace.yaml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`) refuses
-  only a project that runs a package manager: one with a `package.json` or a Node lockfile, or whose
-  `test_command`, `build_command` or `extra_tools` names npm, npx, pnpm, yarn, corepack or bun. The
+  only a project whose package manager reads it from a parent directory: npm reads none of them (only
+  the project's own `.npmrc` and the user and global ones), pnpm only `pnpm-workspace.yaml` (its
+  workspace root, whose `.npmrc` it then reads), and Yarn `.npmrc`, `.yarnrc` and `.yarnrc.yml` (Yarn 1
+  reads the first two and follows a `yarnPath` in the third, Yarn 2+ reads the third; which one runs is
+  decided only when it starts, so a Yarn project is refused all three). The managers are read from the
+  commit: the committed lockfiles, `package.json`'s `packageManager` (npm for a `package.json` with
+  neither), and every manager a `package.json` script or dependency, `test_command`, `build_command` or
+  `extra_tools` names. corepack, bun, another `packageManager` or a `package.json` that is not a JSON
+  object counts as all of them. The
   checkout is made in the temporary directory (`TMPDIR`, `TEMP` or `TMP`, else the system's) when
   none of these that would reach the run is above it; else in
   `$XDG_CACHE_HOME/conductor-rc-gate/checkouts` or `~/.cache/conductor-rc-gate/checkouts` (mode 0700,

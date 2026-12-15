@@ -1501,34 +1501,37 @@ def main() -> int:
             expect_refused(env, f"{label} in a directory above the checkout (TMPDIR below it)", make_project(
                 env, f"tn{setup}"), "tests", str((top / "node_modules").resolve()), {"TMPDIR": str(top / "tmp"),
                 "XDG_CACHE_HOME": str(top / "cache")})
-        # Any file node or a package manager reads from a parent directory, above the checkout: refused, naming it,
-        # for a project with a package.json. Above a Python-only project, which runs no package manager, only the
-        # files node itself reads refuse (node is on every project's PATH); package-manager config does not (#28).
+        # A file node reads from a parent directory, above the checkout: refused, naming it, for every project
+        # (node is on every project's PATH). Package-manager config there refuses only a project whose package
+        # manager reads it (#28; the per-manager cases are with the Node tests below): neither a Python-only
+        # project, which runs none, nor one with only a package.json, which runs npm (no parent config).
         npm_pkg = {"package.json": json.dumps({"name": "anc", "version": "0.1.0", "private": True})}
         for name in ("package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs"):
             top = env.base / f"anc-{name.strip('.').replace('.', '-')}"
             (top / "tmp").mkdir(parents=True)
             (top / name).write_text("{}\n" if name == "package.json" else "\n")
             stem = name.strip('.').replace('.', '')
-            expect_refused(env, f"a {name} in a directory above the checkout of a project with a package.json "
-                           "(TMPDIR below it)", make_project(env, f"anc{stem}", extra=npm_pkg), "tests",
-                           str((top / name).resolve()),
-                           {"TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(top / "cache")})
             if name in ("package.json", ".pnp.cjs"):
+                expect_refused(env, f"a {name} in a directory above the checkout of a project with a package.json "
+                               "(TMPDIR below it)", make_project(env, f"anc{stem}", extra=npm_pkg), "tests",
+                               str((top / name).resolve()),
+                               {"TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(top / "cache")})
                 expect_refused(env, f"a {name} in a directory above the checkout of a Python-only project (TMPDIR "
                                "below it): node reads it", make_project(env, f"ancpy{stem}"), "tests",
                                str((top / name).resolve()), {"TMPDIR": str(top / "tmp"),
                                "XDG_CACHE_HOME": str(top / "cache")})
             else:
-                rc, res = gate(env, make_project(env, f"ancpy{stem}"), {"TMPDIR": str(top / "tmp"),
-                                                                       "XDG_CACHE_HOME": str(top / "cache")})
-                rec(f"a {name} in a directory above the checkout of a Python-only project (TMPDIR below it): no "
-                    "package manager reads it, tagged", rc == 0, f"rc={rc} {res.get('missing')}")
-        # A Python-only project whose test_command runs a package manager still has ancestor .npmrc refused.
-        npx_cfg = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
-            "test_command": ["sh", "-c", "npx vitest run"], "coverage_report": "cov/lcov.info"})}
-        expect_refused(env, "a .npmrc above the checkout of a Python project whose test_command runs npx",
-                       make_project(env, "ancpynpx", extra=npx_cfg), "tests",
+                for kind, stem2, extra_p in (("an npm project (only a package.json)", f"anc{stem}", npm_pkg),
+                                             ("a Python-only project", f"ancpy{stem}", None)):
+                    rc, res = gate(env, make_project(env, stem2, extra=extra_p), {"TMPDIR": str(top / "tmp"),
+                                                                                 "XDG_CACHE_HOME": str(top / "cache")})
+                    rec(f"a {name} in a directory above the checkout of {kind} (TMPDIR below it): no package "
+                        "manager it runs reads it, tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+        # A Python-only project whose test_command runs yarn, which reads every parent's .npmrc: refused.
+        yarn_cfg = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "yarn vitest run"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a .npmrc above the checkout of a Python project whose test_command runs yarn",
+                       make_project(env, "ancpyyarn", extra=yarn_cfg), "tests",
                        str((env.base / "anc-npmrc" / ".npmrc").resolve()),
                        {"TMPDIR": str(env.base / "anc-npmrc" / "tmp"),
                         "XDG_CACHE_HOME": str(env.base / "anc-npmrc" / "cache")})
@@ -1844,6 +1847,110 @@ def main() -> int:
                  "FAKE_INSTALL_LOG": str(install_log), "FAKE_YARN_VERSION": "1.22.22"})
             rec(f"{manager}: with a workspace root above the checkout, the package manager is never started",
                 not install_log.is_file(), install_log.read_text() if install_log.is_file() else "")
+        # Package-manager config above the checkout refuses only a project whose package manager reads it from a
+        # parent directory: npm and pnpm read no parent .npmrc; pnpm takes a parent pnpm-workspace.yaml as its
+        # workspace root; Yarn (1 or 2+, decided only when it starts) reads .npmrc, .yarnrc and .yarnrc.yml from
+        # every parent. A manager the gate cannot tell (corepack, bun, an unreadable package.json), or another one
+        # named besides the lockfile's, adds its files. XDG_CACHE_HOME is under the same directory, so the private
+        # directory cannot hide a wrong refusal, and a tagged run must stay in TMPDIR (checkout_parent uses the
+        # same rules).
+        pm_body = {".npmrc": "registry=http://127.0.0.1:9/\n", ".yarnrc": 'registry "http://127.0.0.1:9/"\n',
+                   ".yarnrc.yml": 'npmRegistryServer: "http://127.0.0.1:9/"\n',
+                   "pnpm-workspace.yaml": "packages:\n  - '*'\n"}
+        yarn_cfg = {".conductor/rc-gate.json": json.dumps({"test_command": ["yarn", "test"]})}
+        bun_cfg = {".conductor/rc-gate.json": json.dumps({"test_command": ["bun", "test"]})}
+        for i, (label, manager, files, pkg, ancestor, refused, version) in enumerate((
+                ("npm (package-lock.json)", "npm", {"package-lock.json": "{}\n"}, deps, ".npmrc", False, None),
+                ("pnpm (pnpm-lock.yaml)", "pnpm", {"pnpm-lock.yaml": "\n"}, deps, ".npmrc", False, None),
+                ("pnpm (pnpm-lock.yaml)", "pnpm", {"pnpm-lock.yaml": "\n"}, deps, ".yarnrc.yml", False, None),
+                ("Yarn 1 (yarn.lock)", "yarn", {"yarn.lock": "\n"}, deps, ".npmrc", True, "1.22.22"),
+                ("Yarn 1 (yarn.lock)", "yarn", {"yarn.lock": "\n"}, deps, ".yarnrc", True, "1.22.22"),
+                ("Yarn 4 (yarn.lock)", "yarn", {"yarn.lock": "\n"}, deps, ".yarnrc.yml", True, "4.5.0"),
+                ("Yarn 4 (yarn.lock)", "yarn", {"yarn.lock": "\n"}, deps, ".npmrc", True, "4.5.0"),
+                ("pnpm (pnpm-lock.yaml)", "pnpm", {"pnpm-lock.yaml": "\n"}, deps, "pnpm-workspace.yaml", True, None),
+                ("npm (package-lock.json) whose test_command runs yarn", "npm",
+                 {"package-lock.json": "{}\n", **yarn_cfg}, deps, ".npmrc", True, None),
+                ("npm (package-lock.json) whose test script runs yarn", "npm", {"package-lock.json": "{}\n"},
+                 {**deps, "scripts": {"test": "yarn vitest run --coverage"}}, ".npmrc", True, None),
+                ("npm (package-lock.json) with a yarn devDependency", "npm", {"package-lock.json": "{}\n"},
+                 {**deps, "devDependencies": {"vitest": "1.6.0", "yarn": "1.22.22"}}, ".npmrc", True, None),
+                ("a package.json whose packageManager is yarn, no lockfile", "yarn", {},
+                 {"name": "web", "version": "0.4.0", "packageManager": "yarn@1.22.22"}, ".npmrc", True, "1.22.22"),
+                ("npm (package-lock.json) whose package.json names packageManager bun", "npm",
+                 {"package-lock.json": "{}\n"}, {**deps, "packageManager": "bun@1.1.0"}, "pnpm-workspace.yaml", True,
+                 None),
+                ("npm (package-lock.json) whose test_command runs bun", "npm", {"package-lock.json": "{}\n", **bun_cfg},
+                 deps, ".yarnrc", True, None))):
+            env.fakes(*ALL_FAKES, manager)
+            install_log.unlink(missing_ok=True)
+            top = env.base / f"pm{i}"
+            (top / "tmp").mkdir(parents=True)
+            (top / ancestor).write_text(pm_body[ancestor])
+            extra_t = {"TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(top / "cache"),
+                       "FAKE_INSTALL_LOG": str(install_log), **({"FAKE_YARN_VERSION": version} if version else {})}
+            what = f"{label}: a parent {ancestor}"
+            if refused:
+                expect_refused(env, f"{what} can reach the run", node_ws(f"pmanc{i}", files, pkg), "tests",
+                               str((top / ancestor).resolve()), extra_t)
+                rec(f"{what}: the package manager is never started", not install_log.is_file(),
+                    install_log.read_text() if install_log.is_file() else "")
+                continue
+            rc, res = gate(env, node_ws(f"pmanc{i}", files, pkg), extra_t)
+            calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+            cwd = calls[0]["cwd"] if calls else ""
+            rec(f"{what} is not read: tagged, the checkout in TMPDIR", rc == 0 and cwd.startswith(
+                str((top / "tmp").resolve()) + os.sep + "rc-gate-checkout-"), f"rc={rc} {res.get('missing')} cwd={cwd}")
+        # The package.json is not a JSON object: which manager runs cannot be told, so all of them count.
+        env.fakes(*ALL_FAKES, "npm")
+        top = env.base / "pm-badpkg"
+        (top / "tmp").mkdir(parents=True)
+        (top / ".npmrc").write_text(pm_body[".npmrc"])
+        n = node_ws("pmancbad", {"package-lock.json": "{}\n"})
+        (n / "package.json").write_text("[1]\n")
+        git(env, n, "commit", "-qam", "package.json not an object")
+        rc, res = gate(env, n, {"TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(top / "cache")},
+                       "--version", "1.2.3")  # such a package.json has no version
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "tests")
+        rec("a package.json that is not a JSON object: a parent .npmrc is refused, naming it", rc == 1
+            and [m.get("item") for m in res.get("missing", [])] == ["tests"]
+            and str((top / ".npmrc").resolve()) in detail and tags(env, n) == [], f"rc={rc} {res.get('missing')}")
+        # A Yarn project with a .npmrc above the temporary directory only: the checkout moves to the private
+        # directory, noted (checkout_parent applies the same per-manager rules as the refusal).
+        env.fakes(*ALL_FAKES, "yarn")
+        install_log.unlink(missing_ok=True)
+        top = env.base / "pm-move"
+        (top / "tmp").mkdir(parents=True)
+        (top / ".npmrc").write_text(pm_body[".npmrc"])
+        xdg_m = env.base / "pm-move-xdg"
+        rc, res = gate(env, node_ws("pmancmove", {"yarn.lock": "\n"}, deps), {
+            "TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(xdg_m), "FAKE_INSTALL_LOG": str(install_log),
+            "FAKE_YARN_VERSION": "4.5.0"})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        cwd = calls[0]["cwd"] if calls else ""
+        notes = " ".join(res.get("notes", []))
+        rec("a Yarn project with a .npmrc above the temporary directory only: the checkout moves to the private "
+            "directory, noted, tagged", rc == 0 and cwd.startswith(str((xdg_m / "conductor-rc-gate" / "checkouts")
+                                                                      .resolve()) + os.sep)
+            and str((top / ".npmrc").resolve()) in notes, f"rc={rc} {res.get('missing')} cwd={cwd} {notes}")
+        # An npm project with a package.json above the temporary directory and a .npmrc (npm reads no parent one,
+        # like the operator's ~/.npmrc) above the private directory: the checkout moves there, noted, tagged.
+        env.fakes(*ALL_FAKES, "npm")
+        install_log.unlink(missing_ok=True)
+        top = env.base / "pm-move-npm"
+        (top / "tmp").mkdir(parents=True)
+        (top / "package.json").write_text("{}\n")
+        xdg_n = env.base / "pm-move-npm-xdg"
+        xdg_n.mkdir()
+        (xdg_n / ".npmrc").write_text(pm_body[".npmrc"])
+        rc, res = gate(env, node_ws("pmancmovenpm", {"package-lock.json": "{}\n"}, deps), {
+            "TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(xdg_n / "c"), "FAKE_INSTALL_LOG": str(install_log)})
+        calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+        cwd = calls[0]["cwd"] if calls else ""
+        notes = " ".join(res.get("notes", []))
+        rec("an npm project with a package.json above the temporary directory and a .npmrc above the private one: "
+            "the checkout moves to the private directory, noted, tagged", rc == 0 and cwd.startswith(
+                str((xdg_n / "c" / "conductor-rc-gate" / "checkouts").resolve()) + os.sep)
+            and str((top / "package.json").resolve()) in notes, f"rc={rc} {res.get('missing')} cwd={cwd} {notes}")
         # Where the fresh checkout is made (#29): the temporary directory, as before, unless a file that would reach
         # the run is above it; then a private directory of the operator's (mode 0700) under the cache directory, so a
         # file another local user puts in a shared /tmp no longer refuses every run. Refused only when both have one.
@@ -1889,12 +1996,12 @@ def main() -> int:
         (top_c / "tmp").mkdir(parents=True)
         (top_c / "package.json").write_text("{}\n")
         xdg_c.mkdir()
-        (xdg_c / ".npmrc").write_text("\n")
+        (xdg_c / ".pnp.cjs").write_text("\n")
         rc, res, cwd = placed("where-c", {"TMPDIR": str(top_c / "tmp"), "XDG_CACHE_HOME": str(xdg_c / "c")})
         detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "tests")
         rec("files above both the temporary and the private directory: refused, naming each, before any install",
             rc == 1 and str((top_c / "package.json").resolve()) in detail
-            and str((xdg_c / ".npmrc").resolve()) in detail and not cwd, f"rc={rc} {detail!r} cwd={cwd}")
+            and str((xdg_c / ".pnp.cjs").resolve()) in detail and not cwd, f"rc={rc} {detail!r} cwd={cwd}")
         # (d) The operator's ~/.npmrc is not above a clean temporary directory, so it refuses nothing (it would
         # be above the private directory under ~/.cache).
         (env.home / ".npmrc").write_text("registry=https://registry.example/\n")
