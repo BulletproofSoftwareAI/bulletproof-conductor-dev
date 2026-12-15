@@ -326,9 +326,20 @@ commit pins and nothing of the working tree.
   `require()` and npm's script `PATH` look in every parent's `node_modules`, a parent `package.json`
   can be a Yarn workspace root (Yarn 1 would install there and ignore the committed `yarn.lock`),
   pnpm takes a parent `pnpm-workspace.yaml` as its workspace, and Yarn reads `.yarnrc` (`yarn-path`),
-  `.yarnrc.yml` and `.npmrc` from every parent (set `TMPDIR` elsewhere if one is there). One that the
+  `.yarnrc.yml` and `.npmrc` from every parent (set `TMPDIR` elsewhere if one is there). The
+  package-manager config among them (`pnpm-workspace.yaml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`) refuses
+  only a project that runs a package manager: one with a `package.json` or a Node lockfile, or whose
+  `test_command`, `build_command` or `extra_tools` names npm, npx, pnpm, yarn, corepack or bun. The
+  checkout is made in the temporary directory (`TMPDIR`, `TEMP` or `TMP`, else the system's) when
+  none of these that would reach the run is above it; else in
+  `$XDG_CACHE_HOME/conductor-rc-gate/checkouts` or `~/.cache/conductor-rc-gate/checkouts` (mode 0700,
+  owned by the user), with a note naming the file, so a file another local user puts in a shared
+  `/tmp` does not refuse every run. The run is refused only when both have one, naming the files above
+  each (or when the private directory cannot be used, noted). The check looks up to `/` wherever the
+  checkout is. One that the
   install, the tests or the build create there is refused too, and a Yarn 1 install must write
-  `node_modules/.yarn-integrity` in the checkout. A script that calls
+  `.yarn-integrity` in the checkout: in `node_modules`, or in the folder a committed `.yarnrc`'s
+  `--modules-folder` names, which must be inside the checkout (no `..` or symbolic link out of it). A script that calls
   another tool by name gets only these: list such tools (bare names, e.g. `jq`, `make`,
   `docker`) in `.conductor/rc-gate.json`'s `extra_tools`, and each is resolved and linked the
   same way (a name with a path is a config error). A test or build that exits 127 or prints
