@@ -2202,6 +2202,41 @@ def main() -> int:
         and '### If `$ARGUMENTS` starts with "rc":' in conduct and conduct.count("scripts/rc-gate.py") >= 3, "")
     rec("commands/conduct.md: a refusal never becomes a question or a pass",
         "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
+
+    # ---- the Code Hardener scan the gate reads is of the candidate commit (#33) ----
+    # The gate counts a Code Hardener scan only for the commit it tags (HEAD). The hardening loop scans before the
+    # CISO fixes, reviews, docs and state commits, so the conductor scans HEAD again after its last commit, waits,
+    # records the id, commits nothing more, and only then runs the gate. Pinned by order, not by mere presence.
+    def order(text: str, *needles: str) -> tuple[bool, str]:
+        at, pos = 0, []
+        for n in needles:
+            i = text.find(n, at)
+            if i < 0:
+                return False, f"{n!r} missing or out of order after offset {at}"
+            pos.append(i)
+            at = i + len(n)
+        return True, str(pos)
+
+    rcsec = conduct.split("## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)", 1)[-1]
+    cand = rcsec.split("```bash", 1)[0]
+    good, why = order(cand, "**Candidate scan (before every gate run, when `CODEHARDENER_URL` is set).**",
+                      "1. Commit everything the run still owes", "commit nothing",
+                      "3. Start the scan", "COMMIT=$(git rev-parse HEAD)", "**wait**", "GET /api/v1/scans/$SCAN_ID",
+                      "4. Record the scan's id as `hardening.lastScanId`", "Do not commit this write",
+                      "5. Check that `git rev-parse HEAD` still prints `$COMMIT`", "then run the gate")
+    rec("commands/conduct.md: the candidate scan commits first, then scans HEAD, waits, records lastScanId "
+        "uncommitted, and precedes the gate command", good and "scripts/rc-gate.py" in rcsec.split("```bash", 1)[1]
+        and "scripts/rc-gate.py" not in cand.split("**Candidate scan", 1)[-1], why)
+    refusal = rcsec.split("**On refusal", 1)[-1].split("**On success", 1)[0]
+    rec("commands/conduct.md: every re-run after a refusal scans the candidate again first",
+        "re-running the candidate scan and then the gate" in refusal, "")
+    rcsub = conduct.split('### If `$ARGUMENTS` starts with "rc":', 1)[-1].split("\n### ", 1)[0]
+    good, why = order(rcsub, "**Candidate scan**", "scripts/rc-gate.py")
+    rec("commands/conduct.md: `/conduct rc` runs the candidate scan before the gate", good, why)
+    step4 = phase7.split("4. **Release Candidate Gate", 1)[-1].split("\n5. ", 1)[0]
+    good, why = order(step4, "**Candidate scan**", "commit everything still owed", "scan `HEAD`", "wait",
+                      "`hardening.lastScanId`", "commit nothing more", "scripts/rc-gate.py")
+    rec("agents/conductor.md: Phase 7 scans the candidate commit before it runs the gate", good, why)
     print(f"\nRESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
