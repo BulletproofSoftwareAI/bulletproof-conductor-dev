@@ -254,7 +254,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - the tests pass with coverage recorded;
 - a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
-  `gitleaks` and `trivy`;
+  `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit
+  being tagged, so before every gate run the conductor commits what it still owes, scans `HEAD`,
+  waits for the scan and records it as `hardening.lastScanId` without another commit;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
 - no secrets finding and no open CRITICAL finding (from the attached scans, every page of Code
