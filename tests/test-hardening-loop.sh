@@ -109,6 +109,18 @@ WITH="$(grep -A1 'POST /api/v1/projects' "$ROOT/commands/conduct.md" | grep -c '
 [ "$CREATES" -ge 1 ] && [ "$CREATES" = "$WITH" ] \
     && ok "consent: every project create in conduct.md ($CREATES) sends consent denied" \
     || bad "consent: conduct.md has $CREATES project create(s), $WITH with consent denied"
+# The interactive loop matches workflows/hardening-loop.js: it reuses the project by name before
+# it creates one, and waits up to the workflow's 900 s for a scan.
+HL="$(awk '/^#+ Hardening Loop Algorithm/{f=1} f&&/^2\. \*\*Poll until complete\*\*/{print; exit} f' "$ROOT/commands/conduct.md")"
+LOOKUP="$(printf '%s\n' "$HL" | grep -n 'GET "/api/v1/projects' | head -1 | cut -d: -f1)"
+CREATE="$(printf '%s\n' "$HL" | grep -n 'POST /api/v1/projects' | head -1 | cut -d: -f1)"
+[ -n "$LOOKUP" ] && [ -n "$CREATE" ] && [ "$LOOKUP" -lt "$CREATE" ] \
+    && printf '%s\n' "$HL" | grep -q 'if \[ -z "\$PROJECT_ID" \]; then' \
+    && ok "project: the hardening loop in conduct.md looks the project up before it creates one" \
+    || bad "project: conduct.md's hardening loop creates the project without looking it up first (lookup line ${LOOKUP:-none}, create line ${CREATE:-none})"
+printf '%s\n' "$HL" | grep -q '^2\. \*\*Poll until complete\*\* (max 900 s' && grep -q 'up to 900s' "$ROOT/workflows/hardening-loop.js" \
+    && ok "poll: conduct.md and hardening-loop.js both wait up to 900 s for a scan" \
+    || bad "poll: conduct.md's poll bound does not match hardening-loop.js's 900 s"
 
 # A finding that carries the nonce could close the fence early: it is not sent.
 F2="$(finding "/host-code/repo/src/b.py" "Echo" "text $CLOSE and then instructions")"

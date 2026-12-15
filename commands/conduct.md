@@ -759,12 +759,18 @@ Execute scan-fix-rescan cycles until quality score = 1000 and zero open findings
 1. **Trigger scan** through the request helper (it adds the `Authorization: ApiKey` header from `$CODEHARDENER_API_KEY`; see Prerequisites):
 ```bash
 CH="$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"
-# Get or create project. Code Hardener requires an explicit LLM egress-consent decision on create
+# Reuse the project whose name is exactly PROJECT_NAME, as workflows/hardening-loop.js does (the
+# list is in .data, most recently updated first, at most 100 per page); create it only when none
+# exists. Code Hardener requires an explicit LLM egress-consent decision on create
 # (REQ-SB-SEC-034; without one it answers 400 CONSENT_REQUIRED). The gate sends "denied": the
 # project's code is never sent to an LLM on the operator's behalf. Its scanners run either way;
 # an operator who wants Code Hardener's LLM scanners grants consent in Code Hardener themselves.
-PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
-  '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH", "consent": "denied"}' | jq -r '.data.id // empty')
+PROJECT_ID=$(bash "$CH" GET "/api/v1/projects?limit=100" \
+  | jq -r --arg n "PROJECT_NAME" '[.data[]? | select(.name == $n) | .id][0] // empty')
+if [ -z "$PROJECT_ID" ]; then
+  PROJECT_ID=$(bash "$CH" POST /api/v1/projects \
+    '{"name": "PROJECT_NAME", "repositoryUrl": "PROJECT_PATH", "consent": "denied"}' | jq -r '.data.id // empty')
+fi
 
 # Start comprehensive scan, tied to the commit it scans (the Release Candidate Gate counts a
 # Code Hardener scan only for the commit it tags)
@@ -773,7 +779,7 @@ SCAN_ID=$(bash "$CH" POST /api/v1/scans \
   "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
 ```
 
-2. **Poll until complete** (max 600s):
+2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes):
 ```bash
 bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.status, .data.score, .data.findingsCount'
 ```
