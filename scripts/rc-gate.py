@@ -237,11 +237,13 @@ ANCESTOR_PM_FILES = ("pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml")
 # A Node package manager named in a test_command, build_command or extra_tools entry: a word of the argument (of a
 # `sh -c` string too) or the last part of a path.
 NODE_PM_WORD = re.compile(r"(?:^|[\s/;&|(`'\"])(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx)(?=$|[\s;&|)`'\"])")
-# Where the fresh checkout is made (Gate.checkout_parent): in the temporary directory TMPDIR (or TEMP, TMP) names
-# when one is set, else in $XDG_CACHE_HOME/conductor-rc-gate/checkouts or ~/.cache/conductor-rc-gate/checkouts, a
-# directory of the operator's with mode 0700, not the shared /tmp: there any local user could create one of
-# ANCESTOR_NODE_FILES above every checkout and so refuse every run. The ancestor check still walks up to the root:
-# node's require() and Yarn's config and workspace-root lookups do not stop at a private directory either.
+# Where the fresh checkout is made (Gate.checkout_parent): in the temporary directory (TMPDIR, TEMP or TMP, else
+# the system's) when none of ANCESTOR_NODE_FILES that would reach the run (Gate.blocking_ancestors) is above it;
+# else in $XDG_CACHE_HOME/conductor-rc-gate/checkouts or ~/.cache/conductor-rc-gate/checkouts, a directory of the
+# operator's with mode 0700, so a file another local user puts in a shared /tmp cannot refuse every run. The
+# private directory is only the second choice: above it is the operator's home, where a ~/.npmrc or ~/.yarnrc is
+# common. The ancestor check walks up to the root wherever the checkout is: node's require() and Yarn's config and
+# workspace-root lookups do not stop at a private directory either.
 CHECKOUT_SUBDIR = ("conductor-rc-gate", "checkouts")
 # The fixed system directories at the end of every project process's PATH.
 SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
@@ -533,6 +535,11 @@ class Gate:
         self.work = root
         self.checkout_tmp: Path | None = None
         self.ancestors_before: set[str] = set()
+        # The blocking ANCESTOR_NODE_FILES above the temporary directory when the checkout had to be made in the
+        # private directory instead (checkout_parent), named again if that one has some too.
+        self.ancestors_elsewhere: list[str] = []
+        # Files at the top of the commit being tagged (make_checkout), for runs_node_pm before the checkout exists.
+        self.committed_top: set[str] = set()
         # path -> (mode, object id) of every file written into the checkout, for recheck_tree.
         self.materialised: dict[str, tuple[str, str]] = {}
         self.object_format = "sha1"
@@ -776,14 +783,31 @@ class Gate:
         return hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest()
 
     def checkout_parent(self) -> str | None:
-        """The directory the fresh checkout is made in (CHECKOUT_SUBDIR), created with mode 0700; None for the
-        temporary directory TMPDIR, TEMP or TMP names, or when the private directory cannot be used (a note says
-        why)."""
-        if any(os.environ.get(v, "").strip() for v in ("TMPDIR", "TEMP", "TMP")) or not hasattr(os, "getuid"):
+        """The directory the fresh checkout is made in (CHECKOUT_SUBDIR): None, the temporary directory, when no
+        blocking ancestor file is above it; else the private directory, when it can be used (private_checkout_dir)
+        and has none above it. When both have some, the private one, and install_dependencies refuses naming the
+        files above each. Each switch, and a private directory that cannot be used, is a note."""
+        temp = tempfile.gettempdir()
+        dirty = self.blocking_ancestors(ancestor_node_files(Path(temp) / "rc-gate-checkout-"))
+        if not dirty:
             return None
+        private = self.private_checkout_dir()
+        if private is None:
+            return None
+        self.ancestors_elsewhere = dirty
+        if not self.blocking_ancestors(ancestor_node_files(private / "rc-gate-checkout-")):
+            self.notes.append(f"the fresh checkout was made in {private}, not the temporary directory {temp}: "
+                              f"{shown(dirty)} is above it, where node or a package manager would read it")
+        return str(private)
+
+    def private_checkout_dir(self) -> Path | None:
+        """$XDG_CACHE_HOME/conductor-rc-gate/checkouts or ~/.cache/conductor-rc-gate/checkouts, created with mode
+        0700 and owned by this user; None, with a note, when it cannot be."""
         xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
         d = (Path(xdg) if xdg else Path.home() / ".cache").joinpath(*CHECKOUT_SUBDIR)
         try:
+            if not hasattr(os, "getuid"):
+                raise OSError("the owner of a directory cannot be checked on this system")
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
             st = d.stat()
             if st.st_uid != os.getuid():
@@ -791,10 +815,10 @@ class Gate:
             if st.st_mode & 0o077:
                 d.chmod(0o700)
         except OSError as e:
-            self.notes.append(f"the fresh checkout was made in the system temporary directory: {d} could not be "
-                              f"used as a private directory ({e}); set TMPDIR to a private directory")
+            self.notes.append(f"the private checkout directory {d} could not be used ({e}), so the fresh checkout "
+                              "stays in the temporary directory")
             return None
-        return str(d)
+        return Path(os.path.realpath(d))
 
     def make_checkout(self) -> bool:
         """Write the commit being tagged into a fresh worktree outside the project, where the tests, scans and
@@ -807,19 +831,6 @@ class Gate:
         .venv/, venv/ or node_modules/ is used: install_dependencies installs into the checkout. Also creates
         the empty HOME of PROJECT_HOME."""
         assert self.commit is not None
-        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-", dir=self.checkout_parent())).resolve()
-        self.checkout_tmp = tmp
-        (tmp / "no-hooks").mkdir()
-        home = tmp / "home"
-        home.mkdir()
-        # Two files: npm refuses to load one file as both its user and its global config.
-        for name in ("npmrc-user", "npmrc-global"):
-            (home / name).write_text("", encoding="utf-8")
-        PROJECT_HOME.clear()
-        PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-                             "npm_config_userconfig": str(home / "npmrc-user"),
-                             "npm_config_globalconfig": str(home / "npmrc-global"), "PREFIX": str(home),
-                             "PYTHONNOUSERSITE": "1"})
         rc, listing = git_io(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit, errors="surrogateescape")
         fmt = (git_out(self.root, "rev-parse", "--show-object-format") or "sha1").strip()
         if rc != 0 or fmt not in ("sha1", "sha256"):
@@ -842,6 +853,20 @@ class Gate:
                              "not in the commit, so the gate could neither test nor scan it; it refuses rather than "
                              "skip them. Vendor the code into the repository, or remove the submodules")
             return False
+        self.committed_top = {path for _, _, path in entries if "/" not in path}
+        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-", dir=self.checkout_parent())).resolve()
+        self.checkout_tmp = tmp
+        (tmp / "no-hooks").mkdir()
+        home = tmp / "home"
+        home.mkdir()
+        # Two files: npm refuses to load one file as both its user and its global config.
+        for name in ("npmrc-user", "npmrc-global"):
+            (home / name).write_text("", encoding="utf-8")
+        PROJECT_HOME.clear()
+        PROJECT_HOME.update({"HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                             "npm_config_userconfig": str(home / "npmrc-user"),
+                             "npm_config_globalconfig": str(home / "npmrc-global"), "PREFIX": str(home),
+                             "PYTHONNOUSERSITE": "1"})
         work = tmp / "src"
         hooks = f"core.hooksPath={tmp / 'no-hooks'}"
         rc, out = run(["git", "-c", hooks, "-c", "core.fsmonitor=false", "worktree", "add", "--no-checkout",
@@ -1106,14 +1131,22 @@ class Gate:
                                       f"{min_cov}")
 
     def runs_node_pm(self) -> bool:
-        """Whether a Node package manager can run on the checkout: it has a package.json or a Node lockfile (the
-        gate's install, npm test), or the test_command, build_command or extra_tools name one (NODE_PM_WORD)."""
-        if any((self.work / n).is_file() for n in ("package.json", *NODE_LOCKS)):
+        """Whether a Node package manager can run on the checkout: the commit has a package.json or a Node
+        lockfile at its top (the gate's install, npm test), or the test_command, build_command or extra_tools name
+        one (NODE_PM_WORD)."""
+        if any(n in self.committed_top for n in ("package.json", *NODE_LOCKS)):
             return True
         words = [t for t in self.config.get("extra_tools") or [] if isinstance(t, str)]
         for key in ("test_command", "build_command"):
             words += [a for a in self.config.get(key) or [] if isinstance(a, str)]
         return any(NODE_PM_WORD.search(w) for w in words)
+
+    def blocking_ancestors(self, ancestors: list[str]) -> list[str]:
+        """The ancestor files (ancestor_node_files) that would reach the run: all of them for a project that runs
+        a package manager (runs_node_pm), else only those node itself reads (not ANCESTOR_PM_FILES)."""
+        if self.runs_node_pm():
+            return ancestors
+        return [p for p in ancestors if os.path.basename(p) not in ANCESTOR_PM_FILES]
 
     def _is_python(self) -> bool:
         if any((self.work / m).is_file() for m in PY_MARKERS):
@@ -1170,14 +1203,15 @@ class Gate:
         problems: list[str] = []
         ancestors = ancestor_node_files(self.work)
         self.ancestors_before = set(ancestors)
-        if not self.runs_node_pm():
-            ancestors = [p for p in ancestors if os.path.basename(p) not in ANCESTOR_PM_FILES]
+        ancestors = self.blocking_ancestors(ancestors)
         if ancestors:
-            problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work}); "
-                            "node and the package managers look in every parent directory (node_modules for "
-                            "require() and scripts' PATH, a package.json as a workspace root, .npmrc/.yarnrc config), "
-                            "so it would reach the install or the tests: remove it, or set TMPDIR to a directory "
-                            f"with none of {', '.join(ANCESTOR_NODE_FILES)} above it")
+            tried = (f", and {shown(self.ancestors_elsewhere)} is above the temporary directory it tried first"
+                     if self.ancestors_elsewhere else "")
+            problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work})"
+                            f"{tried}; node and the package managers look in every parent directory (node_modules "
+                            "for require() and scripts' PATH, a package.json as a workspace root, .npmrc/.yarnrc "
+                            "config), so it would reach the install or the tests: remove it, or set TMPDIR to a "
+                            f"directory with none of {', '.join(ANCESTOR_NODE_FILES)} above it")
         extra: dict[str, str] = {}
         for tool in self.config.get("extra_tools") or []:
             found = self.find_tool(tool)
@@ -3220,9 +3254,10 @@ def sarif_summary(path: Path) -> dict[str, Any] | None:
 def execute(gate: Gate) -> dict[str, Any]:
     if not gate.check_repo():
         return finish(gate, "refused")
+    # The config is read from the commit, and checkout_parent needs it (runs_node_pm).
+    gate.load_config()
     if not gate.make_checkout():
         return finish(gate, "refused")
-    gate.load_config()
     gate.determine_version()
     gate.prepare_evidence_dir()
     if not gate.read_timeouts():
