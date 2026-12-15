@@ -230,6 +230,19 @@ TOOL_NAME = re.compile(r"[A-Za-z0-9._+][A-Za-z0-9._+-]*")
 # .yarnrc.yml and .npmrc from every parent directory; .pnp.cjs/.pnp.js are Plug'n'Play resolvers.
 ANCESTOR_NODE_FILES = ("node_modules", "package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml",
                        ".pnp.cjs", ".pnp.js")
+# The ANCESTOR_NODE_FILES only a package manager reads, not node itself: above a project that runs no package
+# manager (Gate.runs_node_pm) they cannot reach the run. The others reach any process that starts node, which is
+# on every project process's PATH.
+ANCESTOR_PM_FILES = ("pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml")
+# A Node package manager named in a test_command, build_command or extra_tools entry: a word of the argument (of a
+# `sh -c` string too) or the last part of a path.
+NODE_PM_WORD = re.compile(r"(?:^|[\s/;&|(`'\"])(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx)(?=$|[\s;&|)`'\"])")
+# Where the fresh checkout is made (Gate.checkout_parent): in the temporary directory TMPDIR (or TEMP, TMP) names
+# when one is set, else in $XDG_CACHE_HOME/conductor-rc-gate/checkouts or ~/.cache/conductor-rc-gate/checkouts, a
+# directory of the operator's with mode 0700, not the shared /tmp: there any local user could create one of
+# ANCESTOR_NODE_FILES above every checkout and so refuse every run. The ancestor check still walks up to the root:
+# node's require() and Yarn's config and workspace-root lookups do not stop at a private directory either.
+CHECKOUT_SUBDIR = ("conductor-rc-gate", "checkouts")
 # The fixed system directories at the end of every project process's PATH.
 SYSTEM_PATH = ((os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),) if os.name == "nt"
                else ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
@@ -762,6 +775,27 @@ class Gate:
             return None
         return hashlib.new(self.object_format, b"blob %d\0" % len(data) + data).hexdigest()
 
+    def checkout_parent(self) -> str | None:
+        """The directory the fresh checkout is made in (CHECKOUT_SUBDIR), created with mode 0700; None for the
+        temporary directory TMPDIR, TEMP or TMP names, or when the private directory cannot be used (a note says
+        why)."""
+        if any(os.environ.get(v, "").strip() for v in ("TMPDIR", "TEMP", "TMP")) or not hasattr(os, "getuid"):
+            return None
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        d = (Path(xdg) if xdg else Path.home() / ".cache").joinpath(*CHECKOUT_SUBDIR)
+        try:
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = d.stat()
+            if st.st_uid != os.getuid():
+                raise OSError(f"it is owned by uid {st.st_uid}, not this user")
+            if st.st_mode & 0o077:
+                d.chmod(0o700)
+        except OSError as e:
+            self.notes.append(f"the fresh checkout was made in the system temporary directory: {d} could not be "
+                              f"used as a private directory ({e}); set TMPDIR to a private directory")
+            return None
+        return str(d)
+
     def make_checkout(self) -> bool:
         """Write the commit being tagged into a fresh worktree outside the project, where the tests, scans and
         build run: no local edit, index flag, ignored or untracked file of the project's working tree can reach
@@ -773,7 +807,7 @@ class Gate:
         .venv/, venv/ or node_modules/ is used: install_dependencies installs into the checkout. Also creates
         the empty HOME of PROJECT_HOME."""
         assert self.commit is not None
-        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-")).resolve()
+        tmp = Path(tempfile.mkdtemp(prefix="rc-gate-checkout-", dir=self.checkout_parent())).resolve()
         self.checkout_tmp = tmp
         (tmp / "no-hooks").mkdir()
         home = tmp / "home"
@@ -1071,6 +1105,16 @@ class Gate:
                 self.miss("coverage", f"{s['suite']}: coverage {s['coverage_percent']:.2f}% is below min_coverage "
                                       f"{min_cov}")
 
+    def runs_node_pm(self) -> bool:
+        """Whether a Node package manager can run on the checkout: it has a package.json or a Node lockfile (the
+        gate's install, npm test), or the test_command, build_command or extra_tools name one (NODE_PM_WORD)."""
+        if any((self.work / n).is_file() for n in ("package.json", *NODE_LOCKS)):
+            return True
+        words = [t for t in self.config.get("extra_tools") or [] if isinstance(t, str)]
+        for key in ("test_command", "build_command"):
+            words += [a for a in self.config.get(key) or [] if isinstance(a, str)]
+        return any(NODE_PM_WORD.search(w) for w in words)
+
     def _is_python(self) -> bool:
         if any((self.work / m).is_file() for m in PY_MARKERS):
             return True
@@ -1126,6 +1170,8 @@ class Gate:
         problems: list[str] = []
         ancestors = ancestor_node_files(self.work)
         self.ancestors_before = set(ancestors)
+        if not self.runs_node_pm():
+            ancestors = [p for p in ancestors if os.path.basename(p) not in ANCESTOR_PM_FILES]
         if ancestors:
             problems.append(f"{shown(ancestors)} is in a directory above the gate's fresh checkout ({self.work}); "
                             "node and the package managers look in every parent directory (node_modules for "
@@ -1331,6 +1377,7 @@ class Gate:
             self.find_tool("npx")
         self.node_pm = (manager, exe)
         env = {"CI": "true", **self.cache_env()}
+        modules = self.work / "node_modules"
         if manager == "npm":
             argv = [exe, "ci", "--no-audit", "--no-fund"]
         elif manager == "pnpm":
@@ -1342,6 +1389,10 @@ class Gate:
                 return [f"could not tell which yarn runs here (yarn --version, exit {rc}): {out.strip()[-200:]}"]
             argv = [exe, "install", "--immutable"] if int(m.group(1)) >= 2 else \
                 [exe, "install", "--frozen-lockfile", "--non-interactive"]
+            if int(m.group(1)) < 2:
+                modules, problem = yarn_modules_folder(self.work)
+                if problem:
+                    return [problem]
         ok, why = self._install_log("node", argv, env)
         if not ok:
             return [f"the dependency install ({' '.join([manager] + argv[1:])}) failed ({why}); see the install log"]
@@ -1352,13 +1403,13 @@ class Gate:
                 locked = yarn_lock_versions((self.work / "yarn.lock").read_text(encoding="utf-8"))
             except OSError:
                 locked = set()
-            unlocked = yarn_unlocked(self.work, locked)
+            unlocked = yarn_unlocked(self.work, locked, modules)
             if unlocked:
                 return [f"yarn installed {len(unlocked)} package version(s) that yarn.lock does not pin: "
                         f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
                         "does not check workspaces' package.json against the lock); run yarn install and commit "
                         "yarn.lock"]
-            moved = self._yarn_resolved_drift()
+            moved = self._yarn_resolved_drift(modules)
             if moved:
                 return [moved]
         info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
@@ -1668,23 +1719,24 @@ class Gate:
         parts += self.tool_dirs + [d for d in SYSTEM_PATH if os.path.isdir(d)]
         PROJECT_HOME["PATH"] = os.pathsep.join(parts)
 
-    def _yarn_resolved_drift(self) -> str | None:
-        """Yarn 1 records in node_modules/.yarn-integrity the lock entries it installed from (pattern -> resolved
-        URL and hash). Each must be in the committed yarn.lock with the same resolved source, or a workspace that
+    def _yarn_resolved_drift(self, modules: Path) -> str | None:
+        """Yarn 1 records in .yarn-integrity of its modules folder (node_modules, or the committed .yarnrc's
+        --modules-folder, yarn_modules_folder) the lock entries it installed from (pattern -> resolved URL and
+        hash). Each must be in the committed yarn.lock with the same resolved source, or a workspace that
         repoints a dependency to other bytes of the same name@version would install what the lock does not
         name. None when they all match. No .yarn-integrity in the checkout (yarn installed somewhere else, such
         as a workspace root above it) refuses."""
-        nm = self.work / "node_modules"
+        integrity = modules / ".yarn-integrity"
         try:
             committed = yarn_lock_resolved((self.work / "yarn.lock").read_text(encoding="utf-8"))
         except OSError:
             committed = {}
-        data = read_json(nm / ".yarn-integrity")
+        data = read_json(integrity) if inside(self.work, integrity) else None
         entries = data.get("lockfileEntries") if isinstance(data, dict) else None
         if not isinstance(entries, dict):
-            return ("yarn wrote no readable node_modules/.yarn-integrity in the checkout (it may have installed "
-                    "somewhere else, such as a workspace root above it), so the sources it installed could not be "
-                    "checked against yarn.lock")
+            return (f"yarn wrote no readable {integrity.relative_to(self.work).as_posix()} in the checkout (it may "
+                    "have installed somewhere else, such as a workspace root above it), so the sources it installed "
+                    "could not be checked against yarn.lock")
         moved = [f"{p} -> {r}" for p, r in sorted(entries.items()) if committed.get(p) != r]
         if not moved:
             return None
@@ -2583,16 +2635,67 @@ def yarn_lock_versions(text: str) -> set[tuple[str, str]]:
     return found
 
 
-def yarn_unlocked(work: Path, locked: set[tuple[str, str]]) -> list[str]:
-    """Packages installed in the checkout's node_modules directories (any depth, symlinks such as linked
-    workspaces not followed) whose directory name and version are not an entry of the lock. A package's own
-    bundled dependencies are not in a Yarn 1 lock and are skipped."""
+YARNRC_KEY = re.compile(r'"(?:[^"\\]|\\.)*"|[^\s:,"]+')
+YARNRC_VALUE = re.compile(r'\s+("(?:[^"\\]|\\.)*"|[A-Za-z/.-][^\s:,]*)\s*(?:#.*)?')
+
+
+def yarn_modules_folder(work: Path) -> tuple[Path, str | None]:
+    """Where Yarn 1 installs the checkout's packages and writes .yarn-integrity: the folder the committed .yarnrc's
+    --modules-folder names for yarn install (--install.modules-folder before --modules-folder and
+    --*.modules-folder; a relative path is from the .yarnrc's directory, the checkout), else node_modules. The
+    second item is a refusal: a setting in a form this cannot read (Yarn ignores some), more than one folder, or
+    a folder outside the checkout (through .. or a symbolic link), where Yarn would install outside it."""
+    default = work / "node_modules"
+    try:
+        text = (work / ".yarnrc").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return default, None
+    found: dict[str, list[str]] = {"*": [], "install": []}
+    for line in text.splitlines():
+        km = YARNRC_KEY.match(line)
+        if not km or line[0].isspace():
+            continue
+        try:
+            key = json.loads(km.group(0)) if km.group(0).startswith('"') else km.group(0)
+        except ValueError:
+            continue
+        cm = re.fullmatch(r"--(?:([^.]+)\.)?modules-folder", key) if isinstance(key, str) else None
+        if not cm or (cm.group(1) or "*") not in found:
+            continue
+        vm = YARNRC_VALUE.fullmatch(line, km.end())
+        try:
+            value = (json.loads(vm.group(1)) if vm.group(1).startswith('"') else vm.group(1)) if vm else None
+        except ValueError:
+            value = None
+        if not isinstance(value, str) or not value or value in ("true", "false"):
+            return default, (f"the committed .yarnrc sets the modules folder in a form the gate cannot read "
+                             f"({line.strip()!r}); write it as --modules-folder <folder in the project>")
+        found[cm.group(1) or "*"].append(os.path.normpath(os.path.join(work, value)))
+    folders = sorted(set(found["install"] or found["*"]))
+    if not folders:
+        return default, None
+    if len(folders) > 1:
+        return default, (f"the committed .yarnrc names more than one modules folder for yarn install "
+                         f"({shown(folders)}); keep one")
+    folder = Path(folders[0])
+    if not inside(work, folder):
+        return default, (f"the committed .yarnrc's modules folder {folders[0]} is outside the checkout or reached "
+                         "through a symbolic link, so Yarn 1 would install outside it; use a folder inside the "
+                         "project")
+    return folder, None
+
+
+def yarn_unlocked(work: Path, locked: set[tuple[str, str]], modules: Path | None = None) -> list[str]:
+    """Packages installed in the checkout's node_modules directories and its modules folder `modules` (any depth,
+    symlinks such as linked workspaces not followed) whose directory name and version are not an entry of the
+    lock. A package's own bundled dependencies are not in a Yarn 1 lock and are skipped."""
     out: list[str] = []
     for dirpath, dirnames, filenames in os.walk(work):
         d = Path(dirpath)
         dirnames[:] = [n for n in dirnames if n != ".git" and not (d / n).is_symlink()]
         parent = d.parent
         in_nm = parent.name == "node_modules" or (parent.name.startswith("@") and parent.parent.name == "node_modules")
+        in_nm = in_nm or parent == modules or (parent.name.startswith("@") and parent.parent == modules)
         if not in_nm or "package.json" not in filenames or d.name.startswith("."):
             continue
         try:

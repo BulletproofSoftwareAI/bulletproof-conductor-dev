@@ -924,8 +924,14 @@ def main() -> int:
         git(env, n, "commit", "-qam", "node only")
         (env.home / ".npmrc").write_text("node-options=--require /nonexistent/hook.js\n")
         env.fakes(*ALL_FAKES, "npm")
+        (env.base / "tmp-npmrchome").mkdir()
         expect_refused(env, "npm test that passes only through ~/.npmrc", n, "tests", "npm test failed",
-                       {"FAKE_NPM_EXIT": "1", "FAKE_NPM_PASS_IF_HOME_NPMRC": "1"})
+                       {"FAKE_NPM_EXIT": "1", "FAKE_NPM_PASS_IF_HOME_NPMRC": "1",
+                        "TMPDIR": str(env.base / "tmp-npmrchome")})
+        # With no TMPDIR the checkout is in the private ~/.cache/conductor-rc-gate/checkouts; the ancestor check does
+        # not stop there (Yarn reads .npmrc from every parent), so ~/.npmrc above it refuses a Node project.
+        expect_refused(env, "with no TMPDIR, a ~/.npmrc above the private checkout directory", n, "tests",
+                       str((env.home / ".npmrc").resolve()))
         (env.home / ".npmrc").unlink()
         env.fakes(*ALL_FAKES)
 
@@ -1498,14 +1504,33 @@ def main() -> int:
                 (top / "node_modules" / ".bin" / "python3").chmod(0o755)
             expect_refused(env, f"{label} in a directory above the checkout (TMPDIR below it)", make_project(
                 env, f"tn{setup}"), "tests", str((top / "node_modules").resolve()), {"TMPDIR": str(top / "tmp")})
-        # Any file node or a package manager reads from a parent directory, above the checkout: refused, naming it.
+        # Any file node or a package manager reads from a parent directory, above the checkout: refused, naming it,
+        # for a project with a package.json. Above a Python-only project, which runs no package manager, only the
+        # files node itself reads refuse (node is on every project's PATH); package-manager config does not (#28).
+        npm_pkg = {"package.json": json.dumps({"name": "anc", "version": "0.1.0", "private": True})}
         for name in ("package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs"):
             top = env.base / f"anc-{name.strip('.').replace('.', '-')}"
             (top / "tmp").mkdir(parents=True)
             (top / name).write_text("{}\n" if name == "package.json" else "\n")
-            expect_refused(env, f"a {name} in a directory above the checkout (TMPDIR below it)", make_project(
-                env, f"anc{name.strip('.').replace('.', '')}"), "tests", str((top / name).resolve()),
-                {"TMPDIR": str(top / "tmp")})
+            stem = name.strip('.').replace('.', '')
+            expect_refused(env, f"a {name} in a directory above the checkout of a project with a package.json "
+                           "(TMPDIR below it)", make_project(env, f"anc{stem}", extra=npm_pkg), "tests",
+                           str((top / name).resolve()), {"TMPDIR": str(top / "tmp")})
+            if name in ("package.json", ".pnp.cjs"):
+                expect_refused(env, f"a {name} in a directory above the checkout of a Python-only project (TMPDIR "
+                               "below it): node reads it", make_project(env, f"ancpy{stem}"), "tests",
+                               str((top / name).resolve()), {"TMPDIR": str(top / "tmp")})
+            else:
+                rc, res = gate(env, make_project(env, f"ancpy{stem}"), {"TMPDIR": str(top / "tmp")})
+                rec(f"a {name} in a directory above the checkout of a Python-only project (TMPDIR below it): no "
+                    "package manager reads it, tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+        # A Python-only project whose test_command runs a package manager still has ancestor .npmrc refused.
+        npx_cfg = {".gitignore": "cov/\n", ".conductor/rc-gate.json": json.dumps({
+            "test_command": ["sh", "-c", "npx vitest run"], "coverage_report": "cov/lcov.info"})}
+        expect_refused(env, "a .npmrc above the checkout of a Python project whose test_command runs npx",
+                       make_project(env, "ancpynpx", extra=npx_cfg), "tests",
+                       str((env.base / "anc-npmrc" / ".npmrc").resolve()),
+                       {"TMPDIR": str(env.base / "anc-npmrc" / "tmp")})
         # A test that creates one of them above the checkout: refused after the test run.
         mkanc = ("import os\n\n\ndef test_mkanc():\n    os.makedirs(os.path.join(os.path.dirname(__file__), '..', "
                  "'..', 'node_modules', 'rcg-anc-zz9'))\n")
@@ -1817,6 +1842,63 @@ def main() -> int:
                 {"TMPDIR": str(wsroot / "tmp"), "FAKE_INSTALL_LOG": str(install_log), "FAKE_YARN_VERSION": "1.22.22"})
             rec(f"{manager}: with a workspace root above the checkout, the package manager is never started",
                 not install_log.is_file(), install_log.read_text() if install_log.is_file() else "")
+        # The fresh checkout is made in a private directory of the operator's (mode 0700) under the cache directory
+        # when no TMPDIR is set, not in the shared /tmp, where any local user could refuse every run (#29); an
+        # explicit TMPDIR is still honoured.
+        env.fakes(*ALL_FAKES, "npm")
+        xdg = env.base / "xdg-cache"
+        (env.base / "tmp-explicit").mkdir()
+        for i, (label, extra_t, parent) in enumerate((
+                ("no TMPDIR: ~/.cache/conductor-rc-gate/checkouts, mode 0700", {},
+                 env.home / ".cache" / "conductor-rc-gate" / "checkouts"),
+                ("no TMPDIR, XDG_CACHE_HOME set: $XDG_CACHE_HOME/conductor-rc-gate/checkouts, mode 0700",
+                 {"XDG_CACHE_HOME": str(xdg)}, xdg / "conductor-rc-gate" / "checkouts"),
+                ("TMPDIR set: in TMPDIR", {"TMPDIR": str(env.base / "tmp-explicit")}, env.base / "tmp-explicit"))):
+            install_log.unlink(missing_ok=True)
+            rc, res = gate(env, node_ws(f"where{i}", {"package-lock.json": "{}\n"}, deps),
+                           {"FAKE_INSTALL_LOG": str(install_log), **extra_t})
+            calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+            cwd = calls[0]["cwd"] if calls else ""
+            private = "TMPDIR" in extra_t or (parent.is_dir() and parent.stat().st_mode & 0o777 == 0o700)
+            rec(f"the fresh checkout's place with {label}: tagged", rc == 0 and private
+                and cwd.startswith(str(parent.resolve()) + os.sep + "rc-gate-checkout-"),
+                f"rc={rc} {res.get('missing')} cwd={cwd} parent={parent}")
+        # Yarn 1 with a committed .yarnrc --modules-folder installs there and writes its .yarn-integrity there (#30):
+        # it is read inside the checkout; a folder outside it (.., a symbolic link) is refused before the install.
+        env.fakes(*ALL_FAKES, "yarn")
+        mf_entries = json.dumps({"lockfileEntries": {"dep@file:libs/dep": "", "lk@link:libs/lk": ""}})
+        mf_ignore = {".gitignore": "node_modules/\ndeps/\nvendor/\n"}
+        for i, (label, yarnrc, folder, ver, needle) in enumerate((
+                ("--modules-folder deps: .yarn-integrity read there", "--modules-folder deps\n", "deps", "1.0.0", None),
+                ("a quoted --install.modules-folder over --modules-folder: .yarn-integrity read there",
+                 '--modules-folder deps\n"--install.modules-folder" "./vendor/mods"\n', "vendor/mods", "1.0.0", None),
+                ("--modules-folder deps, where a version yarn.lock does not pin is installed",
+                 "--modules-folder deps\n", "deps", "1.0.1", "dep@1.0.1 (deps/dep)"),
+                ("--modules-folder deps, with a .yarn-integrity only in node_modules", "--modules-folder deps\n",
+                 "node_modules", "1.0.0", "no readable deps/.yarn-integrity"))):
+            n = node_ws(f"yarn1mf{i}", {"yarn.lock": flock, ".yarnrc": yarnrc, **mf_ignore}, deps)
+            extra_y = {"FAKE_YARN_VERSION": "1.22.22", "FAKE_PM_FILES": json.dumps({
+                f"{folder}/dep/package.json": json.dumps({"name": "dep", "version": ver}),
+                f"{folder}/.yarn-integrity": mf_entries})}
+            if needle is None:
+                rc, res = gate(env, n, extra_y)
+                rec(f"yarn 1 {label}: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+            else:
+                expect_refused(env, f"yarn 1 {label}", n, "tests", needle, extra_y)
+        for i, (label, yarnrc) in enumerate((("a .. path", "--modules-folder ../escaped\n"),
+                                             ("a committed symbolic link", "--modules-folder mods\n"))):
+            n = node_ws(f"yarn1mfout{i}", {"yarn.lock": flock, ".yarnrc": yarnrc}, deps)
+            if "mods" in yarnrc:
+                (n / "mods").symlink_to("..", target_is_directory=True)
+                git(env, n, "add", "mods")
+                git(env, n, "commit", "-qm", "link")
+            install_log.unlink(missing_ok=True)
+            expect_refused(env, f"yarn 1 --modules-folder outside the checkout through {label}", n, "tests",
+                           "outside the checkout",
+                           {"FAKE_YARN_VERSION": "1.22.22", "FAKE_INSTALL_LOG": str(install_log)})
+            calls = [json.loads(line) for line in install_log.read_text().splitlines()] if install_log.is_file() else []
+            rec(f"yarn 1 --modules-folder outside the checkout through {label}: yarn install never started",
+                not [c for c in calls if c["argv"][:1] == ["install"]], f"{calls}")
         # The project's committed .npmrc and .yarnrc are its own config and still apply; the operator's user and
         # global config never do (HOME and npm's config files are the gate's empty ones, PREFIX is its home).
         env.fakes(*ALL_FAKES, "yarn")
@@ -1921,6 +2003,22 @@ def main() -> int:
                     else:
                         expect_refused(env, f"real yarn {yver}: a committed regression in a {proto}: dependency", n,
                                        "tests", "yarn test failed", ypath)
+            # A committed .yarnrc --modules-folder: real Yarn 1 writes .yarn-integrity there, in the checkout (#30).
+            n = make_project(env, "rymodules", api=False, api_doc=False, tests=False, extra={
+                "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
+                                            "scripts": {"test": node_test},
+                                            "dependencies": {"rcg-dep-zz9": "file:libs/dep"}}),
+                "libs/dep/package.json": json.dumps({"name": "rcg-dep-zz9", "version": "1.0.0"}),
+                "libs/dep/index.js": "exports.ok = () => true;\n", ".yarnrc": "--modules-folder deps\n",
+                "test/dep.test.js": ("const test=require('node:test');const assert=require('node:assert');"
+                                     "test('dep',()=>assert.ok(require('../deps/rcg-dep-zz9').ok()));\n"),
+                "yarn.lock": head + '"rcg-dep-zz9@file:libs/dep":\n  version "1.0.0"\n',
+                ".gitignore": "deps/\nnode_modules/\ncoverage/\n"})
+            (n / "pyproject.toml").unlink()
+            git(env, n, "commit", "-qam", "node only")
+            rc, res = gate(env, n, ypath)
+            rec(f"real yarn {yver}: a committed .yarnrc --modules-folder inside the project is tagged", rc == 0,
+                f"rc={rc} {res.get('missing')}")
             n = make_project(env, "ryrepoint", api=False, api_doc=False, tests=False, extra={
                 "package.json": json.dumps({"name": "ry", "version": "0.4.0", "private": True,
                                             "workspaces": ["packages/*"], "scripts": {"test": node_test}}),
