@@ -227,16 +227,28 @@ TOOL_NAME = re.compile(r"[A-Za-z0-9._+][A-Za-z0-9._+-]*")
 # and npm's script PATH look in every parent's node_modules; a parent package.json can be a Yarn workspace root
 # (Yarn 1 then installs there, ignoring the committed yarn.lock), name a packageManager or set "type" for .js
 # files; pnpm takes a parent pnpm-workspace.yaml as its workspace root; Yarn reads .yarnrc (yarn-path),
-# .yarnrc.yml and .npmrc from every parent directory; .pnp.cjs/.pnp.js are Plug'n'Play resolvers.
+# .yarnrc.yml and .npmrc from every parent directory (PM_ANCESTOR_FILES); .pnp.cjs/.pnp.js are Plug'n'Play
+# resolvers.
 ANCESTOR_NODE_FILES = ("node_modules", "package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml",
                        ".pnp.cjs", ".pnp.js")
-# The ANCESTOR_NODE_FILES only a package manager reads, not node itself: above a project that runs no package
-# manager (Gate.runs_node_pm) they cannot reach the run. The others reach any process that starts node, which is
-# on every project process's PATH.
+# The ANCESTOR_NODE_FILES only a package manager reads, not node itself: above a project they refuse only when a
+# package manager it runs (Gate.node_managers) reads them (PM_ANCESTOR_FILES). The others reach any process that
+# starts node, which is on every project process's PATH.
 ANCESTOR_PM_FILES = ("pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml")
-# A Node package manager named in a test_command, build_command or extra_tools entry: a word of the argument (of a
-# `sh -c` string too) or the last part of a path.
-NODE_PM_WORD = re.compile(r"(?:^|[\s/;&|(`'\"])(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx)(?=$|[\s;&|)`'\"])")
+# The ANCESTOR_PM_FILES each package manager reads from a parent directory of the project (checked with npm 11,
+# pnpm 10, Yarn 1.22 and Yarn 4): npm reads only the project's .npmrc and the user and global ones; pnpm takes the
+# nearest parent pnpm-workspace.yaml as its workspace root (and then reads the .npmrc beside it), but no parent
+# .npmrc otherwise; Yarn 1 reads .npmrc and .yarnrc from every parent and follows a parent .yarnrc's yarn-path or
+# .yarnrc.yml's yarnPath; Yarn 2 and later read .yarnrc.yml from every parent. Which Yarn runs is decided only
+# when it starts (the yarn found, packageManager, those files), so a yarn project is refused all three. A package
+# manager the gate cannot tell (corepack, bun) is refused all of ANCESTOR_PM_FILES.
+PM_ANCESTOR_FILES = {"npm": (), "pnpm": ("pnpm-workspace.yaml",), "yarn": (".npmrc", ".yarnrc", ".yarnrc.yml")}
+# A Node package manager named in a test_command, build_command or extra_tools entry, or a package.json script or
+# dependency: a word of the argument (of a `sh -c` string too) or the last part of a path. The group is the name;
+# PM_OF_WORD maps it to its PM_ANCESTOR_FILES key, and a name it lacks (corepack, bun, bunx) is one that cannot be
+# told.
+NODE_PM_WORD = re.compile(r"(?:^|[\s/;&|(`'\"])(npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx)(?=$|[\s;&|)`'\"])")
+PM_OF_WORD = {"npm": "npm", "npx": "npm", "pnpm": "pnpm", "pnpx": "pnpm", "yarn": "yarn", "yarnpkg": "yarn"}
 # Where the fresh checkout is made (Gate.checkout_parent): in the temporary directory (TMPDIR, TEMP or TMP, else
 # the system's) when none of ANCESTOR_NODE_FILES that would reach the run (Gate.blocking_ancestors) is above it;
 # else in $XDG_CACHE_HOME/conductor-rc-gate/checkouts or ~/.cache/conductor-rc-gate/checkouts, a directory of the
@@ -538,7 +550,7 @@ class Gate:
         # The blocking ANCESTOR_NODE_FILES above the temporary directory when the checkout had to be made in the
         # private directory instead (checkout_parent), named again if that one has some too.
         self.ancestors_elsewhere: list[str] = []
-        # Files at the top of the commit being tagged (make_checkout), for runs_node_pm before the checkout exists.
+        # Files at the top of the commit being tagged (make_checkout), for node_managers before the checkout exists.
         self.committed_top: set[str] = set()
         # path -> (mode, object id) of every file written into the checkout, for recheck_tree.
         self.materialised: dict[str, tuple[str, str]] = {}
@@ -1130,23 +1142,47 @@ class Gate:
                 self.miss("coverage", f"{s['suite']}: coverage {s['coverage_percent']:.2f}% is below min_coverage "
                                       f"{min_cov}")
 
-    def runs_node_pm(self) -> bool:
-        """Whether a Node package manager can run on the checkout: the commit has a package.json or a Node
-        lockfile at its top (the gate's install, npm test), or the test_command, build_command or extra_tools name
-        one (NODE_PM_WORD)."""
-        if any(n in self.committed_top for n in ("package.json", *NODE_LOCKS)):
-            return True
+    def node_managers(self) -> set[str | None]:
+        """The Node package managers that can run on the checkout, read from the commit: those of the committed
+        lockfiles at its top (NODE_LOCKS), the one package.json's packageManager names, npm for a package.json
+        with neither (the gate's install and npm test), and each one a package.json script or dependency, the
+        test_command, build_command or extra_tools names (NODE_PM_WORD). None stands for one the gate cannot tell:
+        corepack or bun named, a packageManager other than npm, pnpm or yarn, or a package.json that is not a JSON
+        object."""
+        found: set[str | None] = {NODE_LOCKS[n] for n in NODE_LOCKS if n in self.committed_top}
         words = [t for t in self.config.get("extra_tools") or [] if isinstance(t, str)]
         for key in ("test_command", "build_command"):
             words += [a for a in self.config.get(key) or [] if isinstance(a, str)]
-        return any(NODE_PM_WORD.search(w) for w in words)
+        if "package.json" in self.committed_top:
+            raw = git_out(self.root, "show", f"{self.commit}:package.json")
+            try:
+                pkg = json.loads(raw) if raw is not None else None
+            except ValueError:
+                pkg = None
+            if not isinstance(pkg, dict):
+                return {None}
+            field = pkg.get("packageManager")
+            if field is not None:
+                name = field.split("@", 1)[0].strip() if isinstance(field, str) else None
+                found.add(name if name in PM_ANCESTOR_FILES else None)
+            elif not found:
+                found.add("npm")
+            scripts = pkg.get("scripts")
+            words += [s for s in (scripts.values() if isinstance(scripts, dict) else ()) if isinstance(s, str)]
+            for key in ("dependencies", "devDependencies", "optionalDependencies"):
+                deps = pkg.get(key)
+                words += list(deps) if isinstance(deps, dict) else []
+        found.update(PM_OF_WORD.get(name) for w in words for name in NODE_PM_WORD.findall(w))
+        return found
 
     def blocking_ancestors(self, ancestors: list[str]) -> list[str]:
-        """The ancestor files (ancestor_node_files) that would reach the run: all of them for a project that runs
-        a package manager (runs_node_pm), else only those node itself reads (not ANCESTOR_PM_FILES)."""
-        if self.runs_node_pm():
-            return ancestors
-        return [p for p in ancestors if os.path.basename(p) not in ANCESTOR_PM_FILES]
+        """The ancestor files (ancestor_node_files) that would reach the run: those node itself reads (not
+        ANCESTOR_PM_FILES) for every project, and those a package manager it runs (node_managers) reads from a
+        parent directory (PM_ANCESTOR_FILES; all of ANCESTOR_PM_FILES for one the gate cannot tell)."""
+        read: set[str] = set()
+        for manager in self.node_managers():
+            read.update(ANCESTOR_PM_FILES if manager is None else PM_ANCESTOR_FILES[manager])
+        return [p for p in ancestors if os.path.basename(p) not in ANCESTOR_PM_FILES or os.path.basename(p) in read]
 
     def _is_python(self) -> bool:
         if any((self.work / m).is_file() for m in PY_MARKERS):
@@ -3254,7 +3290,7 @@ def sarif_summary(path: Path) -> dict[str, Any] | None:
 def execute(gate: Gate) -> dict[str, Any]:
     if not gate.check_repo():
         return finish(gate, "refused")
-    # The config is read from the commit, and checkout_parent needs it (runs_node_pm).
+    # The config is read from the commit, and checkout_parent needs it (node_managers).
     gate.load_config()
     if not gate.make_checkout():
         return finish(gate, "refused")
