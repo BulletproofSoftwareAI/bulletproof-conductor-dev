@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **The release candidate gate can count Code Hardener's scan again (#33).** `scripts/rc-gate.py` counts a Code Hardener scan only when it records the commit being tagged, and the only scan `hardening.lastScanId` named was the hardening loop's, taken before the Phase 3 CISO fixes, the review rounds and the docs and state commits. With `CODEHARDENER_URL` set, the gate refused it every time (`scan … is of commit …, not the tagged commit …`) and fell back to local semgrep, gitleaks and trivy. `commands/conduct.md` ("Release Candidate Gate") now runs a **Candidate scan** before every gate run, the first one and each re-run after a refusal: commit everything still owed, scan `HEAD` with `commitSha` set, wait for the scan to finish, record its id as `hardening.lastScanId` with Write/Edit, and commit nothing more, so the scanned commit is the commit the gate tags. The state write stays uncommitted, which the gate's `clean_tree` check already accepts. `/conduct rc` and the Phase 7 closeout in `agents/conductor.md` run it too. The gate's commit check is unchanged and stays strict. `tests/test-rc-gate.py` pins the order of the steps.
+
 ## 1.3.1 — 2026-12-14
 
 Patch release. Mirrors conductor-kernel 0.2.15: the review budget's finding identity is no longer reported as a secret, and
