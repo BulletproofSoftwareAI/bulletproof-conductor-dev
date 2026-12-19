@@ -2,7 +2,9 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.3.2 — 2026-12-19
+
+Patch release: release candidate gate fixes (#33, #28, #29, #30) and the interactive hardening loop in `commands/conduct.md` brought in line with `workflows/hardening-loop.js`. No dependency change; still requires conductor-kernel `0.2.15` or a later 0.2.x.
 
 ### Fixed
 
@@ -12,6 +14,10 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **A local user can no longer block the gate on a shared host through `/tmp` (#29).** With `TMPDIR` unset the fresh checkout was made under `/tmp`, so anyone who created `/tmp/package.json` (or `.npmrc`, `node_modules`, ...) refused every run. The temporary directory (`TMPDIR`, `TEMP` or `TMP`, else the system's) is still the first choice. When a file that would reach the run is above it (by the #28 rules), the checkout is made instead in `$XDG_CACHE_HOME/conductor-rc-gate/checkouts` or `~/.cache/conductor-rc-gate/checkouts`, created with mode 0700 and checked to belong to the user, and a note names the file. The location is chosen before the checkout is made, so no checkout is made twice. The run is refused only when both locations have such a file, naming the files above each, or when the private directory cannot be used (a note says why). The private directory is the fallback, not the default, because the operator's home is above it: a `~/.npmrc` (registry auth), `~/.yarnrc`, `~/package.json` or `~/node_modules` there would otherwise refuse every Node project. The ancestor check still walks up to `/` wherever the checkout is, because node's `require()` and Yarn's `.npmrc`/`.yarnrc` and workspace-root lookups do too. `.conductor/rc-gate.json` is now read before the checkout is made (it decides which files count).
 - **A Yarn 1 project with a committed `.yarnrc` `--modules-folder` is no longer refused (#30).** Yarn 1 writes `.yarn-integrity` into that folder, not `node_modules`. The gate now reads `--modules-folder`, `--*.modules-folder` and `--install.modules-folder` (which wins) from the committed `.yarnrc`, resolved from the checkout, and checks the `.yarn-integrity` and the installed versions there. A folder outside the checkout (through `..`, an absolute path or a committed symbolic link), more than one folder, or a value the gate cannot read (Yarn silently ignores some) is refused before the install runs. `tests/test-rc-gate.py` covers these with the stand-in yarn, and with real Yarn 1 where it is installed.
 - **The interactive hardening loop in `commands/conduct.md` matches `workflows/hardening-loop.js`.** It created the Code Hardener project with a `POST` on every iteration and polled a scan for at most 600 s. It now reuses the project whose name matches (`GET /api/v1/projects?limit=100`, an exact name match in `.data`) and creates one, still with `"consent": "denied"`, only when none exists. It waits up to 900 s for a scan, as the workflow does. `tests/test-hardening-loop.sh` pins the lookup before the create and the 900 s bound.
+
+### Changed
+
+- **Version 1.3.1 -> 1.3.2** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ## 1.3.1 — 2026-12-14
 
