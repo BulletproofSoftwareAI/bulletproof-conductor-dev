@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""test-review-escalation-prose.py - the conductor's escalation and backlog steps match the kernel.
+
+agents/conductor.md (REVIEW BUDGET) tells the conductor what to do when conductor-kernel's
+review-budget.py escalates a gate at its cap (efficiency proposal P1) and how to batch the review
+backlog before the Phase-4 exit (P2). This suite checks both halves of that contract:
+
+  1. Prose: the attended and unattended handling, the recorded answer, the backlog check before
+     the Phase-4 exit, and the rule that only counted findings are re-dispatched.
+  2. Commands: with CONDUCTOR_KERNEL_ROOT pointing at a kernel checkout, the `answer` and
+     `backlog check` commands exactly as agents/conductor.md writes them (placeholders filled)
+     run against a state the kernel escalated, and do what the prose says.
+
+Without a kernel checkout the command cases are skipped, unless REVIEW_BUDGET_REQUIRE_KERNEL=1
+(CI, next to the pinned kernel), where they fail instead. Negative control: the 1.3.2
+agents/conductor.md (AGENT_FILE=<path>) fails the prose cases, and the 0.2.15 kernel fails the
+command cases (no ESCALATE line, no answer or backlog subcommand).
+Usage: python3 tests/test-review-escalation-prose.py      Exit 0 = all pass.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AGENT = os.environ.get("AGENT_FILE") or os.path.join(ROOT, "agents", "conductor.md")
+KERNEL = os.environ.get("CONDUCTOR_KERNEL_ROOT")
+REQUIRE = os.environ.get("REVIEW_BUDGET_REQUIRE_KERNEL") == "1"
+PASS = FAIL = SKIP = 0
+
+
+def check(cond, msg, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"PASS {msg}")
+    else:
+        FAIL += 1
+        print(f"FAIL {msg}")
+        if detail:
+            print(f"     {detail[:600]}")
+
+
+with open(AGENT, encoding="utf-8") as f:
+    raw = f.read()
+text = re.sub(r"\s+", " ", raw)
+
+# 1. Prose ----------------------------------------------------------------------------------------
+for sentence, what in (
+        ("write every finding the reviewer reported, each with the severity the reviewer gave it (never lower one)",
+         "every finding is recorded with the reviewer's severity"),
+        ("MEDIUM, LOW and INFO findings go to the review backlog (a `BACKLOG: BL-n, ...` line) and are never a reason to re-dispatch",
+         "backlog findings are never re-dispatched"),
+        ("Re-dispatch the producing agent with exactly the findings the round counted (never the `BACKLOG:` ones)",
+         "REVISE re-dispatches only the counted findings"),
+        ("- **Attended run:** ask the operator with AskUserQuestion: the `ESCALATE:` text as the question, one option per `OPTIONS:` entry",
+         "an attended escalation is asked with the kernel's options"),
+        ("After a STOP the only option is `stop_run`", "a STOP is never reopened"),
+        ("- **Unattended run:** ask nobody and do not run `answer` (it refuses there): the decision line stands.",
+         "an unattended escalation asks nobody"),
+        ("Before writing the Phase-4 exit (before documentation, supply chain and deployment), run `backlog check`.",
+         "the backlog check runs before the Phase-4 exit"),
+        ("The Phase-4 exit waits until the check prints `REVIEW-BACKLOG: CLEAR`, with one batch per exit",
+         "the Phase-4 exit waits for CLEAR, one batch per exit"),
+        ("in an unattended run what it left open (including what the batch's own review reported) is listed as open items in the final report",
+         "an unattended run never hangs on the backlog"),
+        ("an operator's answer never stands in for it", "an operator answer is never a gate verdict"),
+        ("The command passes each file's text as one argument, so nothing in it (the question quotes reviewer finding ids) is ever run by the shell.",
+         "operator text reaches the command as files, never as shell source"),
+        ("**A budget decision is not a gate verdict.**", "a budget decision never writes a gate verdict")):
+    check(sentence in text, f"prose: {what}")
+
+# 2. Commands -------------------------------------------------------------------------------------
+script = os.path.join(KERNEL, "scripts", "review-budget.py") if KERNEL else ""
+if not (script and os.path.isfile(script)):
+    if REQUIRE:
+        check(False, "commands: CONDUCTOR_KERNEL_ROOT must name a kernel checkout with scripts/review-budget.py")
+    else:
+        SKIP += 1
+        print("SKIP commands: set CONDUCTOR_KERNEL_ROOT to a kernel checkout to run them")
+else:
+    blocks = re.findall(r"```bash\n(.*?)```", raw, re.S)
+    answer_cmd = next((b for b in blocks if " answer --state" in b), "")
+    backlog_cmd = next((b for b in blocks if " backlog check --state" in b), "")
+    check(answer_cmd and backlog_cmd, "commands: agents/conductor.md has the answer and backlog check commands")
+    d = tempfile.mkdtemp(prefix="review-escalation-prose.")
+    try:
+        state = os.path.join(d, "conductor-state.json")
+        with open(state, "w") as f:
+            json.dump({"project_name": "fixture", "tier": "STANDARD"}, f)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CONDUCTOR_REVIEW_")
+               and k != "CONDUCTOR_UNATTENDED"}
+        env["CONDUCTOR_KERNEL_ROOT"] = KERNEL
+        env["CONDUCTOR_AUDIT_SUBSTRATE_CONFIG"] = os.path.join(d, "no-audit-config.json")
+        ff = os.path.join(d, "f.json")
+        with open(ff, "w") as f:
+            json.dump([{"id": "HIGH-1", "severity": "HIGH", "category": "design"},
+                       {"id": "LOW-1", "severity": "LOW", "category": "docs"}], f)
+        out = ""
+        for _ in range(2):
+            r = subprocess.run([sys.executable, script, "round", "--state", state, "--phase", "2", "--gate",
+                                "post_architect", "--reviewer", "conductor-kernel:critic", "--findings", ff],
+                               capture_output=True, text=True, env=env, cwd=d, timeout=60)
+            out = r.stdout
+        esc = next((x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ESCALATION-ID: ")), "")
+        check(r.returncode == 11 and esc and "BACKLOG: BL-1" in out,
+              "commands: the kernel escalates the capped gate and backlogs the LOW finding", out + r.stderr)
+
+        def run(block, **fill):
+            cmd = block
+            for k, v in fill.items():
+                cmd = cmd.replace(k, v)
+            return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=d, timeout=60)
+        r = run(backlog_cmd)
+        check(r.returncode == 10 and r.stdout.startswith("REVIEW-BACKLOG: OPEN"),
+              "commands: backlog check as written is OPEN while BL-1 is open", r.stdout + r.stderr)
+        cache = os.path.join(d, ".conductor-cache")
+        os.makedirs(cache, exist_ok=True)
+        hostile = "Yes, one more round. It's fine'; touch PWNED-1; ' $(touch PWNED-2) `touch PWNED-3`"
+        with open(os.path.join(cache, "escalation-words.txt"), "w") as f:
+            f.write(hostile)
+        with open(os.path.join(cache, "escalation-question.txt"), "w") as f:
+            f.write("Authorize one more round for x'; touch PWNED-4; '?")
+        r = run(answer_cmd, **{"<ESC-n>": esc or "ESC-1",
+                               "<accept_open_items | authorize_extra_round | stop_run>": "authorize_extra_round"})
+        with open(state) as f:
+            auths = (json.load(f).get("review_budget") or {}).get("authorizations") or []
+        check(r.returncode == 0 and "REVIEW-BUDGET: ANSWERED" in r.stdout
+              and auths and auths[-1].get("operator_verbatim") == hostile,
+              "commands: the answer command as written records the operator's words verbatim", r.stdout + r.stderr)
+        check(not [x for x in os.listdir(d) if x.startswith("PWNED")],
+              "commands: quotes, $( ) and backticks in the operator's words or the question never run",
+              str(os.listdir(d)))
+        env["CONDUCTOR_UNATTENDED"] = "1"
+        r = run(answer_cmd, **{"<ESC-n>": esc or "ESC-1", "<accept_open_items | authorize_extra_round | stop_run>": "stop_run"})
+        check(r.returncode == 2, "commands: the same command refuses in an unattended run", r.stdout + r.stderr)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+print(f"\nreview-escalation-prose: {PASS} passed, {FAIL} failed, {SKIP} skipped")
+sys.exit(1 if FAIL else 0)

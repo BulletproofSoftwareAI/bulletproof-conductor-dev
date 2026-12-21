@@ -416,6 +416,11 @@ jobs:
           CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
           REVIEW_BUDGET_REQUIRE_KERNEL: "1"
         run: python3 tests/test-review-budget-state.py
+      - name: The conductor's escalation and backlog commands work against the pinned kernel
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
+          REVIEW_BUDGET_REQUIRE_KERNEL: "1"
+        run: python3 tests/test-review-escalation-prose.py
       - name: Gate contract consistency check
         # STRICT=1 with kernel and dev REQUIRED: both checkouts are present, so a
         # SKIP over them means something moved, and that is a failure. The
