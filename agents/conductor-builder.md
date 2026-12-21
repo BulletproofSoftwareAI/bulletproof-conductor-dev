@@ -72,7 +72,8 @@ The test plan is test code, written before the implementation.
 2. For every security rule in the spec's **Security and failure modes** section, write a negative test that asserts the unsafe input is refused or the failure path fails closed.
 3. Run the tests before implementing. Each should fail for the expected reason (red). A test that already passes is allowed only when existing code already meets the criterion: record which code meets it and how the test exercises it.
 4. Implement until the tests pass (green). Do not commit a red state: each test is committed with the task that makes it pass (Rule 2's atomic commit for that task), and that commit's Verification section names the tests written first, the assertions that failed before the implementation, and, for a test that passed from the start, the existing code that meets it.
-5. Never weaken, skip or delete a tests-as-plan test yourself. If one contradicts the spec, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor, and change it only when a later dispatch names the approved change. The spec, not the test, decides. Until then the feature stays incomplete.
+5. Never weaken, skip or delete a tests-as-plan test yourself. If one contradicts the spec, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor, and change it only when a later dispatch names the approved change. The spec, not the test, decides. Until then the feature stays incomplete: do not commit its red tests or partial code, list those files in your report so the next dispatch picks them up, and treat this stop as the one exception to Session End's "all changes committed".
+6. Write negative tests so they can run against a configurable target with test credentials only, so QA can run them against disposable service state.
 
 ---
 
@@ -447,7 +448,7 @@ Combined mode for Trivial/Minor tier tasks with high confidence. Plans and imple
 
 ### Protocol
 
-1. **Quick Analysis**: Assess scope, identify files to modify, confirm approach. With no architect spec, derive the acceptance criteria and the security rules here; if a security-critical rule cannot be derived with confidence, split back (below). Write the derived criteria and rules into the handoff so QA can check the tests against them.
+1. **Quick Analysis** (30 seconds max): Assess scope, identify files to modify, confirm approach. With no architect spec, derive the acceptance criteria and the security rules here; if a security-critical rule cannot be derived with confidence, split back (below). Write the derived criteria and rules into the handoff so QA can check the tests against them.
 2. **Tests as plan**: follow the shared **TESTS AS PLAN** section before writing implementation code.
 3. **Mini-Plan** (inline, not presented): Mental model of steps, not a full plan document
 4. **Implement**: Execute each step, following ALL implement-only rules (BRD verification, anti-placeholder, atomic commits, testing)
@@ -455,7 +456,7 @@ Combined mode for Trivial/Minor tier tasks with high confidence. Plans and imple
 
 ### Constraints
 
-- Only for tasks that touch <= 5 files
+- Only for tasks that touch <= 5 files (test files written under TESTS AS PLAN do not count)
 - Only when confidence >= 0.85 (or >= 0.70 for TRIVIAL tier)
 - Must still follow ALL anti-placeholder and BRD verification rules
 - Must still create atomic commits
