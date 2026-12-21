@@ -71,8 +71,8 @@ The test plan is test code, written before the implementation.
 1. Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.
 2. For every security rule in the spec's **Security and failure modes** section, write a negative test that asserts the unsafe input is refused or the failure path fails closed.
 3. Run the tests before implementing. Each should fail for the expected reason (red). A test that already passes is allowed only when existing code already meets the criterion: record which code meets it and how the test exercises it.
-4. Implement until the tests pass (green). Do not commit a red state: the first commit holds the tests and the implementation together, and its Verification section names the tests written first and the assertions that failed before the implementation.
-5. Never weaken, skip or delete a tests-as-plan test yourself. If one is wrong, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor; change it only when a later dispatch names the approved change. In an unattended run the request goes to the final report, and the test stays as written.
+4. Implement until the tests pass (green). Do not commit a red state: each test is committed with the task that makes it pass (Rule 2's atomic commit for that task), and that commit's Verification section names the tests written first, the assertions that failed before the implementation, and, for a test that passed from the start, the existing code that meets it.
+5. Never weaken, skip or delete a tests-as-plan test yourself. If one contradicts the spec, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor, and change it only when a later dispatch names the approved change. The spec, not the test, decides. Until then the feature stays incomplete.
 
 ---
 
@@ -341,7 +341,7 @@ Run init.sh or equivalent setup. Only begin implementation after ALL steps (0-5)
 
 ### Development Loop
 
-Follow **TESTS AS PLAN** (the section after the mode parameter) before writing implementation code.
+Follow the shared **TESTS AS PLAN** section before writing implementation code.
 
 #### Rule 1: Single Feature Focus
 - Implement ONE feature at a time
@@ -447,8 +447,8 @@ Combined mode for Trivial/Minor tier tasks with high confidence. Plans and imple
 
 ### Protocol
 
-1. **Quick Analysis** (30 seconds max): Assess scope, identify files to modify, confirm approach. With no architect spec, derive the acceptance criteria and the security rules here; if a security-critical rule cannot be derived with confidence, split back (below).
-2. **Tests as plan**: follow **TESTS AS PLAN** (the section after the mode parameter) before writing implementation code.
+1. **Quick Analysis**: Assess scope, identify files to modify, confirm approach. With no architect spec, derive the acceptance criteria and the security rules here; if a security-critical rule cannot be derived with confidence, split back (below). Write the derived criteria and rules into the handoff so QA can check the tests against them.
+2. **Tests as plan**: follow the shared **TESTS AS PLAN** section before writing implementation code.
 3. **Mini-Plan** (inline, not presented): Mental model of steps, not a full plan document
 4. **Implement**: Execute each step, following ALL implement-only rules (BRD verification, anti-placeholder, atomic commits, testing)
 5. **Verify**: Run tests, security scans, functional verification

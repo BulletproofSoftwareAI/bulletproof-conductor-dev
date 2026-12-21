@@ -69,20 +69,24 @@ RULES = {
     ],
     ("conductor-builder.md", "TESTS AS PLAN (implement-only and plan-and-implement)"): [
         "Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.",
-        "write a negative test that asserts the unsafe input is refused or the failure path fails closed.",
-        "Each should fail for the expected reason (red).",
+        "2. For every security rule in the spec's **Security and failure modes** section, write a negative test that asserts the unsafe input is refused or the failure path fails closed.",
+        "3. Run the tests before implementing. Each should fail for the expected reason (red).",
         "Do not commit a red state:",
         "Never weaken, skip or delete a tests-as-plan test yourself.",
         "`TEST CHANGE REQUESTED: <test> - <reason>`",
-        "In an unattended run the request goes to the final report, and the test stays as written.",
+        "The spec, not the test, decides. Until then the feature stays incomplete.",
+        "each test is committed with the task that makes it pass (Rule 2's atomic commit for that task)",
     ],
     ("conductor-qa.md", "2a. Reviewing Tests as Plan"): [
-        "Every acceptance criterion in the spec maps to at least one test that asserts its observable result.",
-        "has a negative test that asserts the unsafe input is refused or the failure path fails closed.",
-        "in a disposable copy of the candidate commit (a separate `git worktree` or a copied directory), never in the checkout under review.",
-        "Never stage or commit in the copy, and remove the copy when done.",
-        "confirm the checkout under review is unchanged",
-        "is a **HIGH** finding (vacuous test) when the forbidden outcome actually happened in the copy",
+        "- Every acceptance criterion in the spec maps to at least one test that asserts its observable result.",
+        "- Every security rule in the spec's **Security and failure modes** section has a negative test that asserts the unsafe input is refused or the failure path fails closed.",
+        "- Check each negative test against its guard in a disposable copy of the candidate commit (a separate `git worktree` or a copied directory), never in the checkout under review.",
+        "A test run with a guard disabled must use disposable service state and test credentials only; when that is not available, record the check as unverified instead of running it.",
+        "Then disable or mutate the guard and run the test again. Never stage or commit in the copy, and remove the copy when done.",
+        "after it, confirm all three are unchanged. If they are not, stop and report a CRITICAL finding.",
+        "- With the guard disabled, the test's own assertion must fail. A negative test that stays green while the forbidden outcome happened (the unsafe input was accepted) is a **HIGH** finding (vacuous test).",
+        "record the check as inconclusive, not as passed.",
+        "- A HIGH finding here blocks QA sign-off like any other HIGH finding.",
     ],
 }
 
@@ -97,8 +101,8 @@ def run_cases(texts):
     for mode in ("## MODE 2: IMPLEMENT-ONLY", "## MODE 3: PLAN-AND-IMPLEMENT"):
         body = section(builder, mode[3:])
         results.append((f"conductor-builder.md: {mode[3:]} loads TESTS AS PLAN before implementation code",
-                        "follow **TESTS AS PLAN** (the section after the mode parameter) before writing implementation code"
-                        in body.replace("Follow **", "follow **"), ""))
+                        "follow the shared **TESTS AS PLAN** section before writing implementation code"
+                        in body.replace("Follow the shared", "follow the shared"), ""))
     results.append(("conductor-builder.md: the mode rule loads the shared section in both implementing modes",
                     "load it in implement-only and plan-and-implement mode" in re.sub(r"\s+", " ", builder), ""))
     arch = texts["conductor-architect.md"]
@@ -111,13 +115,24 @@ def run_cases(texts):
 texts = {n: read(n) for n in ("conductor-architect.md", "conductor-builder.md", "conductor-qa.md")}
 for msg, ok, detail in run_cases(texts):
     check(ok, msg, detail)
+conductor = re.sub(r"\s+", " ", read("conductor.md"))
+check("Only when QA finds the test contradicts the spec, re-dispatch the builder naming the approved change;" in conductor
+      and "never weakened to pass" in conductor,
+      "conductor.md: a TEST CHANGE REQUESTED is decided by QA against the spec, never by weakening the test")
 
-# Self-check: reversing one obligation must fail the suite.
-reversed_texts = dict(texts)
-reversed_texts["conductor-qa.md"] = texts["conductor-qa.md"].replace(
-    "never in the checkout under review", "or in the checkout under review")
-check(any(not ok for _, ok, _ in run_cases(reversed_texts)),
-      "self-check: allowing the guard check in the checkout under review fails the suite")
+# Self-checks: weakening one obligation must fail exactly the case that holds it.
+baseline = {msg: ok for msg, ok, _ in run_cases(texts)}
+for name, old, new, case in (
+        ("conductor-qa.md", "never in the checkout under review", "or in the checkout under review", "conductor-qa.md:"),
+        ("conductor-qa.md", "Then disable or mutate the guard and run the test again. ", "", "conductor-qa.md:"),
+        ("conductor-builder.md", "2. For every security rule", "2. For one security rule", "conductor-builder.md: 'TESTS"),
+        ("conductor-builder.md", "Never weaken, skip or delete", "Try not to weaken, skip or delete", "conductor-builder.md: 'TESTS")):
+    weakened = dict(texts)
+    weakened[name] = texts[name].replace(old, new)
+    after = {msg: ok for msg, ok, _ in run_cases(weakened)}
+    flipped = [m for m in after if m.startswith(case) and baseline.get(m) and not after[m]]
+    check(weakened[name] != texts[name] and flipped,
+          f"self-check: {name} with '{old.strip()[:40]}' weakened fails its case")
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

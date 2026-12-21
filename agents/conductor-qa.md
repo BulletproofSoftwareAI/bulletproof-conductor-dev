@@ -1003,9 +1003,11 @@ The implementer wrote the acceptance tests before the implementation. Review tha
 
 - Every acceptance criterion in the spec maps to at least one test that asserts its observable result.
 - Every security rule in the spec's **Security and failure modes** section has a negative test that asserts the unsafe input is refused or the failure path fails closed.
-- Check each negative test against its guard in a disposable copy of the candidate commit (a separate `git worktree` or a copied directory), never in the checkout under review. In the copy: run the test and confirm it passes (if it does not, report that and skip the check); disable or mutate the guard; run the test again. Never stage or commit in the copy, and remove the copy when done.
-- After the check, confirm the checkout under review is unchanged (`git status --porcelain` shows what it showed before). If it is not, stop and report a CRITICAL finding.
-- A negative test that stays green with its guard disabled is a **HIGH** finding (vacuous test) when the forbidden outcome actually happened in the copy (the unsafe input was accepted). If another independent guard still blocked it, disable both before deciding, or record the test as covered by defence in depth.
+- With no architect spec (plan-and-implement mode), use the criteria and security rules the builder wrote into its handoff.
+- Check each negative test against its guard in a disposable copy of the candidate commit (a separate `git worktree` or a copied directory), never in the checkout under review. A test run with a guard disabled must use disposable service state and test credentials only; when that is not available, record the check as unverified instead of running it. In the copy, run the test and confirm it passes (a negative test that fails on the candidate commit is a HIGH finding; skip the guard check for it). Then disable or mutate the guard and run the test again. Never stage or commit in the copy, and remove the copy when done.
+- Before the check, record the checkout's `git rev-parse HEAD`, `git diff` and `git diff --cached`; after it, confirm all three are unchanged. If they are not, stop and report a CRITICAL finding.
+- With the guard disabled, the test's own assertion must fail. A negative test that stays green while the forbidden outcome happened (the unsafe input was accepted) is a **HIGH** finding (vacuous test). If the forbidden outcome did not happen (another guard still blocked it), or the run failed before the assertion (setup or build error), record the check as inconclusive, not as passed.
+- A HIGH finding here blocks QA sign-off like any other HIGH finding.
 
 ### 3. MANDATORY: Comprehensive Link Testing
 

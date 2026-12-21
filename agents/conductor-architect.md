@@ -551,10 +551,6 @@ Security rules (each one testable):
 |----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
 | [field] | [who writes it] | [who reads it] | [type] | [refused / default] | [refused with error] | [e.g. browser to API] |
 
-- [List any auth requirements]
-- [List any data protection needs]
-- [List any input sanitization requirements]
-
 ## Implementation Files
 
 | File | Purpose | Changes Needed |
@@ -706,13 +702,15 @@ interface ScanResult {
 ## Security and failure modes
 
 Security rules:
-- A scan target that is not a hostname, IP address or image reference is refused before the scanner runs.
+- A scan target that is not an image reference or a path inside the project is refused before the scanner runs.
 - The scanner's output is parsed as data and never executed or rendered as HTML.
 
 | Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
 |----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
 | `target` | user (scan form) | TrivyScanner.scan | string | refused: "Invalid scan target" | refused: "Invalid scan target" | browser to API, API to scanner process |
 | `options.severity` | user (scan form) | TrivyScanner.scan | list of severities | all severities | refused with a validation error | browser to API |
+| `options.format` | user (scan form) | TrivyScanner.scan | json, sarif or table | json | refused with a validation error | browser to API |
+| `options.timeout` | user (scan form) | TrivyScanner.scan | seconds, 1-600 | 300 | refused with a validation error | browser to API, API to scanner process |
 
 ### Error Handling
 
