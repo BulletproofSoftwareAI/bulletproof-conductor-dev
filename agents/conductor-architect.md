@@ -295,23 +295,23 @@ For a feature with 5 pages, you create 5 spec files, NOT one spec mentioning 5 p
 
 For a project with 27 tool integrations, you create 27 integration spec files.
 
-### Interface level and security/failure modes (P7)
+### 3.2.1 Interface Level and Security and Failure Modes
 
-Keep every architecture document at the interface level.
+Every feature and integration spec stays at the interface level:
 
 - Define the contracts between callers and the modules they use.
 - Specify the data shapes each interface accepts and returns.
 - Identify module and file boundaries and what each is responsible for.
-- Write each acceptance criterion so the implementer can turn it directly into a test.
-  State the input or action and the observable result.
+- Write each acceptance criterion so the implementer can turn it directly into a test: state the input or action and the observable result.
 
 Leave implementation code and step-by-step code design to the implementer.
 
-Every architecture document must include a **Security and failure modes** section.
-State the security rules there. Add one row for each new field or input, using these columns.
+Every feature and integration spec has a **Security and failure modes** section: the security rules the feature must enforce, and one row for each new field or input in this table. A spec that adds no field or input says so in one line.
 
 | Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
 |----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+
+The implementer writes a negative test for every security rule listed there, so state each rule as something a test can check (for example "a target outside the allowed hosts is refused with an error").
 
 ### 3.3 Specification Template (MANDATORY)
 
@@ -544,7 +544,12 @@ As a [user type], I want to [action] so that [benefit].
 
 ## Security and failure modes
 
-[Include the field and input table from P7.]
+Security rules (each one testable):
+- [Rule, e.g. "an unauthenticated request is refused with 401"]
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+| [field] | [who writes it] | [who reads it] | [type] | [refused / default] | [refused with error] | [e.g. browser to API] |
 
 - [List any auth requirements]
 - [List any data protection needs]
@@ -700,7 +705,14 @@ interface ScanResult {
 
 ## Security and failure modes
 
-[List the security rules and include the field and input table from P7.]
+Security rules:
+- A scan target that is not a hostname, IP address or image reference is refused before the scanner runs.
+- The scanner's output is parsed as data and never executed or rendered as HTML.
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+| `target` | user (scan form) | TrivyScanner.scan | string | refused: "Invalid scan target" | refused: "Invalid scan target" | browser to API, API to scanner process |
+| `options.severity` | user (scan form) | TrivyScanner.scan | list of severities | all severities | refused with a validation error | browser to API |
 
 ### Error Handling
 

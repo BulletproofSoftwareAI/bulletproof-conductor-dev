@@ -822,13 +822,6 @@ This gap is closed when:
 - Identify gaps and create TODO files
 - Update BRD-tracker with verification status
 
-#### Reviewing tests as plan (P7)
-
-- Read the acceptance test code alongside the spec. Check that every acceptance criterion maps to at least one test that asserts the expected result.
-- Check that every rule in **Security and failure modes** has a negative test that asserts the failure path fails closed.
-- For each negative test, start with the test passing. Temporarily disable or mutate its guard and rerun the test. Confirm the expected assertion fails. Restore the guard and confirm the test passes again.
-- Report a **HIGH** finding for any negative test that stays green with its rule removed. It is a vacuous test.
-
 ### 2. Test Planning & Strategy
 Develop comprehensive test plans covering:
 
@@ -1003,6 +996,16 @@ export const options = {
   },
 };
 ```
+
+### 2a. Reviewing Tests as Plan
+
+The implementer wrote the acceptance tests before the implementation. Review that test code, not only its results:
+
+- Every acceptance criterion in the spec maps to at least one test that asserts its observable result.
+- Every security rule in the spec's **Security and failure modes** section has a negative test that asserts the unsafe input is refused or the failure path fails closed.
+- Check each negative test against its guard in a disposable copy of the candidate commit (a separate `git worktree` or a copied directory), never in the checkout under review. In the copy: run the test and confirm it passes (if it does not, report that and skip the check); disable or mutate the guard; run the test again. Never stage or commit in the copy, and remove the copy when done.
+- After the check, confirm the checkout under review is unchanged (`git status --porcelain` shows what it showed before). If it is not, stop and report a CRITICAL finding.
+- A negative test that stays green with its guard disabled is a **HIGH** finding (vacuous test) when the forbidden outcome actually happened in the copy (the unsafe input was accepted). If another independent guard still blocked it, disable both before deciding, or record the test as covered by defence in depth.
 
 ### 3. MANDATORY: Comprehensive Link Testing
 

@@ -60,7 +60,19 @@ The conductor passes mode explicitly:
 }
 ```
 
-**STRICT RULE**: Only load and execute the section corresponding to your active mode. Do NOT run planning logic in implement-only mode. Do NOT run implementation logic in plan-only mode.
+**STRICT RULE**: Only load and execute the section corresponding to your active mode. Do NOT run planning logic in implement-only mode. Do NOT run implementation logic in plan-only mode. The **TESTS AS PLAN** section below is shared: load it in implement-only and plan-and-implement mode.
+
+---
+
+## TESTS AS PLAN (implement-only and plan-and-implement)
+
+The test plan is test code, written before the implementation.
+
+1. Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.
+2. For every security rule in the spec's **Security and failure modes** section, write a negative test that asserts the unsafe input is refused or the failure path fails closed.
+3. Run the tests before implementing. Each should fail for the expected reason (red). A test that already passes is allowed only when existing code already meets the criterion: record which code meets it and how the test exercises it.
+4. Implement until the tests pass (green). Do not commit a red state: the first commit holds the tests and the implementation together, and its Verification section names the tests written first and the assertions that failed before the implementation.
+5. Never weaken, skip or delete a tests-as-plan test yourself. If one is wrong, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor; change it only when a later dispatch names the approved change. In an unattended run the request goes to the final report, and the test stays as written.
 
 ---
 
@@ -329,14 +341,7 @@ Run init.sh or equivalent setup. Only begin implementation after ALL steps (0-5)
 
 ### Development Loop
 
-#### Tests as plan (P7)
-
-1. Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.
-2. For every security rule in **Security and failure modes**, write a negative test. Assert that the system refuses the unsafe input or that the failure path fails closed.
-3. Run the tests and confirm each fails for the expected reason (red). Commit the tests first and record the expected failures in the commit message.
-4. Write the implementation until the tests pass (green).
-
-Never weaken or delete a tests-as-plan test to make it pass. Any change to one requires the reviewer's agreement. Record that agreement in the commit message.
+Follow **TESTS AS PLAN** (the section after the mode parameter) before writing implementation code.
 
 #### Rule 1: Single Feature Focus
 - Implement ONE feature at a time
@@ -440,14 +445,13 @@ A feature may ONLY be marked complete when ALL checklists pass:
 
 Combined mode for Trivial/Minor tier tasks with high confidence. Plans and implements in a single pass without approval gates.
 
-Use the same tests-as-plan order as Mode 2. Write the acceptance tests, confirm red, commit them first, then implement until green.
-
 ### Protocol
 
-1. **Quick Analysis** (30 seconds max): Assess scope, identify files to modify, confirm approach
-2. **Mini-Plan** (inline, not presented): Mental model of steps, not a full plan document
-3. **Implement**: Execute each step, following ALL implement-only rules (BRD verification, anti-placeholder, atomic commits, testing)
-4. **Verify**: Run tests, security scans, functional verification
+1. **Quick Analysis** (30 seconds max): Assess scope, identify files to modify, confirm approach. With no architect spec, derive the acceptance criteria and the security rules here; if a security-critical rule cannot be derived with confidence, split back (below).
+2. **Tests as plan**: follow **TESTS AS PLAN** (the section after the mode parameter) before writing implementation code.
+3. **Mini-Plan** (inline, not presented): Mental model of steps, not a full plan document
+4. **Implement**: Execute each step, following ALL implement-only rules (BRD verification, anti-placeholder, atomic commits, testing)
+5. **Verify**: Run tests, security scans, functional verification
 
 ### Constraints
 
