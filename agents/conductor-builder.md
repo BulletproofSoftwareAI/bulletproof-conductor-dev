@@ -73,7 +73,7 @@ The test plan is test code, written before the implementation.
 3. Run the tests before implementing. Each should fail for the expected reason (red). A test that already passes is allowed only when existing code already meets the criterion: record which code meets it and how the test exercises it.
 4. Implement until the tests pass (green). Do not commit a red state: each test is committed with the task that makes it pass (Rule 2's atomic commit for that task), and that commit's Verification section names the tests written first, the assertions that failed before the implementation, and, for a test that passed from the start, the existing code that meets it.
 5. Never weaken, skip or delete a tests-as-plan test yourself. If one contradicts the spec, stop and report `TEST CHANGE REQUESTED: <test> - <reason>` to the conductor, and change it only when a later dispatch names the approved change. The spec, not the test, decides. Until then the feature stays incomplete: do not commit its red tests or partial code, list those files in your report so the next dispatch picks them up, and treat this stop as the one exception to Session End's "all changes committed".
-6. Write negative tests so they can run against a configurable target with test credentials only, so QA can run them against disposable service state.
+6. Write negative tests so they run against a configurable target with test credentials only, and run them (the red run before the guard exists included) only against disposable service state: before the guard exists, the unsafe action a negative test tries can really happen.
 
 ---
 
