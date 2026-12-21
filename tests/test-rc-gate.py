@@ -2265,6 +2265,25 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("an item the authorized round resolved (status 'resolved' and a resolved history) is closed: tagged",
             rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # The same finding reported again after that round: the resolved item stays closed (its round's history
+        # entry says so) and the recurrence is a new open item of its own.
+        p = make_project(env, "rbrecurred", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a finding reported again after the authorized round resolved it is open once, with no "
+                       "history problem", p, "critical_findings", "open_item:C-1")
+        p = make_project(env, "rbresolvedwronground", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 3,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a 'resolved' item whose round's history does not resolve it", p,
+                       "critical_findings", "open_item:C-1", also=("review_budget",))
         p = make_project(env, "rbhistory", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
             "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})

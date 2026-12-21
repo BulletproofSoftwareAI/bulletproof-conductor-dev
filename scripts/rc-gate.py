@@ -3218,10 +3218,13 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
                    if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
         if history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
             continue
+        if status == "resolved" and any(e.get("resolved") is True and "resolved_round" in it
+                                        and e.get("resolved_round") == it.get("resolved_round") for e in history):
+            continue
         if status == "resolved":
             problems.append(f"open item {str(it['id'])[:80]} has status 'resolved', but its gate's findings history "
-                            "does not list it resolved; an item is closed only when a later review round lists its "
-                            "id under \"resolved\"")
+                            "does not list it resolved in the same round; an item is closed only when a later review "
+                            "round lists its id under \"resolved\"")
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
         out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})

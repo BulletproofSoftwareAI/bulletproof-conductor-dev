@@ -104,7 +104,9 @@ else:
     blocks = re.findall(r"```bash\n(.*?)```", raw, re.S)
     answer_cmd = next((b for b in blocks if " answer --state" in b), "")
     backlog_cmd = next((b for b in blocks if " backlog check --state" in b), "")
-    check(answer_cmd and backlog_cmd, "commands: agents/conductor.md has the answer and backlog check commands")
+    round_cmd = next((b for b in blocks if " round --state" in b), "")
+    check(answer_cmd and backlog_cmd and round_cmd,
+          "commands: agents/conductor.md has the round, answer and backlog check commands")
     d = tempfile.mkdtemp(prefix="review-escalation-prose.")
     try:
         state = os.path.join(d, "conductor-state.json")
@@ -114,30 +116,40 @@ else:
                and k != "CONDUCTOR_UNATTENDED"}
         env["CONDUCTOR_KERNEL_ROOT"] = KERNEL
         env["CONDUCTOR_AUDIT_SUBSTRATE_CONFIG"] = os.path.join(d, "no-audit-config.json")
-        ff = os.path.join(d, "f.json")
-        with open(ff, "w") as f:
-            json.dump([{"id": "HIGH-1", "severity": "HIGH", "category": "design"},
-                       {"id": "LOW-1", "severity": "LOW", "category": "docs"}], f)
-        out = ""
-        for _ in range(2):
-            r = subprocess.run([sys.executable, script, "round", "--state", state, "--phase", "2", "--gate",
-                                "post_architect", "--reviewer", "conductor-kernel:critic", "--findings", ff],
-                               capture_output=True, text=True, env=env, cwd=d, timeout=60)
-            out = r.stdout
-        esc = next((x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ESCALATION-ID: ")), "")
-        check(r.returncode == 11 and esc and "BACKLOG: BL-1" in out,
-              "commands: the kernel escalates the capped gate and backlogs the LOW finding", out + r.stderr)
-
         def run(block, **fill):
             cmd = block
             for k, v in fill.items():
                 cmd = cmd.replace(k, v)
             return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=d, timeout=60)
+
+        # The findings file as the Write tool leaves it, with reviewer text a shell would run.
+        cache = os.path.join(d, ".conductor-cache")
+        os.makedirs(cache, exist_ok=True)
+        ff = os.path.join(cache, "round-findings.json")
+        low_title = "It's `touch PWNED-5` and $(touch PWNED-6)'; touch PWNED-7; '"
+        with open(ff, "w") as f:
+            json.dump([{"id": "HIGH-1", "severity": "HIGH", "category": "design", "title": "x"},
+                       {"id": "LOW-1", "severity": "LOW", "category": "docs", "title": low_title}], f)
+        round_fill = {"<current_phase.number>": "2",
+                      "<gate id: post_architect, post_ciso, post_implementation, ...>": "post_architect",
+                      "<qualified reviewer agent>": "conductor-kernel:critic"}
+        out = ""
+        for _ in range(2):
+            r = run(round_cmd, **round_fill)
+            out = r.stdout
+        esc = next((x.split(": ", 1)[1] for x in out.splitlines() if x.startswith("ESCALATION-ID: ")), "")
+        with open(state) as f:
+            backlog = (json.load(f).get("review_budget") or {}).get("backlog") or []
+        check(r.returncode == 11 and esc and "BACKLOG: BL-1" in out,
+              "commands: the round command as written escalates the capped gate and backlogs the LOW finding",
+              out + r.stderr)
+        check(any(b.get("title") == low_title for b in backlog)
+              and not [x for x in os.listdir(d) if x.startswith("PWNED")],
+              "commands: reviewer text in the findings file is recorded verbatim and never runs",
+              json.dumps(backlog)[:400] + str(os.listdir(d)))
         r = run(backlog_cmd)
         check(r.returncode == 10 and r.stdout.startswith("REVIEW-BACKLOG: OPEN"),
               "commands: backlog check as written is OPEN while BL-1 is open", r.stdout + r.stderr)
-        cache = os.path.join(d, ".conductor-cache")
-        os.makedirs(cache, exist_ok=True)
         hostile = "Yes, one more round. It's fine'; touch PWNED-1; ' $(touch PWNED-2) `touch PWNED-3`"
         with open(os.path.join(cache, "escalation-words.txt"), "w") as f:
             f.write(hostile)
@@ -156,9 +168,7 @@ else:
               "commands: quotes, $( ) and backticks in the operator's words or the question never run",
               str(os.listdir(d)))
         # The authorized round still reports HIGH-1: the gate is capped again and escalates afresh.
-        r = subprocess.run([sys.executable, script, "round", "--state", state, "--phase", "2", "--gate",
-                            "post_architect", "--reviewer", "conductor-kernel:critic", "--findings", ff],
-                           capture_output=True, text=True, env=env, cwd=d, timeout=60)
+        r = run(round_cmd, **round_fill)
         esc2 = next((x.split(": ", 1)[1] for x in r.stdout.splitlines() if x.startswith("ESCALATION-ID: ")), "")
         check(r.returncode == 11 and esc2 and esc2 != esc,
               "commands: the authorized round, still reporting HIGH-1, escalates again", r.stdout + r.stderr)
