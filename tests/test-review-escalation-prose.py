@@ -71,10 +71,28 @@ for sentence, what in (
         ("an operator's answer never stands in for it", "an operator answer is never a gate verdict"),
         ("The command passes each file's text as one argument, so nothing in it (the question quotes reviewer finding ids) is ever run by the shell.",
          "operator text reaches the command as files, never as shell source"),
-        ("**A budget decision is not a gate verdict.**", "a budget decision never writes a gate verdict")):
+        ("**A budget decision is not a gate verdict.**", "a budget decision never writes a gate verdict"),
+        ("The Gemini remediation loop is not a review round: it keeps its own bound",
+         "Gemini remediation never spends review rounds"),
+        ("`[]` only when the reviewer reported nothing", "the first round passes every finding, not only blocking ones"),
+        ("`findings` holds every finding the reviewer still reports, old or new, whatever its severity",
+         "a re-review passes every finding, not only blocking ones"),
+        ("First write .conductor-cache/round-findings.json with the Write tool",
+         "the findings file is written with a file tool"),
+        ("ahead of the Phase-4 sign-off reviews (the PRE-RELEASE critic and the POST-PENTEST review)",
+         "the backlog batch precedes the sign-off reviews"),
+        ("`backlog close --state conductor-state.json --id BL-n --resolution fixed --evidence=",
+         "backlog close names the state file"),
+        ("A finding backlogged after the Phase-4 exit is batched the same way before the last phase exit",
+         "late backlog findings are batched before the last exit"),
+        ("first fix that gate's backlog items: one re-dispatch for them, then the re-review recorded as the gate's next round",
+         "a verdict withheld for backlogged findings gets that gate's batch first")):
     check(sentence in text, f"prose: {what}")
+check("printf '%s\\n' '<FINDINGS_JSON>'" not in text and "'<FINDINGS_JSON>'" not in text,
+      "prose: no reviewer text is pasted into a shell command")
 
 # 2. Commands -------------------------------------------------------------------------------------
+KERNEL = os.path.abspath(KERNEL) if KERNEL else ""
 script = os.path.join(KERNEL, "scripts", "review-budget.py") if KERNEL else ""
 if not (script and os.path.isfile(script)):
     if REQUIRE:
@@ -123,21 +141,39 @@ else:
         hostile = "Yes, one more round. It's fine'; touch PWNED-1; ' $(touch PWNED-2) `touch PWNED-3`"
         with open(os.path.join(cache, "escalation-words.txt"), "w") as f:
             f.write(hostile)
+        question = "Authorize one more round for x'; touch PWNED-4; '?"
         with open(os.path.join(cache, "escalation-question.txt"), "w") as f:
-            f.write("Authorize one more round for x'; touch PWNED-4; '?")
+            f.write(question)
         r = run(answer_cmd, **{"<ESC-n>": esc or "ESC-1",
                                "<accept_open_items | authorize_extra_round | stop_run>": "authorize_extra_round"})
         with open(state) as f:
             auths = (json.load(f).get("review_budget") or {}).get("authorizations") or []
-        check(r.returncode == 0 and "REVIEW-BUDGET: ANSWERED" in r.stdout
-              and auths and auths[-1].get("operator_verbatim") == hostile,
-              "commands: the answer command as written records the operator's words verbatim", r.stdout + r.stderr)
-        check(not [x for x in os.listdir(d) if x.startswith("PWNED")],
+        answered = (r.returncode == 0 and "REVIEW-BUDGET: ANSWERED" in r.stdout and bool(auths)
+                    and auths[-1].get("operator_verbatim") == hostile and auths[-1].get("question") == question)
+        check(answered, "commands: the answer command as written records the operator's words and the question "
+              "verbatim", r.stdout + r.stderr)
+        check(answered and not [x for x in os.listdir(d) if x.startswith("PWNED")],
               "commands: quotes, $( ) and backticks in the operator's words or the question never run",
               str(os.listdir(d)))
+        # The authorized round still reports HIGH-1: the gate is capped again and escalates afresh.
+        r = subprocess.run([sys.executable, script, "round", "--state", state, "--phase", "2", "--gate",
+                            "post_architect", "--reviewer", "conductor-kernel:critic", "--findings", ff],
+                           capture_output=True, text=True, env=env, cwd=d, timeout=60)
+        esc2 = next((x.split(": ", 1)[1] for x in r.stdout.splitlines() if x.startswith("ESCALATION-ID: ")), "")
+        check(r.returncode == 11 and esc2 and esc2 != esc,
+              "commands: the authorized round, still reporting HIGH-1, escalates again", r.stdout + r.stderr)
+        with open(state, "rb") as f:
+            before = f.read()
         env["CONDUCTOR_UNATTENDED"] = "1"
-        r = run(answer_cmd, **{"<ESC-n>": esc or "ESC-1", "<accept_open_items | authorize_extra_round | stop_run>": "stop_run"})
-        check(r.returncode == 2, "commands: the same command refuses in an unattended run", r.stdout + r.stderr)
+        r = run(answer_cmd, **{"<ESC-n>": esc2 or "ESC-2",
+                               "<accept_open_items | authorize_extra_round | stop_run>": "accept_open_items"})
+        with open(state, "rb") as f:
+            after = f.read()
+        pending = [e for e in (json.loads(after).get("review_budget") or {}).get("escalations") or []
+                   if e.get("id") == esc2 and e.get("status") == "pending"]
+        check(r.returncode == 2 and "unattended" in r.stderr and before == after and pending,
+              "commands: the same command refuses a pending escalation in an unattended run, and writes nothing",
+              r.stdout + r.stderr)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

@@ -511,7 +511,7 @@
       "anchor": "- **Attended run:** ask the operator with AskUserQuestion: the `ESCALATE:` text as the question",
       "asks": "The operator's answer to a review-budget escalation at a gate's cap (accept the open items, authorize one more round, or stop).",
       "unattended": "default",
-      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items and STOP ends the run."
+      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items (unless a phase exit needs the reviewer's passing verdict, where the run ends) and STOP ends the run."
     },
     {
       "id": "conduct-budget-verdict-exit",
@@ -557,9 +557,9 @@
       "id": "conductor-budget-verdict-exit",
       "file": "agents/conductor.md",
       "anchor": "**A budget decision is not a gate verdict.**",
-      "asks": "Whether to accept open items as a gate's verdict when a phase exit needs the reviewer's passing verdict and the review loop ended without it.",
+      "asks": "Whether to stop the run or, when the escalation offers it, authorize one more review round, when a phase exit needs the reviewer's passing verdict and the review loop ended without it (an operator's answer never stands in for that verdict).",
       "unattended": "default",
-      "behaviour": "Ask nobody: the exit stays blocked and the run ends at that exit with the open items in its report."
+      "behaviour": "Ask nobody: when the verdict was withheld for backlogged findings, that gate's backlog batch and re-review run first; if the verdict is still missing, the exit stays blocked and the run ends at that exit with the open items in its report."
     }
   ]
 }

@@ -2244,8 +2244,27 @@ def main() -> int:
         p = make_project(env, "rbresolvedstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
-        expect_refused(env, "an open item with a status the review budget never writes ('resolved')", p,
+        expect_refused(env, "an open item marked 'resolved' that its gate's history does not show resolved", p,
                        "critical_findings", "open_item:X", also=("review_budget",))
+        p = make_project(env, "rbbogusstatus")
+        (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
+            {"id": "X", "severity": "LOW", "status": "closed"}]}}))
+        expect_refused(env, "an open item with a status the review budget never writes ('closed')", p,
+                       "review_budget", "never writes")
+        # An extra round the operator authorized (kernel 0.2.16): a reopened item is still open, and the
+        # kernel's "resolved" status closes it only together with the resolved history the round writes.
+        p = make_project(env, "rbreopened", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "reopened", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}]}}}})
+        expect_refused(env, "a reopened CRITICAL open item (an authorized extra round not yet passed) is still open",
+                       p, "critical_findings", "open_item:C-1")
+        p = make_project(env, "rbresolvedkernel", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
+        rc, res = gate(env, p)
+        rec("an item the authorized round resolved (status 'resolved' and a resolved history) is closed: tagged",
+            rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "rbhistory", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
             "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})

@@ -326,10 +326,13 @@ GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
 # never decides: "error" is not a severity. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
 CRITICAL_SECURITY_SEVERITY = 9.0
-# The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py).
-# Neither closes an item: an item is closed only when its gate's per-finding history (review_budget.gates
-# ["<phase>:<gate>"].findings) lists it resolved. Any other status is refused as off-schema.
-OPEN_ITEM_STATUSES = ("open", "blocks_run")
+# The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py;
+# "reopened" and "resolved" since 0.2.16, for an extra round the operator authorized). None of them closes an
+# item by itself: an item is closed only when its gate's per-finding history (review_budget.gates
+# ["<phase>:<gate>"].findings) lists it resolved, and a "resolved" status without that history is refused, as is
+# any other status.
+OPEN_ITEM_STATUSES = ("open", "blocks_run", "reopened")
+KNOWN_OPEN_ITEM_STATUSES = OPEN_ITEM_STATUSES + ("resolved",)
 # The review budget's severities (conductor-kernel scripts/review-budget.py); any other value counts as CRITICAL.
 REVIEW_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE", "WARNING", "ERROR"}
@@ -3205,16 +3208,20 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
             problems.append(f"review_budget.open_items[{i}] has no id or no severity")
             continue
         status = it.get("status", "open")
-        if status not in OPEN_ITEM_STATUSES:
+        if status not in KNOWN_OPEN_ITEM_STATUSES:
             problems.append(f"open item {str(it['id'])[:80]} has status {str(status)[:40]!r}, which the review "
-                            f"budget never writes ({' or '.join(OPEN_ITEM_STATUSES)}); an item is closed only when "
-                            "a later review round lists its id under \"resolved\"")
+                            f"budget never writes ({' or '.join(KNOWN_OPEN_ITEM_STATUSES)}); an item is closed only "
+                            "when a later review round lists its id under \"resolved\"")
         sev = str(it["severity"]).strip().upper()
         sev = sev if sev in REVIEW_SEVERITIES else "CRITICAL"
         history = [e for e in (gates.get(f"{it.get('phase')}:{it.get('gate')}") or {}).get("findings", [])
                    if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
-        if history and all(e.get("resolved") is True for e in history) and status in OPEN_ITEM_STATUSES:
+        if history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
             continue
+        if status == "resolved":
+            problems.append(f"open item {str(it['id'])[:80]} has status 'resolved', but its gate's findings history "
+                            "does not list it resolved; an item is closed only when a later review round lists its "
+                            "id under \"resolved\"")
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
         out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
