@@ -2276,6 +2276,16 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a finding reported again after the authorized round resolved it is open once, with no "
                        "history problem", p, "critical_findings", "open_item:C-1")
+        p = make_project(env, "rbdoubleclaim", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a recurrence marked resolved with the round that closed the earlier occurrence", p,
+                       "critical_findings", "open_item:C-1", also=("review_budget",))
         p = make_project(env, "rbresolvedwronground", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 3,
                             "phase": "3", "gate": "post_qa"}],
@@ -2302,6 +2312,22 @@ def main() -> int:
             "ssh://git@example.invalid:22/org/r.git": "ssh://example.invalid:22/org/r.git",
             "git@example.invalid:org/r.git": "git@example.invalid:org/r.git",
         }
+        rec_state = {"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: a finding reported again after the authorized round resolved it is open exactly "
+            "once, with no problem", rb_out == [{"key": "open_item:C-1", "critical": True}] and rb_problems == [],
+            f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1].update(status="resolved", resolved_round=4)
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: one resolved history entry closes one item, not the recurrence too",
+            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            f"out={rb_out} problems={rb_problems}")
         got = {u: mod.scrub_url(u) for u in cases}
         rec("scrub_url drops userinfo (even with '@' in a password), query and fragment", got == cases, f"{got}")
         bad_lcov = env.base / "bad.info"

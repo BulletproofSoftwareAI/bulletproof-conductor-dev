@@ -3203,6 +3203,7 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         why = stopped.get("reason") if isinstance(stopped, dict) else stopped
         problems.append(f"the review budget stopped the run: {str(why)[:300]}")
     out = []
+    claimed: dict[tuple[Any, ...], int] = {}
     for i, it in enumerate(items):
         if not isinstance(it, dict) or it.get("id") in (None, "") or "severity" not in it:
             problems.append(f"review_budget.open_items[{i}] has no id or no severity")
@@ -3218,13 +3219,19 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
                    if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
         if history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
             continue
-        if status == "resolved" and any(e.get("resolved") is True and "resolved_round" in it
-                                        and e.get("resolved_round") == it.get("resolved_round") for e in history):
-            continue
+        if status == "resolved" and "resolved_round" in it:
+            # One resolved history entry closes one item: a recurrence marked resolved with an earlier
+            # occurrence's round claims an entry already used, and stays open.
+            claim = (it.get("phase"), it.get("gate"), it["id"], sev, it.get("resolved_round"))
+            available = sum(1 for e in history if e.get("resolved") is True
+                            and e.get("resolved_round") == it.get("resolved_round"))
+            if claimed.get(claim, 0) < available:
+                claimed[claim] = claimed.get(claim, 0) + 1
+                continue
         if status == "resolved":
             problems.append(f"open item {str(it['id'])[:80]} has status 'resolved', but its gate's findings history "
-                            "does not list it resolved in the same round; an item is closed only when a later review "
-                            "round lists its id under \"resolved\"")
+                            "does not list it resolved in the same round (once per item); an item is closed only when a "
+                            "later review round lists its id under \"resolved\"")
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
         out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
