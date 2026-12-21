@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **Interface-level architecture and tests as plan (efficiency proposal P7).** `agents/conductor-architect.md` keeps the architecture at the interface level (contracts, data shapes, module and file boundaries, acceptance criteria written to become tests) and requires a "Security and failure modes" section with one row per new field or input: writer, reader, type, behaviour when absent or malformed, trust boundaries crossed; the spec template's security section and example follow it. `agents/conductor-builder.md` writes the acceptance tests first, a negative fail-closed test per security rule, confirmed red and committed before the implementation, and never weakens one to make it pass (MODE 2 and MODE 3). `agents/conductor-qa.md` reviews that test code and checks each negative test fails with its guard removed; a test that stays green is a HIGH finding. `tests/test-tests-as-plan-prompts.py` (new CI step) pins the sentences; against the 1.3.2 prompts all 4 cases fail.
+
 ## 1.3.2 — 2026-12-19
 
 Patch release: release candidate gate fixes (#33, #28, #29, #30) and the interactive hardening loop in `commands/conduct.md` brought in line with `workflows/hardening-loop.js`. No dependency change; still requires conductor-kernel `0.2.15` or a later 0.2.x.

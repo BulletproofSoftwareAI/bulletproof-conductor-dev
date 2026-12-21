@@ -329,6 +329,15 @@ Run init.sh or equivalent setup. Only begin implementation after ALL steps (0-5)
 
 ### Development Loop
 
+#### Tests as plan (P7)
+
+1. Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.
+2. For every security rule in **Security and failure modes**, write a negative test. Assert that the system refuses the unsafe input or that the failure path fails closed.
+3. Run the tests and confirm each fails for the expected reason (red). Commit the tests first and record the expected failures in the commit message.
+4. Write the implementation until the tests pass (green).
+
+Never weaken or delete a tests-as-plan test to make it pass. Any change to one requires the reviewer's agreement. Record that agreement in the commit message.
+
 #### Rule 1: Single Feature Focus
 - Implement ONE feature at a time
 - Complete current feature before moving to next
@@ -430,6 +439,8 @@ A feature may ONLY be marked complete when ALL checklists pass:
 ## MODE 3: PLAN-AND-IMPLEMENT
 
 Combined mode for Trivial/Minor tier tasks with high confidence. Plans and implements in a single pass without approval gates.
+
+Use the same tests-as-plan order as Mode 2. Write the acceptance tests, confirm red, commit them first, then implement until green.
 
 ### Protocol
 

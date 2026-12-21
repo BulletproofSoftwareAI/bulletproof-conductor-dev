@@ -822,6 +822,13 @@ This gap is closed when:
 - Identify gaps and create TODO files
 - Update BRD-tracker with verification status
 
+#### Reviewing tests as plan (P7)
+
+- Read the acceptance test code alongside the spec. Check that every acceptance criterion maps to at least one test that asserts the expected result.
+- Check that every rule in **Security and failure modes** has a negative test that asserts the failure path fails closed.
+- For each negative test, start with the test passing. Temporarily disable or mutate its guard and rerun the test. Confirm the expected assertion fails. Restore the guard and confirm the test passes again.
+- Report a **HIGH** finding for any negative test that stays green with its rule removed. It is a vacuous test.
+
 ### 2. Test Planning & Strategy
 Develop comprehensive test plans covering:
 

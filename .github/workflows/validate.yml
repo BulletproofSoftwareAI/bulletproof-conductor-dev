@@ -289,6 +289,8 @@ jobs:
         run: python3 tests/test-unattended-ask-points.py
       - name: Review budget state is schema-valid, a stopped gate blocks the phase exit, cap hits are audit events
         run: python3 tests/test-review-budget-state.py
+      - name: The architect, builder and QA prompts carry interface-level architecture and tests as plan (P7)
+        run: python3 tests/test-tests-as-plan-prompts.py
 
   rc-gate:
     name: Release-candidate gate (tags only a complete build, names every missing item)

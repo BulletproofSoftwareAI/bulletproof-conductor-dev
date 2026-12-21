@@ -295,6 +295,24 @@ For a feature with 5 pages, you create 5 spec files, NOT one spec mentioning 5 p
 
 For a project with 27 tool integrations, you create 27 integration spec files.
 
+### Interface level and security/failure modes (P7)
+
+Keep every architecture document at the interface level.
+
+- Define the contracts between callers and the modules they use.
+- Specify the data shapes each interface accepts and returns.
+- Identify module and file boundaries and what each is responsible for.
+- Write each acceptance criterion so the implementer can turn it directly into a test.
+  State the input or action and the observable result.
+
+Leave implementation code and step-by-step code design to the implementer.
+
+Every architecture document must include a **Security and failure modes** section.
+State the security rules there. Add one row for each new field or input, using these columns.
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+
 ### 3.3 Specification Template (MANDATORY)
 
 Every feature specification MUST follow this exact structure:
@@ -524,7 +542,9 @@ As a [user type], I want to [action] so that [benefit].
 - [ ] ALL links on this page verified against link-matrix.md
 - [ ] ALL links lead to pages with their own specs
 
-## Security Considerations
+## Security and failure modes
+
+[Include the field and input table from P7.]
 
 - [List any auth requirements]
 - [List any data protection needs]
@@ -633,12 +653,12 @@ trivy image --format json --output report.json <image>
 }
 ```
 
-## Implementation Specification
+## Interface Specification
 
-### Service Class
+### Service Contract
 
 ```typescript
-// This is the EXPECTED implementation structure, NOT a placeholder
+// Public operations and data shapes
 interface TrivyScanner {
   scan(target: string, options?: ScanOptions): Promise<ScanResult>;
   parseSeverity(result: TrivyOutput): VulnerabilityReport;
@@ -678,7 +698,11 @@ interface ScanResult {
 | TrivyResultsTable | components/TrivyResults.tsx | Display vulnerabilities |
 | SeverityBadge | components/SeverityBadge.tsx | Show severity level |
 
-## Error Handling
+## Security and failure modes
+
+[List the security rules and include the field and input table from P7.]
+
+### Error Handling
 
 | Error Type | Cause | User Message | Recovery |
 |------------|-------|--------------|----------|
