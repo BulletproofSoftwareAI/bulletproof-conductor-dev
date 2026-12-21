@@ -2244,8 +2244,56 @@ def main() -> int:
         p = make_project(env, "rbresolvedstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
-        expect_refused(env, "an open item with a status the review budget never writes ('resolved')", p,
+        expect_refused(env, "an open item marked 'resolved' that its gate's history does not show resolved", p,
                        "critical_findings", "open_item:X", also=("review_budget",))
+        p = make_project(env, "rbbogusstatus")
+        (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
+            {"id": "X", "severity": "LOW", "status": "closed"}]}}))
+        expect_refused(env, "an open item with a status the review budget never writes ('closed')", p,
+                       "review_budget", "never writes")
+        # An extra round the operator authorized (kernel 0.2.16): a reopened item is still open, and the
+        # kernel's "resolved" status closes it only together with the resolved history the round writes.
+        p = make_project(env, "rbreopened", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "reopened", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}]}}}})
+        expect_refused(env, "a reopened CRITICAL open item (an authorized extra round not yet passed) is still open",
+                       p, "critical_findings", "open_item:C-1")
+        p = make_project(env, "rbresolvedkernel", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
+        rc, res = gate(env, p)
+        rec("an item the authorized round resolved (status 'resolved' and a resolved history) is closed: tagged",
+            rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # The same finding reported again after that round: the resolved item stays closed (its round's history
+        # entry says so) and the recurrence is a new open item of its own.
+        p = make_project(env, "rbrecurred", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a finding reported again after the authorized round resolved it is open once, with no "
+                       "history problem", p, "critical_findings", "open_item:C-1")
+        p = make_project(env, "rbdoubleclaim", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a recurrence marked resolved with the round that closed the earlier occurrence", p,
+                       "critical_findings", "open_item:C-1", also=("review_budget",))
+        p = make_project(env, "rbresolvedwronground", state={"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 3,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
+        expect_refused(env, "a 'resolved' item whose round's history does not resolve it", p,
+                       "critical_findings", "open_item:C-1", also=("review_budget",))
         p = make_project(env, "rbhistory", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
             "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
@@ -2264,6 +2312,55 @@ def main() -> int:
             "ssh://git@example.invalid:22/org/r.git": "ssh://example.invalid:22/org/r.git",
             "git@example.invalid:org/r.git": "git@example.invalid:org/r.git",
         }
+        rec_state = {"review_budget": {
+            "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: a finding reported again after the authorized round resolved it is open exactly "
+            "once, with no problem", rb_out == [{"key": "open_item:C-1", "critical": True}] and rb_problems == [],
+            f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1].update(status="resolved", resolved_round=4)
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: one resolved history entry closes one item, not the recurrence too",
+            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1]["phase"] = 3
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: the same gate named by phase \"3\" and 3 still gives one claim per history entry",
+            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            f"out={rb_out} problems={rb_problems}")
+        for bad in ([], {"r": 4}, "4", True):
+            rec_state["review_budget"]["open_items"][1].update(phase="3", resolved_round=bad)
+            try:
+                rb_out, rb_problems = mod.review_budget_items(rec_state)
+                ok = rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
+            except Exception as exc:  # a crash is the failure this pins
+                ok, rb_out, rb_problems = False, repr(exc), []
+            rec(f"review_budget_items: resolved_round {bad!r} is a refusal, not a crash", ok,
+                f"out={rb_out} problems={rb_problems}")
+        eq = {"review_budget": {
+            "open_items": [{"id": 1, "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": 1.0, "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": 1, "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": 1, "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(eq)
+        rec("review_budget_items: numerically equal non-string ids (1, 1.0) never share one resolution",
+            len(rb_out) == 2 and len(rb_problems) == 2, f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1].update(id=["C-1"], resolved_round=4)
+        try:
+            rb_out, rb_problems = mod.review_budget_items(rec_state)
+            ok = len(rb_problems) == 1
+        except Exception as exc:
+            ok, rb_out, rb_problems = False, repr(exc), []
+        rec("review_budget_items: a list-valued id on a resolved item is a refusal, not a crash", ok,
+            f"out={rb_out} problems={rb_problems}")
         got = {u: mod.scrub_url(u) for u in cases}
         rec("scrub_url drops userinfo (even with '@' in a password), query and fragment", got == cases, f"{got}")
         bad_lcov = env.base / "bad.info"
