@@ -3219,10 +3219,12 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
                    if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
         if history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
             continue
-        if status == "resolved" and "resolved_round" in it:
+        rround = it.get("resolved_round")
+        if status == "resolved" and isinstance(rround, int) and not isinstance(rround, bool):
             # One resolved history entry closes one item: a recurrence marked resolved with an earlier
-            # occurrence's round claims an entry already used, and stays open.
-            claim = (it.get("phase"), it.get("gate"), it["id"], sev, it.get("resolved_round"))
+            # occurrence's round claims an entry already used, and stays open. The key names the gate the
+            # way the history lookup does, so "3" and 3 are one gate.
+            claim = (f"{it.get('phase')}:{it.get('gate')}", repr(it["id"]), sev, rround)
             available = sum(1 for e in history if e.get("resolved") is True
                             and e.get("resolved_round") == it.get("resolved_round"))
             if claimed.get(claim, 0) < available:

@@ -2328,6 +2328,28 @@ def main() -> int:
         rec("review_budget_items: one resolved history entry closes one item, not the recurrence too",
             rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
             f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1]["phase"] = 3
+        rb_out, rb_problems = mod.review_budget_items(rec_state)
+        rec("review_budget_items: the same gate named by phase \"3\" and 3 still gives one claim per history entry",
+            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            f"out={rb_out} problems={rb_problems}")
+        for bad in ([], {"r": 4}, "4", True):
+            rec_state["review_budget"]["open_items"][1].update(phase="3", resolved_round=bad)
+            try:
+                rb_out, rb_problems = mod.review_budget_items(rec_state)
+                ok = rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
+            except Exception as exc:  # a crash is the failure this pins
+                ok, rb_out, rb_problems = False, repr(exc), []
+            rec(f"review_budget_items: resolved_round {bad!r} is a refusal, not a crash", ok,
+                f"out={rb_out} problems={rb_problems}")
+        rec_state["review_budget"]["open_items"][1].update(id=["C-1"], resolved_round=4)
+        try:
+            rb_out, rb_problems = mod.review_budget_items(rec_state)
+            ok = len(rb_problems) == 1
+        except Exception as exc:
+            ok, rb_out, rb_problems = False, repr(exc), []
+        rec("review_budget_items: a list-valued id on a resolved item is a refusal, not a crash", ok,
+            f"out={rb_out} problems={rb_problems}")
         got = {u: mod.scrub_url(u) for u in cases}
         rec("scrub_url drops userinfo (even with '@' in a password), query and fragment", got == cases, f"{got}")
         bad_lcov = env.base / "bad.info"
