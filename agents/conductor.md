@@ -334,6 +334,7 @@ Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, se
 - **OUTPUT CHECK**: Expected deliverables present and non-empty
 - **NO-SECRETS CHECK**: Output doesn't contain API keys, passwords, tokens
 - **NO-PLACEHOLDER CHECK**: Output doesn't contain TODO, FIXME, placeholder, stub, mock patterns
+- **TEST CHANGE REQUESTED**: a builder that reports `TEST CHANGE REQUESTED: <test> - <reason>` has not finished the feature. Dispatch QA to compare the test with the spec (in plan-and-implement mode, with the original task and BRD text, not only the builder's derived criteria). Only when QA finds the test contradicts the spec, re-dispatch the builder naming the approved change; otherwise re-dispatch it to fix the implementation. A test that still cannot be met leaves the feature incomplete (`passes: false`) and in the final report, never weakened to pass.
 
 ---
 

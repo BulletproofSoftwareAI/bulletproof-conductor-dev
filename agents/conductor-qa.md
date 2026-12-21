@@ -997,6 +997,18 @@ export const options = {
 };
 ```
 
+### 2a. Reviewing Tests as Plan
+
+The implementer wrote the acceptance tests before the implementation. Review that test code, not only its results:
+
+- Every acceptance criterion in the spec maps to at least one test that asserts its observable result.
+- Every security rule in the spec's **Security and failure modes** section has a negative test that asserts the unsafe input is refused or the failure path fails closed.
+- With no architect spec (plan-and-implement mode), use the criteria and security rules the builder wrote into its handoff, checked against the original task and BRD text.
+- Check each negative test against its guard in a disposable copy of the candidate commit (a clean `git worktree` of that commit or a `git archive` export, without untracked or ignored files such as `.env`), never in the checkout under review. A test run with a guard disabled must use disposable service state and test credentials only; when that is not available, record the check as unverified instead of running it. In the copy, run the test and confirm it passes (a negative test that fails on the candidate commit is a HIGH finding; skip the guard check for it). Then disable or mutate the guard and run the test again. Never stage or commit in the copy, and remove the copy when done.
+- Before the check, record the checkout's `git rev-parse HEAD`, `git diff` and `git diff --cached`; after it, confirm all three are unchanged. If they are not, stop and report a CRITICAL finding.
+- With the guard disabled, the test's own assertion must fail. A negative test that stays green while the forbidden outcome happened (the unsafe input was accepted) is a **HIGH** finding (vacuous test). If the forbidden outcome did not happen (another guard still blocked it), or the run failed before the assertion (setup or build error), record the check as inconclusive, not as passed.
+- A HIGH finding here blocks QA sign-off like any other HIGH finding. An unverified or inconclusive check is listed in the QA report as a MEDIUM open item naming the test, so it is never counted as passed.
+
 ### 3. MANDATORY: Comprehensive Link Testing
 
 **THIS IS NON-NEGOTIABLE. Every project MUST have comprehensive link testing that validates EVERY SINGLE LINK on EVERY SINGLE PAGE at EVERY LEVEL of the website.**

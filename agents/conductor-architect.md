@@ -295,6 +295,24 @@ For a feature with 5 pages, you create 5 spec files, NOT one spec mentioning 5 p
 
 For a project with 27 tool integrations, you create 27 integration spec files.
 
+### 3.2.1 Interface Level and Security and Failure Modes
+
+Every feature and integration spec stays at the interface level:
+
+- Define the contracts between callers and the modules they use.
+- Specify the data shapes each interface accepts and returns.
+- Identify module and file boundaries and what each is responsible for.
+- Write each acceptance criterion so the implementer can turn it directly into a test: state the input or action and the observable result.
+
+Leave implementation code and step-by-step code design to the implementer.
+
+Every feature and integration spec has a **Security and failure modes** section: the security rules the feature must enforce, and one row for each new field or input in this table. A spec that adds no field or input says so in one line.
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+
+The implementer writes a negative test for every security rule listed there, so state each rule as something a test can check (for example "a target outside the allowed hosts is refused with an error").
+
 ### 3.3 Specification Template (MANDATORY)
 
 Every feature specification MUST follow this exact structure:
@@ -524,11 +542,14 @@ As a [user type], I want to [action] so that [benefit].
 - [ ] ALL links on this page verified against link-matrix.md
 - [ ] ALL links lead to pages with their own specs
 
-## Security Considerations
+## Security and failure modes
 
-- [List any auth requirements]
-- [List any data protection needs]
-- [List any input sanitization requirements]
+Security rules (each one testable):
+- [Rule, e.g. "an unauthenticated request is refused with 401"]
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+| [field] | [who writes it] | [who reads it] | [type] | [refused / default] | [refused with error] | [e.g. browser to API] |
 
 ## Implementation Files
 
@@ -633,12 +654,12 @@ trivy image --format json --output report.json <image>
 }
 ```
 
-## Implementation Specification
+## Interface Specification
 
-### Service Class
+### Service Contract
 
 ```typescript
-// This is the EXPECTED implementation structure, NOT a placeholder
+// Public operations and data shapes
 interface TrivyScanner {
   scan(target: string, options?: ScanOptions): Promise<ScanResult>;
   parseSeverity(result: TrivyOutput): VulnerabilityReport;
@@ -678,7 +699,20 @@ interface ScanResult {
 | TrivyResultsTable | components/TrivyResults.tsx | Display vulnerabilities |
 | SeverityBadge | components/SeverityBadge.tsx | Show severity level |
 
-## Error Handling
+## Security and failure modes
+
+Security rules:
+- A scan target that is not an image reference or a path inside the project is refused before the scanner runs.
+- The scanner's output is parsed as data and never executed or rendered as HTML.
+
+| Field or input | Writer | Reader | Type | Behaviour when absent | Behaviour when malformed | Trust boundaries crossed |
+|----------------|--------|--------|------|-----------------------|--------------------------|--------------------------|
+| `target` | user (scan form) | TrivyScanner.scan | string | refused: "Invalid scan target" | refused: "Invalid scan target" | browser to API, API to scanner process |
+| `options.severity` | user (scan form) | TrivyScanner.scan | list of severities | all severities | refused with a validation error | browser to API |
+| `options.format` | user (scan form) | TrivyScanner.scan | json, sarif or table | json | refused with a validation error | browser to API |
+| `options.timeout` | user (scan form) | TrivyScanner.scan | seconds, 1-600 | 300 | refused with a validation error | browser to API, API to scanner process |
+
+### Error Handling
 
 | Error Type | Cause | User Message | Recovery |
 |------------|-------|--------------|----------|
