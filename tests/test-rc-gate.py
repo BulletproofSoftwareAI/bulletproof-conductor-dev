@@ -2342,6 +2342,17 @@ def main() -> int:
                 ok, rb_out, rb_problems = False, repr(exc), []
             rec(f"review_budget_items: resolved_round {bad!r} is a refusal, not a crash", ok,
                 f"out={rb_out} problems={rb_problems}")
+        eq = {"review_budget": {
+            "open_items": [{"id": 1, "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"},
+                           {"id": 1.0, "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
+                            "phase": "3", "gate": "post_qa"}],
+            "gates": {"3:post_qa": {"findings": [
+                {"id": 1, "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
+                {"id": 1, "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(eq)
+        rec("review_budget_items: numerically equal non-string ids (1, 1.0) never share one resolution",
+            len(rb_out) == 2 and len(rb_problems) == 2, f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1].update(id=["C-1"], resolved_round=4)
         try:
             rb_out, rb_problems = mod.review_budget_items(rec_state)
