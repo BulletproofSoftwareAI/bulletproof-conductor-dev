@@ -67,8 +67,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 (repo / file).write_text(f"{file} changed\n")
         git(repo, "add", "staged.py")
         files = Path(tmp) / "list"
-        files.write_text(":(literal)own[1].py\n:(literal)new file.py\n")
-        done = subprocess.run(["bash", "-c", command.replace("FILE_LIST", str(files))], cwd=repo, env=env, capture_output=True, text=True)
+        form = part.split("one line per file, `", 1)[1].split("`", 1)[0]  # as the step writes it
+        rec(f"{what}: the step names the form of a line", form.count("<path from the repository root>") == 1, form)
+        files.write_text("".join(form.replace("<path from the repository root>", file) + "\n" for file in ("own[1].py", "new file.py")))
+        (repo / "sub").mkdir()
+        done = subprocess.run(["bash", "-c", command.replace("FILE_LIST", str(files))], cwd=repo / "sub", env=env, capture_output=True, text=True)
         held = sorted(git(repo, "show", "--name-only", "--format=", "HEAD").split("\n")[:-1]) if done.returncode == 0 else None
         left = git(repo, "status", "--porcelain")
         rec(f"{what}: its commit has the listed files and nothing else, not even what is staged",
@@ -79,5 +82,11 @@ with tempfile.TemporaryDirectory() as tmp:
         rec(f"{what}: with an empty list it commits nothing", bool(head) and done.returncode != 0 and git(repo, "rev-parse", "HEAD") == head, done)
         said = part.split("\n7. **", 1)[0] if not first else part.split("\n3. **", 1)[0]
         rec(f"{what}: the operator's other files are named and left alone", "name every other" in said and "leave them as they are" in said, said[:500])
+        rec(f"{what}: files, never a folder, and no name with a control character", "Files, never a folder" in said and "control character" in said, said[:900])
+        rec(f"{what}: naming them is no question, so an unattended run does not wait", "no question: go on at once" in said, said[:500])
+conduct = (ROOT / "commands/conduct.md").read_text(encoding="utf-8")
+rec("the interactive loop tells its fix agents not to commit", "Do not stage or commit anything: the loop does that." in conduct.split("5. **Group findings by file**", 1)[1].split("6. **Git checkpoint**", 1)[0])
+setup = (ROOT / "agents/conductor-project-setup.md").read_text(encoding="utf-8").split("2. **Commit", 1)[1].split("\n3. **", 1)[0]
+rec("the project setup leaves out a state file that names no run", "Leave out `conductor-state.json` while it names no run" in setup, setup[:900])
 print(f"{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

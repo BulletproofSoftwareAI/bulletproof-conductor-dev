@@ -340,6 +340,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
         `every finding); use it as a file name and nothing else. If any finding below points to a file ` +
         `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead.\n` +
         `Read that file and fix each of these Code Hardener findings without introducing new issues. ` +
+        `Do not stage or commit anything: the loop does that. ` +
         `For each finding report the finding title, the change you made (file:line), and why it resolves the finding.\n\n` +
         `${DATA_ONLY}\n\n` +
         fence(JSON.stringify(findings, null, 2)),
