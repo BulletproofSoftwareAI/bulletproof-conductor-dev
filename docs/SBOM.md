@@ -49,7 +49,10 @@ The GitHub Actions validation workflow (`.github/workflows/validate.yml`) pulls 
 | `actions/checkout` | v4 | MIT | check out the repo |
 | `actions/setup-python` | v5 | MIT | provision Python 3.12 |
 | `actions/setup-node` | v7 | MIT | provision Node for the gemini-review job (workflow-script tests) |
+| `actions/cache` | v4 | MIT | keep the trivy database for a day |
 | `gitleaks` (CLI, release tarball, SHA-256 pinned) | 8.30.1 | MIT | secret scanning |
+| `trivy` (CLI, release tarball, SHA-256 pinned) | 0.77.0 | Apache-2.0 | release candidate gate tests |
+| `semgrep` (PyPI, with its 66 dependencies hash-pinned in `tests/semgrep-requirements.txt`) | 1.187.0 | LGPL-2.1-or-later | release candidate gate tests |
 | `jsonschema`, `check-jsonschema` | latest (pip) | MIT | schema validation |
 | `pyyaml` | latest (pip) | MIT | frontmatter parsing |
 | `shellcheck` | ubuntu-provided | GPL-3.0 | shell linting |

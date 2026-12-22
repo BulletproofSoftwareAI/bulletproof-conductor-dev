@@ -85,6 +85,7 @@ Exit codes: 0 tagged, 1 refused, 2 usage error.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import glob
 import hashlib
@@ -96,12 +97,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+from xml.etree import ElementTree
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 RESULT_SCHEMA = "conductor-dev.rc-gate-result/v1"
@@ -276,6 +279,8 @@ os.umask(PROCESS_UMASK)
 # Set for every git command the gate runs and every project process: replace refs (git replace) never swap
 # the commit, tree or blobs the gate reads, checks out or scans for others.
 GIT_SAFE = {"GIT_NO_REPLACE_OBJECTS": "1"}
+# The git of every command of the gate: check_repo puts in the path of the operator's own, found outside the project.
+GIT = "git"
 # Local git config that changes what git shows of the tracked files: a filter's clean side can make git status
 # report a locally edited file as unchanged, and a diff textconv rewrites what `git log -p` (the secrets scan of
 # the history) sees. Refused when it applies to a tracked path.
@@ -344,6 +349,34 @@ SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE
 CH_PAGE_SIZE = 5000
 
 CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
+# Seconds semgrep may spend on one rule in one file (its own default is 5): a rule that times out is no complete scan.
+SEMGREP_RULE_TIMEOUT = "60"
+# semgrep's errors for lines that it could not parse, and the percentage that may stay unread when a rule could refuse.
+SEMGREP_PARSE_ERRORS = {"PartialParsing", "Syntax error", "Other syntax error"}
+SEMGREP_MAX_UNREAD = 10
+SEMGREP_NOT_FOR_IT = {"wrong_language", "irrelevant_rule"}  # its reasons for a skipped file that no rule is for
+# What gitleaks scans: every commit of every branch and tag, and of a merge what it adds to its first parent.
+GITLEAKS_LOG_OPTS = ("--full-history", "--all", "--diff-merges=first-parent")
+# Files that semgrep has to have scanned at least one of, when the commit holds any.
+SOURCE_FILE = re.compile(r"\.(py|[cm]?[jt]sx?|vue|go|rb|java|kt|php|cs|c|cc|cpp|rs|scala|swift)$")
+# Dependency files by format, matched on the end of the path without regard to case (README lists them): those trivy reads
+# versions from, and requirements files of any name, which the gate installs from and trivy does not read.
+LOCK_FILES = {
+    "json": (r"package-lock\.json|npm-shrinkwrap\.json|pipfile\.lock|composer\.lock|packages\.lock\.json|.*\.deps\.json"
+                       r"|build\.sbt\.lock|package\.resolved|conan\.lock"),
+    "toml": (r"poetry\.lock|uv\.lock|cargo\.lock|pylock(\..+)?\.toml|manifest\.toml"),
+    "xml": (r"pom\.xml|packages\.config|(directory\.)?packages\.props"),
+    "text": (r"requirements.*\.txt|go\.mod|yarn\.lock|pnpm-lock\.yaml|bun\.lock|gemfile\.lock|.*gradle\.lockfile"
+                       r"|pubspec\.lock|mix\.lock|podfile\.lock|environment\.ya?ml")}
+# How a lock file, or the manifest beside it, marks development packages.
+DEV_PACKAGES = re.compile(rb'"devDependencies"|"develop":\s*\{\s*"|"dev":\s*true|\bdev: true|\bdev-dependencies\b|group\.dev\b|"packages-dev":\s*\[\s*\{')
+# Code Hardener's own reasons for a scanner that had nothing to scan (NOT_APPLICABLE_REASONS in its quality-score.ts).
+# Any other reason, a status other than success, or a scanner without a name proves nothing about its category.
+CH_NOT_APPLICABLE = {
+    "no_python_project", "no_java_project", "no_c_project", "no_rust_project", "no_matching_files", "no_web_endpoints", "no_git_repo",
+    "no_llm_integration", "no_property_tests", "no_mock_files", "no_pact_contracts", "no_postman_collection", "no_policy_dir",
+    "no_k8s_manifests", "no_ci_config", "no_config_files", "no_package_manifest", "no_test_config", "no_verifiable_findings"}
+CH_QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
 # Code Hardener scanner names (its scan's scannerResults[].scanner) by category.
 CH_CATEGORY = {
@@ -438,7 +471,7 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
 
 
 def git(root: Path, *args: str) -> tuple[int | None, str]:
-    rc, out = run(["git", "-c", "core.quotepath=off", *args], root, timeout=300)
+    rc, out = run([GIT, "-c", "core.quotepath=off", *args], root, timeout=300)
     return rc, out
 
 
@@ -452,7 +485,7 @@ def git_io(root: Path, *args: str, stdin: bytes | None = None, errors: str = "re
     """(exit code or None when git could not run, stdout) of a git command, with `stdin` as its input.
     `errors="surrogateescape"` keeps paths that are not UTF-8 byte-exact (os.fsencode undoes it)."""
     try:
-        proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(root), input=stdin,
+        proc = subprocess.run([GIT, "-c", "core.quotepath=off", *args], cwd=str(root), input=stdin,
                               stdin=subprocess.DEVNULL if stdin is None else None,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300,
                               env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
@@ -584,6 +617,8 @@ class Gate:
     # ---------- repository, version, evidence directory ----------
 
     def check_repo(self) -> bool:
+        global GIT
+        GIT = self.find_tool("git") or GIT
         top = git_out(self.root, "rev-parse", "--show-toplevel")
         if top is None:
             self.miss("git", f"{self.root} is not a git repository")
@@ -884,7 +919,7 @@ class Gate:
                              "PYTHONNOUSERSITE": "1"})
         work = tmp / "src"
         hooks = f"core.hooksPath={tmp / 'no-hooks'}"
-        rc, out = run(["git", "-c", hooks, "-c", "core.fsmonitor=false", "worktree", "add", "--no-checkout",
+        rc, out = run([GIT, "-c", hooks, "-c", "core.fsmonitor=false", "worktree", "add", "--no-checkout",
                        "--detach", "--force", str(work), self.commit], self.root, timeout=600)
         if rc != 0:
             self.miss("git", f"could not add a fresh worktree for {self.commit} (exit {rc}): {out.strip()[-200:]}")
@@ -904,7 +939,7 @@ class Gate:
             for tool in ("python3", "python"):
                 self._link_tool(tool, base)
         self._set_path()
-        rc, out = run(["git", "-c", hooks, "read-tree", self.commit], work, timeout=600)
+        rc, out = run([GIT, "-c", hooks, "read-tree", self.commit], work, timeout=600)
         if rc != 0:
             self.miss("git", f"could not read {self.commit} into the fresh worktree's index (exit {rc}): "
                              f"{out.strip()[-200:]}")
@@ -932,7 +967,7 @@ class Gate:
         ids.write_text("".join(oid + "\n" for _, oid, _ in entries), encoding="ascii")
         bad: list[str] = []
         with open(ids, "rb") as fin:
-            proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(self.root), stdin=fin,
+            proc = subprocess.Popen([GIT, "cat-file", "--batch"], cwd=str(self.root), stdin=fin,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
             assert proc.stdout is not None
@@ -1977,12 +2012,23 @@ class Gate:
         find_file = scan_dir / "codehardener-findings.json"
         find_file.write_text(json.dumps(findings, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(find_file)
-        ran = {str(s.get("scanner")) for s in scan.get("scannerResults") or []
-               if isinstance(s, dict) and s.get("status") == "success"}
-        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names)
-        return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran),
+        results = scan.get("scannerResults") or []
+        results = [s if isinstance(s, dict) else {} for s in (results if isinstance(results, list) else [None])]
+        ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
+        why = {(str(s.get("scanner")), str(s.get("skipReason") or "skipped" if s.get("status") == "skipped" else s.get("status")))
+               for s in results if s.get("status") != "success" and any(str(s.get("scanner")) in names for names in CH_CATEGORY.values())}
+        # Left out by the scan's profile: it did not give up. The category still needs a scanner that succeeded.
+        not_run = sorted(n for n, reason in why if reason == "not_in_profile")
+        unproven = {n: reason for n, reason in sorted(why) if reason != "not_in_profile" and reason not in CH_NOT_APPLICABLE}
+        nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
+        known = scan.get("qualityLevel") in CH_QUALITY_LEVELS
+        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven) and known and not nameless)
+        return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
-                "reason": None if cats else "its scan ran no SAST, secrets or dependency scanner successfully",
+                "reason": ("it gives the scan no known quality level" if not known
+                           else "it lists a scanner without a name" if nameless
+                           else f"scanners that did not finish: {shown([f'{n} ({reason})' for n, reason in unproven.items()])}" if unproven
+                           else None if cats else "its scan ran no SAST, secrets or dependency scanner successfully"),
                 "files": [rel(self.root, scan_file), rel(self.root, find_file)]}
 
     def _codehardener_findings(self, helper: Path, scan_id: str) -> tuple[list[Any] | None, str | None]:
@@ -2036,12 +2082,12 @@ class Gate:
         assert self.checkout_tmp is not None
         own = self.checkout_tmp / "scanner-settings"
         own.mkdir(exist_ok=True)
-        cwd, env = self.work, None
+        cwd, env = self.work, self._scan_env(exe)
         if tool == "semgrep":
             config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
             argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif),
-                    f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--quiet",
-                    "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
+                    f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--verbose",
+                    "--timeout", SEMGREP_RULE_TIMEOUT, "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
                     "--max-target-bytes=0", "."]
         elif tool == "gitleaks":
             # gitleaks reads .gitleaks.toml and .gitleaksignore from the directory it scans, whatever its flags
@@ -2052,22 +2098,27 @@ class Gate:
                                                 "it cannot run without their built-in allowlist"}
             (own / "gitleaks.toml").write_text(rules, encoding="utf-8")
             (own / "gitleaks-source").mkdir(exist_ok=True)
-            cwd, env = own / "gitleaks-source", {"GIT_DIR": str(self.git_common)}
-            flags = ["--no-banner", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
+            history = self._history_dir(own)
+            if isinstance(history, str):
+                return {"ran": False, "reason": history}
+            cwd = own / "gitleaks-source"
+            env["GIT_DIR"] = str(history)  # and GIT_SAFE
+            flags = ["--no-banner", "--no-color", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
                      str(sarif), "--config", str(own / "gitleaks.toml"), "--ignore-gitleaks-allow",
                      "--gitleaks-ignore-path", str(own / "gitleaks-source")]
-            argv = [exe, "git", *flags, "."]
+            log_opts = "--log-opts=" + " ".join(GITLEAKS_LOG_OPTS)
+            argv = [exe, "git", *flags, log_opts, "."]
         else:
             # Its vulnerability database stays in the operator's cache: the scan's HOME is empty.
             cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
             (own / "trivy.yaml").write_text("", encoding="utf-8")
             (own / "trivyignore").write_text("", encoding="utf-8")
-            argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--quiet",
-                    "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "--config",
+            argv = [exe, "fs", "--scanners", "vuln", "--format", "sarif", "--output", str(sarif), "--no-progress",
+                    "--debug", "--exit-code", "0", "--cache-dir", os.path.join(cache, "trivy"), "--config",
                     str(own / "trivy.yaml"), "--ignorefile", str(own / "trivyignore"), "."]
         rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
         if tool == "gitleaks" and rc != 0 and "unknown command" in out:
-            argv = [exe, "detect", "--source", ".", *flags]
+            argv = [exe, "detect", "--source", ".", *flags, log_opts]
             rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         if rc != 0:
@@ -2079,9 +2130,67 @@ class Gate:
         side = scan_dir / f"{tool}.json"
         if side.is_file():
             self.byproducts.append(side)
+        # Each of these scanners exits 0 after giving up on a file, so its output has to prove a complete scan.
+        why, notes = None, {}
+        try:
+            report, tracked = read_json(sarif), sorted(self.materialised)
+            if not report["runs"] or not all(isinstance(r["results"], list) for r in report["runs"]):
+                why = "its report holds no run with results"
+            elif tool == "semgrep":
+                why, notes = semgrep_unproven(report, read_json(side), self.work, tracked,
+                                              lambda: self._semgrep_may_refuse(exe, config, report, env))
+            elif tool == "trivy":
+                why, notes = trivy_unproven(out, tracked, self.work)
+            else:
+                why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout))
+                if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
+                    why += "; in a partial clone, run git fetch --refetch --no-filter first"
+                if why:
+                    why += f" (gitleaks {run([exe, 'version'], self.work, timeout=60, project=True)[1].strip()[:40]})"
+        except (AttributeError, LookupError, TypeError, ValueError, SyntaxError, RecursionError) as exc:
+            why = f"its output does not have the expected form ({type(exc).__name__})"
+        if why:
+            return {"ran": False, **notes, "reason": f"its output does not prove a complete scan: {printable(why)}; log {rel(self.root, log)}"}
         return {"ran": True, "category": cat, "report": rel(self.root, sarif), "log": rel(self.root, log),
                 "json": rel(self.root, side) if side.is_file() else None,
-                "findings": summary}
+                **notes, "findings": summary}
+
+    def _scan_env(self, exe: str) -> dict[str, str]:
+        """PATH for a scanner: the gate's tool directory (its git), the scanner's own directory, SYSTEM_PATH. No directory
+        of the project is on it, unlike PATH for project processes: a program there could answer for git."""
+        own = ([str(self.toolbin)] if self.toolbin else []) + self.tool_dirs + [os.path.dirname(exe)]
+        return {"PATH": os.pathsep.join(own + [d for d in SYSTEM_PATH if os.path.isdir(d)]),
+                "SEMGREP_SEND_METRICS": "off", "SEMGREP_ENABLE_VERSION_CHECK": "0"}
+
+    def _history_dir(self, own: Path) -> Path | str:
+        """A git directory of the gate's own with the repository's objects, branches and tags, and none of its settings,
+        info/attributes, grafts, replacements or commit graph: each of those can keep a file or a commit out of what
+        gitleaks sees. Nothing is written to the repository. Or why there is none."""
+        if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+            return "the repository is a shallow clone, so older commits are missing: run git fetch --unshallow"
+        version = re.search(r"(\d+)\.(\d+)", git_out(self.root, "version") or "")
+        if not version or (int(version[1]), int(version[2])) < (2, 31):
+            return f"git 2.31 or later is needed to read the history, and this is {version[0] if version else 'unknown'}"
+        refs = git_out(self.root, "for-each-ref", "--format=%(objectname) %(refname)")
+        if refs is None or run([GIT, "init", "-q", "--template=", f"--object-format={self.object_format}", str(own / "history")],
+                               own, env={"GIT_DEFAULT_REF_FORMAT": "files"}, timeout=60, project=True)[0] != 0:
+            return "the repository's history could not be prepared for it"
+        d = own / "history" / ".git"
+        (d / "objects" / "info").mkdir(exist_ok=True)
+        (d / "objects" / "info" / "alternates").write_text(f"{self.git_common / 'objects'}\n", encoding="utf-8")
+        (d / "packed-refs").write_text(refs, encoding="utf-8")
+        (d / "HEAD").write_text(f"{self.commit}\n", encoding="utf-8")
+        (d / "config").write_text((d / "config").read_text(encoding="utf-8") + "[core]\n\tcommitGraph = false\n", encoding="utf-8")
+        return d
+
+    def _semgrep_may_refuse(self, exe: str, config: str, report: Any, env: dict[str, str]) -> bool:
+        """True when a rule of this run could refuse the release: one is CRITICAL, or the rules cannot be listed. The
+        report does not tell a CRITICAL rule from an ERROR rule, so semgrep prints them, and their number must match."""
+        rules = [x for r in report["runs"] for x in ((r.get("tool") or {}).get("driver") or {}).get("rules") or []]
+        rc, dump = run([exe, "show", "dump-config", config], self.work, env=env, timeout=300, project=True)
+        severities = re.findall(r"\bseverity = `(\w+)", dump)
+        return (rc != 0 or not rules or len(severities) != len(rules) or "Critical" in severities
+                or any(_critical([x.get("properties")]) for x in rules))
 
     # ---------- docs ----------
 
@@ -2097,9 +2206,16 @@ class Gate:
                 side = semgrep_severities(self.root / res["json"]) if res.get("json") else None
                 hits = sarif_findings(self.root / res["report"], tool, side, content=self.flagged_text,
                                       unknown_is_critical=res.get("category") != "secrets")
-                found += hits
                 if res.get("category") == "secrets":
+                    # The commits that each merge brought into its first parent, other merges left out.
+                    merged = {m: self._commits("--no-merges", f"{m}^1..{m}") for m in self._commits("--all", "--merges")
+                              if any(f"@{m}#" in f["key"] for f in hits)}
+                    copies, hits = len(hits), without_merge_copies(hits, merged)
+                    if copies > len(hits):
+                        self.notes.append(f"{copies - len(hits)} secrets finding(s) of merge commits are not counted: each is a "
+                                          "copy of a finding in a commit that the merge brought in, which is")
                     secrets += hits
+                found += hits
         ch = scans.get("codehardener") or {}
         if ch.get("used"):
             data = read_json(self.root / ch["files"][1])
@@ -2155,6 +2271,9 @@ class Gate:
         if problems:
             self.miss("review_budget", "; ".join(problems))
 
+    def _commits(self, *which: str) -> set[str]:
+        return set((git_out(self.root, "-c", "core.commitGraph=false", "rev-list", *which) or "").split())
+
     def flagged_text(self, uri: str, start: int, end: int, commit: str | None) -> str | None:
         """Lines start..end (1-based, at most 50) of the file at uri in the tagged commit, or in `commit` when the
         scanner names one (gitleaks' commitSha), read from the git objects; None when there is no such file or
@@ -2171,7 +2290,7 @@ class Gate:
         key = (rev, path)
         if key not in self._blobs:
             try:
-                proc = subprocess.run(["git", "cat-file", "blob", f"{rev}:{path}"], cwd=str(self.root),
+                proc = subprocess.run([GIT, "cat-file", "blob", f"{rev}:{path}"], cwd=str(self.root),
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **GIT_SAFE})
                 self._blobs[key] = proc.stdout.decode("utf-8", "replace").split("\n") if proc.returncode == 0 \
@@ -2320,7 +2439,7 @@ class Gate:
         name = re.sub(r"[^A-Za-z0-9._-]+", "-", str((self.state or {}).get("project_name") or self.root.name)) \
             .strip("-") or "project"
         src = self.out / f"{name}-{self.tag}.src.tar"
-        rc, out = run(["git", "archive", "--format=tar", f"--prefix={name}-{self.tag}/", "-o", str(src),
+        rc, out = run([GIT, "archive", "--format=tar", f"--prefix={name}-{self.tag}/", "-o", str(src),
                        self.commit], self.root, timeout=600)
         if rc != 0 or not src.is_file():
             self.miss("artifacts", f"git archive of {self.commit} failed (exit {rc}): {out.strip()[-200:]}")
@@ -2483,8 +2602,9 @@ def gitleaks_rules_config(exe: str) -> str | None:
     """gitleaks' default config, read from the binary that will run (it embeds the TOML text), without its
     top-level [allowlist] / [[allowlists]] tables: the default rules (with their own per-rule allowlists), and
     none of the global allowlist that skips whole files such as *.gitleaks.toml, lock files and node_modules/
-    (`[extend] useDefault` keeps it, and a child config cannot remove it). None when the text is not found or
-    does not parse as a config with rules."""
+    (`[extend] useDefault` keeps it, and a child config cannot remove it). A per-rule allowlist that goes by
+    the path alone is left out too: a repository could give a file such a name. One that also asks for a text stays.
+    None when the text is not found or does not parse as a config with rules."""
     try:
         data = Path(exe).resolve().read_bytes()
     except OSError:
@@ -2494,14 +2614,10 @@ def gitleaks_rules_config(exe: str) -> str | None:
         return None
     m = re.compile(rb"[\t\n\r\x20-\x7e]*").match(data, i)
     text = data[i:m.end() if m else i].decode("ascii")
-    out, skip = [], False
-    for line in text.splitlines(keepends=True):
-        h = re.match(r"^\[\[?([A-Za-z0-9_.-]+)\]\]?\s*$", line)
-        if h:
-            skip = h.group(1) in ("allowlist", "allowlists")
-        if not skip:
-            out.append(line)
-    config = "".join(out)
+    tables = re.split(r"^(?=\[\[?[A-Za-z0-9_.-]+\]\]?\s*$)", text, flags=re.M)
+    config = "".join(t for t in tables if not re.match(r"\[\[?allowlists?\]", t)
+                     and not (re.match(r"\[\[?rules\.allowlists?\]", t) and re.search(r"^\s*paths\s*=", t, re.M)
+                              and not (re.search(r'^\s*condition\s*=\s*"AND"', t, re.M) and re.search(r"^\s*regexes\s*=", t, re.M))))
     if config.count("[[rules]]") < 1:
         return None
     try:
@@ -3288,6 +3404,159 @@ def coverage_percent(path: Path) -> float | None:
     return round(100.0 * covered / stmts, 2) if stmts else None
 
 
+def printable(name: str) -> str:
+    return "".join(c if c.isprintable() else "?" for c in name)
+
+
+def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may_refuse: Any) -> tuple[str | None, dict[str, Any]]:
+    """(why semgrep's output does not prove a complete scan, or None; {"partly_read": {file: percent unread}}). Files it
+    could not parse are always listed. They refuse only over SEMGREP_MAX_UNREAD percent and when may_refuse() says that
+    a rule of the run could itself refuse the release."""
+    paths = side["paths"]
+    if not all(isinstance(x, list) for x in (paths["scanned"], paths["skipped"], side["errors"], side["results"])):
+        return "its JSON report does not list what it scanned, skipped and found", {}
+    calls = [i for r in report["runs"] for i in r["invocations"]]
+    if not calls or any(i.get("executionSuccessful") is not True for i in calls):
+        return "it does not say that it succeeded", {}
+    one = sorted((r["ruleId"], unquote(p["artifactLocation"]["uri"]), p["region"]["startLine"])
+                 for x in report["runs"] for r in x["results"] for p in [r["locations"][0]["physicalLocation"]])
+    two = sorted((r["check_id"], unquote(r["path"]), r["start"]["line"]) for r in side["results"])
+    if one != two:
+        odd = min(set(one) ^ set(two) or one)
+        return f"its two reports ({len(one)} and {len(two)} results) differ, first in {odd[0]} at {odd[1]}:{odd[2]}", {}
+    sources = [p for p in tracked if SOURCE_FILE.search(p) and not (root / p).is_symlink()]
+    if sources and not paths["scanned"]:
+        return f"it scanned no file, and the commit holds {shown(sources)}; is there a rule for this language?", {}
+    unread: dict[str, set[int]] = {}
+    size: dict[str, int] = {}
+    for e in side["errors"]:
+        kind, path = e.get("type"), e.get("path")
+        kind, places = (kind[0], kind[1] if len(kind) > 1 else None) if isinstance(kind, list) and kind else (kind, None)
+        if kind not in SEMGREP_PARSE_ERRORS or not isinstance(path, str) or not path:
+            return f"error {str(kind)[:60]!r} in {path or 'no named file'}", {}
+        try:
+            size[path] = max(1, len((root / path).read_bytes().splitlines()))
+            lines = {n for p in places for n in range(p["start"]["line"], p["end"]["line"] + 1)}
+        except (OSError, KeyError, TypeError):
+            lines = set()
+        # Without the exact lines, the whole file counts as unread.
+        unread.setdefault(path, set()).update(lines or range(1, size.get(path, 1) + 1))
+    for s in paths["skipped"]:
+        # semgrep names every file with a parse error here as well, with this reason: its share of unread lines decides.
+        parse_error = s["reason"] == "analysis_failed_parser_or_internal_error" and s["path"] in unread
+        if not parse_error and s["reason"] not in SEMGREP_NOT_FOR_IT:
+            return f"it skipped {s['path']} ({s['reason']})", {}
+    share = {p: min(100, -(-100 * len(n) // size.get(p, 1))) for p, n in sorted(unread.items())}
+    over = {p: n for p, n in share.items() if n > SEMGREP_MAX_UNREAD}
+    if over and may_refuse():
+        return "it could not read " + shown([f"{p} ({n}% of its lines)" for p, n in over.items()]) \
+            + ", and a rule of this run could refuse the release", {"partly_read": share}
+    return None, {"partly_read": share}
+
+
+def trivy_unproven(log: str, tracked: list[str], root: Path) -> tuple[str | None, dict[str, Any]]:
+    """(why trivy's log does not prove a complete scan, or None; {"not_checked": [file]}): no dependency file failed to
+    parse. One that parses but that trivy does not name (it has no version to look up, or trivy left it out) is listed."""
+    # Go quotes the names as a Python string literal does.
+    failed, named = ({ast.literal_eval(n) for n in re.findall(what + r'\tfile_path=("(?:[^"\\\n]|\\.)*")', log)}
+                     for what in (r"\tWalk error", "Scanning packages for vulnerabilities"))
+    kinds = {p: k for p in tracked for k, names in LOCK_FILES.items() if re.fullmatch(f"(.*/)?({names})", p.lower(), re.S)}
+    unnamed = [p for p in kinds if p not in named and p not in failed]
+    failed |= {p for p in unnamed if broken(root / p, kinds[p])}
+    if failed:
+        return f"it could not parse {shown(sorted(failed))}; correct or remove the file", {}
+    if re.search(r"\tWalk error\t|\[uv\] Failed to parse uv lockfile|Analysis error\t", log):
+        return "it could not parse a file that its log does not name" + (f", perhaps {shown(unnamed)}" if unnamed else ""), {}
+    if not re.search(r"\tNumber of language-specific files\tnum=\d+", log):
+        return "its log does not say how many dependency files it read", {}
+    if "Suppressing dependencies for development and testing" in log:
+        unnamed.append("development packages")
+    elif any(DEV_PACKAGES.search((root / p).read_bytes()) for p in tracked if named and not (root / p).is_symlink()
+             and (p in named or p.rsplit("/", 1)[-1] in ("package.json", "pyproject.toml"))):
+        unnamed.append("whether development packages were left out is unknown")
+    return None, {"not_checked": unnamed}
+
+
+def broken(path: Path, kind: str) -> bool:
+    """True when a dependency file is not in its format. Text, YAML, links and TOML before Python 3.11 are not judged."""
+    try:
+        if path.is_symlink():
+            return False
+        if kind == "json":
+            json.loads(path.read_bytes())
+        elif kind == "xml":
+            ElementTree.fromstring(path.read_bytes())
+        elif kind == "toml":
+            import tomllib
+            tomllib.loads(path.read_text(encoding="utf-8"))
+    except ImportError:
+        pass
+    except (OSError, ValueError, SyntaxError, RecursionError):
+        return True
+    return False
+
+
+def commits_with_text(history: Path, env: dict[str, str], timeout: int) -> int | None:
+    """How many commits hold text that gitleaks reads: a text hunk in a file that the commit does not delete. None when
+    git fails or takes longer than `timeout` seconds. (A line of a file starts with "+" or "-" here, so none is taken for
+    one of git's own.) Neither sees a file with a NUL byte, for which git shows no text, or the words in UTF-16 text."""
+    env = {**{k: v for k, v in os.environ.items() if k in PROJECT_ENV}, **PROJECT_HOME, **GIT_SAFE, **env}
+    found, commit, deleted = set(), b"", False
+    with subprocess.Popen([GIT, "log", "-p", "-U0", "--format=%x00%H", *GITLEAKS_LOG_OPTS], cwd=str(history.parent), env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        clock = threading.Timer(timeout, proc.kill)
+        clock.start()
+        for line in proc.stdout:
+            if line[:1] == b"\0":
+                commit = line
+            elif line.startswith(b"diff --git "):
+                deleted = False
+            elif line.startswith(b"deleted file mode "):
+                deleted = True
+            elif line.startswith(b"@@ -") and not deleted:
+                found.add(commit)
+        proc.wait()
+        clock.cancel()
+    return len(found) if proc.returncode == 0 else None
+
+
+def without_merge_copies(hits: list[dict[str, Any]], merged: dict[str, set[str]]) -> list[dict[str, Any]]:
+    """The findings of a secrets scan without the copies in merge commits: those that a commit in merged[merge] has too
+    (the same rule, file and flagged text), one copy for each. Everything else of a merge stays."""
+    def what(f: dict[str, Any]) -> tuple[str, str, str]:
+        head, _, text = f["key"].rpartition("#")
+        place, _, commit = head.rpartition("@")
+        return commit, re.sub(r":\d+(:\d+)?$", "", place), text
+    by_commit: dict[str, list[Any]] = {}
+    for commit, *rest in map(what, hits):
+        by_commit.setdefault(commit, []).append(tuple(rest))
+    keep, used = [], {m: [r for c in commits & by_commit.keys() for r in by_commit[c]] for m, commits in merged.items()}
+    for f in hits:
+        commit, *rest = what(f)
+        if tuple(rest) in used.get(commit, []):
+            used[commit].remove(tuple(rest))
+        else:
+            keep.append(f)
+    return keep
+
+
+def gitleaks_unproven(log: str, results: int, commits: int | None) -> str | None:
+    """Why gitleaks' log does not prove a complete scan, or None. It may count more commits than the gate, never fewer."""
+    leaks = re.findall(r"(?:leaks found: (\d+)|\b(no) leaks found)\s*$", log, re.M)
+    scanned = re.findall(r"\b(\d+) commits scanned\.?\s*$", log, re.M)
+    if error := re.search(r"^\S+ (?:ERR|FTL) (.*)$", log, re.M):
+        return f"it logged an error: {printable(error[1])[:120]}"
+    if len(scanned) != 1 or len(leaks) != 1:
+        return "its log does not say how many commits it scanned and what it found"
+    if not commits:
+        return "git showed no commit with text to compare with, or not in time"
+    if int(scanned[0]) < commits:
+        return f"it scanned {scanned[0]} commits, git shows {commits} with text (it misses one whose message has a line of 64 KB)"
+    found = 0 if leaks[0][1] else int(leaks[0][0])
+    return None if found == results else f"its log says {found} leaks, its report holds {results}"
+
+
 def sarif_summary(path: Path) -> dict[str, Any] | None:
     data = read_json(path) if path.is_file() else None
     if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
@@ -3408,6 +3677,13 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
         f = (scans.get("local") or {}).get(src, {}).get("findings") if src in (scans.get("local") or {}) else None
         extra = f"; {f['total']} findings" if f else ""
         lines.append(f"scan ({CATEGORY_LABEL[cat]}): {src}{extra}")
+        if src not in (scans.get("local") or {}):
+            lines += [f"  not run: {n}, left out by the profile" for n in (scans.get("codehardener") or {}).get("not_run") or []
+                      if n in CH_CATEGORY[cat]]
+        res = (scans.get("local") or {}).get(src, {})
+        # File names come from the repository: a control character in one must not add a line to the message.
+        lines += [f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()]
+        lines += [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))

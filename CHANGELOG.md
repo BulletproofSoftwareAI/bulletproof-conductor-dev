@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **The release candidate gate counts a scan only when its output proves that it is complete.** This holds for `semgrep`, `gitleaks`, `trivy` and Code Hardener's scanners; files that were only partly read and dependency files that were not checked are listed in the report and the tag message. README "Release Candidate Gate (on by default)" has the rules and the known limits.
+
 ## 1.4.0 — 2026-12-21
 
 Requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).

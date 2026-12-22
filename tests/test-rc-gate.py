@@ -73,11 +73,22 @@ out = None
 for flag in ("--output", "--report-path"):
     if flag in args:
         out = args[args.index(flag) + 1]
-results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}}] if name == "semgrep" else []
+results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}, "locations": [{"physicalLocation": {
+    "artifactLocation": {"uri": "README.md"}, "region": {"startLine": 1}}}]}] if name == "semgrep" else []
 if opt("FAKE_" + name.upper() + "_RESULTS"):
     results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
 with open(out, "w") as fh:
-    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
+    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results,
+                                             **({"invocations": [{"executionSuccessful": True}]} if name == "semgrep" else {})}]}, fh)
+# What the real scanners print about a complete scan (tests/test-scan-proof.py has the incomplete ones).
+if name == "gitleaks":
+    print("9:00PM INF 100000 commits scanned.")
+    print(f"9:00PM WRN leaks found: {len(results)}" if results else "9:00PM INF no leaks found")
+if name == "trivy":
+    print("t\tINFO\tNumber of language-specific files\tnum=1")
+    for folder, _, files in os.walk("."):
+        for f in files:
+            print('t\tDEBUG\t[x] Scanning packages for vulnerabilities\tfile_path=' + json.dumps(os.path.relpath(os.path.join(folder, f), ".")))
 side = [a.split("=", 1)[1] for a in args if a.startswith("--json-output=")]
 if side:
     def where(r):
@@ -85,7 +96,8 @@ if side:
         return str((ph.get("artifactLocation") or {}).get("uri") or ""), (ph.get("region") or {}).get("startLine") or 0
     with open(side[0], "w") as fh:
         json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
-                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results]}, fh)
+                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results],
+                   "errors": [], "paths": {"scanned": ["app.py"], "skipped": []}}, fh)
 ''' + ('# What the gitleaks binary embeds: its default config, with a global allowlist the gate leaves out.\n'
        '_EMBEDDED = """title = "gitleaks config"\nminVersion = "v8.0.0"\n\n[allowlist]\n'
        'description = "global allow lists"\npaths = ["package-lock[.]json"]\n\n[[rules]]\n'
@@ -337,6 +349,7 @@ def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, ext
 
 class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     scanners: list[dict] = []
+    level: str | None = "good"
     status = "completed"
     commit: str | None = None
     findings: list[dict] = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
@@ -350,7 +363,7 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         if self.path in ("/health",):
             body = {"status": "healthy"}
         elif self.path == "/api/v1/scans/scan-42":
-            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "commit": self.commit,
+            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "qualityLevel": self.level, "commit": self.commit,
                              "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
                              "scannerResults": self.scanners}}
         elif self.path.startswith("/api/v1/scans/scan-42/findings"):
@@ -579,9 +592,45 @@ def main() -> int:
             rec("a local scanner fills the category Code Hardener did not cover",
                 rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
                 f"rc={rc} covered={covered} missing={res.get('missing')}")
-            env.fakes("gitleaks", "trivy", "bpc")
-            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            # Code Hardener sends the status success, skipped or error, and a skipReason with skipped. A scanner that gave up
+            # takes its own category away. A nameless one and a scan without a known quality level take all three away.
+            full = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+
+            def skipped(scanner, reason):
+                return {"scanner": scanner, "status": "skipped", **({"skipReason": reason} if reason else {})}
+
+            every = ("scan_dependencies", "scan_sast", "scan_secrets")
             env.fakes("bpc")
+            for label, name, scanners, level, items, needle in (
+                    ("a second SAST scanner that failed", "cherror", [*full, {"scanner": "bandit", "status": "error"}], "good", every[1:2], "bandit (error)"),
+                    ("a secrets scanner that scanned nothing", "chvacuous", [*full, skipped("trufflehog", "vacuous_success")], "good",
+                     every[2:], "trufflehog (vacuous_success)"),
+                    ("a scanner that is not installed", "chnotool", [*full, skipped("grype", "tool_not_installed")], "good", every[:1], "grype (tool_not_installed)"),
+                    ("a scanner that failed and is listed again as not needed", "chtwice",
+                     [*full, {"scanner": "bandit", "status": "error"}, skipped("bandit", "no_python_project")], "good", every[1:2], "bandit (error)"),
+                    ("a scanner that is listed as done and again as failed", "chagain", [*full, {"scanner": "gitleaks", "status": "error"}], "good",
+                     every[2:], "gitleaks (error)"),
+                    ("a scanner whose name is no text", "chlistname", [*full, {"scanner": ["bandit"], "status": "error"}], "good", every, "without a name"),
+                    ("a scanner skipped without a reason", "chnoreason", [*full, skipped("gosec", None)], "good", every[1:2], "gosec (skipped)"),
+                    ("a scanner skipped for a reason it does not know", "chnewreason", [*full, skipped("gosec", "a_new_reason")], "good", every[1:2], "a_new_reason"),
+                    ("only a scanner that the profile left out", "chleftout", [*full[1:], skipped("opengrep", "not_in_profile")], "good", every[1:2], "semgrep"),
+                    ("a scanner without a name", "chnameless", [*full, {"status": "success"}], "good", every, "without a name"),
+                    ("scanners that are no list", "chnolist", 7, "good", every, "without a name"),
+                    ("a quality level of unknown", "chunknown", full, "unknown", every, "no known quality level"),
+                    ("no quality level", "chnolevel", full, None, every, "no known quality level")):
+                p = ch_project(name)
+                FakeCodeHardener.scanners, FakeCodeHardener.level = scanners, level
+                rc, res = gate(env, p, ch_env)
+                missing = {m["item"]: m["detail"] for m in res.get("missing") or []}
+                rec(f"Code Hardener scan with {label}: refused for {', '.join(items)} only",
+                    rc == 1 and sorted(k for k in missing if k.startswith("scan_")) == sorted(items) and needle in missing[items[0]], f"rc={rc} {missing}")
+            FakeCodeHardener.scanners, FakeCodeHardener.level = [*full, skipped("gosec", "no_matching_files"), skipped("bandit", "not_in_profile")], "poor"
+            rc, res = gate(env, ch_project("chskipped"), ch_env)
+            rec("a Code Hardener scanner that had nothing to scan, or that the profile left out, takes nothing away", rc == 0,
+                f"rc={rc} missing={res.get('missing')}")
+            rec("the one that the profile left out is named in the report", res["checks"]["scans"]["codehardener"].get("not_run") == ["bandit"],
+                res["checks"]["scans"]["codehardener"])
+            FakeCodeHardener.scanners = full
             FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "high", "scanner": "trivy"} for i in range(55)] \
                 + [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
             expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
@@ -1690,13 +1739,27 @@ def main() -> int:
                            "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
             p = make_project(env, "glbuiltin", extra={"package-lock.json": f'{{"t": "{token}"}}\n',
                                                       "node_modules/x/index.js": f'var t = "{token}";\n',
-                                                      "config/deploy.gitleaks.toml": f't = "{token}"\n'})
+                                                      "config/deploy.gitleaks.toml": f't = "{token}"\n',
+                                                      "x/@octokit/auth-token/README.md": f't = "{token}"\n'})
             rc, res = gate(env, p)
             detail = json.dumps(res.get("missing"))
             rec("real gitleaks: a token in package-lock.json, tracked node_modules/ and *.gitleaks.toml (gitleaks' "
                 "built-in allowlist) is found", rc == 1 and all(f in detail for f in (
-                    "@package-lock.json:", "@node_modules/x/index.js:", "@config/deploy.gitleaks.toml:")),
+                    "@package-lock.json:", "@node_modules/x/index.js:", "@config/deploy.gitleaks.toml:",
+                    "@x/@octokit/auth-token/README.md:")),
                 f"rc={rc} missing={res.get('missing')}")
+            rc, res = gate(env, make_project(env, "glhealthy"))
+            rec("real gitleaks: a project without a secret is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+            for key, value in {"log.showRoot": "false", "core.bigFileThreshold": "1", "color.ui": "always",
+                               "diff.orderFile": "/nonexistent", "info/attributes": "* -diff"}.items():
+                p = make_project(env, "gl" + key.replace(".", "").replace("/", ""), extra={"cfg.py": f'VALUE = "{token}"\n'})
+                if key == "info/attributes":
+                    (p / ".git" / "info").mkdir(exist_ok=True)
+                    (p / ".git" / "info" / "attributes").write_text(value + "\n")
+                else:
+                    git(env, p, "config", key, value)
+                expect_refused(env, f"real gitleaks: a GitHub token with {key} {value} in the local .git", p,
+                               "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
         else:
             print("SKIP: real gitleaks is not installed; its suppression flags were not exercised")
         if real_semgrep:
