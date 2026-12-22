@@ -7,12 +7,14 @@ semgrep, gitleaks and trivy exit 0 after giving up on a file. These cases run th
 
 Run: python3 tests/test-scan-proof.py   (exit 0 = all pass)
 """
+import faulthandler
 import hashlib
 import importlib.util
 import json
 import os
 import random
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -21,6 +23,7 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+faulthandler.dump_traceback_later(900, exit=True)  # a case that never ends is a failure, not a hang
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("rcgate", ROOT / "scripts" / "rc-gate.py")
 g = importlib.util.module_from_spec(spec)
@@ -28,9 +31,12 @@ sys.modules["rcgate"] = g
 spec.loader.exec_module(g)
 
 FAKE = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 say = json.load(open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "say.json")))
 args = sys.argv[1:]
+if args == ["version"]:
+    print("2026-01-01T00:00:00Z\tINFO\tLoaded\tfile_path=\"trivy.yaml\"\nVersion: 9.8.7\nmore"); sys.exit(0)
+time.sleep(say.get("sleep", 0))
 if "node_modules" in os.environ["PATH"]:
     sys.exit("a directory of the project is on the scanner's PATH")
 if args[:2] == ["show", "dump-config"]:
@@ -167,6 +173,15 @@ def semgrep_cases(base):
     for name, change in {"the rules cannot be listed": {"dump_exit": 2}, "the listed rules are not those of the report": {"dump": RULES + RULES}}.items():
         refused(repo, "semgrep", f"{name}, 11% unread", say(errors=[partial("a.py", 1, 11)], **change), "11%")
         complete(repo, "semgrep", f"{name}, 10% unread", say(errors=[partial("a.py", 1, 10)], **change))
+    for field in ("skipped", "scanned"):
+        odd = say()
+        odd["json"]["paths"][field] = {}
+        refused(repo, "semgrep", f"its list of {field} files is not a list", odd, "does not list")
+    slow = Repo(base, {"a.py": "x = 1\n"})
+    slow.limit = 2
+    r = slow.scan("semgrep", {**say(), "sleep": 30})
+    rec("semgrep: the whole scan ran out of time: the reason names the limit and the way out, the result the rule limit",
+        r["ran"] is False and "did not finish within 2 seconds; raise CONDUCTOR_RC_SCAN_TIMEOUT" in r["reason"] and r.get("rule_timeout_seconds") == 77, r)
     refused(repo, "semgrep", "it says that it failed", say(report=sarif(success=False)))
     refused(repo, "semgrep", "it does not say whether it succeeded", say(report=sarif(invocations=[{}])))
     refused(repo, "semgrep", "no invocation in the report", say(report=sarif(invocations=[])))
@@ -215,7 +230,7 @@ def semgrep_cases(base):
 
 def merge_copies():
     def f(commit, path="a.py", line=3, text="t1"):
-        return {"key": f"sarif:gitleaks:rule@{path}:{line}:7@{commit}#{text}"}
+        return {"key": f"sarif:gitleaks:rule@{path}:{line}:7@{commit}#same", "text": text}
     a, b, m = "a" * 40, "b" * 40, "c" * 40
 
     def kept(*hits, brought=(a,)):
@@ -223,6 +238,8 @@ def merge_copies():
     rec("merge: the copy of a merged commit's finding is dropped, also on another line", kept(f(a), f(m, line=9)) == [f(a)])
     for name, own in {"text": f(m, text="t2"), "file": f(m, path="b.py")}.items():
         rec(f"merge: a finding with its own {name} stays", kept(f(a), own) == [f(a), own])
+    unknown = [f(a, text=None), f(m, text=None)]
+    rec("merge: a finding whose text is not known is no copy", kept(*unknown) == unknown)
     rec("merge: a finding that only the merge has stays", kept(f(m)) == [f(m)])
     rec("merge: the same finding in a commit that the merge did not bring in drops nothing", kept(f(b), f(m)) == [f(b), f(m)])
     rec("merge: one copy is dropped for each finding, not more", kept(f(a), f(m), f(m, line=9)) == [f(a), f(m, line=9)])
@@ -262,6 +279,7 @@ def gitleaks_cases(base):
     refused(repo, "gitleaks", "the log does not say what was found", say(line=""))
     refused(repo, "gitleaks", "the log does not say how many commits", {**say(), "log": "9:00PM INF no leaks found"})
     refused(repo, "gitleaks", "the log says twice how many commits", say(more="9:00PM INF 0 commits scanned.\n"))
+    refused(repo, "gitleaks", "the log says twice what was found", say(more="9:00PM INF no leaks found\n"), "what it found")
     refused(repo, "gitleaks", "it logged an error", say(more='9:00PM ERR could not read a patch error="made up"\n'), "could not read a patch")
     refused(repo, "gitleaks", "it scanned a part", say(line="9:00PM WRN no leaks found in partial scan"))
     refused(repo, "gitleaks", "no run in the report", say(report={"version": "2.1.0", "runs": []}))
@@ -343,6 +361,58 @@ def forge(graph):
     graph.write_bytes(bytes(d[:-20]) + hashlib.sha1(d[:-20]).digest())
 
 
+def long_secrets(base):
+    """Two secrets of 55 lines that differ in line 53: one key text (50 lines), but not the same secret."""
+    lines = [f"line {i}\n" for i in range(1, 56)]
+    repo = Repo(base, {"k.txt": "".join(lines)})
+    one = repo.git("rev-parse", "HEAD").strip()
+    lines[52] = "another\n"
+    (repo.root / "k.txt").write_text("".join(lines))
+    repo.git("commit", "-qam", "two")
+    two = repo.git("rev-parse", "HEAD").strip()
+    repo.scan("gitleaks", {"log": ""})
+    report = repo.dir / "two.sarif"
+    report.write_text(json.dumps({"runs": [{"results": [{"ruleId": "k", "partialFingerprints": {"commitSha": c}, "locations": [{"physicalLocation": {
+        "artifactLocation": {"uri": "k.txt"}, "region": {"startLine": 1, "endLine": 55}}}]} for c in (one, two)]}]}))
+    hits = g.sarif_findings(report, "gitleaks", None, content=repo.gate.flagged_text)
+    rec("merge: long secrets that differ after line 50 are not copies", hits[0]["key"].split("#")[1] == hits[1]["key"].split("#")[1]
+        and g.without_merge_copies(hits, {two: {one}}) == hits, hits)
+    blank = g.sarif_findings(report, "gitleaks", None, content=lambda *a: "")
+    rec("merge: a copy whose flagged lines are blank is a copy", g.without_merge_copies(blank, {two: {one}}) == blank[:1], blank)
+
+
+def process_cases():
+    """A time limit or a signal ends what a project process started, not only the process itself."""
+    def stopped(d):
+        time.sleep(0.5)
+        if not (d / "child").is_file():
+            return False
+        state = subprocess.run(["ps", "-o", "stat=", "-p", (d / "child").read_text().strip()], capture_output=True, text=True).stdout.strip()
+        return not state or state.startswith("Z")
+    argv = ["bash", "-c", "echo hello; sleep 60 & echo $! > child; wait"]
+    g.PROJECT_HOME.clear()
+    g.PROJECT_HOME.update({"PATH": os.environ["PATH"]})
+    with tempfile.TemporaryDirectory() as d:
+        rc, out = g.run(argv, Path(d), timeout=4, project=True)
+        rec("run: at the time limit the output is kept", rc is None and out.startswith("hello\n") and "timed out after 4s" in out, (rc, out))
+        rec("run: at the time limit a grandchild ends too", stopped(Path(d)))
+    with tempfile.TemporaryDirectory() as d:
+        before = signal.signal(signal.SIGALRM, g._interrupted)
+        start = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, 4)
+        try:
+            g.run(argv, Path(d), timeout=50, project=True)
+            ended = False
+        except g.Interrupted:
+            ended = True
+        signal.signal(signal.SIGALRM, before)
+        took = time.monotonic() - start
+        rec("run: a signal to the gate ends a grandchild too, at once", ended and took < 40 and stopped(Path(d)), took)
+    with tempfile.TemporaryDirectory() as d:
+        rec("run: input, exit code and a missing program", g.run(["cat"], Path(d), stdin=b"abc", project=True) == (0, "abc")
+            and g.run(["bash", "-c", "exit 3"], Path(d), project=True)[0] == 3 and g.run(["/no/such"], Path(d), project=True)[0] is None)
+
+
 def trivy_cases(base):
     lock = '{"name":"x","lockfileVersion":3,"packages":{"":{"name":"x"},"node_modules/y":{"version":"1.0.0"}}}'
     repo = Repo(base, {"package-lock.json": lock, "sub/requirements.txt": "requests==2.32.3\n", "README.md": "x\n"})
@@ -361,8 +431,17 @@ def trivy_cases(base):
     r = complete(repo, "trivy", "a file named only as skipped", say(named[:1], more='t\tDEBUG\tSkipping file\tfile_path="sub/requirements.txt"\n'))
     rec("trivy: a file named only as skipped is listed as not checked", r.get("not_checked") == ["sub/requirements.txt"], r)
     odd = 'a "b" \\ \u00e9/requirements.txt'
-    complete(Repo(base, {odd: "requests==2.32.3\n"}), "trivy", "a file name with quotes, a backslash and an accent",
+    r = complete(Repo(base, {odd: "requests==2.32.3\n"}), "trivy", "a file name with quotes, a backslash and an accent",
              {**say([]), "log": say([])["log"] + 't\tDEBUG\t[pip] Scanning packages for vulnerabilities\tfile_path="a \\"b\\" \\\\ \u00e9/requirements.txt"\n'})
+    rec("trivy: that file counts as named", r.get("not_checked") == [], r)
+    r = complete(Repo(base, {"package.json": '{"devDependencies": {"y": "1.0.0"}}'}), "trivy", "a manifest with development packages and no lock file", say([]))
+    rec("trivy: nothing is listed for it", r.get("not_checked") == [], r)
+    refused(repo, "trivy", "results of null", {**say(), "sarif": {"runs": [{**sarif()["runs"][0], "results": None}]}}, "no run with results")
+    gone = Repo(base, {"package-lock.json": lock, "package.json": "{}"})
+    gone.git("update-index", "--skip-worktree", "package.json")
+    (gone.root / "package.json").unlink()
+    refused(gone, "trivy", "a manifest that is gone from the checkout", say(["package-lock.json"]), "could not be read", "package.json")
+    refused(repo, "trivy", "the reason names its version", {**say(), "log": "t\tINFO\tdone"}, "(trivy 9.8.7)")
     refused(repo, "trivy", "a file it could not parse", say(more='t\tDEBUG\tWalk error\tfile_path="other.lock" err="parse error"\n'), "other.lock")
     complete(repo, "trivy", "it counts more files than it names (those without anything to check)", say(num=3))
     refused(repo, "trivy", "it does not state the number", {**say(), "log": "t\tINFO\tdone"})
@@ -587,7 +666,8 @@ def real_trivy(base, exe):
         r["ran"] is True and "a/requirements.txt" in r["not_checked"] and "requirements.txt" not in r["not_checked"], r)
     for name, text in {**BROKEN, "Podfile.lock": "PODS: [1\nb: }\n", "Cargo.lock": "[[package"}.items():
         r = Repo(base, {"x/" + name: text}).scan("trivy", None, exe)
-        rec(f"real trivy: a broken {name} is refused by name", r["ran"] is False and "x/" + name in r["reason"], r)
+        rec(f"real trivy: a broken {name} is refused by name, with trivy's version", r["ran"] is False and "x/" + name in r["reason"]
+            and "(trivy 0." in r["reason"], r)
 
 
 def tag_cases():
@@ -605,13 +685,25 @@ def tag_cases():
     rec("tag message: a scanner that the profile left out is listed once, under its category",
         [x for x in lines if "not run" in x] == ["  not run: bandit, left out by the profile"]
         and lines.index("  not run: bandit, left out by the profile") == lines.index("scan (SAST): codehardener scan s1") + 1, lines)
+    many = [f"d{i}/requirements.txt" for i in range(60)]
+    gate.checks["scans"] = {"covered": {"dependencies": "trivy"}, "local": {"trivy": {"findings": {"total": 0}, "not_checked": many}}}
+    lines = g.tag_message(gate, {"path": "m", "sha256": "0"}).splitlines()
+    rec("tag message: at most 50 files of a list, then how many more", sum("dependencies not checked: " in x for x in lines) == 50
+        and lines.count("  and 10 more, see gate-result.json") == 1, lines)
+    with tempfile.TemporaryDirectory() as d:
+        repo = Repo(d, {"a": "a\n"})
+        gate.root, gate.commit, gate.missing = repo.root, repo.git("rev-parse", "HEAD").strip(), []
+        body = "title\n\n" + "a long line of the message\n" * 60000
+        done = gate.create_tag(body)
+        rec("tag: a message of 1.6 MB reaches the tag whole", done and repo.git("tag", "-l", "--format=%(contents)", gate.tag).rstrip() == body.rstrip(), gate.missing)
     rec("tag message: a file name adds no line and no control character", "\ncommit: forged" not in text and "\x1b" not in text, text)
 
 
 tag_cases()
 with tempfile.TemporaryDirectory() as tmp:
     python_case()
-    for cases in (semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
+    process_cases()
+    for cases in (long_secrets, semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
         cases(tmp)
 print(f"scan-proof: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
