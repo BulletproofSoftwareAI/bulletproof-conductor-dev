@@ -1379,7 +1379,7 @@ def main() -> int:
         git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "run")
         expect_refused(env, "a run on a merged branch, its state removed there", p, "review_budget", "had a Conductor run")
         # Another tool's workflow-state.json is no Conductor state, now or in an earlier commit.
-        for name, text in (("list", "[]\n"), ("other", '{"steps": 3}\n')):
+        for name, text in (("list", "[]\n"), ("other", '{"steps": 3, "created_at": "2026-01-01"}\n')):
             p = stateless("foreign" + name, extra={"workflow-state.json": text})
             rc, res = gate(env, p)
             rec(f"another tool's workflow-state.json is not judged ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
@@ -1387,6 +1387,29 @@ def main() -> int:
             git(env, p, "commit", "-qm", "gone")
             rc, res = gate(env, p)
             rec(f"nor when it is gone ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "lostbeside")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        (p / "workflow-state.json").write_text('{"created_at": "2026-01-01"}\n')
+        git(env, p, "add", "workflow-state.json")
+        git(env, p, "commit", "-qm", "another tool")
+        expect_refused(env, "another tool's file does not stand in for a lost state", p, "review_budget", "had a Conductor run")
+        p = stateless("patchcommitted")
+        (p / "conductor-state.json").write_text(only)
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "outcome of a release")
+        rc, res = gate(env, p)
+        rec("a release's outcome in a project without a run is no run", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "twostates", extra={"workflow-state.json": '{"tier": "MAJOR"}\n'})
+        rc, res = gate(env, p)
+        rec("a second state file is named as not read", rc == 0 and any("workflow-state.json was not read" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
+        p = stateless("traceclosed", extra={".conductor/design.json": "{}\n"})
+        (p / ".conductor/runs").mkdir()
+        (p / ".conductor/runs/gate-status.json").write_text("{}")
+        (p / ".conductor/runs/gate-status.json").chmod(0)
+        rc, res = gate(env, p)
+        rec("a trace that cannot be read refuses, without a crash", rc == 1 and any(
+            m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
+        (p / ".conductor/runs/gate-status.json").chmod(0o644)
         for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
                                    ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")):
             expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),

@@ -120,8 +120,9 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
               ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
 STATE_MISSING = "run_state:missing"
-# A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none.
-RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at", "current_phase", "tier", "review_budget")
+# A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none, nor is
+# started_at or created_at, which another tool's workflow-state.json can have.
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")
 CONFIG_FILE = ".conductor/rc-gate.json"
 EVIDENCE_ROOT = ".conductor/rc"
 ATTESTATIONS = "compliance-evidence/attestations"
@@ -620,6 +621,8 @@ class Gate:
         self.started = now()
         # The one place that reads the run's state. state_problem: why there is none although there should be one.
         self.state, self.state_file, self.state_problem, self.state_missing = read_state(root)
+        if self.state and self.state_file == STATE_FILE and os.path.lexists(root / STATE_FILES[1]):
+            self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
         if not self.state and not self.state_problem:
             self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
                 "; this clone is shallow, so an earlier commit may hold one"
@@ -3505,16 +3508,20 @@ def read_state(root: Path) -> RunState:
     for name in STATE_FILES:
         last, _, day = (git_out(root, "log", "-1", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
                         or "").strip().partition(" ")
-        if last and name != STATE_FILE:
+        if last:
             try:
-                last = last if names_run(json.loads((git_out(root, "show", f"{last}:./{name}") or "").lstrip("\ufeff"))) else ""
+                known = names_run(json.loads((git_out(root, "show", f"{last}:./{name}") or "").lstrip("\ufeff")))
             except (ValueError, RecursionError):
-                last = ""
+                known = name == STATE_FILE
+            last = last if known else ""
         if last:
             signs.append((f"commit {last[:12]} holds {name}", last.encode()))
             older = older or f"; `git checkout {last[:12]} -- {name}` gives the state of {day}, without what was found later"
     for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
-        signs.append((rel(root, path), path.read_bytes()))
+        try:
+            signs.append((rel(root, path), path.read_bytes()))
+        except OSError:
+            signs.append((rel(root, path) + ", which cannot be read", b""))
     if not signs:
         return RunState(unnamed, STATE_FILE)
     # The key holds for this run only: the next one changes the records or the last commit with a state.
