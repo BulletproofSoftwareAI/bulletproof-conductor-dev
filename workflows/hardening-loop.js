@@ -232,13 +232,14 @@ const CHECKPOINT_SCHEMA = {
   properties: {
     printed: {
       type: ['object', 'null'],
-      required: ['status', 'files', 'ignored', 'failed', 'mixed'],
+      required: ['status', 'files', 'ignored', 'failed', 'mixed', 'notes'],
       properties: {
         status: { type: 'string' },
         files: { type: 'integer' },
         ignored: { type: 'array', items: { type: 'string' } },
         failed: { type: 'array', items: { type: 'object', required: ['file', 'reason'] } },
         mixed: { type: 'array', items: { type: 'string' } },
+        notes: { type: 'array', items: { type: 'object', required: ['file', 'note'] } },
       },
     },
   },
@@ -275,6 +276,7 @@ const droppedOutOfRoot = [];
 const droppedUnsafe = [];
 const notCommitted = [];
 const alsoOperatorChanges = [];
+const checkpointNotes = [];
 let lastScanId = null;
 let noResult = null;
 let attempts = 0;
@@ -440,6 +442,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   notCommitted.push(...leftOut);
   const mixed = list(done && done.mixed).map((file) => ({ iteration: iter, file: String(file), note: 'also contains your own changes from before' }));
   alsoOperatorChanges.push(...mixed);
+  checkpointNotes.push(...list(done && done.notes).map((n) => ({ iteration: iter, file: String(n && n.file), note: String(n && n.note) })));
   if (mixed.length > 0) log(`NOTE: ${mixed.length} committed files also contain the operator's own changes from before — see alsoOperatorChanges`);
   if (leftOut.length > 0) log(`WARNING: ${leftOut.length} files are not in the commit — see notCommitted`);
   // A scan reads the files, but it is tied to the commit: without the fixes in it, the next scan would prove nothing.
@@ -464,4 +467,5 @@ return {
   droppedUnsafe,
   notCommitted,
   alsoOperatorChanges,
+  checkpointNotes,
 };

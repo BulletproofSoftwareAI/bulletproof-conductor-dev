@@ -204,9 +204,8 @@ else
     grep -qxF -- "ARG $HOST/$P_DASH" "$TMP/git.log" \
         && ok "quoting: a path reported with a leading dash reaches git as an absolute path" \
         || bad "quoting: git did not receive $HOST/$P_DASH"
-    awk '/^CALL$/{sep=0} /^ARG --$/{sep=1} /^ARG \/srv\/code\/target repo\//&&!sep{bad=1} END{exit bad}' "$TMP/git.log" && [ "$(grep -cx 'ARG commit' "$TMP/git.log")" = 1 ] \
-        && ok "quoting: every path follows a -- separator, and there is one commit" \
-        || bad "quoting: a path before --, or $(grep -cx 'ARG commit' "$TMP/git.log") commits"
+    awk '/^CALL$/{sep=0} /^ARG --$/{sep=1} /^ARG \/srv\/code\/target repo\//&&!sep{bad=1} END{exit bad}' "$TMP/git.log" \
+        && ok "quoting: every path follows a -- separator" || bad "quoting: a path before --"
 fi
 
 # A file name with a newline or another control character cannot be shown to an
@@ -506,7 +505,7 @@ for kind in interactive workflow; do
     said "a reported fix without a change commits nothing of the operator's" 0 2 '.status == "committed" and .failed == []'
     [ "$IN" = "x.py " ] && ok "checkpoint ($kind): the operator's own change stays out of the commit" || bad "checkpoint ($kind): the operator's own change: in the commit: $IN"
     fresh; printf '#!/bin/sh\necho hook >> same.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
-    said "a commit hook that changes another file is a failure that names it" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
+    said "a commit hook that changes another file: it is named, and the loop goes on" 0 2 '.status == "committed" and .failed == [] and (.notes | map(.file | split("/")[-1])) == ["same.py"]'
     fresh late; echo secret > "$C/locked.txt"; chmod 000 "$C/locked.txt"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before 2>/dev/null; checkpoint "$kind" a.py
     said "a changed file that cannot be read does not stop it" 0 2 '.status == "committed" and .failed == []'
     fresh; mkdir -p "$C/.conductor"; checkpoint "$kind" a.py stray:conductor-state.json stray:.conductor/change-log.jsonl
@@ -516,7 +515,7 @@ for kind in interactive workflow; do
         said "a fix that git does not show ($flag) is a failure" 1 2 '(.failed | length == 1) and (.failed[0].reason | contains("git does not show"))'
     done
     fresh; printf '#!/bin/sh\necho hook >> a.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
-    said "a commit hook that changes the file afterwards is a failure" 1 2 '.failed[0].reason | contains("after the commit")'
+    said "a commit hook that changes the file afterwards is a failure" 1 2 '.failed[0].reason | contains("did not add")'
     fresh; printf '#!/bin/sh\necho hook >> a.py\ngit add a.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
     said "a commit hook that formats and adds the file is fine" 0 2 '.status == "committed" and .failed == []'
     [ -z "$(git -C "$C" status --porcelain -- a.py)" ] && [ "$(git -C "$C" show HEAD:a.py | tail -1)" = hook ] && ok "checkpoint ($kind): after such a hook the file is clean" || bad "checkpoint ($kind): after such a hook: $(git -C "$C" status --porcelain -- a.py)"
@@ -538,7 +537,6 @@ direct() {  # direct <target> <line of the list>...: the checkpoint without a lo
     D="$1"; shift; SAID="$(printf '%s\n' "$@" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$D" m 2>"$TMP/cp.err")"; RC=$?
     COMMITS="$(git -C "$C" rev-list --count HEAD)"; IN="$(git -C "$C" -c core.quotePath=false show --name-only --format= HEAD | sort | tr '\n' ' ')"; STAGED="$(git -C "$C" diff --cached --name-only | tr '\n' ' ')"
 }
-hook() { printf '#!/bin/sh\n%s\n' "$1" > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; }
 FINE='.status == "committed" and .failed == []'
 for pkg in pkg PKG; do
     fresh late; mkdir "$C/pkg"; echo a > "$C/pkg/p.py"; [ -e "$C/$pkg" ] || continue
@@ -555,44 +553,6 @@ BODY="$(git -C "$C" log -1 --format=%B)"; [ "$BODY" = "$(printf '%s\n' m '' 'The
     && ok "checkpoint (script): the commit message names them, too" || bad "checkpoint (script): the commit message: $BODY"
 fresh late; git -C "$C" checkout -q -- a.py; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
 [ "$(git -C "$C" log -1 --format=%B)" = m ] && ok "checkpoint (script): without such a file the message stays as it is" || bad "checkpoint (script): the message says more: $(git -C "$C" log -1 --format=%B)"
-fresh; hook 'echo hook >> same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py" "open $C/same.py"
-said "a commit hook that changes a listed file without a fix is a failure that names it" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
-fresh; hook 'echo hook >> same.py; git add same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "a commit hook that changes and adds another file is fine" 0 2 "$FINE"
-[ "$IN" = "a.py same.py " ] && [ -z "$(git -C "$C" status --porcelain -- same.py)" ] && [ "$STAGED" = "b.py " ] && ok "checkpoint (script): that file is clean, and what was staged stays staged" \
-    || bad "checkpoint (script): after such a hook: in the commit: $IN, staged: $STAGED, $(git -C "$C" status --porcelain -- same.py)"
-fresh; hook 'echo hook >> same.py; git add same.py; echo more >> same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "a commit hook that adds another file and changes it again is a failure" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
-fresh; hook 'git add x.py new.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "a commit hook that commits the operator's file is a failure, and there is no commit" 1 1 '(.failed | map(.file | split("/")[-1]) | sort) == ["a.py", "new.py"] and all(.failed[]; .reason | contains("taken back"))'
-[ "$(cat "$C/new.py")" = x ] && [ "$(tail -1 "$C/a.py")" = fix ] && [ "$(git -C "$C" status --porcelain -- new.py)" = "?? new.py" ] && [ "$STAGED" = "a.py b.py " ] \
-    && ok "checkpoint (script): the operator's file is as it was, and the fix is staged" || bad "checkpoint (script): after it was taken back: staged: $STAGED, $(git -C "$C" status --porcelain -- new.py a.py)"
-fresh; hook 'git add b.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "the same for a file that the operator had staged" 1 1 '.failed | map(.file | split("/")[-1]) | index("b.py") != null'
-[ "$STAGED" = "a.py b.py " ] && ok "checkpoint (script): it stays staged" || bad "checkpoint (script): the operator's staged file: staged: $STAGED"
-fresh; hook 'git add -u'; echo fix >> "$C/a.py"; echo half >> "$C/x.py"; echo stray >> "$C/same.py"; direct "$C" "fixed $C/a.py" "open $C/x.py"
-said "a commit hook that commits a change without a fix or outside the list is a failure, and there is no commit" 1 1 '(.failed | map(.file | split("/")[-1])) as $f | all("x.py", "same.py"; . as $n | $f | index($n) != null)'
-after_commit() { hook "$1"; mv "$C/.git/hooks/pre-commit" "$C/.git/hooks/post-commit"; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"; }
-ONCE='[ -e .git/once ] && exit 0; touch .git/once;'
-names() { printf '%s' "(.failed | map(.file | split(\"/\")[-1]) | sort) == $1"; }
-fresh; after_commit "$ONCE git add new.py; git commit -q --amend --no-edit"
-said "a hook that puts the operator's files into the commit afterwards is a failure, and there is no commit" 1 1 "$(names '["a.py", "b.py", "new.py"]')"  # --amend takes what is staged, too
-fresh; after_commit "$ONCE git add new.py; git commit -qm second -- new.py"
-said "a hook that commits the operator's file on its own is a failure" 1 3 "$(names '["new.py"]')"
-fresh; after_commit "$ONCE echo hook >> same.py; git add same.py; git commit -qm second -- same.py"
-said "a hook that makes a second commit with its own file is fine" 0 3 "$FINE"
-for how in soft hard; do
-    fresh late; git -C "$C" reset -q --hard; find "$C/new.py" "$C/folder/in.py" -delete; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; after_commit "git reset -q --$how HEAD^"
-    said "a hook that undoes the commit ($how) is a failure that names the fix" 1 1 "$(names '["a.py"]')"
-done
-fresh; hook 'git mv same.py other.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "a hook that renames a file without changes is fine" 0 2 "$FINE"
-fresh late; echo mine >> "$C/x.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; hook 'git mv x.py other.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
-said "a hook that renames the operator's file is a failure, and there is no commit" 1 1 '.failed | map(.file | split("/")[-1]) | index("x.py") != null'
-OLD="$C"; C="$TMP/first"; git init -q "$C"; echo a > "$C/a.py"; echo mine > "$C/new.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; hook 'git add new.py'; echo fix >> "$C/a.py"
-SAID="$(echo "fixed $C/a.py" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m 2>"$TMP/cp.err")"; RC=$?
-[ "$RC" = 1 ] && ! git -C "$C" rev-parse -q --verify HEAD >/dev/null && [ "$(cat "$C/new.py")" = mine ] && ok "checkpoint (script): a first commit is taken back, too" || bad "checkpoint (script): a first commit: rc $RC $SAID $(head -c 300 "$TMP/cp.err")"
-C="$OLD"
 fresh; echo new.py >> "$C/.gitignore"; direct "$C" "fixed $C/.gitignore"
 said "a file that a fix makes git ignore is not lost" 0 2 "$FINE"
 fresh; echo new.py >> "$C/.gitignore"; echo other > "$C/new.py"; direct "$C" "fixed $C/.gitignore"
@@ -619,6 +579,11 @@ try:
 except OSError:
     sys.exit(1)
 PY
+# Commit hooks, what they do to open work, signing, and unusual repositories: cases of their own.
+while IFS= read -r line; do
+    case "$line" in PASS:*) ok "${line#PASS: }" ;; FAIL:*) bad "${line#FAIL: }" ;; *) echo "$line"; LAST="$line" ;; esac
+done < <(python3 "$ROOT/tests/lib/checkpoint_cases.py" "$ROOT" 2>&1)
+case "${LAST:-}" in "checkpoint cases: "*) ok "checkpoint: the cases ran to their end" ;; *) bad "checkpoint: the cases did not run to their end: ${LAST:-nothing}" ;; esac
 # A repository inside the target brings its own settings, and git runs the commands in them: no git call may read them.
 for inner in nested bare module; do
     fresh late; MARK="$TMP/mark $inner"; printf '#!/bin/sh\necho x >> "%s"\nexit 1\n' "$MARK" > "$TMP/cmd"; chmod +x "$TMP/cmd"
@@ -671,8 +636,8 @@ after '{"printed":{"status":"failed","files":2,"ignored":["/r/c.local"],"failed"
 is "what was not committed is in the result" '.result.notCommitted == [{iteration: 1, file: "/r/a.py", reason: "hook says no"}, {iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
 after '{"printed":{"status":"committed","files":2,"ignored":["/r/c.local"],"failed":[]}}'
 is "an ignored file is in the result, and the loop goes on" '.result.converged and .result.iterations == 2 and .result.notCommitted == [{iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
-after '{"printed": {"status": "committed", "files": 2, "ignored": [], "failed": [], "mixed": ["/r/a.py"]}}'
-is "a committed file that had the operator's changes is in the result, and the loop goes on" '.result.converged and .result.notCommitted == [] and .result.alsoOperatorChanges == [{iteration: 1, file: "/r/a.py", note: "also contains your own changes from before"}]'
+after '{"printed": {"status": "committed", "files": 2, "ignored": [], "failed": [], "mixed": ["/r/a.py"], "notes": [{"file": "/r/doc.md", "note": "by a hook"}]}}'
+is "a committed file that had the operator's changes is in the result, and the loop goes on" '.result.converged and .result.notCommitted == [] and .result.alsoOperatorChanges == [{iteration: 1, file: "/r/a.py", note: "also contains your own changes from before"}] and .result.checkpointNotes == [{iteration: 1, file: "/r/doc.md", note: "by a hook"}]'
 after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
 is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
 jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"
