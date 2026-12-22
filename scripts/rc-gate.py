@@ -104,7 +104,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 from xml.etree import ElementTree
 
@@ -120,6 +120,8 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
               ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
 STATE_MISSING = "run_state:missing"
+# A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none.
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at", "current_phase", "tier", "review_budget")
 CONFIG_FILE = ".conductor/rc-gate.json"
 EVIDENCE_ROOT = ".conductor/rc"
 ATTESTATIONS = "compliance-evidence/attestations"
@@ -315,12 +317,13 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
 #   open_item:<id>  a review-budget open item in the run's state file.
-#   run_state:missing  no state file although the repository shows a run: that run was dropped on purpose.
+#   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
+#       refusal names the id; a later run has another.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
-EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing$|^codehardener:[A-Za-z0-9_.:-]+$")
+EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$")
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
 # them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
 # skips files such as *.gitleaks.toml, lock files and node_modules/), --ignore-gitleaks-allow and no
@@ -616,7 +619,11 @@ class Gate:
         self.out: Path | None = None
         self.started = now()
         # The one place that reads the run's state. state_problem: why there is none although there should be one.
-        self.state, self.state_file, self.state_problem = read_state(root)
+        self.state, self.state_file, self.state_problem, self.state_missing = read_state(root)
+        if not self.state and not self.state_problem:
+            self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
+                "; this clone is shallow, so an earlier commit may hold one"
+                if (git_out(root, "rev-parse", "--is-shallow-repository") or "").strip() == "true" else ""))
         self.config: dict[str, Any] = {}
         self.timeouts: dict[str, int] = {}
         self.tree_before: set[str] = set()
@@ -1120,7 +1127,7 @@ class Gate:
             if not (isinstance(e, dict) and set(e) == {"finding", "reason"} and isinstance(e["finding"], str)
                     and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
                 problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
-                                "or open_item:, no wildcard, or run_state:missing), \"reason\": a non-empty reason}")
+                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a non-empty reason}")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -2288,8 +2295,8 @@ class Gate:
                                            "a secret or CRITICAL")
         items, problems = review_budget_items(self.state)
         found += items + self.suppression_findings
-        lost = {"key": STATE_MISSING, "critical": False}
-        if self.state_problem and not any(os.path.lexists(self.root / n) for n in STATE_FILES):
+        lost = {"key": self.state_missing, "critical": False}
+        if self.state_missing:
             found.append(lost)
         critical = [f for f in found if f["critical"]]
         exceptions = self.config.get("exceptions") or []
@@ -3481,32 +3488,60 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
-def read_state(root: Path) -> tuple[dict[str, Any] | None, str, str | None]:
-    """(the run's state, the file it is from, why there is none although there should be one). The first of STATE_FILES
-    that is there counts, as for the kernel. Without one: a problem when the repository shows a run (RUN_TRACES, or a
-    state file in an earlier commit), because its open findings are then unknown; else there was never a run."""
+class RunState(NamedTuple):
+    """What read_state found. `problem`: why there is no state although there should be one. `missing`: then, when it is
+    missing and not unreadable, the exception key for a run that was dropped on purpose."""
+    state: dict[str, Any] | None
+    file: str
+    problem: str | None = None
+    missing: str | None = None
+
+
+def names_run(state: Any) -> bool:
+    return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
+
+
+def read_state(root: Path) -> RunState:
+    """The run's state: the first of STATE_FILES that names a run, as the kernel looks for it. Without one, a problem when
+    the project shows a run (a state file in an earlier commit, or RUN_TRACES), because its open findings are then unknown."""
+    unnamed = None
     for name in STATE_FILES:
-        if os.path.lexists(root / name):
+        if not os.path.lexists(root / name):
+            continue
+        try:
+            state = json.loads((root / name).read_text(encoding="utf-8-sig")) if (root / name).is_file() else None
+        except (OSError, ValueError, RecursionError):
+            state = None
+        else:
+            if (root / name).is_file() and name != STATE_FILE and not names_run(state):
+                continue  # another tool's file of that name
+        if not isinstance(state, dict):
+            return RunState(None, name, f"{name} is present but is not a readable JSON object")
+        if names_run(state):
+            return RunState(state, name)
+        unnamed = state
+    signs, older = [], ""
+    for name in STATE_FILES:
+        last, _, day = (git_out(root, "log", "-1", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
+                        or "").strip().partition(" ")
+        if last and name != STATE_FILE:
             try:
-                state = json.loads((root / name).read_text(encoding="utf-8-sig")) if (root / name).is_file() else None
-            except (OSError, ValueError, RecursionError):
-                state = None
-            if isinstance(state, dict):
-                return state, name, None
-            return None, name, f"{name} is present but is not a readable JSON object"
-    for name in STATE_FILES:
-        last = (git_out(root, "log", "-1", "--format=%H", "--diff-filter=d", "HEAD", "--", name) or "").strip()
+                last = last if names_run(json.loads((git_out(root, "show", f"{last}:./{name}") or "").lstrip("\ufeff"))) else ""
+            except (ValueError, RecursionError):
+                last = ""
         if last:
-            sign, back = f"commit {last[:12]} holds {name}", f"run `git checkout {last[:12]} -- {name}`"
-            break
-    else:
-        sign = next((t for t in RUN_TRACES if any(root.glob(t))), None)
-        back = f"release in the folder of the run, or copy its {STATE_FILE} here"
-    if sign is None:
-        return None, STATE_FILE, None
-    return None, STATE_FILE, (
-        f"there is no {STATE_FILE}, but this project had a Conductor run ({sign}), so nothing shows whether its findings are "
-        f"closed; {back}. If that run was dropped on purpose, list {STATE_MISSING} with the reason under exceptions in {CONFIG_FILE}")
+            signs.append((f"commit {last[:12]} holds {name}", last.encode()))
+            older = older or f"; `git checkout {last[:12]} -- {name}` gives the state of {day}, without what was found later"
+    for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
+        signs.append((rel(root, path), path.read_bytes()))
+    if not signs:
+        return RunState(unnamed, STATE_FILE)
+    # The key holds for this run only: the next one changes the records or the last commit with a state.
+    key = f"{STATE_MISSING}@{hashlib.sha256(json.dumps([[s, hashlib.sha256(b).hexdigest()] for s, b in signs]).encode()).hexdigest()[:12]}"
+    return RunState(None, STATE_FILE, (
+        f"{'there is no ' + STATE_FILE if unnamed is None else STATE_FILE + ' names no run'}, but this project had a Conductor run "
+        f"({signs[0][0]}), so nothing shows whether its findings are closed. Copy the state file from the folder of that run or a "
+        f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason"), key)
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
