@@ -1448,6 +1448,7 @@ def main() -> int:
         git(env, p, "add", "conductor-state.json")
         git(env, p, "commit", "-qm", "outcome of a release")
         expect_refused(env, "any committed conductor-state.json counts as a run", p, "review_budget", "had a Conductor run")
+        expect_refused(env, "and the refusal says what to do when there was no run", p, "review_budget", "or this project never had one")
         excepted(env, p)
         rc, res = gate(env, p)
         rec("and the exception releases it, with a note that no budget was checked", rc == 0, f"rc={rc} missing={res.get('missing')}")
@@ -1456,9 +1457,34 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("a release's outcome that is not committed is no run, and the note says so", rc == 0
             and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
-        p = make_project(env, "twostates", extra={"workflow-state.json": '{"tier": "MAJOR"}\n'})
-        rc, res = gate(env, p)
-        rec("a second state file is named as not read", rc == 0 and any("workflow-state.json was not read" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
+        # Two state files that name a run: nobody knows whose findings count, so one has to go. Moving it away leads to a tag.
+        going = {"workflow_id": "run-b", "tier": "MAJOR"}
+        for name, second, words in (("clean", going, "the run \"run-b\""), ("blocked", {**going, **blocked}, "the run \"2026-12-11T00:00:00Z\""),
+                                    ("noid", {"tier": "MAJOR"}, "a run without an id")):
+            p = make_project(env, "two" + name, state={"workflow_complete": True}, extra={"workflow-state.json": json.dumps(second)})
+            expect_refused(env, f"two state files that name a run ({name})", p, "review_budget", words)
+            detail = " ".join(m["detail"] for m in gate(env, p)[1].get("missing", []))
+            rec(f"and the refusal names both files, the way out and no exception ({name})", "conductor-state.json" in detail and "workflow-state.json" in detail
+                and "Move the state file of the finished run out of the project and commit that" in detail and "run_state:missing" not in detail, detail)
+        for name, old, state in (("first", "conductor-state.json", going), ("second", "workflow-state.json", {**going, "workflow_complete": True})):
+            p = make_project(env, "twomoved" + name, extra={"workflow-state.json": json.dumps(state)})
+            (p / old).rename(p.parent / f"kept-{name}.json")
+            git(env, p, "commit", "-qam", "the finished run's state is kept elsewhere")
+            rc, res = gate(env, p)
+            rec(f"moving the finished run's file away leads to a tag ({old})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "twothenblocked", state={"workflow_complete": True}, extra={"workflow-state.json": json.dumps({**going, **blocked})})
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "moved")
+        expect_refused(env, "and then the other run's open finding counts", p, "review_budget", "open item Y (HIGH) blocks the run")
+        for name, text in (("list", "[]\n"), ("other", '{"steps": 3}\n')):
+            p = make_project(env, "twoforeign" + name, extra={"workflow-state.json": text})
+            rc, res = gate(env, p)
+            rec(f"another tool's file beside the run's own refuses nothing ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "twobroken", extra={"workflow-state.json": "{"})
+        expect_refused(env, "a second state file that is broken", p, "review_budget", "workflow-state.json is present but is not a readable")
+        p = make_project(env, "twolink")
+        (p / "workflow-state.json").symlink_to("nowhere.json")
+        expect_refused(env, "a second state file that is a dead link", p, "review_budget", "workflow-state.json is present but is not a readable")
         p = stateless("traceclosed", extra={".conductor/design.json": "{}\n"})
         (p / ".conductor/runs").mkdir()
         (p / ".conductor/runs/gate-status.json").write_text("{}")
@@ -1469,7 +1495,7 @@ def main() -> int:
         (p / ".conductor/runs/gate-status.json").chmod(0o644)
         report = "## Open items carried forward by the review budget\n\nNone: no review gate or external validation reached its cap.\n\n"  # as the kernel prints it
         for name, text, lost in (("report", report, True), ("bom", "\ufeff" + report, True), ("title", "# Open items\n\n" + report, True),
-                                 ("own", "# Open items\n", False)):
+                                 ("space", report.replace("budget\n", "budget  \n"), True), ("own", "# Open items\n", False)):
             p = stateless("items" + name, extra={"docs/OPEN-ITEMS.md": text})
             if lost:
                 expect_refused(env, f"the review budget's report is a trace of a run ({name})", p, "review_budget", "docs/OPEN-ITEMS.md")
@@ -1487,7 +1513,8 @@ def main() -> int:
         rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
         for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
-                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")):
+                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/workflow_last_phase",
+                                   ".conductor-cache/review-budget.lock")):
             expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
                            "review_budget", "from the folder of that run")
         p = stateless("neverrun", extra={".conductor/rc-gate.json": "{}\n", ".conductor/checks.json": "{}\n", "BRD-tracker.json": "{}\n",
@@ -1495,7 +1522,8 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("a project that uses only the gate needs no state file", rc == 0, f"rc={rc} missing={res.get('missing')}")
         rec("and the result says that none was found, and what was not looked for", any(n.startswith("no state file of a Conductor run")
-            and "workflow-state.json that an earlier commit had is not looked for" in n for n in res["notes"]), f"{res['notes']}")
+            and "workflow-state.json that an earlier commit had is not looked for" in n
+            and "In a clone, this gate only sees what git holds. Commit the state file, or run the gate where the run took place." in n for n in res["notes"]), f"{res['notes']}")
         # What git says about a lost run: "had a run", or "could not find out", which refuses too. Never "never had one".
         def lostrun(name: str) -> Path:
             """A small repository whose first commit holds a state file and whose second removes it."""
@@ -1575,7 +1603,7 @@ def main() -> int:
             git(env, src, "clone", "-q", "--no-checkout", f"--filter={how}", src.as_uri(), str(env.base / f"h-{name}"))
             git(env, env.base / f"h-{name}", "remote", "set-url", "origin", "file:///nonexistent")
         had("a clone without blobs, its remote gone", env.base / "h-noblobs")
-        unknown("a clone without trees, its remote gone", "git rev-list", env.base / "h-notrees")
+        unknown("a clone without trees, its remote gone", "git fetch --refetch --no-filter", env.base / "h-notrees")
         p = lostrun("damaged")
         first = git(env, p, "rev-parse", "HEAD~1").strip()
         (p / ".git/objects" / first[:2] / first[2:]).rename(p / "away")
@@ -1633,6 +1661,7 @@ def main() -> int:
                 ("exits 1 and says nothing", f"{ask} exit 1;; esac", "git rev-list", 60), ("is killed", f"{ask} kill -9 $$;; esac", "git rev-list", 60),
                 ("exits 0 with a warning", f"{ask} echo 'warning: history is cut' >&2; exit 0;; esac", "history is cut", 60),
                 ("prints no commit", f"{ask} echo rubbish; exit 0;; esac", "git rev-list", 60),
+                ("names a remote with a password", f"{ask} echo 'fatal: https://me:first@second/third@host.example/x gone' >&2; exit 128;; esac", "//host.example/x gone", 60),
                 ("takes too long", f"{ask} exec {shutil.which('sleep')} 30;; esac", "within", 2),
                 ("cannot say whether the clone is shallow", 'case " $* " in *shallow*) exit 0;; esac', "shallow", 60),
                 ("is gone after the first question", f'case " $* " in *shallow*) {shutil.which("rm")} -- "$0"; echo false; exit 0;; esac', "git could not run", 60),
@@ -1714,25 +1743,37 @@ def main() -> int:
         mod.os = types.SimpleNamespace(**{**vars(os), "listdir": lambda q: ["design-green.json"]})
         got = mod.had_run(p, git(env, p, "rev-parse", "HEAD").strip())
         rec("history: a listed record that is gone when it is read is no answer", got[0] == unsure and "went away" in got[2], str(got))
-        # In the reader only look() touches files and only ask_history() runs a command: exists, is_file, glob and walk answer "no" to an error.
+        # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_history", "had_run", "read_state", "names_run"):
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run"):
                 calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
-        plainly = {"RunState", "all", "any", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
-                   "loads", "lstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_history", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run"}, "names_run": set()}
+        plainly = {"RunState", "all", "any", "len", "next", "zip", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
+                   "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run"}, "names_run": set()}
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
-        rec("the reader reads files only through look() and runs git only through ask_history()", set(calls) == {*known, "look", "ask_history"} and not extra, f"{sorted(calls)} {extra}")
+        rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
         # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
         for n, trace in enumerate((status, ".conductor-cache/conductor_last_phase") if os.geteuid() else ()):
             p = make_project(env, f"closed{n}", extra={".gitignore": ".conductor/\n.conductor-cache/\nconductor-state.json\n"})
             (p / "conductor-state.json").unlink()  # it was never committed
             put(p / trace, "file")
             (p / trace).parent.chmod(0)
-            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "review_budget", "could not find out")
+            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "clean_tree", "could not open directory", also=("review_budget",))
             (p / trace).parent.chmod(0o755)
+        for name in ("with", "without") if os.geteuid() else ():
+            p = make_project(env, f"closedrun{name}state", extra={".gitignore": ".conductor/\nconductor-state.json\n"})
+            put(p / ".conductor/runs/stray.txt", "file")
+            if name == "without":
+                (p / "conductor-state.json").unlink()
+            for folder in (".conductor/runs", ".conductor"):
+                (p / folder).chmod(0)
+                rc, res = gate(env, p)
+                (p / folder).chmod(0o755)
+                items = [m["item"] for m in res.get("missing", [])]
+                rec(f"a closed {folder} is refused with its reason, not with a crash ({name} a state file)", rc == 1 and "clean_tree" in items
+                    and ("review_budget" in items) == (name == "without") and tags(env, p) == [], f"rc={rc} {res}")
         # The only git on PATH is the project's own.
         p = make_project(env, "onlyowngit", extra={".gitignore": "node_modules/\n"})
         own, mark, rest = p / "node_modules/.bin/git", p.parent / "onlyowngit-ran", env.base / "h-nogit"
