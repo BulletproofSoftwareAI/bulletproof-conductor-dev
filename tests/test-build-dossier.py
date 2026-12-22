@@ -614,7 +614,7 @@ rc, doc = build(p, env=SIGN)
 check(rc == 1 and gap(doc, "check", "extra"), "a listed check record that is gone is a gap", doc)
 
 # The gate lists every .xml its test run leaves in junit/, without a look inside, so an intact one can be no JUnit file.
-for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty", "<testsuite/>", "holds no test"),
+for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty", "<testsuite tests='2'/>", "holds no test"),
                         ("broken", "<testsuite><testcase name='test_FR_1_second'>", "not well-formed")):
     p = project(f"intact-{name}", junit=FULL)
     put(p / RC / f"junit/{name}.xml", text)
@@ -623,6 +623,49 @@ for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty
     check(rc == 3 and gap(doc, "release_evidence", f"junit/{name}.xml", why)
           and any("only JUnit XML" in g.get("fix", "") and "restore" not in g["fix"] for g in doc["gaps"]),
           f"a listed, intact file that is no usable result stops the dossier ({name})", doc)
+
+p = project("notests", junit=FULL)
+put(p / RC / "junit/none.xml", "<testsuites tests='0'><testsuite name='docs' tests='0' failures='0'/></testsuites>")
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "test_results", "none.xml", "no test ran"), "a result file that says no test ran is a gap, no stop", doc)
+p = project("shapeless", junit=FULL)
+put(p / ".conductor/runs/design-green.json", {"format": "bulletproof.design-run.v1", "run": "green", "rules": [{"result": "failed"}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "design-green.json", "no record"), "a design record without rules stops the dossier", doc)
+
+# A green run that is left out may hold a rule that failed. Its requirement must not look proven by another test.
+for name, second, kernel, change, stops in (
+        ("failed, output gone", "failed", KERNEL, "output", True), ("failed, no kernel", "failed", "", None, True),
+        ("crashed, not the first rule", "crashed", KERNEL, "first", True), ("test changed", "passed", KERNEL, "changed", True),
+        ("all passed, output gone", "passed", KERNEL, "output", False), ("an earlier workflow's", "failed", KERNEL, "workflow", False)):
+    p = project("left-" + name.replace(" ", "-").replace(",", "").replace("'", ""), junit=FULL,
+                before_gate=lambda p: fp.update(fingerprint(p)))
+    design(p, "green", fp, SEC_0=("FR-2", "passed"), SEC_1=("FR-1", second))
+    path = p / ".conductor/runs/design-green.json"
+    record = json.loads(path.read_text())
+    if change in ("output", "changed"):
+        (p / ".conductor/runs" / record["rules"]["SEC-1"]["output_file"]).unlink()
+    if change == "first":
+        (p / ".conductor/runs" / record["rules"]["SEC-0"]["output_file"]).unlink()
+    if change == "changed":
+        record["rules"]["SEC-1"]["test_changed_after_red"] = True
+    if change == "workflow":
+        for r in record["rules"].values():
+            r["workflow"] = "an-earlier-one"
+    put(path, record)
+    seal(p)
+    rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": kernel})
+    check((rc == 3 and gap(doc, "release_evidence", "SEC-1") and all(g.get("fix") for g in doc["gaps"])) if stops else
+          (rc == 1 and gap(doc, "design_rule", "SEC-1")), f"a green run that is left out: {name}", doc)
+p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "design-lint", "--", "true"))
+(p / ".conductor/runs/design-lint.json").unlink()
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
+p = project("noid", junit=FULL, tracker={"requirements": [{"id": "FR-1"}, {"title": "x"}, {"id": "FR-2"}]})
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "requirements", "entry 2", "no id"), "a tracker entry without an id is a gap that says which", doc)
 
 p = project("nested", junit=FULL)
 put(p / RC / "junit/pkg/more.xml", TWO)

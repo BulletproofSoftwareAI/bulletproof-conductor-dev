@@ -47,7 +47,10 @@ offline, without the repository.
 
 A requirement is proven when every such test passed on the released commit, and every listed file had a test that
 ran. That a test names a requirement is the builder's claim: the dossier does not show that the test really checks what
-the requirement asks.
+the requirement asks. A test that passed in one result file and was skipped in another counts as passed.
+
+A green design run counts as a whole or not at all. When it cannot be tied to the release and holds a rule that did not
+plainly pass, there is no dossier; when all its rules passed, it is left out and each rule is a gap.
 
 ## What ties it to the release
 
@@ -88,7 +91,7 @@ the SHA-256 of its output. `BRD-tracker.json`, `conductor-state.json` and the co
 they are, so look at them before you share the folder. Code Hardener's reports are not copied, because they can quote code and secrets.
 gitleaks' report (run with `--redact`) keeps the rule, file, line and commit of a finding, not the commit's author,
 mail address, date or message. All scan reports go in without the source lines they
-quote.
+quote; the message of a finding can still name a piece of the code.
 
 ## Where it goes
 

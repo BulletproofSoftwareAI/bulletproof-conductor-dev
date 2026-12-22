@@ -72,7 +72,7 @@ GET_BPC = ("install the bulletproof-compliance plugin, which provides bpc, or: p
            "git+https://github.com/BulletproofSoftwareAI/bulletproof-compliance'; or set BPC_BIN to it")
 RECORD = 'python3 "$CONDUCTOR_KERNEL_ROOT/scripts/record-run.py"'
 RESTORE = "restore the file as it was (the folder in which the release was made still has it), or run /conduct rc again"
-WORDS = {"status": r"[A-Za-z]{1,12}", "result": r"[A-Za-z]{1,12}", "timestamp": r"[0-9TZ:.+ -]{1,40}"}  # never a sentence
+WORDS = {"status": r"[A-Za-z_-]{1,14}", "result": r"[A-Za-z_-]{1,14}", "timestamp": r"[0-9TZ:.+ -]{1,40}"}  # never a sentence
 SCANNERS = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
 REPLACE = {".xml": "let the release gate's test run leave only JUnit XML with at least one test in $CONDUCTOR_JUNIT_DIR, "
                    "then /conduct rc", ".json": "record the design run again, then /conduct rc"}
@@ -156,6 +156,8 @@ def reduced_junit(raw: bytes, commit: str | None = None) -> bytes:
     if root.tag not in ("testsuites", "testsuite"):
         raise Unreadable("is not a JUnit file")
     if root.find(".//testcase") is None:
+        if {el.get("tests") for el in root.iter()} & {"0"} and not any(el.get("tests", "0") != "0" for el in root.iter()):
+            return b""  # it says itself that no test ran
         raise Unreadable("holds no test")
     for el in list(root.iter()):
         el.text = el.tail = None
@@ -310,6 +312,8 @@ class Run:
             if junit:
                 self.add("--run", path.name, junit)
                 self.proof = True
+            elif junit is not None:
+                self.gap("test_results", f"{path.relative_to(self.root)} says that no test ran")
 
     def collect_scans(self, gate: dict[str, Any]) -> None:
         scans = as_dict(as_dict(gate.get("checks")).get("scans"))
@@ -374,7 +378,7 @@ class Run:
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
         runs = self.root / RUNS
         found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
-        found = {n for n in found if not n.startswith("design-")}  # the design gate's own files
+        found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
             record = parsed(raw)
@@ -396,7 +400,7 @@ class Run:
             return {}
 
         def use(raw: bytes) -> dict[str, Any]:
-            if not parsed(raw):
+            if not parsed(raw) or name != "design-summary.json" and not isinstance(parsed(raw).get("rules"), dict):
                 raise Unreadable("is no record")
             return parsed(raw)
         return self.needed(path, use) or {}
@@ -441,11 +445,22 @@ class Run:
             self.gap("design_rule", f"{rule} has a red run and no green run", again)
         if red:
             self.add("--design", "design-red.json", red)
+        ours = {k: v for k, v in rules.items() if v.get("workflow", "") in ["", *self.workflows]}
+        why = {k: "is of another workflow" if k not in ours else self.untied(v) for k, v in sorted(rules.items())}
+        if any(why.values()):
+            # One process ran them all, so they count together or not at all. What did not plainly pass must not vanish
+            # with them: its requirement would look proven by its other tests.
+            open_ = [k for k, v in sorted(ours.items()) if v.get("result") != "passed" or v.get("test_changed_after_red")
+                     or v.get("command_changed_after_red") or parsed(green).get("code_changed_during_run") is not False]
+            if open_:
+                rule, reason = next((k, v) for k, v in why.items() if v)
+                raise Stop(f"the green design run does not count ({rule} {reason}), and it holds rules that did not plainly "
+                           f"pass: {', '.join(open_[:20])}", again if self.fingerprint else
+                           "set CONDUCTOR_KERNEL_ROOT to the installed conductor-kernel")
+            for rule, reason in why.items():
+                self.gap("design_rule", f"the green run is left out: {rule} {reason or 'counts only together with the others'}", again)
+            return
         for rule, record in sorted(rules.items()):
-            why = "is of another workflow" if record.get("workflow", "") not in ["", *self.workflows] else self.untied(record)
-            if why:
-                self.gap("design_rule", f"the green run is left out: {rule} {why}", again)
-                return
             if record.get("result") != "passed":
                 self.gap("design_rule", f"{rule}: its test did not pass ({str(record.get('result'))[:20]})", again)
             if record.get("test_changed_after_red"):
@@ -462,7 +477,7 @@ class Run:
         def rows(raw: bytes) -> dict[str, Any]:
             data = json.loads(raw)
             both = [*data["requirements"], *as_list(data.get("integrations"))] if isinstance(data, dict) else data
-            return {str(q["id"]): {k: v for k, v in q.items() if k != "status"} for q in both}
+            return {str(q["id"]): {k: v for k, v in q.items() if k != "status"} for q in both if q.get("id")}
         broken = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
         released, where = self.git("show", f"{self.commit}:./BRD-tracker.json"), f"commit {self.commit[:12]}"
         if released is None:
@@ -478,6 +493,11 @@ class Run:
             raise Stop(f"the release gate's copy of conductor-state.json {exc}", RESTORE + "; a release gate that keeps no "
                        "copy is too old for a dossier") from None
         self.workflows = [v for k in WORKFLOW_KEYS if (v := parsed(state).get(k)) and isinstance(v, str)] or [""]
+        asked = json.loads(released)
+        nameless = [str(n) for n, q in enumerate(asked["requirements"] if isinstance(asked, dict) else asked, 1) if not q.get("id")]
+        if nameless:
+            self.gap("requirements", f"BRD-tracker.json: entry {', '.join(nameless[:20])} has no id, so nothing can be joined to it",
+                     "give it an id, commit it, then /conduct rc")
         more = [str(as_dict(q).get("id")) for q in as_list(parsed(released).get("integrations"))]
         if more:
             self.gap("integrations", f"{', '.join(more[:20])}{' and more' if more[20:] else ''}: not covered, because the "
