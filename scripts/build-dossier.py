@@ -431,12 +431,43 @@ class Run:
         return json.dumps({**kept(record, ("format", "run", "recorder", "code_changed_during_run")), "rules": rules,
                            **({"revised": revised} if revised else {})}, indent=1).encode()
 
-    def collect_summary(self) -> None:
+    def collect_beside(self, judged: set[str] | None) -> None:
+        """What the design gate's other files say that stands nowhere else. They prove nothing, so gaps are enough.
+        `judged`: the files its last judgement of this run looked at, None when there is none."""
+        for name in ("status", "plans", "answers"):
+            rel = f"{RUNS}/design-{name}.json"
+            self.settled.add(rel)
+            if rel not in self.listed and not os.path.lexists(self.root / rel):
+                continue
+            try:
+                rec = parsed(self.evidence(self.root / rel))
+            except Unreadable as exc:
+                self.gap("design_rule", f"design-{name}.json {exc}")
+                continue
+            flows = [as_dict(v) for v in as_dict(rec.get("workflows")).values()]
+            if rec.get("format") != f"bulletproof.design-{name}.v1" or name == "status" and not all(flows or [{}]):
+                self.gap("design_rule", f"design-{name}.json is no record of what its name says")
+            elif name != "status":
+                if judged is not None and rel not in judged:
+                    self.gap("design_rule", f"design-{name}.json came after the last judgement of the design", RECORD
+                             + " gate --gate pre_release, then /conduct rc")
+            else:
+                states = {str(v.get("status")) for v in flows if v.get("workflow") in self.workflows}
+                if not states or states - {"applies", "seen"}:
+                    self.gap("design_rule", "design tests not applied to this run, as far as design-status.json shows "
+                                            f"({', '.join(sorted(states))[:40] or 'no entry for it'})")
+                if "applies" in states and judged is None:
+                    self.gap("design_rule", "design-status.json says that design tests apply, and there is no judgement of them",
+                             RECORD + " gate --gate pre_release, then /conduct rc")
+        for path in sorted((self.root / RUNS).glob("*.tampered-*")):
+            self.gap("design_rule", f"{path.name[:80]}: the kernel set aside a record that something wrote by hand")
+
+    def collect_summary(self) -> set[str] | None:
         """What the design gate judged (design-summary.json), if the kernel wrote one: what an operator dropped is named
-        and never counts as met."""
+        and never counts as met. Returns the files it judged."""
         summary = self.design_file("design-summary.json")
         if not summary:
-            return
+            return None
         self.settled.add(f"{RUNS}/design-summary.json")
         ours = summary.get("workflow") in self.workflows
         for d in map(as_dict, summary["dropped_by_operator"]):
@@ -444,7 +475,7 @@ class Run:
                                     f"{str(d.get('at'))[:30]}{'' if ours else ', in another workflow'}")
         if not ours:
             self.gap("design_rule", "design-summary.json is of another workflow; left out")
-            return
+            return None
         if self.fingerprint is None or as_dict(summary.get("code")).get("fingerprint") != self.fingerprint:
             self.gap("design_rule", "the design was not judged on the released code, as far as design-summary.json shows")
         for f in map(as_dict, as_list(summary.get("files"))):
@@ -455,9 +486,10 @@ class Run:
                 self.gap("design_rule", f"{path[:80]} " + ("is not the file the design gate judged" if now else
                                                            "is not bound to the release: commit it before /conduct rc"))
         self.add("--attach", "design-summary.json", json.dumps(kept(summary, SUMMARY_KEPT), indent=1).encode())
+        return {str(as_dict(f).get("path")) for f in summary["files"]}
 
     def collect_design(self) -> None:
-        self.collect_summary()
+        self.collect_beside(self.collect_summary())
         again, (red, green) = GREEN, (self.design_record(f"design-{run}.json") for run in ("red", "green"))
         rules = {k: as_dict(v) for k, v in as_dict(parsed(green).get("rules")).items()}
         for rule in sorted(set(as_dict(parsed(red).get("rules"))) - set(rules)):
@@ -685,7 +717,7 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         run.collect_design()
         # The net under the steps above: no listed result may vanish without a word.
         results = re.compile(rf"{re.escape(run.release.relative_to(root).as_posix() if run.release else '-')}/junit/.*\.xml"
-                             rf"|{re.escape(RUNS)}/(?!gate-status|design-(?:plans|answers|status)\.json).*\.json")
+                             rf"|{re.escape(RUNS)}/(?!gate-status\.json).*\.json")
         lost = sorted(rel for rel in run.listed if results.fullmatch(rel) and rel not in run.settled)
         if lost:
             raise Stop(f"{', '.join(lost[:20])}: neither used nor left out for a stated reason", "report this as a fault of "

@@ -81,7 +81,8 @@ A recorded check or design rule must also have run on the released code, by its 
 the command that the released `.conductor/checks.json` declares. Files that an
 earlier release attempt left in `.conductor/rc/` count as code there: commit or remove them before you record. Rules
 of an earlier workflow prove nothing. When the kernel wrote `design-summary.json`, every finding an operator
-dropped is named and never counts as met.
+dropped is named and never counts as met. Also named: design tests that were not applied to the run, an answer or plan
+that came after the last judgement, and a record the kernel set aside because something wrote it by hand.
 
 The dossier is of the release, not of the project as it is now: line 2 of the output names the commit.
 

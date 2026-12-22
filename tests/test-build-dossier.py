@@ -480,7 +480,8 @@ SUMMARY = {"format": "bulletproof.design-summary.v1", "workflow": "2026-12-22T00
 IGNORED = {"path": ".conductor/design.json", "sha256": "1" * 64, "bytes": 1}
 path = p / ".conductor/runs/design-summary.json"
 put(path, SUMMARY)
-put(p / ".conductor/runs/design-status.json", {"any": "other file of the design gate"})
+put(p / ".conductor/runs/design-status.json", {"format": "bulletproof.design-status.v1", "workflows": {
+    "conductor-state.json": {"workflow": "2026-12-22T00:00:00Z", "status": "applies"}}})
 seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc == 0 and "design-summary.json" in everything(p, doc) and LOG_TEXT not in everything(p, doc),
@@ -769,7 +770,12 @@ SHAPE = {"check": {"another format": lambda d: d.update(format="x"), "verdict mi
                    "another check": lambda d: d.update(check="other"), "a verdict of another type": lambda d: d.update(verdict=["passed"])},
          "summary": {"another workflow": lambda d: d.update(workflow="an-earlier-one"), "dropped missing": lambda d: d.pop("dropped_by_operator"),
                      "dropped as a text": lambda d: d.update(dropped_by_operator="none"), "files missing": lambda d: d.pop("files")}}
-FILES = {f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
+SHAPE["later"] = {"another format": lambda d: d.update(format="x")}
+SHAPE["status"] = {**SHAPE["later"], "no workflows": lambda d: d.pop("workflows"), "a workflow as a text": lambda d: d.update(workflows={"a": "applies"}),
+                   "another workflow": lambda d: d["workflows"]["s#1"].update(workflow="an-earlier-one"),
+                   "older": lambda d: d["workflows"]["s#1"].update(status="older"), "no status": lambda d: d["workflows"]["s#1"].pop("status")}
+FILES = {f"{RUNS}/design-status.json": SHAPE["status"], f"{RUNS}/design-plans.json": SHAPE["later"], f"{RUNS}/design-answers.json": SHAPE["later"],
+         f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
          f"{RUNS}/design-summary.json": SHAPE["summary"], f"{RUNS}/extra.json": SHAPE["check"]}
 
 
@@ -804,12 +810,19 @@ p = project("table", junit=PASSES, tracker={"requirements": [{"id": f"FR-{n}"} f
 put(p / RC / "junit/second.xml", "<testsuite tests='1'><testcase classname='t' name='test_FR_2_b'><skipped/></testcase></testsuite>")
 design(p, "red", {"commit": None, "fingerprint": "sha256:" + "0" * 64}, SEC_3=("FR-3", "failed"))
 design(p, "green", fp, SEC_4=("FR-4", "failed"), SEC_5=("FR-5", "passed"))
-put(p / f"{RUNS}/design-summary.json", {**SUMMARY, "files": [], "dropped_by_operator": [DROPPED]})
+put(p / f"{RUNS}/design-status.json", {"format": "bulletproof.design-status.v1", "workflows": {
+    "s#1": {"workflow": "2026-12-22T00:00:00Z", "status": "applies"}, "s#0": {"workflow": "an-earlier-one", "status": "older"}}})
+for name in ("plans", "answers"):
+    put(p / f"{RUNS}/design-{name}.json", {"format": f"bulletproof.design-{name}.v1"})
+judged = [{"path": f"{RUNS}/design-{name}.json", "sha256": sha(p / f"{RUNS}/design-{name}.json"), "bytes": 1} for name in ("plans", "answers")]
+put(p / f"{RUNS}/design-summary.json", {**SUMMARY, "files": judged, "dropped_by_operator": [DROPPED]})
 seal(p)
 rc, doc = build(p, env=SIGN)
 control = proven(p, doc)
 check(rc == 1 and control == {"FR-1", "FR-5"} and gap(doc, "design_rule", "SEC-3", "no green run") and gap(doc, "design_rule", "F-1"),
       "the table's control: each file leaves its own requirement unproven, a rule with only a red run too", (control, doc))
+check(not any(w in g["detail"] for g in doc["gaps"] for w in ("design-status", "design-plans", "design-answers", "tampered")),
+      "the table's control: the design gate's other files are in order", doc)
 shutil.rmtree(p / doc["dossier"])
 for file, shapes in FILES.items():
     for name, damage in ANY.items():
@@ -846,6 +859,22 @@ rc, doc = build(q, env=SIGN)
 check(rc == 1 and gap(doc, "design_rule", "F-1", "another workflow"), "a dropped finding is named, whatever workflow it is of", doc)
 check(rc == 1 and gap(doc, "design_rule", "design-green.json", "SEC-5") and "FR-5" not in (proven(q, doc) or ()),
       "a green run whose rules all passed is left out by name", doc)
+
+# What stands nowhere else: an answer after the last judgement, a judgement that is missing, a record written by hand.
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(files=judged[:1]))
+put(q / f"{RUNS}/design-red.json.tampered-1766390000", "{}")
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "design-answers.json", "after the last judgement") and not gap(doc, "design_rule", "design-plans.json"),
+      "an answer after the last judgement is named", doc)
+check(gap(doc, "design_rule", "design-red.json.tampered-1766390000", "by hand"), "a record a tool wrote is named", doc)
+(q / f"{RUNS}/design-summary.json").unlink()
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "design-status.json", "no judgement"), "design tests that applied and were never judged are named", doc)
 
 # The net under all of it: a listed result file that no step used or named stops the dossier.
 spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)
