@@ -1379,6 +1379,14 @@ def main() -> int:
             rc, res = gate(env, p)
             rec(f"another tool's file beside the run's own refuses nothing and is noted ({name})", rc == 0
                 and any(n.startswith("workflow-state.json names no run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        p = make_project(env, "twostarted", state={"note": 1})
+        git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+        (p / "conductor-state.json").write_text('{"started_at": "2026-12-01T00:00:00Z"}')
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "states")
+        rc, res = gate(env, p)
+        rec("a conductor-state.json that names no run beside the run's own file is noted", rc == 0
+            and any(n.startswith("conductor-state.json names no run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
         # An uncommitted change to a state file passes only as progress of the run that the commit names: the tag is on the commit.
         A, B, old = "conductor-state.json", "workflow-state.json", {"workflow_id": "run-a", "tier": "MINOR"}
 
@@ -1393,7 +1401,7 @@ def main() -> int:
             rc, res = gate(env, p, extra)
             detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
             rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
-                and f"commit the removal of {named}, or bring it back" in detail, f"rc={rc} missing={res.get('missing')}")
+                and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them")), f"rc={rc} missing={res.get('missing')}")
 
         def text(name: str, what: str):
             return lambda p: (p / name).write_text(what)
@@ -1419,10 +1427,31 @@ def main() -> int:
         loose("a new file that is staged", {}, lambda p: (text(A, json.dumps(old))(p), git(env, p, "add", A)), passes=True)
         for label, act in (("deleted", lambda p: (p / A).unlink()), ("cut to nothing", text(A, "")), ("emptied", text(A, "{}")), ("broken", text(A, "{")),
                            ("another run", text(A, json.dumps({**old, "workflow_id": "run-c"}))), ("no id any more", text(A, '{"tier": "MINOR"}')),
-                           ("a folder instead", folder), ("a link instead", link), ("renamed", lambda p: (p / A).rename(p / "kept.json")),
+                           ("a folder instead", folder), ("renamed", lambda p: (p / A).rename(p / "kept.json")),
                            ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
-                           ("staged only", staged), ("its removal staged only", lambda p: git(env, p, "rm", "-q", "--cached", A))):
+                           ("another run and staged", lambda p: (text(A, json.dumps(fine))(p), git(env, p, "add", A)))):
             loose(label, {A: old}, act)
+        loose("staged only", {A: old}, staged, named="")
+        loose("a link to the same run instead", {A: old}, link, named="")
+        loose("its removal staged only", {A: old}, lambda p: git(env, p, "rm", "-q", "--cached", A), named="")
+        # The same run by its ids, as the kernel compares: each one that both files have is equal, and there is one.
+        w, t, u = {"workflow_id": "run-a"}, {"initiated_at": "2026-12-01T00:00:00Z"}, {"session_started_at": "2026-12-02T00:00:00Z"}
+        for label, held, here, passes in (
+                ("an id that came later", t, {**w, **t}, True), ("an id that went away", {**w, **t}, t, True), ("three equal ids", {**w, **t, **u}, {**w, **t, **u}, True),
+                ("the same id and another start", {**w, **t}, {**w, "initiated_at": "2026-12-09T00:00:00Z"}, False),
+                ("the same id and another session start", {**w, **u}, {**w, "session_started_at": "2026-12-09T00:00:00Z"}, False),
+                ("another id and the same start", {**w, **t}, {"workflow_id": "run-c", **t}, False), ("no id in common", w, t, False)):
+            loose(label, {A: {**held, "tier": "MINOR"}}, text(A, json.dumps({**here, "tier": "MINOR", "note": 1})), passes=passes)
+        # A file monitor of the repository's own settings that says that nothing changed.
+        def monitored(p: Path) -> None:
+            (p.parent / f"monitor-{p.name}").write_text("#!/bin/sh\nprintf 'token\\0'\n")
+            (p.parent / f"monitor-{p.name}").chmod(0o755)
+            git(env, p, "config", "core.fsmonitor", str(p.parent / f"monitor-{p.name}"))
+            git(env, p, "status")
+            git(env, p, "status")
+            (p / B).unlink()
+            rec("the fixture: git status with that monitor sees no change", git(env, p, "status", "--porcelain") == "", git(env, p, "status", "--porcelain"))
+        loose("a second file deleted behind a file monitor", {A: old, B: open_}, monitored, named=B)
         loose("the commit's file has no id", {A: {"tier": "MINOR"}}, text(A, '{"tier": "MINOR", "note": 1}'))
         loose("a second file deleted", {A: old, B: open_}, lambda p: (p / B).unlink(), named=B)
         loose("a second file emptied", {A: old, B: open_}, text(B, "{}"), named=B)
@@ -1718,12 +1747,12 @@ def main() -> int:
         # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_id"):
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_ids"):
                 calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
-        plainly = {"RunState", "all", "any", "len", "next", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
+        plainly = {"RunState", "all", "any", "len", "values", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
                    "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run", "run_id"}, "names_run": set(), "run_id": set()}
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run", "run_ids"}, "names_run": set(), "run_ids": set()}
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
         # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
