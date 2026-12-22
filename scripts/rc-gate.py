@@ -335,7 +335,8 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
 EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$"
-                           r"|^sarif:[^\n]+#[0-9a-f]{16}$")  # complete, so *, ? and [ are part of a file's name
+                           r"|^sarif:[^\n]+#[0-9a-f]{16}$"  # complete, so *, ? and [ are part of a file's name
+                           r"|^open_item:[^:*?\[\]\n]+:[^:*?\[\]\n]+:(?![*?]+$)[^\n]+$")  # complete, too: part of the reviewer's id
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
 # them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
 # skips files such as *.gitleaks.toml, lock files and node_modules/), --ignore-gitleaks-allow and no
@@ -704,9 +705,16 @@ class Gate:
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
         if dirty:
             states = " and ".join(p for p in dirty if p in STATE_FILES and not self.same_run(p))
+            index = (git_out(self.root, "diff", "--cached", "--name-only", "--no-renames", "-z") or "").split("\0")
+            unstage = " ".join(p for p in dirty if p in STATE_FILES and p in index and self.same_run(p))
+            no_id = " and ".join(p for p in dirty if p in STATE_FILES and (self.root / p).is_file() and self.run_without_id(p))
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; commit them" + (
                 f". The commit's run is not the one that {states} shows now, if it is there at all: commit the removal of {states}, or "
-                "bring it back; the state file of a new run has to be committed" if states else ""))
+                "bring it back; the state file of a new run has to be committed" if states else "") + (
+                f". But do not commit {unstage}, which would void a Code Hardener scan: run `git restore --staged {unstage}`; not staged, "
+                "it may differ" if unstage else "") + (
+                f". {no_id} of the commit has no id of its run ({', '.join(RUN_KEYS[:3])}), so nothing shows that the run is the same: "
+                f"commit an `initiated_at` in {no_id} once, and scan again after that" if no_id else ""))
         if stray:
             self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
                                     f"report reads .conductor/ and compliance-evidence/): {shown(stray)}; delete them "
@@ -782,6 +790,15 @@ class Gate:
             return False
         both = here.keys() & there.keys()
         return not why and bool(both) and all(here[k] == there[k] for k in both)
+
+    def run_without_id(self, name: str) -> bool:
+        """Does the commit's state file name a run without any id? Only for the advice in a refusal."""
+        held, why = ask_git(self.root, "cat-file", "blob", f"{self.commit}:{name}")
+        try:
+            state = json.loads("\n".join(held).lstrip("\ufeff"), strict=False)
+        except (ValueError, RecursionError):
+            return False
+        return not why and names_run(state) and not run_ids(state)
 
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
@@ -1195,12 +1212,12 @@ class Gate:
     def prepare_evidence_dir(self) -> None:
         name = self.tag or "unversioned"
         base = self.root
-        for part in (".conductor", "rc", name):
-            base = base / part
-            if base.is_symlink():
-                raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
-                            f"directories inside the project")
         try:
+            for part in (".conductor", "rc", name):
+                base = base / part
+                if base.is_symlink():  # in a folder that is closed, this raises up to Python 3.13
+                    raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
+                                f"directories inside the project")
             if base.is_dir():
                 shutil.rmtree(base)  # this tag's previous, refused attempt: never part of a tag
             base.mkdir(parents=True)
@@ -2401,6 +2418,9 @@ class Gate:
             else:
                 f = next((f for f in matches if id(f) not in waived), matches[0])
                 waived.add(id(f))
+                if f["key"] != e["finding"]:
+                    self.notes.append(f"exception {printable(e['finding'])!r} in {CONFIG_FILE} was used for {printable(f['key'])}. A later finding with the same id "
+                                      "would be waived, too: replace the short key with the whole one")
                 kinds = ",".join(k for k, group in (("critical", critical), ("high", high), ("secret", secrets), ("missing state", [lost]),
                                                     ("suppression", self.suppression_findings))
                                  if any(g is f for g in group))
@@ -2418,7 +2438,8 @@ class Gate:
         keys = sorted({f["key"] for f in high if id(f) not in waived})
         entries = [{"finding": k, "reason": ""} for k in keys if EXCEPTION_KEY.match(k)
                    for _ in range(sum(f["key"] == k for f in found) - listed.get(k, 0))]
-        unnamed = [printable(k) for k in keys if not EXCEPTION_KEY.match(k)]
+        unnamed = [printable(k) for k in sorted({f["key"] for f in critical + high if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
+        rounds = any(f["key"].startswith("open_item:") and id(f) not in waived for f in critical)
         self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched, **({"to_copy": entries} if entries else {})}
         self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical), "high": len(high)}
         def same_scan(findings: list[dict[str, Any]]) -> str:
@@ -2437,6 +2458,7 @@ class Gate:
                                            f"{CONFIG_FILE}"
                                            + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
                                            + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
+                                           + ("; a fixed open_item: finding stays open until a later round of that review lists its id under \"resolved\"" if rounds else "")
                                            + same_scan(critical + high))
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
@@ -3625,7 +3647,8 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
     is how the review budget records a later round listing the id under "resolved". No state file, or none of
     these keys, is no problem.
     The review budget makes a finding an open item only when a gate's rounds are used up. So every CRITICAL entry of
-    a gate's history that is not resolved counts as an open item, too, once when open_items has it already."""
+    a gate's history that is not resolved counts as an open item, too, once when open_items has it already. An item
+    without a gate stands for that entry only when one gate has the id: one exception must not waive several findings."""
     if not state or state.get("review_budget") is None:
         return [], []
     rb = state["review_budget"]
@@ -3689,10 +3712,11 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         out.append({"key": f"open_item:{name}:{it['id']}" if name else f"open_item:{it['id']}", "short": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
         if sev == "CRITICAL":
             counted.append((name, it["id"]))
-    for name, fid in unresolved_findings(gates, "CRITICAL"):
+    unresolved = unresolved_findings(gates, "CRITICAL")
+    for name, fid in unresolved:
         if fid in (None, ""):
             problems.append(f"review_budget.gates[{json.dumps(name[:80])}] has an unresolved CRITICAL finding without an id")
-        elif (name, fid) not in counted and (None, fid) not in counted:
+        elif (name, fid) not in counted and ((None, fid) not in counted or len({g for g, i in unresolved if i == fid}) > 1):
             out.append({"key": f"open_item:{name}:{fid}", "short": f"open_item:{fid}", "critical": True})
             counted.append((name, fid))
     return out, problems
@@ -4116,8 +4140,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--format", choices=("text", "json"), default="text")
     args = ap.parse_args(argv)
     root = Path(args.project).resolve()
-    if not root.is_dir():
-        print(f"rc-gate: {args.project} is not a directory", file=sys.stderr)
+    if not os.path.isdir(root):  # Path.is_dir raises up to Python 3.13 when a folder above it is closed
+        print(f"rc-gate: {args.project} is not a directory, or it cannot be opened", file=sys.stderr)
         return 2
     if args.version and not SEMVER.match(args.version.lstrip("v")):
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)

@@ -410,7 +410,7 @@ neither `~/.npmrc` (`node-options`), `~/.yarnrc` (`yarn-path`) nor the node inst
 tree. Every git command runs with `GIT_NO_REPLACE_OBJECTS=1`, and the gate refuses replace refs,
 an `info/grafts` file, and filter or diff-textconv drivers in the repository's own git config
 that apply to tracked files. It also refuses index entries flagged skip-worktree or
-assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes; only a state file may differ, when it is new or still names the run of the committed one. An ignored file of the working tree is refused only where it
+assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes; only a state file may differ, when it is new, or when it is not staged and still names the run of the committed one. To compare state files, to look for an earlier run and to list ignored files, the gate ignores git settings from the environment (`GIT_*`, also `GIT_CONFIG_*`): put a setting that git needs there, such as `safe.directory`, into a git config file. An ignored file of the working tree is refused only where it
 can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
 other than the files the gate writes. Other ignored files (`.env`, `.venv/`, `node_modules/`,
 `__pycache__/`, `.pytest_cache/`, `.idea/`, `*.egg-info/`) cannot reach the checkout and are

@@ -34,18 +34,22 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
   look for that file in earlier commits, because other tools use the name. The note says both.
 - **The release candidate gate refuses when the only `git` on `PATH` is inside the project or a virtual environment**, instead of
   running that one. It also refuses when git cannot list all ignored files that can reach the compliance report.
+- **The release candidate gate gives its reason when `.conductor` or a folder above the project cannot be opened.** With Python
+  3.13 or older it ended with a traceback; it made no tag then either.
 - **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
-  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change.
-
+  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change. The refusal
+  names the way out, also for a change that is staged and for a run without an id.
 - **The loop and the project setup commit only their own files.** The interactive hardening loop and the first commit of a new
   project took everything that was uncommitted, new files included. Now each names its files, and every other uncommitted file
   is listed for the operator and left as it is, staged or not. The hardening workflow's commit no longer takes what was already
   staged. A repaired file that already had changes of the operator is still committed with them; the interactive loop says so
-  before. The interactive loop and the setup need git 2.25 or later for this.
+  before. The fix agents of both loops are told not to commit on their own. The interactive loop and the setup need git 2.25 or
+  later for this.
 - **A CRITICAL finding of a review round counts as open until a later round resolves it.** The gate counted it only once the
   rounds of its review were used up. Its key is `open_item:<phase>:<gate>:<id>`, as for
   the other open items from now on, and the refusal prints it. An exception with the short key `open_item:<id>` keeps working
-  while only one finding has that id; when several do, it waives none and the refusal names the whole keys. A run whose reviews ended with
+  while only one finding has that id; when several do, it waives none and the refusal names the whole keys. A note asks to replace a short key that was used, because a
+  later finding with the same id would be waived, too. A whole key may name an id with brackets, `*` or `?`, too. A run whose reviews ended with
   PASS is not affected: conductor-kernel gives no PASS while a CRITICAL finding is unresolved.
 
 ### Known limits

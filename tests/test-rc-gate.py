@@ -1390,7 +1390,7 @@ def main() -> int:
         # An uncommitted change to a state file passes only as progress of the run that the commit names: the tag is on the commit.
         A, B, old = "conductor-state.json", "workflow-state.json", {"workflow_id": "run-a", "tier": "MINOR"}
 
-        def loose(label: str, held: dict[str, dict], act, passes: bool = False, named: str = A, extra: dict[str, str] | None = None) -> None:
+        def loose(label: str, held: dict[str, dict], act, passes: bool = False, named: str = A, extra: dict[str, str] | None = None, way: str = "") -> None:
             """The gate on a commit that holds `held`, after the uncommitted `act`."""
             p = stateless("loose" + re.sub(r"\W", "", label), extra={"other.txt": "1\n"})
             for name, state in held.items():
@@ -1401,7 +1401,8 @@ def main() -> int:
             rc, res = gate(env, p, extra)
             detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
             rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
-                and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them")), f"rc={rc} missing={res.get('missing')}")
+                and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them") if not way else True)
+                and (way in detail if way else "git restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
 
         def text(name: str, what: str):
             return lambda p: (p / name).write_text(what)
@@ -1431,9 +1432,12 @@ def main() -> int:
                            ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
                            ("another run and staged", lambda p: (text(A, json.dumps(fine))(p), git(env, p, "add", A)))):
             loose(label, {A: old}, act)
-        loose("staged only", {A: old}, staged, named="")
+        unstage = "`git restore --staged conductor-state.json`"
+        loose("staged only", {A: old}, staged, named="", way=unstage)
+        loose("staged and changed again", {A: old}, lambda p: (staged(p), text(A, json.dumps({**old, "note": 2}))(p)), named="", way=unstage)
+        loose("staged, then unstaged as the refusal says", {A: old}, lambda p: (staged(p), git(env, p, "restore", "--staged", A)), passes=True)
         loose("a link to the same run instead", {A: old}, link, named="")
-        loose("its removal staged only", {A: old}, lambda p: git(env, p, "rm", "-q", "--cached", A), named="")
+        loose("its removal staged only", {A: old}, lambda p: git(env, p, "rm", "-q", "--cached", A), named="", way=unstage)
         # The same run by its ids, as the kernel compares: each one that both files have is equal, and there is one.
         w, t, u = {"workflow_id": "run-a"}, {"initiated_at": "2026-12-01T00:00:00Z"}, {"session_started_at": "2026-12-02T00:00:00Z"}
         for label, held, here, passes in (
@@ -1452,7 +1456,9 @@ def main() -> int:
             (p / B).unlink()
             rec("the fixture: git status with that monitor sees no change", git(env, p, "status", "--porcelain") == "", git(env, p, "status", "--porcelain"))
         loose("a second file deleted behind a file monitor", {A: old, B: open_}, monitored, named=B)
-        loose("the commit's file has no id", {A: {"tier": "MINOR"}}, text(A, '{"tier": "MINOR", "note": 1}'))
+        loose("the commit's file has no id", {A: {"tier": "MINOR"}}, text(A, '{"tier": "MINOR", "note": 1}'), way="commit an `initiated_at` in conductor-state.json once")
+        loose("the commit's file has no id, and an id was committed once", {A: {"tier": "MINOR"}}, lambda p: (text(A, json.dumps({"tier": "MINOR", **t}))(p),
+              git(env, p, "commit", "-qam", "id"), text(A, json.dumps({"tier": "MINOR", **t, "note": 1}))(p)), passes=True)
         loose("a second file deleted", {A: old, B: open_}, lambda p: (p / B).unlink(), named=B)
         loose("a second file emptied", {A: old, B: open_}, text(B, "{}"), named=B)
         loose("the first of two deleted", {A: {**old, **blocked}, B: fine}, lambda p: (p / A).unlink())
@@ -1766,15 +1772,24 @@ def main() -> int:
         for name in ("with", "without") if os.geteuid() else ():
             p = make_project(env, f"closedrun{name}state", extra={".gitignore": ".conductor/\nconductor-state.json\n"})
             put(p / ".conductor/runs/stray.txt", "file")
+            put(p / "compliance-evidence/attestations/stray.txt", "file")
             if name == "without":
                 (p / "conductor-state.json").unlink()
-            for folder in (".conductor/runs", ".conductor"):
+            for folder in (".conductor/runs", ".conductor", "compliance-evidence/attestations", "compliance-evidence"):
                 (p / folder).chmod(0)
                 rc, res = gate(env, p)
                 (p / folder).chmod(0o755)
                 items = [m["item"] for m in res.get("missing", [])]
                 rec(f"a closed {folder} is refused with its reason, not with a crash ({name} a state file)", rc == 1 and "clean_tree" in items
-                    and ("review_budget" in items) == (name == "without") and tags(env, p) == [], f"rc={rc} {res}")
+                    and ("review_budget" in items) == (name == "without" and folder.startswith(".conductor")) and tags(env, p) == [], f"rc={rc} {items or res}")
+        if os.geteuid():
+            closed = env.base / "closedparent"
+            (closed / "project").mkdir(parents=True)
+            closed.chmod(0)
+            proc = subprocess.run([sys.executable, str(GATE), "--project", str(closed / "project")], capture_output=True, text=True, env=env.environ())
+            closed.chmod(0o755)
+            rec("a project in a folder that cannot be opened is refused with a reason, not with a crash", proc.returncode == 2
+                and "is not a directory, or it cannot be opened" in proc.stderr and "Traceback" not in proc.stderr, f"rc={proc.returncode} {proc.stderr[-400:]}")
         # The only git on PATH is the project's own.
         p = make_project(env, "onlyowngit", extra={".gitignore": "node_modules/\n"})
         own, mark, rest = p / "node_modules/.bin/git", p.parent / "onlyowngit-ran", env.base / "h-nogit"
@@ -3253,6 +3268,37 @@ def main() -> int:
         rec("the whole key of one waives only that one", rc == 1 and "1 open CRITICAL" in said and "open_item:4:post_build:F-1" in said, f"rc={rc} {said}")
         rc, res = twice("hboth", *full)
         rec("the printed keys, entered as they are, waive both", rc == 0 and len(full) == 2, f"rc={rc} {res.get('missing')}")
+
+        # An open item without a gate (written by hand) stands for its finding in one gate, not for the same id in several.
+        def loose_item(name: str, where: dict, *keys: str) -> tuple[int, str]:
+            rc, res = gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "F-1", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": where}},
+                                             extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+            return rc, json.dumps(res.get("missing"))
+        rc, said = loose_item("hnogate", gates, "open_item:F-1")
+        rec("one exception for an open item without a gate does not waive the same id at two gates", rc == 1 and all(k in said for k in full) and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, said = loose_item("hnogateone", {"3:security_impl": gates["3:security_impl"]}, "open_item:F-1")
+        rec("with the id at one gate only, it is that finding: one exception is enough", rc == 0, f"rc={rc} {said}")
+        # Reviewers choose the ids. The key that the refusal prints has to be one that the config takes.
+        for n, fid in enumerate(("app/[id]/page.tsx:3", "why? *", "a: b")):
+            key = f"open_item:3:security_impl:{fid}"
+            expect_refused(env, f"an unresolved CRITICAL finding with the id {fid}", rounds(f"hodd{n}", entry(fid, "CRITICAL", False)), "critical_findings", key)
+            rc, res = gate(env, rounds(f"hoddkey{n}", entry(fid, "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rec(f"its whole key waives it ({fid})", rc == 0, f"rc={rc} {res.get('missing')}")
+            rc, res = gate(env, rounds(f"hoddother{n}", entry(fid, "CRITICAL", False), entry("F-9", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            said = json.dumps(res.get("missing"))
+            rec(f"and no other finding ({fid})", rc == 1 and "1 open CRITICAL" in said and "open_item:3:security_impl:F-9" in said, f"rc={rc} {said}")
+        for n, key in enumerate(("open_item:*", "open_item:3:*:F-1", "open_item:*:security_impl:F-1", "open_item:3:security_impl:*")):
+            rc, res = gate(env, rounds(f"hwild{n}", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rec(f"a wildcard for review findings is still bad config ({key})", rc == 1 and {"config", "critical_findings"} <= {m["item"] for m in res["missing"]}, f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, make_project(env, "hunnamed", state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "a[1]", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": {}}}))
+        rec("a CRITICAL finding that no exception can name is said to be one", rc == 1 and "no exception can name open_item:a[1]" in json.dumps(res["missing"]), f"rc={rc} {res.get('missing')}")
+        closes = 'until a later round of that review lists its id under "resolved"'
+        rc, res = gate(env, rounds("hcloses", entry("F-1", "CRITICAL", False)))
+        rec("the refusal says how a review finding is closed", closes in " ".join(m["detail"] for m in res["missing"]), f"{res.get('missing')}")
+        rc, res = gate(env, rounds("hshortnote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a short key that is used is noted, with the whole key to replace it", rc == 0 and any("'open_item:F-1'" in n and "open_item:3:security_impl:F-1" in n and "replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
+        rc, res = gate(env, rounds("hwholenote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:3:security_impl:F-1", "reason": "made up"}]}))
+        rec("a whole key is not", rc == 0 and not any("replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
 
         # ---- unit checks: credential scrubbing and malformed coverage ----
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
