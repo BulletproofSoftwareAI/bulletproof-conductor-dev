@@ -238,6 +238,13 @@ git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", "x")
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "tag"), "a tag that is not on the gate's commit stops the dossier", doc)
 
+p = project("movedtag", junit=FULL)
+message = git(p, "tag", "-l", "--format=%(contents)", "v1.0.0-rc.1")
+git(p, "commit", "-q", "--allow-empty", "-m", "later")
+git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", message)  # the manifest line is still right, the commit is not
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "is not on the commit the release gate tagged"), "a moved tag with its own message stops it", doc)
+
 # 5. Recorded checks count only for the released code; their log stays out.
 PRINTS = {"lint": {"argv": [sys.executable, "-c", f"print('{LOG_TEXT}')"]}, "type": {"argv": ["true"]}}
 p = project("checks", checks=PRINTS, before_gate=lambda p: sh(
