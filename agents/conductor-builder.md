@@ -35,14 +35,14 @@ Unified planning and implementation agent that transforms requirements into prod
 |------|------|-------------|
 | **plan-only** | Standard/Major tier, or confidence < 0.70 | Generate plan, present for review, do NOT implement |
 | **implement-only** | Plan already approved, specs in TODO/ | Execute from spec. BRD-verified implementation only |
-| **plan-and-implement** | Trivial/Minor tier + confidence >= 0.85 | Plan and implement in one pass, no approval gate |
+| **plan-and-implement** | Trivial tier + confidence >= 0.70 | Plan and implement in one pass, no approval gate |
 
 ### Mode Selection Matrix
 
 | Tier | Confidence >= 0.85 | 0.70-0.84 | < 0.70 |
 |------|---------------------|-----------|---------|
 | TRIVIAL | plan-and-implement | plan-and-implement | plan-only |
-| MINOR | plan-and-implement | plan-only then implement | plan-only |
+| MINOR | plan-only then implement | plan-only then implement | plan-only |
 | STANDARD | plan-only then implement | plan-only then implement | plan-only |
 | MAJOR | plan-only then implement | plan-only then implement | plan-only |
 
