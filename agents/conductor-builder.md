@@ -325,7 +325,7 @@ Before implementing, verify the spec is complete:
 - No placeholder content (Lorem ipsum, TBD, "coming soon")
 - Links have defined destinations
 - BRD-tracker shows requirement as "spec_created". To continue work that a handoff file (named in your dispatch, or `docs/handoffs/<spec>.md`) or review findings describe, also "implementing", "implemented", "tested" or "complete". Never "extracted" or "blocked"
-- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file: read the code, `git log`, `git status` and claude_progress.txt first, and go on from there.
+- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file. With or without one, read the code, `git log`, `git status` and claude_progress.txt first, and go on from there: a handoff file may be older than the last work.
 
 **REFUSE TO IMPLEMENT if spec is incomplete.** Report back that architect must complete specs first.
 

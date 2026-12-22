@@ -514,8 +514,9 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 ### 3. BRD Tracking (MANDATORY)
 - `BRD-tracker.json` tracks EVERY requirement from the BRD
 - Status values: `extracted` → `spec_created` → `implementing` → `implemented` → `tested` → `complete`
-- A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted.
+- A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted. First make sure that the earlier builder has returned or no longer runs.
 - `blocked` (set by a builder, with the cause) is outside this order, and no builder takes it. When the cause is gone, you set the status back to `spec_created` and dispatch the spec again. A cause that you cannot remove is a failed step ("If Step Fails"): the spec stays blocked and the run is not complete.
+- Each re-dispatch of an interrupted spec and each reset of a blocked one counts as a retry of that spec (max 2). Specs that wait for each other go to the architect. When only blocked specs and work that depends on them remain, do not loop back to step 11: write the final report with the causes and end the run.
 - **BLOCKING**: Cannot proceed to implementation until 100% of requirements have `spec_created` status
 - **BLOCKING**: Cannot mark project complete until 100% of requirements have `complete` status
 - Consult `conductor-brd-tracking` skill for full schema and extraction checklist
