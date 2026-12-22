@@ -370,7 +370,7 @@ A feature may ONLY be marked complete when ALL checklists pass:
 
 ## MODE 3: PLAN-AND-IMPLEMENT
 
-Combined mode for Trivial/Minor tier tasks with high confidence. Plans and implements in a single pass without approval gates.
+Combined mode for Trivial tier tasks. Plans and implements in a single pass without approval gates.
 
 ### Protocol
 
