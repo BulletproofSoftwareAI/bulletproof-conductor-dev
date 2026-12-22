@@ -9,7 +9,7 @@ Needs the conductor-kernel release that adds `scripts/efficiency-guard.py` (fore
 ### Changed
 
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
-- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5), and a Code Hardener scan is looked at once a minute.
+- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
 
 ## 1.4.0 — 2026-12-21

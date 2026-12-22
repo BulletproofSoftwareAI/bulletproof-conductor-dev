@@ -349,7 +349,7 @@ Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, se
 - **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. What must be on disk first depends on the level; no level stops the run:
   - **L0–L1**: dispatch normally.
   - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean (single spec + acceptance criteria only).
-  - **L3–L4 (≤7% / ≤3%)**: save first, then carry on. Write the handoff and `conductor-state.json` to disk and commit them, then dispatch lean as at L2. Compaction is expected here and is not a stop: afterwards re-read the state file and the handoff, and go on with the next open step. This holds in both run modes. Never end the run, skip a step or pass a gate because of the level: a gate that is open before the compaction is open after it, and still has to pass before the phase changes.
+  - **L3–L4 (≤7% / ≤3%)**: save first, then carry on. Write the handoff and `conductor-state.json` to disk and commit them. Compaction is expected here and is not a stop: afterwards re-read the state file and the handoff, and go on with the next open step. This holds in both run modes. Never end the run, skip a step or pass a gate because of the level: a gate that is open before the compaction is open after it, and still has to pass before the phase changes.
   - See `conductor-context-management` skill for the authoritative action matrix.
 
 ### At Every Phase Boundary (before starting the next phase)
