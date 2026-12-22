@@ -514,6 +514,8 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 ### 3. BRD Tracking (MANDATORY)
 - `BRD-tracker.json` tracks EVERY requirement from the BRD
 - Status values: `extracted` → `spec_created` → `implementing` → `implemented` → `tested` → `complete`
+- A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted.
+- `blocked` (set by a builder, with the cause) is outside this order, and no builder takes it. When the cause is gone, you set the status back to `spec_created` and dispatch the spec again. A cause that you cannot remove is a failed step ("If Step Fails"): the spec stays blocked and the run is not complete.
 - **BLOCKING**: Cannot proceed to implementation until 100% of requirements have `spec_created` status
 - **BLOCKING**: Cannot mark project complete until 100% of requirements have `complete` status
 - Consult `conductor-brd-tracking` skill for full schema and extraction checklist
@@ -735,7 +737,7 @@ Before ending ANY conductor session:
 13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`
 13b. **Multi-Model Adversarial Review** - Launch `conductor-qa-review` (STANDARD: --standard, MAJOR: --thorough)
 14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`
-15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
+15. **Issue Resolution** - Write issues as TODO files, loop back to step 11. A gap whose status is `extracted` goes to the architect first, for its spec.
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
 ### Phase 3.5: Content Accuracy & Honesty Verification

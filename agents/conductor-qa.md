@@ -739,7 +739,7 @@ Each identified gap generates a structured TODO file for conductor-builder:
 ## BRD Requirement Reference
 
 **BRD-tracker ID**: [REQ-XXX / INT-XXX]
-**Current Status**: [extracted | spec_created | implementing | placeholder]
+**Current Status**: [extracted | spec_created | implementing | implemented | blocked]
 **Required Status**: complete
 **Priority**: [P0-Critical / P1-High / P2-Medium / P3-Low]
 

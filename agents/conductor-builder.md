@@ -325,6 +325,7 @@ Before implementing, verify the spec is complete:
 - No placeholder content (Lorem ipsum, TBD, "coming soon")
 - Links have defined destinations
 - BRD-tracker shows requirement as "spec_created". To continue work that a handoff file (named in your dispatch, or `docs/handoffs/<spec>.md`) or review findings describe, also "implementing", "implemented", "tested" or "complete". Never "extracted" or "blocked"
+- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file: read the code, `git log`, `git status` and claude_progress.txt first, and go on from there.
 
 **REFUSE TO IMPLEMENT if spec is incomplete.** Report back that architect must complete specs first.
 
@@ -504,14 +505,14 @@ If 2+ checks fail: **TRIGGER SPLIT-BACK**.
 ### Split-Back Protocol
 
 1. Report to conductor: `"BUILDER QUALITY DEGRADATION DETECTED"`
-2. Include: which symptoms triggered, current progress, remaining work
+2. Write the handoff file (below; `docs/handoffs/<spec>.md` when none was named) and include its path, which symptoms triggered, current progress and remaining work
 3. Conductor creates checkpoint
 4. Conductor dispatches new builder instance in implement-only mode for remaining work
 5. Original builder session ends
 
 ### Handoff File (implement-only and plan-and-implement)
 
-Build only the specs your dispatch names. When it names a handoff file, write that file before you finish: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost.
+When your dispatch names specs, build only those; otherwise only the one you selected in Step 4. When it names a handoff file, write that file before you finish: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost.
 
 Your context is capped at about 150,000 tokens and compacted before that. If the chunk does not fit, stop at a green commit, list the rest under "remains" in the handoff file (`docs/handoffs/<spec>.md` when none was named), and return. Run long commands in the foreground with a `timeout`; never `sleep` and look.
 
@@ -531,7 +532,7 @@ Your context is capped at about 150,000 tokens and compacted before that. If the
 | Scenario | Action |
 |----------|--------|
 | Ambiguous specification | Flag for user review, don't guess |
-| Missing dependencies | Document and mark as blocked in BRD-tracker |
+| Missing dependencies | When another spec still has to build it: report that and leave the status as it is. Otherwise document it and mark as blocked in BRD-tracker |
 | Test failures | Document failures, keep `passes: false`, note what failed |
 | Integration issues | Document thoroughly and request guidance |
 | Placeholder temptation | STOP - implement the real thing or mark as blocked |
