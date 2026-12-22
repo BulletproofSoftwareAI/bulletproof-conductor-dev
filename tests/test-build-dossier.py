@@ -144,6 +144,8 @@ KEY = TMP / "keys" / "k.pem"
 PUB = sh(TMP, BPC, "dossier", "keygen", str(KEY)).stdout.split("public key: ")[1].split()[0]
 SIGN = {"BPC_DOSSIER_KEY": str(KEY), "BPC_DOSSIER_PUBLIC_KEY": PUB}
 
+FULL = "<testsuite>" + "".join(f"<testcase classname='tests.test_app' name='test_FR_{n}_ok'/>" for n in (1, 2, 3)) + "</testsuite>"
+
 # 1. A finished run with JUnit: signed, verified, counted, every gap named.
 p = project("signed")
 rc, doc = build(p, env=SIGN)
@@ -392,7 +394,6 @@ rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "another commit"), "state and gate naming different commits stops the dossier", doc)
 
 # 9. What is not bound to the release changes nothing.
-FULL = "<testsuite>" + "".join(f"<testcase classname='tests.test_app' name='test_FR_{n}_ok'/>" for n in (1, 2, 3)) + "</testsuite>"
 p = project("complete", junit=FULL)
 rc, doc = build(p, env=SIGN)
 check(rc == 0 and doc["gaps"] == [] and doc["headline"] == "3 of 3 requirements proven", "nothing missing: exit 0", doc)
