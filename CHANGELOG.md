@@ -12,9 +12,10 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
   the gate's own pytest run writes there. `rc-manifest.json` also lists these files, the recorded runs in `.conductor/runs/` and a copy
   of the run's state with this release's outcome. Recorded runs no longer make the working tree count as changed.
 - **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
-  the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the commit holds
-  `.conductor/design.json` and the run is one the design gate judges. In every other run the result and the tag message say
-  `design: no record`.
+  the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the design gate
+  judges the run: `design-status.json` says so, or the commit holds `.conductor/design.json` and tier and domain are
+  judged. Without a state file it refuses only when `design-status.json` names a judged run. In every other run the result and
+  the tag message say `design: no record`.
 - `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
   with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
   `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. A dossier needs a release tagged by the gate of

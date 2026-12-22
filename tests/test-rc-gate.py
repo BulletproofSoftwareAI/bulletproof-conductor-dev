@@ -1001,7 +1001,7 @@ def main() -> int:
         # ---- what the proof dossier is bound to, and the design gate's summary ----
         # A stand-in for the installed kernel: the gate takes only `_excluded` from it, the paths that are not code.
         plugins = env.home / ".claude" / "plugins" / "cache" / "market" / "conductor-kernel"
-        for ver, body in (("0.10.0", "def _excluded(rel):\n    return rel in ('conductor-state.json', '.conductor/change-log.jsonl')\n"),
+        for ver, body in (("0.10.0", "def _excluded(rel):\n    return rel in ('conductor-state.json', 'workflow-state.json', '.conductor/change-log.jsonl')\n"),
                           ("0.9.0", "raise SystemExit('an older kernel must not be taken')\n")):
             (plugins / ver / "scripts").mkdir(parents=True)
             (plugins / ver / "scripts" / "record-run.py").write_text(body)
@@ -1010,7 +1010,7 @@ def main() -> int:
             import hashlib
             tree = sorted((path, f"{meta.split()[0]} {meta.split()[2]}") for meta, path in (
                 e.split("\t", 1) for e in git(env, p, "ls-tree", "-r", "-z", "HEAD").split("\0") if e)
-                if path not in ("conductor-state.json", ".conductor/change-log.jsonl"))
+                if path not in ("conductor-state.json", "workflow-state.json", ".conductor/change-log.jsonl"))
             text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in tree)
             return {"commit": git(env, p, "rev-parse", "HEAD").strip(),
                     "fingerprint": "sha256:" + hashlib.sha256(text.encode()).hexdigest()}
@@ -1166,6 +1166,100 @@ def main() -> int:
             rc, res = gate(env, p)
             rec(f"a status that does not say 'older' for this run excuses nothing ({name})",
                 rc == 1 and [m["item"] for m in res["missing"]] == ["design"], f"rc={rc} missing={res.get('missing')}")
+        # The kernel goes on judging a run it once judged, whatever tier or domain the state names later.
+        def status_of(p: Path, *entries: dict) -> None:
+            (p / ".conductor/runs").mkdir(parents=True, exist_ok=True)
+            (p / ".conductor/runs/.gitignore").write_text("*\n")
+            (p / ".conductor/runs/design-status.json").write_text(json.dumps({"workflows": {f"x#{n}": e for n, e in enumerate(entries)}}))
+        applies = {**ours, "status": "applies"}
+        for name, more, state, entries in (
+                ("lowtier", design, {"tier": "MINOR"}, [applies]), ("lowdomain", design, {"domain": "soc"}, [applies]),
+                ("nofile", {}, {"tier": "MINOR"}, [applies]), ("bothsaid", design, {}, [ours, applies])):
+            p = make_project(env, "designapplies" + name, extra=more, state=state)
+            status_of(p, *entries)
+            expect_refused(env, f"a run the design gate has judged, and no summary of it ({name})", p, "design", "gate --gate pre_release")
+        for name, text in (("cut", '{"workflows": {"x": {"sta'), ("list", '{"workflows": []}')):
+            p = make_project(env, "designstatus" + name, state={"tier": "MINOR"})
+            status_of(p, applies)
+            (p / ".conductor/runs/design-status.json").write_text(text)
+            expect_refused(env, f"a damaged design-status.json does not lift the refusal ({name})", p, "design", "design-status.json cannot be read")
+        # Without a state file nothing says which run this is, and the kernel then writes no summary.
+        for name, entries in (("plain", []), ("older", [ours])):
+            p = make_project(env, "designnostate" + name, extra=design)
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "no state")
+            status_of(p, *entries)
+            rc, res = gate(env, p)
+            rec(f"no state file and no summary: noted, not refused ({name})",
+                rc == 0 and any(n.startswith("design: no record") for n in res["notes"]), f"rc={rc} missing={res.get('missing')}")
+        # The kernel also reads workflow-state.json: then that file says which run this is, and the same rules hold.
+        def renamed(name: str, content: str | None = None, **state) -> Path:
+            p = make_project(env, "designws" + name, extra=design, state=state)
+            git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+            if content is not None:
+                (p / "workflow-state.json").write_text(content)
+                git(env, p, "add", "workflow-state.json")
+            git(env, p, "commit", "-qm", "other state file")
+            return p
+        for name, content, state, entries in (("applies", None, {"tier": "MINOR"}, [applies]), ("due", None, {}, []),
+                                              ("empty", "{}\n", {}, [applies]), ("nullid", '{"workflow_id": null, "tier": "MINOR"}\n', {}, [applies]), ("broken", "{\n", {}, [applies])):
+            p = renamed(name, content, **state)
+            status_of(p, *entries)
+            expect_refused(env, f"another state file does not lift the refusal ({name})", p, "design",
+                           "gate --gate pre_release" if name in ("applies", "due") else "workflow-state.json names no run")
+        for name, state, entries in (("minor", {"tier": "MINOR"}, []), ("older", {}, [ours]), ("bom", {}, [ours])):
+            p = renamed(name, **state)
+            if name == "bom":  # the kernel reads past a byte order mark
+                (p / "workflow-state.json").write_bytes(b"\xef\xbb\xbf" + (p / "workflow-state.json").read_bytes())
+                git(env, p, "commit", "-qam", "bom")
+            status_of(p, *entries)
+            rc, res = gate(env, p)
+            rec(f"no design record due by the other state file: noted ({name})",
+                rc == 0 and any(n.startswith("design: no record") for n in res["notes"]), f"rc={rc} missing={res.get('missing')}")
+        p = renamed("changed")
+        summary(p)
+        (p / "app.py").write_text((p / "app.py").read_text() + "\n# later\n")
+        git(env, p, "commit", "-qam", "later")
+        f = p / ".conductor/runs/design-summary.json"
+        d = json.loads(f.read_text())
+        f.write_text(json.dumps({**d, "files": [{"path": "app.py", "sha256": "0" * 64}]}))
+        expect_refused(env, "a summary of the run the other state file names is used", p, "design", "not the files the design gate judged")
+        p = renamed("same")
+        summary(p)
+        rc, res = gate(env, p)
+        rec("a judged run that only the other state file names is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = renamed("code")
+        summary(p)
+        (p / "app.py").write_text((p / "app.py").read_text() + "\n# later\n")
+        git(env, p, "commit", "-qam", "later")
+        expect_refused(env, "code changed after the design was judged, the run named only by the other state file", p, "design",
+                       "the code changed after the design gate judged it")
+        p = make_project(env, "designstategone", extra=design)
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "no state")
+        status_of(p, applies)
+        expect_refused(env, "a judged run whose state file is gone", p, "design", "put conductor-state.json back")
+        p = make_project(env, "designnofiles")
+        summary(p)
+        f = p / ".conductor/runs/design-summary.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "files": []}))
+        expect_refused(env, "a summary that names no file was no judgement", p, "design", "cannot be read")
+        for name, value in (("missing", None), ("text", "none"), ("texts", ["F-1"]), ("noname", [{"severity": "HIGH"}]), ("blank", [{"finding": " "}])):
+            p = make_project(env, "designdrops" + name)
+            summary(p)
+            f = p / ".conductor/runs/design-summary.json"
+            d = json.loads(f.read_text())
+            d.pop("dropped_by_operator", None)
+            f.write_text(json.dumps({**d, **({"dropped_by_operator": value} if value else {})}))
+            expect_refused(env, f"a summary whose dropped findings cannot be read ({name})", p, "design", "cannot be read")
+        p = make_project(env, "dropsilent")
+        summary(p)
+        f = p / ".conductor/runs/design-summary.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "dropped_by_operator": [{"finding": "3:qa_tests:F-1"}]}))
+        rc, res = gate(env, p)
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+        rec("what the record of a drop leaves out is not put in the operator's mouth",
+            "\ndropped by the operator: 3:qa_tests:F-1 (words not recorded) (time not recorded)\n" in msg, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
         p = make_project(env, "designgone")
         summary(p, files=[{"path": "../outside.json", "sha256": "0" * 64, "bytes": 1}])
         expect_refused(env, "a judged file that is not in the project", p, "design", "../outside.json")
