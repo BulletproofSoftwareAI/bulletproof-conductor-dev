@@ -379,14 +379,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
-      # Without one of these a test below skips cases, so a missing one fails the job here.
-      - name: Install jq, sqlite3 and jsonschema
+      # Without one of these a test below skips cases or fails, so a missing one fails the job here.
+      - name: Install jq, sqlite3, jsonschema and PyYAML
         run: |
           set -euo pipefail
           for tool in jq sqlite3; do
             command -v "$tool" >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y "$tool"; }
           done
-          pip install --quiet jsonschema==4.23.0
+          pip install --quiet jsonschema==4.23.0 pyyaml
       - name: Check out pinned conductor-kernel
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
