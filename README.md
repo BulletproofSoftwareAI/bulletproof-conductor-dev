@@ -277,7 +277,7 @@ Otherwise it refuses and lists each missing item by name. A scanner or `bpc` tha
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
 shows at least one passing test. The tests, scans and build run in a fresh checkout of the
 commit being tagged, outside the project, removed afterwards (also when the gate is stopped by
-SIGTERM, SIGINT or SIGHUP). Every file is written from the raw committed object and hashed
+SIGTERM, SIGINT, SIGHUP or SIGQUIT). Every file is written from the raw committed object and hashed
 against its id, so no smudge, clean or line-ending filter runs: the files are the committed bytes
 with the modes a `git checkout` gives them (the committed executable bit, less the umask) and
 their links, `core.autocrlf` changes nothing, and a Git LFS file stays its pointer. A commit with submodules is refused, because their content is not in the commit.

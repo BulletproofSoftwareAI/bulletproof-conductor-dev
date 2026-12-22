@@ -2292,7 +2292,9 @@ def main() -> int:
             proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
                                     env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             checkout = None
-            for _ in range(300):
+            for _ in range(1200):
+                if proc.poll() is not None:
+                    break
                 lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
                          if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
                 if lines and child.is_file() and child.read_text():

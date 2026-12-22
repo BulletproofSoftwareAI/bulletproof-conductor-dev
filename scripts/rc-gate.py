@@ -2159,7 +2159,8 @@ class Gate:
             elif tool == "trivy":
                 why, notes = trivy_unproven(out, tracked, self.work)
                 if why:
-                    why += f" (trivy {run([exe, 'version'], own, timeout=60, project=True)[1].split(chr(10))[0][:40]})"
+                    version = re.search(r"^Version: (\S{1,40})", run([exe, "version"], own, timeout=60, project=True)[1], re.M)
+                    why += f" (trivy {version[1] if version else 'of an unknown version'})"
             else:
                 why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):

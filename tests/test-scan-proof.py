@@ -35,7 +35,7 @@ import json, os, sys, time
 say = json.load(open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "say.json")))
 args = sys.argv[1:]
 if args == ["version"]:
-    print("Version: 9.8.7\nmore"); sys.exit(0)
+    print("2026-01-01T00:00:00Z\tINFO\tLoaded\tfile_path=\"trivy.yaml\"\nVersion: 9.8.7\nmore"); sys.exit(0)
 time.sleep(say.get("sleep", 0))
 if "node_modules" in os.environ["PATH"]:
     sys.exit("a directory of the project is on the scanner's PATH")
@@ -438,7 +438,7 @@ def trivy_cases(base):
     gone.git("update-index", "--skip-worktree", "package.json")
     (gone.root / "package.json").unlink()
     refused(gone, "trivy", "a manifest that is gone from the checkout", say(["package-lock.json"]), "could not be read", "package.json")
-    refused(repo, "trivy", "the reason names its version", {**say(), "log": "t\tINFO\tdone"}, "(trivy Version: 9.8.7)")
+    refused(repo, "trivy", "the reason names its version", {**say(), "log": "t\tINFO\tdone"}, "(trivy 9.8.7)")
     refused(repo, "trivy", "a file it could not parse", say(more='t\tDEBUG\tWalk error\tfile_path="other.lock" err="parse error"\n'), "other.lock")
     complete(repo, "trivy", "it counts more files than it names (those without anything to check)", say(num=3))
     refused(repo, "trivy", "it does not state the number", {**say(), "log": "t\tINFO\tdone"})
@@ -663,7 +663,8 @@ def real_trivy(base, exe):
         r["ran"] is True and "a/requirements.txt" in r["not_checked"] and "requirements.txt" not in r["not_checked"], r)
     for name, text in {**BROKEN, "Podfile.lock": "PODS: [1\nb: }\n", "Cargo.lock": "[[package"}.items():
         r = Repo(base, {"x/" + name: text}).scan("trivy", None, exe)
-        rec(f"real trivy: a broken {name} is refused by name", r["ran"] is False and "x/" + name in r["reason"], r)
+        rec(f"real trivy: a broken {name} is refused by name, with trivy's version", r["ran"] is False and "x/" + name in r["reason"]
+            and "(trivy 0." in r["reason"], r)
 
 
 def tag_cases():
