@@ -156,10 +156,12 @@ GATE_OUTPUT = re.compile(
     rf"|provenance-signing-key\.pub\.pem|scans/semgrep\.json|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
     r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
-# hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
+# hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms, and what a review round leaves there
+# (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
-    r"|audit-sink-migration-noticed|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
+    r"|audit-sink-migration-noticed|round-findings\.json|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
+    r"|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
 # The tests, scanners and build run in the checkout, with dependencies installed there from the committed

@@ -324,6 +324,22 @@ def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
     return proc.returncode, result
 
 
+def cache_names(root: Path) -> dict[str, str]:
+    """{name: file that has it} of what a plugin's instructions, hooks and scripts write into .conductor-cache/: spelled out, below
+    CACHE_DIR in a shell script, or as a constant of the audit emitter. The gate's own script only knows them, it writes none."""
+    found: dict[str, str] = {}
+    for path in sorted(p for d in ("agents", "commands", "workflows", "hooks", "scripts", "skills", "lib") for p in (root / d).rglob("*")):
+        if path.suffix not in (".md", ".js", ".mjs", ".py", ".sh") or path.name == "rc-gate.py" or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        names = re.findall(r"\.conductor-cache/([A-Za-z0-9][\w.-]*\w)", text) + re.findall(r"CACHE_DIR\}?/([A-Za-z0-9][\w.-]*\w)(?![\w$%{])", text)
+        names += re.findall(r"os\.path\.join\(cache(?:_dir\([^()]*\))?, \"([\w.-]+)\"\)", text) + re.findall(r"\{audit_dir\}/([\w.-]+)", text)
+        if path.name == "audit_emitter.py":
+            names += re.findall(r'^(?:OUTBOX_FILE|LOCK_FILE|SINK_NOTICE_MARKER) = "([^"]+)"', text, re.M)
+        found.update({name: path.relative_to(root).as_posix() for name in names if name not in found})
+    return found
+
+
 def ckey(base: str, flagged: str) -> str:
     """A SARIF finding key: base (sarif:<tool>:<rule>@<path>:<line>...) and the hash of the flagged lines."""
     return base + "#" + hashlib.sha256(flagged.encode()).hexdigest()[:16]
@@ -1105,6 +1121,20 @@ def main() -> int:
             (p / ".conductor-cache/two_runs").write_text("")
             rc, res = gate(env, p)
             rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+
+        # Every file that the instructions, the hooks and the scripts leave in .conductor-cache/ in a normal run: none may stop the release.
+        written = cache_names(ROOT)
+        rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase",
+                                                      "audit-outbox.json", "cold_start_count"} <= set(written), str(written))
+        for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):
+            p = make_project(env, f"cachewritten{n}", extra={".gitignore": ignore})
+            (p / ".conductor-cache").mkdir()
+            for name in {*written, "review-budget.lock", "audit-events.jsonl"}:  # the last two: conductor-kernel
+                (p / ".conductor-cache" / name).write_text("[]\n")
+            rc, res = gate(env, p)
+            rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        (p / ".conductor-cache" / "round-findings.json.py").write_text("")
+        expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
 
         # ---- a run that exits 0 counts as passed only when it shows a passing test ----
         for label, name, summary, needle in (
@@ -3344,6 +3374,14 @@ def main() -> int:
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        # A new file in .conductor-cache/ has to be added to CONDUCTOR_CACHE, too, or it stops every release.
+        for what, root in (("this plugin", ROOT), ("conductor-kernel", os.environ.get("CONDUCTOR_KERNEL_ROOT"))):
+            if not root:
+                print(f"SKIP the names of {what}'s cache files: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
+                continue
+            names = cache_names(Path(root))
+            unknown = {name: place for name, place in names.items() if not mod.exempt(f".conductor-cache/{name}")}
+            rec(f"every file that {what} leaves in .conductor-cache/ is on the gate's list ({len(names)} names)", len(names) > 5 and not unknown, str(unknown))
         cases = {
             "https://user:p@ss@example.invalid/org/r.git?token=abc#x": "https://example.invalid/org/r.git",
             "https://example.invalid/org/r.git?access_token=abc": "https://example.invalid/org/r.git",
