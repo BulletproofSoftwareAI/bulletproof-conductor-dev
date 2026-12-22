@@ -697,6 +697,8 @@ class Gate:
             self.notes.append("no state file of a Conductor run found, so no review budget was checked. In a clone, this gate only sees what "
                               "git holds. Commit the state file, or run the gate where the run took place. A "
                               f"{STATE_FILES[1]} that an earlier commit had is not looked for, because other tools use that name")
+        if self.state_file == STATE_FILE and not self.state_problem and os.path.lexists(self.root / STATE_FILES[1]):
+            self.notes.append(f"{STATE_FILES[1]} names no run ({', '.join(RUN_KEYS)}), so it counts as another tool's and was not judged")
         flags = git_out(self.root, "ls-files", "-v", "-z")
         if flags is None:
             self.miss("git", "git ls-files -v failed")
@@ -716,11 +718,13 @@ class Gate:
         dirty, stray = tree
         self.tree_before = set(dirty) | set(stray)
         closed = ask_git(self.root, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *IGNORED_DIRS, *BPC_INPUTS)[1]
-        if "could not open directory" in closed:  # git only warns, and lists none of the files in it
-            self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; make the folder readable, or delete it")
+        if closed:  # for a folder that it cannot open git only warns, and lists none of the files in it
+            self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
         if dirty:
-            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; "
-                                    "commit them")
+            states = " and ".join(p for p in dirty if p in STATE_FILES)
+            self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; commit them" + (
+                f". The commit's run is not the one that {states} shows now, if it is there at all: commit the removal of {states}, or "
+                "bring it back; the state file of a new run has to be committed" if states else ""))
         if stray:
             self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
                                     f"report reads .conductor/ and compliance-evidence/): {shown(stray)}; delete them "
@@ -785,25 +789,27 @@ class Gate:
         ignored file of the working tree reaches them."""
         return not exempt(path) and path.startswith(IGNORED_DIRS + BPC_INPUTS)
 
+    def same_run(self, name: str) -> bool:
+        """Does the state file in the folder name the run, by its id, that the commit's names? Not when one of them cannot be read."""
+        held, why = ask_git(self.root, "cat-file", "blob", f"{self.commit}:{name}")
+        try:
+            here = json.loads((look(self.root, name) or b"").decode("utf-8-sig"))
+            there = json.loads("\n".join(held).lstrip("\ufeff"), strict=False)  # splitlines also splits inside a text
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return False
+        return not why and run_id(here) is not None and run_id(here) == run_id(there)
+
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
-        status = git_out(self.root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        status = git_out(self.root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
         if status is None:
             return None
         dirty: list[str] = []
-        entries = status.split("\0")
-        i = 0
-        while i < len(entries):
-            entry = entries[i]
-            i += 1
-            if len(entry) < 4:
-                continue
-            code, path = entry[:2], entry[3:]
-            if code[0] in "RC":
-                i += 1  # the rename/copy source follows as its own entry
-            if exempt(path):
-                continue
-            dirty.append(path)
+        for code, path in ((e[:2], e[3:]) for e in status.split("\0") if len(e) > 3):
+            # A state file that the commit has may only go on with its run: the tag is on the commit, whose findings count.
+            held = path in STATE_FILES and code not in ("??", " A", "A ", "AM", "AD")
+            if not exempt(path) or held and not (code == " M" and self.same_run(path)):
+                dirty.append(path)
         ignored = git_out(self.root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
         # In IGNORED_DIRS and BPC_INPUTS every ignored file is listed on its own, so an ignored directory there is
         # never accepted whole for the files the gate writes into it.
@@ -3521,6 +3527,10 @@ def names_run(state: Any) -> bool:
     return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
 
 
+def run_id(state: Any) -> str | None:
+    return next((v for k in RUN_KEYS[:3] if isinstance(state, dict) and isinstance(v := state.get(k), str) and v), None)
+
+
 def ask_git(root: Path, *args: str) -> tuple[list[str], str]:
     """(the lines a git command prints, why they are no answer or ""). Nothing from the environment can point it at another
     repository, history or setting (GIT_*), and anything but exit 0 without a word on stderr is no answer."""
@@ -3532,7 +3542,8 @@ def ask_git(root: Path, *args: str) -> tuple[list[str], str]:
         return [], f"git {args[0]} did not end within {HISTORY_LIMIT} seconds"
     except OSError as exc:
         return [], f"git could not run ({exc.strerror})"
-    said = re.sub(r"//\S*@", "//", " ".join(proc.stderr.decode("utf-8", "replace").split()))[:300]  # no credentials of a URL
+    said = re.sub(r"(//).*@|\?\S*", r"\1", " ".join(proc.stderr.decode("utf-8", "replace").split()))  # no credentials of a URL
+    said = said if len(said) < 400 else f"{said[:200]} ... {said[-200:]}"
     if proc.returncode or said:
         return [], f"git {args[0]} ended with exit {proc.returncode}" + (f" and said: {said}" if said else "")
     return proc.stdout.decode("utf-8", "replace").splitlines(), ""
@@ -3630,10 +3641,9 @@ def read_state(root: Path, commit: str) -> RunState:
         else:
             unnamed = state
     if len(runs) > 1:
-        ids = [next((json.dumps(v[:80]) for k in RUN_KEYS[:3] if isinstance(v := s.get(k), str) and v), None) for s, _ in runs]
-        said = " and ".join(f"{name} names " + (f"the run {i}" if i else "a run without an id") for i, (_, name) in zip(ids, runs))
+        said = " and ".join(f"{name} names " + (f"the run {json.dumps(i[:80])}" if (i := run_id(s)) else "a run without an id") for s, name in runs)
         return RunState(None, STATE_FILE, f"{said}, so nothing shows whose findings count. Move the state file of the finished run out of the "
-                                          "project and commit that; if both are finished, keep the one of the run this release comes from")
+                                          "project and commit that; if both are finished, keep the one of the run this release comes from; if it is one run, remove one of them")
     if runs:
         return RunState(*runs[0])
     absent = f"there is no {STATE_FILE}" if unnamed is None else f"{STATE_FILE} names no run"

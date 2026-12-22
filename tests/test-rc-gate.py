@@ -1396,6 +1396,7 @@ def main() -> int:
             p = make_project(env, name)
             (p / "conductor-state.json").write_text(state_text if isinstance(state_text, str)
                                                     else json.dumps(state_text))
+            git(env, p, "commit", "-qam", "state")
             expect_refused(env, label, p, item, needle)
         # Which run this is: conductor-state.json, else workflow-state.json, as the kernel reads it.
         blocked = {"review_budget": {"open_items": [{"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}
@@ -1419,11 +1420,12 @@ def main() -> int:
         p = make_project(env, "statelink")
         (p / "conductor-state.json").unlink()
         (p / "conductor-state.json").symlink_to("nowhere.json")
+        git(env, p, "commit", "-qam", "a link")
         expect_refused(env, "a state file that is a dead link", p, "review_budget", "conductor-state.json is present but is not a readable")
         # No state file: a problem where the repository shows a run, none where there was never one.
         p = make_project(env, "stategone")
         (p / "conductor-state.json").unlink()
-        expect_refused(env, "a deleted state file", p, "review_budget", "from the folder of that run")
+        expect_refused(env, "a deleted state file", p, "clean_tree", "commit the removal of conductor-state.json, or bring it back", also=("review_budget",))
         git(env, p, "commit", "-qam", "reset")
         expect_refused(env, "a state file whose deletion was committed", p, "review_budget", "`git log --full-history -- conductor-state.json`")
         (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
@@ -1435,6 +1437,7 @@ def main() -> int:
         only = '{"release_candidate": {"status": "refused"}}\n'
         p = make_project(env, "patchonly")
         (p / "conductor-state.json").write_text(only)
+        git(env, p, "commit", "-qam", "names no run")
         expect_refused(env, "a state file that names no run", p, "review_budget", "conductor-state.json names no run")
         p = make_project(env, "patchbeside", state=blocked)
         git(env, p, "mv", "conductor-state.json", "workflow-state.json")
@@ -1476,11 +1479,12 @@ def main() -> int:
         excepted(env, p)
         rc, res = gate(env, p)
         rec("and the exception releases it, with a note that no budget was checked", rc == 0, f"rc={rc} missing={res.get('missing')}")
-        p = stateless("patchloose")
-        (p / "conductor-state.json").write_text(only)
-        rc, res = gate(env, p)
-        rec("a release's outcome that is not committed is no run, and the note says so", rc == 0
-            and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        for n, loose in enumerate((only, '{"hardening": {"lastScanId": "scan-1"}}\n')):
+            p = stateless(f"patchloose{n}")
+            (p / "conductor-state.json").write_text(loose)
+            rc, res = gate(env, p)
+            rec(f"a release's outcome or a scan's id that is not committed is no run, and the note says so ({n})", rc == 0
+                and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
         # Two state files that name a run: nobody knows whose findings count, so one has to go. Moving it away leads to a tag.
         going = {"workflow_id": "run-b", "tier": "MAJOR"}
         for name, second, words in (("clean", going, "the run \"run-b\""), ("blocked", {**going, **blocked}, "the run \"2026-12-11T00:00:00Z\""),
@@ -1503,12 +1507,86 @@ def main() -> int:
         for name, text in (("list", "[]\n"), ("other", '{"steps": 3}\n')):
             p = make_project(env, "twoforeign" + name, extra={"workflow-state.json": text})
             rc, res = gate(env, p)
-            rec(f"another tool's file beside the run's own refuses nothing ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+            rec(f"another tool's file beside the run's own refuses nothing and is noted ({name})", rc == 0
+                and any(n.startswith("workflow-state.json names no run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        # An uncommitted change to a state file passes only as progress of the run that the commit names: the tag is on the commit.
+        A, B, old = "conductor-state.json", "workflow-state.json", {"workflow_id": "run-a", "tier": "MINOR"}
+
+        def loose(label: str, held: dict[str, dict], act, passes: bool = False, named: str = A, extra: dict[str, str] | None = None) -> None:
+            """The gate on a commit that holds `held`, after the uncommitted `act`."""
+            p = stateless("loose" + re.sub(r"\W", "", label), extra={"other.txt": "1\n"})
+            for name, state in held.items():
+                (p / name).write_text(json.dumps(state))
+                git(env, p, "add", name)
+            git(env, p, "commit", "-q", "--allow-empty", "-m", "states")
+            act(p)
+            rc, res = gate(env, p, extra)
+            detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
+            rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
+                and f"commit the removal of {named}, or bring it back" in detail, f"rc={rc} missing={res.get('missing')}")
+
+        def text(name: str, what: str):
+            return lambda p: (p / name).write_text(what)
+
+        def folder(p: Path) -> None:
+            (p / A).unlink()
+            (p / A).mkdir()
+            (p / A / "x").write_text("1")
+
+        def link(p: Path) -> None:
+            (p / A).rename(p.parent / f"linked-{p.name}.json")
+            (p / A).symlink_to(p.parent / f"linked-{p.name}.json")
+
+        def staged(p: Path) -> None:
+            text(A, json.dumps({**old, "note": 1}))(p)
+            git(env, p, "add", A)
+        fine, open_ = {"workflow_id": "run-b", "tier": "MINOR"}, {"workflow_id": "run-b", "tier": "MAJOR", **blocked}
+        loose("the same run goes on", {A: old}, text(A, json.dumps({**old, "note": "a\u2028b"}, ensure_ascii=False)), passes=True)
+        loose("the same run goes on in the other file", {B: old}, text(B, json.dumps({**old, "note": 1})), passes=True)
+        loose("a line separator in the commit's file", {A: {**old, "note": "x"}}, lambda p: (text(A, json.dumps({**old, "note": "a\u2028b"}, ensure_ascii=False))(p),
+              git(env, p, "commit", "-qam", "s"), text(A, json.dumps(old))(p)), passes=True)
+        loose("a new file", {}, text(A, json.dumps(old)), passes=True)
+        loose("a new file that is staged", {}, lambda p: (text(A, json.dumps(old))(p), git(env, p, "add", A)), passes=True)
+        for label, act in (("deleted", lambda p: (p / A).unlink()), ("cut to nothing", text(A, "")), ("emptied", text(A, "{}")), ("broken", text(A, "{")),
+                           ("another run", text(A, json.dumps({**old, "workflow_id": "run-c"}))), ("no id any more", text(A, '{"tier": "MINOR"}')),
+                           ("a folder instead", folder), ("a link instead", link), ("renamed", lambda p: (p / A).rename(p / "kept.json")),
+                           ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
+                           ("staged only", staged), ("its removal staged only", lambda p: git(env, p, "rm", "-q", "--cached", A))):
+            loose(label, {A: old}, act)
+        loose("the commit's file has no id", {A: {"tier": "MINOR"}}, text(A, '{"tier": "MINOR", "note": 1}'))
+        loose("a second file deleted", {A: old, B: open_}, lambda p: (p / B).unlink(), named=B)
+        loose("a second file emptied", {A: old, B: open_}, text(B, "{}"), named=B)
+        loose("the first of two deleted", {A: {**old, **blocked}, B: fine}, lambda p: (p / A).unlink())
+        loose("the only file, the other name, deleted", {B: open_}, lambda p: (p / B).unlink(), named=B)
+        real, own = shutil.which("git", path=env.environ()["PATH"]), env.base / "loosegit"
+        own.mkdir()
+        (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *" cat-file blob "*state.json) exit 128;; esac\nexec "{real}" "$@"\n')
+        (own / "git").chmod(0o755)
+        loose("git cannot show the commit's file", {A: old}, text(A, json.dumps({**old, "note": 1})), extra={"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
+        p = stateless("onto", extra={"other.txt": "1\n"})
+        git(env, p, "mv", "other.txt", B)
+        expect_refused(env, "a file renamed to a state file's name is still a removed file", p, "clean_tree", "other.txt")
+        # A new run in a project whose last run is committed: refused until it is committed, as the candidate scan's step 1 does.
+        p = make_project(env, "newrun", state={"workflow_complete": True})
+        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR"}))
+        expect_refused(env, "a new run that is not committed", p, "clean_tree", "commit the removal of")
+        git(env, p, "commit", "-qam", "the new run")
+        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR", "hardening": {"lastScanId": "scan-9"}}))
+        rc, res = gate(env, p)
+        rec("and once it is committed, its uncommitted scan id passes", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "twobroken", extra={"workflow-state.json": "{"})
         expect_refused(env, "a second state file that is broken", p, "review_budget", "workflow-state.json is present but is not a readable")
         p = make_project(env, "twolink")
         (p / "workflow-state.json").symlink_to("nowhere.json")
         expect_refused(env, "a second state file that is a dead link", p, "review_budget", "workflow-state.json is present but is not a readable")
+        # The question for ignored folders: any failure refuses, wherever git says it.
+        for n, (body, needle) in enumerate((("exit 128", "exit 128"), ("i=0; while [ $i -lt 60 ]; do echo 'warning: something else' >&2; i=$((i+1)); done; "
+                                                                      "echo \"warning: could not open directory 'x/'\" >&2; exit 0", "could not open directory"))):
+            own = env.base / f"closedgit{n}"
+            own.mkdir()
+            (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *"--no-replace-objects"*" ls-files "*) {body};; esac\nexec "{real}" "$@"\n')
+            (own / "git").chmod(0o755)
+            expect_refused(env, f"git cannot list the ignored files ({n})", make_project(env, f"closedgit-p{n}"), "clean_tree", needle, {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
         p = stateless("traceclosed", extra={".conductor/design.json": "{}\n"})
         (p / ".conductor/runs").mkdir()
         (p / ".conductor/runs/gate-status.json").write_text("{}")
@@ -1685,7 +1763,7 @@ def main() -> int:
                 ("exits 1 and says nothing", f"{ask} exit 1;; esac", "git rev-list", 60), ("is killed", f"{ask} kill -9 $$;; esac", "git rev-list", 60),
                 ("exits 0 with a warning", f"{ask} echo 'warning: history is cut' >&2; exit 0;; esac", "history is cut", 60),
                 ("prints no commit", f"{ask} echo rubbish; exit 0;; esac", "git rev-list", 60),
-                ("names a remote with a password", f"{ask} echo 'fatal: https://me:first@second/third@host.example/x gone' >&2; exit 128;; esac", "//host.example/x gone", 60),
+                ("names a remote with a password", f"{ask} echo 'fatal: https://me:first@second/third fourth@host.example/x?token=fifth gone' >&2; exit 128;; esac", "said: fatal: https://host.example/x gone", 60),
                 ("takes too long", f"{ask} exec {shutil.which('sleep')} 30;; esac", "within", 2),
                 ("cannot say whether the clone is shallow", 'case " $* " in *shallow*) exit 0;; esac', "shallow", 60),
                 ("is gone after the first question", f'case " $* " in *shallow*) {shutil.which("rm")} -- "$0"; echo false; exit 0;; esac', "git could not run", 60),
@@ -1770,12 +1848,12 @@ def main() -> int:
         # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run"):
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_id"):
                 calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
-        plainly = {"RunState", "all", "any", "len", "next", "zip", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
+        plainly = {"RunState", "all", "any", "len", "next", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
                    "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run"}, "names_run": set()}
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run", "run_id"}, "names_run": set(), "run_id": set()}
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
         # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
@@ -1871,6 +1949,7 @@ def main() -> int:
             rec(f"and the note does not say to remove it, as it may be right for another clone ({name})", len(notes) == 1 and "remove it" not in notes[0], str(notes))
         p = make_project(env, "exceptedbroken", extra=config)
         (p / "conductor-state.json").write_text("{")
+        git(env, p, "commit", "-qam", "broken")
         expect_refused(env, "that exception does not cover a state file that is there", p, "review_budget", "not a readable JSON object")
         p = make_project(env, "exceptedblocked", extra=config, state=blocked)
         expect_refused(env, "nor an open finding", p, "review_budget", "open item Y (HIGH) blocks the run")
@@ -3159,11 +3238,13 @@ def main() -> int:
         p = make_project(env, "rbresolvedstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
+        git(env, p, "commit", "-qam", "state")
         expect_refused(env, "an open item marked 'resolved' that its gate's history does not show resolved", p,
                        "critical_findings", "open_item:X", also=("review_budget",))
         p = make_project(env, "rbbogusstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "LOW", "status": "closed"}]}}))
+        git(env, p, "commit", "-qam", "state")
         expect_refused(env, "an open item with a status the review budget never writes ('closed')", p,
                        "review_budget", "never writes")
         # An extra round the operator authorized (kernel 0.2.16): a reopened item is still open, and the

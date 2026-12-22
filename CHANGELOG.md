@@ -50,7 +50,9 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
   the gate where the run took place. Also not found is a run that left only a `workflow-state.json`, removed since: the gate does not
   look for that file in earlier commits, because other tools use the name. The note says both.
 - **The release candidate gate refuses when the only `git` on `PATH` is inside the project or a virtual environment**, instead of
-  running that one. It also refuses when an ignored folder that can reach the compliance report cannot be opened.
+  running that one. It also refuses when git cannot list all ignored files that can reach the compliance report.
+- **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
+  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change.
 - The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
 
 ## 1.5.0 — 2026-12-22

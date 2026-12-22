@@ -273,7 +273,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item);
 - one state file that names the run (`conductor-state.json` or `workflow-state.json`; with two, move the
-  finished run's file out of the project), when the project shows a
+  finished run's file out of the project and commit that; one that cannot be read is refused), when the
+  project shows a
   Conductor run: any commit in its history that touches `conductor-state.json`, `.conductor/design.json`,
   the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
   findings are open, so the gate says where to get it back. A run dropped on purpose needs the
