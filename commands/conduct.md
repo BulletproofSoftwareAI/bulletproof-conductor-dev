@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-21T00:00:00Z
   Kernel version: 0.2.16
-  sync_hash:     7a695634af49a73c272ddfbcc3c3abc0bf9b7c8077e2c23dba1dcf9a02616c1d
+  sync_hash:     5d1778ff690a6b9dbf94539fd5b06d2ee1ecd4683958f86b49b48cac9a05c535
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="7a695634af49a73c272ddfbcc3c3abc0bf9b7c8077e2c23dba1dcf9a02616c1d" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="5d1778ff690a6b9dbf94539fd5b06d2ee1ecd4683958f86b49b48cac9a05c535" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -588,7 +588,7 @@ A turn that only sleeps and looks re-sends the whole conversation and does no wo
 
 - **Headless (`claude -p`):** dispatch every agent in the foreground (`run_in_background: false`), independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
-- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands.
+- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background with its output in a file and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>`.
 - Wait for a starting service in ONE command: `curl -sf --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
 
 ---
