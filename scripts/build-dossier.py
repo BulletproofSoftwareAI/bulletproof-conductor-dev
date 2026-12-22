@@ -661,7 +661,7 @@ def standing(r: dict[str, Any]) -> tuple[str, str]:
     if r["verdict"] == "unreviewed":
         changed = sorted({t["test"] for t in tests if t["outcome"] == "passed_but_test_changed"})
         return f"passed, test changed, review not recorded: {', '.join(changed[:3])}", \
-            "a person looks at what changed in that test since its first failing run; no record can show that yet"
+            "a person looks at what changed in that test since its first run; no record can show that yet"
     if bad:
         return f"a test for it failed: {', '.join(bad[:3])}", "make it pass"
     if idle:

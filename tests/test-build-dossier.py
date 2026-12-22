@@ -531,7 +531,7 @@ seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc != 0 and not doc.get("dossier"), "a drop without its finding gives no dossier", doc)
 
-# A test that changed after its first failing run: passed, but counted apart, since no record shows a review of it.
+# A test that changed after its first run: passed, but counted apart, since no record shows a review of it.
 p = project("changedtest", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
 design(p, "green", fp, SEC_1=("FR-1", "passed"))
 edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())

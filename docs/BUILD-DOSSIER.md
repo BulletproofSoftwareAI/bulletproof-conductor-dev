@@ -84,7 +84,7 @@ of an earlier workflow prove nothing. When the kernel wrote `design-summary.json
 dropped is named and never counts as met: in the output, and in `dossier.md` above the matrix with the question, the
 operator's words and the time.
 
-When the test of a design rule changed after its first failing run, its requirement is not proven, even though the test
+When the test of a design rule changed after its first run, its requirement is not proven, even though the test
 passed on the released code: no record shows yet that a review looked at the change. The dossier says "Passed, test changed,
 review not recorded", and the first line of the output counts it apart. The kernel compares the whole test file, so a test
 added to a file that a design rule names has this effect on every rule of that file. Put a new test into a new file.
