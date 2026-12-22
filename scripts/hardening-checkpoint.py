@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """hardening-checkpoint.py <repository> --before
-       notes which files have uncommitted changes, before the fix agents of an iteration start
+       notes which files have uncommitted changes, before the fix agents of an iteration start; on standard error: `kept`
    hardening-checkpoint.py <repository> <commit message> < list
        commits what these agents changed
 
@@ -14,6 +14,7 @@ Prints one JSON object:
   failed   [{file, reason}]: files that changed since --before and are in no commit, listed or not, and earlier changes
            that are gone
   mixed    committed files that also contain uncommitted changes from before; the commit message names them, too
+  kept     how many folders with copies earlier checkpoints and this one have left, and where; null for none
   notes    [{file, note}]: what else the operator should know, for example what changed while the commit hooks ran
 Exit 1 when `failed` is not empty (the other files are committed all the same): a new scan would then read fixes that
 the commit does not have. Exit 2 when the arguments, the list or the note of --before are missing or wrong.
@@ -25,7 +26,9 @@ afterwards.
 The script never writes to, moves or deletes a file in the working folder. Before the hooks run, it copies every
 uncommitted file and the index into .git/conductor-hardening-saved, which only the owner can read; when a file cannot be
 copied, no hook runs and nothing is committed. Whatever differs after the hooks is named with its copy, and that copy stays.
-Nobody can know whether a hook or a person changed it.
+Nobody can know whether a hook or a person changed it. Copies are removed only by the process that made them, after its own
+hooks have ended, and only for files that are as before. When a checkpoint was stopped (killed, no power), its copies stay
+and every later start is refused (exit 2) until the operator has removed that folder: a hook of it can still be running.
 A fixed file with uncommitted changes from before is committed as a whole, unless its agent changed nothing. One that is
 not as in the commit when the hooks are done counts as failed.
 Not covered: the files that the conductor itself writes while it works, files that git ignores or that are marked
@@ -51,6 +54,8 @@ import unicodedata
 
 ENDS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 CHANGED = "changed while the commit hooks ran"
+PRINTED = 20000  # characters of the result: the shell tool of an agent cuts longer output
+NAMED = 6000  # characters of file names and commands in a refusal
 
 
 def load(name):
@@ -63,7 +68,10 @@ def load(name):
 
 def git(root, *args, index=None, stdin=None, env=None):
     env = {**os.environ, **(env or {}), **({"GIT_INDEX_FILE": index} if index else {})}
-    return subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, errors="surrogateescape", input=stdin, env=env)
+    answer = subprocess.run(["git", "-C", root, *args], capture_output=True, input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"), env=env)
+    # Not as text: that would turn a carriage return, which a file name can have, into a line feed.
+    answer.stdout, answer.stderr = (out.decode("utf-8", "surrogateescape") for out in (answer.stdout, answer.stderr))
+    return answer
 
 
 def git_files(root, *args, **kw):
@@ -163,12 +171,15 @@ def not_ended():
 
 class Saved:
     """Copies of the uncommitted files and of the index as they are before the hooks run, in a folder of git's own folder.
-    files.json there: files {path: {was, copy}}, index, staged {object id: copy}, commit (what a new commit has), told."""
+    files.json there: copied (all of them), files {path: {was, copy}}, index, staged {object id: copy}, new (id of the
+    commit), commit (what it has), told (the operator has the result). Without `told` the checkpoint was stopped."""
 
     def __init__(self, top, folder):
-        self.top, self.above = top, os.path.join(folder, "conductor-hardening-saved")
-        self.folder = os.path.join(self.above, f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}")
-        self.note = {"files": {}, "index": {}, "staged": {}, "commit": None, "told": False}
+        # In the folder that all worktrees share: the one of a worktree goes when the worktree is removed.
+        self.top, self.above = top, os.path.join(top, git(top, "rev-parse", "--git-common-dir").stdout.rstrip("\n"), "conductor-hardening-saved")
+        self.mark = hashlib.sha256(os.fsencode(folder)).hexdigest()[:8]  # of this worktree
+        self.folder = os.path.join(self.above, f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{self.mark}")
+        self.note = {"copied": False, "files": {}, "index": {}, "staged": {}, "new": None, "commit": None, "told": False}
 
     @staticmethod
     def look(path):
@@ -188,6 +199,13 @@ class Saved:
             json.dump(self.note, fh)
             self.to_disk(fh)
         os.replace(fh.name, os.path.join(self.folder, "files.json"))
+        for folder in (self.folder, self.above, os.path.dirname(self.above)):  # the names, too
+            with contextlib.suppress(OSError):  # not every file system can do that for a folder
+                handle = os.open(folder, os.O_RDONLY)
+                try:
+                    os.fsync(handle)
+                finally:
+                    os.close(handle)
 
     @staticmethod
     def to_disk(fh):
@@ -202,9 +220,10 @@ class Saved:
             with open(target, "rb") as fh:
                 self.to_disk(fh)
 
-    def save(self, paths, index):
-        """Copy these files and the index at `index`. Raises Refused when one cannot be copied as it is."""
-        path = self.above
+    def save(self, state, index):
+        """Copy these files ({path: [git's letters, content]}) and the index at `index`. Raises Refused when one cannot be
+        copied as it is; no hook has run then, so what is copied already can go."""
+        path, paths = self.above, list(state)
         try:
             os.makedirs(self.above, 0o700, exist_ok=True)
             os.chmod(self.above, 0o700)
@@ -213,16 +232,20 @@ class Saved:
             if need > shutil.disk_usage(self.folder).free:
                 raise Refused(f"the uncommitted files have {need >> 20} MB, and there is less space for their copies in {self.above}")
             for number, path in enumerate(paths):
-                was, copy = self.look(path), None
+                was = self.look(path)
+                self.note["files"][path] = {"was": was, "copy": str(number) if was[0] in ("file", "link") else None}
+            path = self.folder
+            self.write()  # what is to be copied: for one that is stopped now
+            for path, then in self.note["files"].items():
+                was, copy = then["was"], then["copy"]
+                if was[0] == "gone" and "?" in state[path][0]:
+                    raise Refused(f"{path} was there a moment ago, so it cannot be copied before the commit hooks run")
                 if was[0] == "other":
                     raise Refused(f"{path} has uncommitted changes and is no ordinary file, so it cannot be copied before the commit hooks run")
-                if was[0] in ("file", "link"):
-                    copy = str(number)
-                    self.note["files"][path] = {"was": was, "copy": copy}
+                if copy:
                     self.copy(path, copy)
                 if self.look(path) != was or copy and self.look(os.path.join(self.folder, copy))[2] != was[2]:
                     raise Refused(f"{path} changed while it was being copied before the commit hooks run")
-                self.note["files"][path] = {"was": was, "copy": copy}
             path = index
             if os.path.exists(index):
                 self.copy(index, "index")
@@ -239,7 +262,7 @@ class Saved:
                             if subprocess.run(["git", "-C", self.top, "cat-file", "blob", oid], stdout=fh, stderr=subprocess.DEVNULL).returncode != 0:
                                 raise Refused(f"git cannot read what is staged of {path}, so it cannot be copied before the commit hooks run")
                             self.to_disk(fh)
-            path = self.folder
+            path, self.note["copied"] = self.folder, True
             self.write()
         except OSError as why:
             self.clear()
@@ -280,13 +303,20 @@ class Saved:
             found[path] = (found[path] + ". Also, " if path in found else "") + f"what is staged of it {CHANGED}. It was: {', '.join(was) or 'nothing'}; the whole index as it was: {os.path.join(self.folder, 'index')}"
         return found
 
-    def clear(self):
-        """Remove the copies that this script made, and nothing else."""
-        names = [then["copy"] for then in self.note["files"].values() if then["copy"]] + list(self.note["staged"].values())
-        for name in names + ["index", "files.json.new", "files.json"]:
+    def clear(self, keep=(), index=False):
+        """Remove the copies that this process made, except those of the files in `keep` and, with `index`, of the index.
+        Only for a checkpoint whose hooks have ended, or have not started."""
+        files, staged = self.note["files"], self.note["staged"]
+        names = [then["copy"] for path, then in files.items() if then["copy"] and path not in keep] + ([] if index else [*staged.values(), "index"])
+        if keep or index:
+            self.note.update({"files": {path: then for path, then in files.items() if path in keep}, "staged": staged if index else {}, "index": self.note["index"] if index else {}})
+            self.write()
+        else:
+            names += ["files.json.new", "files.json"]
+        for name in names:
             with contextlib.suppress(OSError):
                 os.unlink(os.path.join(self.folder, name))
-        for folder in (self.folder, self.above):  # stays when somebody else has put something there
+        for folder in (self.folder, self.above):  # stays when there is something in it
             with contextlib.suppress(OSError):
                 os.rmdir(folder)
 
@@ -304,46 +334,66 @@ class Saved:
                   + ", ".join(late), file=sys.stderr)
             if answer.returncode != 0:
                 return f"git's index shows the last commit of the hardening loop as undone and could not be updated ({words(answer)}): run git reset -q HEAD -- " + shlex.join(late)
+        self.note["commit"] = None  # once is enough: later it can be the operator who staged that
+        self.write()
         return None
 
     @classmethod
     def left_over(cls, top, folder, exempt):
-        """What the operator has to know about checkpoints that were killed, or None. Nothing differs: their copies go."""
-        above, texts = os.path.join(folder, "conductor-hardening-saved"), []
-        for name in sorted(os.listdir(above)) if os.path.isdir(above) else ():
+        """What the operator has to know about checkpoints of this worktree that were stopped, or None. Nothing is removed."""
+        texts = []
+        for name in cls.stopped(cls(top, folder)):
             old = cls(top, folder)
-            old.folder = os.path.join(above, name)
+            old.folder = os.path.join(old.above, name)
+            lines, room = [f"A checkpoint was stopped before it had ended. Its copies of your uncommitted files are in {old.folder}. A commit hook of it "
+                           "can still be running and change files later, so no hardening loop starts here while that folder is there."], NAMED
             try:
                 with open(os.path.join(old.folder, "files.json"), encoding="utf-8") as fh:
                     old.note = {**old.note, **json.load(fh)}
-            except (OSError, ValueError):  # killed while it copied: no hook had started
-                texts += [] if old.unfinished() else [f"{old.folder} is not from this script, or its files.json cannot be read: look at it, then remove it"]
-                continue
-            if old.note["told"]:
-                continue
-            late = old.finish()
-            if late:
-                texts.append(late)
-                continue
-            index = whole_index(top) or {}
-            entry = {name: [f"{new} 0"] if new else [] for name, (_, new) in (old.note["commit"] or {}).items()}
-            expected = {name: value for name, value in entry.items() if (index.get(name) or []) == value}
-            found = old.differs(exempt, expected)
-            if found:
-                texts.append(f"an earlier checkpoint was stopped while commit hooks ran, and files are not as they were then. Nothing was written over. Compare them, then remove {old.folder}:\n"
-                             + "\n".join(f"  {path}: {text}" for path, text in found.items()))
-            else:
-                old.clear()
+                late, entry = old.finish(), {name: [f"{new} 0"] if new else [] for name, (_, new) in (old.note["commit"] or {}).items()}
+                index = whole_index(top) or {}
+                found = old.differs(exempt, {name: value for name, value in entry.items() if (index.get(name) or []) == value})
+                lines += [late] if late else []
+                if old.note["new"] and git(top, "merge-base", "--is-ancestor", old.note["new"], "HEAD").returncode == 0:
+                    lines.append(f"It had made the commit {old.note['new']}.")
+                if not old.note["copied"]:
+                    lines.append("It was still copying, so no commit hook had run.")
+                lines.append("Not as in the copies:" if found else "At the moment nothing differs from the copies. They are of:")
+                shown = [f"  {path}: {text}" for path, text in found.items()] or [
+                    f"  {path}: diff {shlex.quote(os.path.join(old.folder, then['copy']))} {shlex.quote(path)}" for path, then in old.note["files"].items() if then["copy"] and os.path.lexists(os.path.join(old.folder, then["copy"]))] or ["  no file"]
+                for number, line in enumerate(shown):
+                    room -= len(line)
+                    if room < 0 and number:
+                        lines.append(f"  and {len(shown) - number} more: files.json in that folder has all of them")
+                        break
+                    lines.append(line)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                lines.append("Its files.json is missing or cannot be read, so look at the numbered copies in there yourself.")
+            lines.append("Once you have what you need, move or remove this folder yourself; the loop will not start before that.")
+            texts.append("\n".join(lines))
         return "\n".join(texts) or None
 
-    def unfinished(self):
-        """Clear the folder of a checkpoint that was killed while it copied. False when something else is in there."""
-        names = os.listdir(self.folder) if os.path.isdir(self.folder) else ["?"]
-        if any(not re.fullmatch(r"\d+|index|files\.json\.new|staged-[0-9a-f]+", name) for name in names):
-            return False
-        self.note["staged"] = {name: name for name in names}
-        self.clear()
-        return True
+    def folders(self):
+        """{name: whether that checkpoint has ended with a result} of the folders of all worktrees."""
+        found = {}
+        for name in sorted(os.listdir(self.above)) if os.path.isdir(self.above) else ():
+            if re.fullmatch(r"\d{8}-\d{6}-\d+-[0-9a-f]{8}", name):
+                try:
+                    with open(os.path.join(self.above, name, "files.json"), encoding="utf-8") as fh:
+                        found[name] = json.load(fh)["told"] is True
+                except (OSError, ValueError, KeyError, TypeError):
+                    found[name] = False
+        return found
+
+    def stopped(self):
+        """The folders of checkpoints of this worktree that have not ended with a result."""
+        return [name for name, told in self.folders().items() if not told and name.endswith("-" + self.mark)]
+
+    def kept(self, this=0):
+        """How many folders with copies are there of checkpoints that have ended, and where; None for none. this: 1 when the
+        one that is about to end keeps its folder, too."""
+        number = sum(self.folders().values()) + this
+        return f"{number} folder{'s' * (number > 1)} with copies of uncommitted files that changed during a checkpoint in {self.above}: move or remove them when you no longer need them" if number else None
 
 
 class Refused(Exception):
@@ -361,7 +411,7 @@ class Commit:
         self.real_index = os.path.join(top, git(top, "rev-parse", "--git-path", "index").stdout.rstrip("\n"))
         self.old, self.branch = self.where()
         self.saved = Saved(top, folder)
-        self.new, self.entries = None, {}
+        self.new, self.entries, self.groups = None, {}, []
 
     def where(self):
         """(commit, branch) that HEAD is at; "" for none."""
@@ -418,6 +468,7 @@ class Commit:
             for call in calls:
                 try:
                     child = subprocess.Popen(call, cwd=self.top, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said, start_new_session=True)
+                    self.groups.append(child.pid)
                     break
                 except OSError as why:  # no first line that names an interpreter: git uses sh, too
                     if call is calls[-1]:
@@ -436,6 +487,14 @@ class Commit:
                 raise
             said.seek(max(0, said.seek(0, 2) - 300))
             return code, said.read().decode("utf-8", "replace").strip()
+
+    def running(self):
+        """Whether something that a hook started in its own group is still there."""
+        for group in self.groups:
+            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: no permission for a group that is just ending
+                os.killpg(group, 0)
+                return True
+        return False
 
     def ask(self, name, *args):
         code, said = self.hook(name, *args, index=self.index)
@@ -483,6 +542,7 @@ class Commit:
         if self.where() != (self.old, self.branch):
             raise Refused("the branch moved or was switched while the hooks ran")
         subject = "commit" + ("" if self.old else " (initial)") + ": " + message.split("\n")[0]
+        self.saved.note["new"] = new
         self.saved.note["commit"] = {os.path.relpath(path, self.top): [staged.get(path), entry] for path, entry in wanted.items()}
         if os.path.isdir(self.saved.folder):
             self.saved.write()
@@ -528,8 +588,8 @@ class Commit:
         self.check("read-tree", *(("-i", "-m", "HEAD") if self.old else ("--empty",)), index=target)
 
 
-def commit_fixes(top, folder, fixes, message, exempt):
-    """(what is in no commit: {file: reason}, notes, whether there is a commit)."""
+def commit_fixes(top, folder, fixes, message, exempt, before):
+    """(what is in no commit: {file: reason}, notes, whether there is a commit, the copies). before: the operator's open files."""
     work = Commit(top, folder)
     done, out = False, {}
     try:
@@ -544,10 +604,10 @@ def commit_fixes(top, folder, fixes, message, exempt):
         known = {os.path.join(top, e.split("\t", 1)[1]): " ".join(e.split("\t", 1)[0].split()[::2]) for e in head.split("\0") if e}
         fixes = [p for p in fixes if there.get(p) != known.get(p)]  # nothing is left when only line endings differed
         if not fixes:
-            return out, work.notes, False
+            return out, work.notes, False, work.saved
         # Without a hook nothing else runs, and only the note of the commit is needed, for a checkpoint that is killed.
         state = changes(top, top) if work.has_hooks() else {}
-        work.saved.save([path for path in state if not exempt(path)], work.real_index)
+        work.saved.save({path: then for path, then in state.items() if not exempt(path)}, work.real_index)
         try:
             out.update(work.make(fixes, message))
             done = work.new is not None
@@ -555,14 +615,16 @@ def commit_fixes(top, folder, fixes, message, exempt):
             out.update({path: f"{why} (nothing was committed)" for path in fixes})
         there = os.path.isfile(os.path.join(work.saved.folder, "files.json"))
         found = work.saved.differs(exempt, {os.path.relpath(path, top): [f"{entry} 0"] if entry else [] for path, entry in work.entries.items()})
-        keep = bool(found)
-        for path, now in changes(top, top).items() if state else ():
-            if path not in fixes and path not in state and path not in found and not exempt(path):
-                found[path] = f"{CHANGED}; it had no uncommitted changes before, and it is not in the commit"
         if done:
             for path in fixes:
                 if path not in out and status(top, path).stdout:
                     out[path] = "it is not as in the commit, so it does not count as fixed"
+                elif path not in out and path not in before:
+                    found.pop(path, None)  # a hook has formatted the fix, and the commit has it so: nothing of the operator's
+        keep, running = set(found), work.running()
+        for path, now in changes(top, top).items() if state else ():
+            if path not in fixes and path not in state and path not in found and not exempt(path):
+                found[path] = f"{CHANGED}; it had no uncommitted changes before, and it is not in the commit"
         for path, text in found.items():
             if path in out:
                 out[path] += f"; {text}"
@@ -570,16 +632,35 @@ def commit_fixes(top, folder, fixes, message, exempt):
                 work.notes.append({"file": path, "note": text})
         if not there:
             out[work.saved.folder] = "this folder with the copies of your uncommitted files is gone since the commit hooks ran"
-        elif keep:
-            work.saved.note["told"] = True
-            work.saved.write()
+        elif running:
+            work.notes.append({"file": work.saved.folder, "note": "a program that a commit hook started is still running and can change files later, so the copies of all your uncommitted files stay here"})
         else:
-            work.saved.clear()
+            work.saved.clear(keep, any("staged of it" in found[path] or path == top for path in keep))
     except Refused as why:
         out.update({path: f"{why} (nothing was committed)" for path in fixes})
     finally:
         work.clean()
-    return out, work.notes, done
+    return out, work.notes, done, work.saved
+
+
+def shorter(whole, saved):
+    """The result, or as much of it as can be printed; then all of it is in a file with the copies."""
+    if saved is None or len(json.dumps(whole)) <= PRINTED:
+        return whole
+    os.makedirs(saved.folder, 0o700, exist_ok=True)
+    place = os.path.join(saved.folder, "result.json")
+    with open(place, "w", encoding="utf-8") as fh:
+        json.dump(whole, fh, indent=1)
+    first = lambda entry: "As it was: " not in entry.get("note", "") and "It was: " not in entry.get("note", "")
+    short = {**whole, "failed": [], "notes": [], "mixed": [], "ignored": []}
+    for kind in ("failed", "notes", "mixed", "ignored"):  # what was the operator's comes first
+        entries = sorted(whole[kind], key=first) if kind == "notes" else whole[kind]
+        for number, entry in enumerate(entries):
+            if len(json.dumps(short)) + len(json.dumps(entry)) > PRINTED * {"failed": 0.5, "notes": 0.8, "mixed": 0.9, "ignored": 1}[kind] - 600:
+                short["notes"].append({"file": place, "note": f"{len(entries) - number} more under {kind}: this file has the whole result"})
+                break
+            short[kind].append(entry)
+    return short
 
 
 def end(number, _):
@@ -611,6 +692,9 @@ def main():
     if sys.argv[2] == "--before":
         with open(note, "w", encoding="utf-8") as fh:
             json.dump(changes(root, top), fh)
+        kept = Saved(top, folder).kept()
+        if kept:
+            print(f"hardening-checkpoint.py: {kept}", file=sys.stderr)
         return 0
 
     given = sys.argv[1].rstrip("/") + "/"
@@ -627,6 +711,7 @@ def main():
     inner = load("findings-in-repository").inner_repository
     now = changes(root, top)
     known = {**now, **dict.fromkeys(os.path.join(top, p) for p in git_files(root, "ls-files", "-z", "--full-name", "--", root).stdout.split("\0") if p)}
+    tracked = {path for path in known if path not in now or "?" not in now[path][0]}
     ignored, failed, fixes, names = [], [], [], {}
     fail = lambda path, reason: failed.append({"file": path, "reason": reason})
     for kind, path in entries:
@@ -646,6 +731,8 @@ def main():
             continue  # its agent changed nothing; what was changed before is the operator's
         elif kind == "open":
             fail(path, "it changed, but no fix was reported for it")
+        elif any(other.startswith(real + os.sep) or real.startswith(other + os.sep) for other in tracked):
+            fail(path, "git has a folder where this file is, or a file where its folder is: commit that yourself")
         elif real not in fixes:
             fixes.append(real)
     # Compared with the note before any hook runs: so whatever differs here is the agents' doing, or somebody else's.
@@ -657,17 +744,22 @@ def main():
             fail(names.get(path, path), "it changed while the fix agents worked, and it is not on the list")
         elif not (content(path) == before[path][1] and status(root, path, "--ignored=matching").stdout.startswith("!!")):
             fail(names.get(path, path), "its uncommitted change from before the fix agents is gone: lost, or in a commit of somebody else")
-    mixed, notes, done = [], [], False
+    mixed, notes, done, saved = [], [], False, None
     if fixes:
         mixed = [path for path in fixes if path in before]
         shown = sorted("".join(c if c.isprintable() else "?" for c in os.path.relpath(path, top)) for path in mixed)
         lines = ["", "These files also contain your own changes from before:", *("- " + (n if len(n) < 90 else "..." + n[-86:]) for n in shown)] if mixed else []
-        out, notes, done = commit_fixes(top, folder, fixes, "\n".join([sys.argv[2], *lines]), exempt)
+        out, notes, done, saved = commit_fixes(top, folder, fixes, "\n".join([sys.argv[2], *lines]), exempt, before)
         for path, reason in out.items():
             fail(names.get(path, path), reason)
         mixed = [names[path] for path in mixed if done and path not in out]
     result = "failed" if failed else "committed" if done else "nothing_to_commit"
-    print(json.dumps({"status": result, "files": len(entries), "ignored": ignored, "failed": failed, "mixed": mixed, "notes": notes}))
+    whole = {"status": result, "files": len(entries), "ignored": ignored, "failed": failed, "mixed": mixed, "notes": notes,
+             "kept": Saved(top, folder).kept(int(bool(saved) and os.path.isdir(saved.folder)))}
+    print(json.dumps(shorter(whole, saved)), flush=True)
+    if saved and os.path.isdir(saved.folder):
+        saved.note["told"] = True  # not before: only now the operator has it
+        saved.write()
     return 1 if failed else 0
 
 

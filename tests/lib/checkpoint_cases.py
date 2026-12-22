@@ -7,6 +7,7 @@ CONDUCTOR_TEST_REAL_HOOK_TOOLS=1 the real pre-commit and lint-staged run as well
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 SCRIPT = os.path.join(os.path.abspath(sys.argv[1]), "scripts", "hardening-checkpoint.py")
 TMP = os.path.realpath(tempfile.mkdtemp())
@@ -149,7 +151,7 @@ class Repo:
                 continue
             with open(os.path.join(folder, "files.json"), encoding="utf-8") as fh:
                 for path, then in json.load(fh)["files"].items():
-                    if then["copy"]:
+                    if then["copy"] and os.path.lexists(os.path.join(folder, then["copy"])):
                         copy = os.path.join(folder, then["copy"])
                         text = os.readlink(copy) if os.path.islink(copy) else hashlib.sha256(open(copy, "rb").read()).hexdigest()
                         found[os.path.relpath(path, self.dir)] = (then["was"][1], text, copy)
@@ -168,9 +170,61 @@ class Repo:
         return bool(differ) and not bad and left == after and stat.S_IMODE(os.stat(self.path(self.SAVED)).st_mode) == 0o700
 
 
+    def refused(self, answer, *names):
+        """The next start is refused: it names the folder, and each of these files with its copy and how to compare. It gives no
+        command that deletes, and nothing is removed."""
+        folders = [self.path(os.path.join(self.SAVED, name)) for name in (os.listdir(self.path(self.SAVED)) if os.path.isdir(self.path(self.SAVED)) else ())]
+        copies, said = self.copies(), answer.stderr
+        return answer.returncode == 2 and len(folders) == 1 and folders[0] in said and "can still be running" in said \
+            and "move or remove this folder yourself" in said and not re.search(r"\b(rm|unlink|rmdir|git clean)\b|-delete", said) \
+            and all(name in copies and f"diff '{copies[name][2]}' '{self.path(name)}'" in said and os.path.lexists(copies[name][2]) for name in names)
+
+    def looked_after(self):
+        """What the operator does after a refusal: the folder is out of the way."""
+        os.rename(self.path(self.SAVED), self.path(f".git/seen-{time.time_ns()}"))
+
+
+# For the script's own process: STOP_AT="before copyfile 2" kills it there. FULL_DISK, TYPING: what the name says.
+STEPS = """import os, shutil, signal, subprocess, sys
+at, seen = os.environ.get("STOP_AT", ""), []
+def stop(name):
+    seen.append(name)
+    if at == f"{name} {seen.count(name)}":
+        os.kill(os.getpid(), getattr(signal, os.environ.get("STOP_WITH", "SIGKILL")))
+def wrap(module, name):
+    call = getattr(module, name)
+    def wrapped(*args, **kw):
+        label = name
+        if name == "run":
+            words = args[0]
+            label = "git " + next((w for w in words[3:] if not w.startswith("-")), "")
+            if "--index-info" in words and "GIT_INDEX_FILE" not in kw.get("env", {}):
+                label = "git real-index"
+        stop("before " + label)
+        answer = call(*args, **kw)
+        stop("after " + label)
+        return answer
+    setattr(module, name, wrapped)
+if at:
+    for module, name in ((shutil, "copyfile"), (os, "replace"), (subprocess, "run")):
+        wrap(module, name)
+if os.environ.get("FULL_DISK"):
+    shutil.disk_usage = lambda path: type("Usage", (), {"free": 0})
+if os.environ.get("TYPING"):
+    copy = shutil.copyfile
+    def typing(source, target, **kw):
+        answer = copy(source, target, **kw)
+        if source.endswith("edited.py"):
+            with open(source, "a") as fh:
+                fh.write("typed while it was copied")
+        return answer
+    shutil.copyfile = typing
+"""
+
+
 def what_a_hook_adds():
     r = Repo().run("a.py", "dir/b.py")
-    rec("without hooks, the commit holds the repaired files and the operator's work is untouched", r.fine("a.py", "dir/b.py") and not r.notes, r.why)
+    rec("without hooks, the commit holds the repaired files and the operator's work is untouched", r.fine("a.py", "dir/b.py") and not r.notes and r.said["kept"] is None, r.why)
     for what, text in (("git add -u", "git add -u"), ("git add -A", "git add -A"), ("git add of one of his files", "git add staged.py new.py"),
                        ("git rm --cached of a clean file", "git rm -q --cached clean.py")):
         r = Repo()
@@ -255,10 +309,9 @@ def put_aside():
 
     for number, name in ((signal.SIGTERM, "ended"), (signal.SIGKILL, "killed")):
         r = Repo()
-        r.hook("pre-commit", aside + "echo > .git/away; sleep 60")
+        r.hook("pre-commit", aside + "echo > .git/away; sleep 4; echo 'by the hook, later' > edited.py")
         child = r.start("a.py")
-        r.before, r.reasons = r.work(), {}
-        r.open = {"a.py", "edited.py", "staged.py", "both.py", "new.py", "run.sh", "link"}
+        r.before = r.work()
         child.stdin.write(f"fixed {r.path('a.py')}\n")
         child.stdin.close()
         for _ in range(300):
@@ -271,23 +324,96 @@ def put_aside():
             time.sleep(0.05)
             child.send_signal(signal.SIGINT)  # impatient: once more
         child.wait(30)
-        subprocess.run(["pkill", "-f", r.path(".git/hooks/pre-commit")], check=False)
-        copies, answer = r.copies(), r.note()
-        gone = [k for k in r.before if away.get(k) != r.before[k]]
+        gone = [k for k in r.before if away.get(k) != r.before[k] and k not in ("link", "run.sh")]
+        answer, now = r.note(), r.work()
         rec(f"the checkpoint is {name} while a hook has the work aside: nothing is written, and the next one refuses and names each file and its copy",
-            gone and r.work() == away and r.head() == r.git("rev-parse", "main").strip() and answer.returncode == 2
-            and all(k in copies and copies[k][1] == r.before[k][1] and k in answer.stderr and copies[k][2] in answer.stderr for k in gone), (gone, answer))
-        for path, (mode, _, copy) in copies.items():
-            if os.path.lexists(r.path(path)):
-                os.unlink(r.path(path))
-            shutil.copyfile(copy, r.path(path), follow_symlinks=False)
-            if not os.path.islink(copy):
-                os.chmod(r.path(path), mode)
-        if os.path.exists(r.path("removed.py")):
-            os.unlink(r.path("removed.py"))
+            gone and now == away and r.refused(answer, *gone), (gone, answer))
+        time.sleep(5)
+        written = open(r.path("edited.py")).read() == "by the hook, later\n"
         answer = r.note()
-        rec(f"after a checkpoint was {name}: with the files as in the copies it goes on, and the copies are cleared away",
-            r.work() == r.before and answer.returncode == 0 and not os.path.exists(r.path(r.SAVED)), answer)
+        rec(f"later, after the checkpoint was {name}: " + ("the hook was ended with it" if name == "ended" else "the hook has written once more, and the operator's text is still in the copy"),
+            written == (name == "killed") and r.refused(answer, *gone) and r.copies()["edited.py"][1] == r.before["edited.py"][1], (written, answer))
+        r.looked_after()
+        answer = r.note()
+        rec(f"after a checkpoint was {name}, with its folder out of the way, it goes on", answer.returncode == 0, answer)
+
+
+def stopped_anywhere():
+    """Killed at each step, with a program of a hook that goes on and writes later: at once and later the next start refuses."""
+    folder = os.path.join(TMP, "steps")
+    write(os.path.join(folder, "sitecustomize.py"), STEPS)
+    for what, at, orphan in (
+            ("before the first copy", "before copyfile 2", False), ("between two copies", "after copyfile 4", False),
+            ("before the list of the copies is complete", "before replace 2", False), ("before the first hook, with all copies", "after replace 2", False),
+            ("after the hooks, before the commit", "before git commit-tree 1", True), ("before the branch moves", "before git update-ref 1", True),
+            ("between the commit and the index", "after git update-ref 1", True), ("after the index", "after git real-index 1", True)):
+        r = Repo()
+        r.hook("pre-commit", "(sleep 3; echo 'by the hook, later' > edited.py) & exit 0")
+        child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": at})
+        before = r.work()
+        out, err = child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+        killed = child.returncode == -signal.SIGKILL and not out
+        answer = r.note()
+        first = r.refused(answer)
+        undone = "a.py" in r.git("diff", "--cached", "--name-only").split()
+        if orphan:
+            time.sleep(3.5)
+        answer = r.note()
+        later = r.refused(answer, "edited.py") and r.copies()["edited.py"][1] == before["edited.py"][1] and open(r.path("edited.py")).read() == "by the hook, later\n" \
+            if orphan else r.refused(answer) and r.work() == before
+        rec(f"killed {what}: refused at once and later, and the operator's text is there", killed and first and later and not undone,
+            (child.returncode, first, later, undone, answer.stderr[-1200:], err[-300:]))
+    r = Repo()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1", "STOP_WITH": "SIGTERM"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    rec("ended between the commit and the index: it does the index step before it ends", child.returncode == 143 and r.held() == ["a.py"]
+        and "a.py" not in r.git("diff", "--cached", "--name-only").split(), (child.returncode, r.git("status", "--porcelain")))
+    answer = r.note()
+    rec("without a hook, a checkpoint that was ended is named, too, with its commit", r.refused(answer) and r.head() in answer.stderr, answer)
+
+    r = Repo()
+    r.hook("pre-commit", "echo > .git/ran")
+    r.run("a.py", env={"PYTHONPATH": folder, "TYPING": "1"})
+    rec("an open file that changes while it is copied: no hook runs, nothing is committed", r.rc == 1 and r.head() == r.old and "changed while it was being copied" in r.reasons["a.py"]
+        and "edited.py" in r.reasons["a.py"] and not os.path.exists(r.path(".git/ran")) and not os.path.exists(r.path(r.SAVED)), (r.rc, r.said, r.err[-300:]))
+    r = Repo()
+    r.hook("pre-commit", "echo > .git/ran")
+    r.run("a.py", env={"PYTHONPATH": folder, "FULL_DISK": "1"})
+    rec("no room for the copies: no hook runs, nothing is committed", r.nothing() and "less space" in r.reasons["a.py"] and not os.path.exists(r.path(".git/ran")), r.why)
+
+    r = Repo()
+    r.hook("pre-commit", "echo hook >> edited.py")
+    r.run("a.py")
+    saved = [os.path.join(r.path(r.SAVED), name) for name in os.listdir(r.path(r.SAVED))][0]
+    answer = r.note()
+    rec("a checkpoint that ended and named what changed does not hold up the next one; only the copy of that file stays",
+        answer.returncode == 0 and list(r.copies()) == ["edited.py"] and sorted(os.listdir(saved)) == sorted(["files.json", os.path.basename(r.copies()["edited.py"][2])]), (answer, os.listdir(saved)))
+    rec("the result and the next start say how many folders with copies there are, and where, without refusing",
+        r.path(r.SAVED) in (r.said["kept"] or "") and r.said["kept"].startswith("1 folder with") and "1 folder with" in answer.stderr and r.path(r.SAVED) in answer.stderr, (r.said, answer))
+    r.run("a.py")
+    rec("and it counts them", (r.said["kept"] or "").startswith("2 folders with") and len(os.listdir(r.path(r.SAVED))) == 2, r.said)
+    second = next(name for name in os.listdir(r.path(r.SAVED)) if name != os.path.basename(saved))
+    os.rename(r.path(os.path.join(r.SAVED, second)), r.path(".git/second"))
+    os.rename(os.path.join(saved, "files.json"), r.path(".git/list"))
+    held, answer = os.listdir(saved), r.note()
+    rec("a folder with copies whose list is gone: refused, and nothing is removed", r.refused(answer) and os.listdir(saved) == held and held, answer)
+    write(r.path(r.SAVED + "/.DS_Store"), "x")
+    os.rename(saved, r.path(".git/seen"))
+    answer = r.note()
+    rec("a file of somebody else among these folders does not matter", answer.returncode == 0, answer)
+
+    main = Repo()
+    main.git("worktree", "add", "-q", "-b", "other", os.path.join(TMP, "w 2"))
+    r = Repo()
+    r.dir = r.target = os.path.join(TMP, "w 2")
+    write(r.path("edited.py"), "mine in the worktree\n")
+    r.note()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    there = os.listdir(main.path(main.SAVED)) if os.path.isdir(main.path(main.SAVED)) else []
+    own, others = r.note(), main.note()
+    rec("a second worktree: its copies are in the git folder that all share, and only its own next start is refused",
+        child.returncode == -signal.SIGKILL and len(there) == 1 and own.returncode == 2 and others.returncode == 0, (child.returncode, there, own, others))
 
 
 def the_other_hooks():
@@ -332,7 +458,8 @@ def the_other_hooks():
     r.hook("pre-commit", "(sleep 60; :) & exit 0")
     start = time.time()
     r.run("a.py")
-    rec("a program that a hook leaves running does not hold the loop up", r.fine("a.py") and time.time() - start < 40, (time.time() - start, r.why))
+    rec("a program that a hook leaves running does not hold the loop up; the copies stay, because it can still write",
+        r.fine("a.py") and time.time() - start < 40 and "still running" in " ".join(r.notes.values()) and {"edited.py", "new.py", "both.py"} <= set(r.copies()), (time.time() - start, r.why))
 
     # An older git cannot start hooks by name.
     old, real = os.path.join(TMP, "old"), shutil.which("git")
@@ -600,6 +727,46 @@ def nothing_is_lost():
     r.run("a.py")
     rec("the folder for the copies cannot be made: no hook runs, nothing is committed", r.nothing() and "cannot be copied" in r.reasons["a.py"], r.why)
 
+    r = Repo(work=False)
+    write(r.path("new\rname"), "mine\n")
+    r.note()
+    r.hook("pre-commit", "mv new* .git/taken")
+    r.run("a.py")
+    copies = r.copies()
+    rec("a file with a carriage return in its name is copied and named", list(copies) == ["new\rname"] and open(copies["new\rname"][2]).read() == "mine\n" and "new\rname" in r.notes, detail(r))
+    r = Repo()
+    r.hook("pre-commit", "echo formatted >> a.py; git add a.py")
+    r.run("a.py")
+    rec("a formatter that changes only the fix: no note, and no copies stay", r.rc == 0 and not r.notes and not os.path.exists(r.path(r.SAVED)), detail(r))
+    r = Repo(work=False)
+    write(r.path("a.py"), "a.py: the operator's\n")
+    write(r.path("new.py"), "new.py: mine\n")
+    r.note()
+    r.hook("pre-commit", "echo formatted >> a.py; git add a.py")
+    r.run("a.py")
+    rec("a formatter that changes a file with the operator's text: this copy stays, no other", r.rc == 0 and list(r.copies()) == ["a.py"] and list(r.notes) == ["a.py"], detail(r))
+    r = Repo()
+    r.hook("pre-commit", "i=0; while [ $i -lt 400 ]; do echo x > made-by-a-hook-with-a-long-name-$i.txt; i=$((i+1)); done; echo hook >> edited.py")
+    r.run("a.py")
+    place = next((n["file"] for n in r.said["notes"] if n["file"].endswith("result.json")), None)
+    rec("very many notes: what was the operator's comes first, and the rest is in a file that is named", len(json.dumps(r.said)) <= 20000 and "edited.py" in r.notes and place
+        and len(json.load(open(place))["notes"]) == 401, (len(json.dumps(r.said)), place, list(r.notes)[:3]))
+    r = Repo(work=False)
+    os.unlink(r.path("clean.py"))
+    write(r.path("clean.py/x.py"), "x\n")
+    r.note()
+    r.run("clean.py/x.py")
+    rec("a folder where git has a file: refused with the reason", r.rc == 1 and "a file where its folder is" in r.reasons.get("clean.py/x.py", "") and r.head() == r.old, detail(r))
+    r = Repo(work=False)
+    for name in ("x[1].py", "x1.py"):
+        write(r.path(name), f"{name}\n")
+    r.git("--literal-pathspecs", "add", "x[1].py", "x1.py")
+    r.git("commit", "-qm", "names")
+    write(r.path("x1.py"), "mine\n")
+    r.note()
+    r.run("x[1].py")
+    rec("a file whose name is also a search pattern: only this file is committed", r.rc == 0 and r.held() == ["x[1].py"] and " M x1.py" in r.git("status", "--porcelain"), detail(r))
+
     r = Repo()
     r.hook("reference-transaction", 'if [ "$1" = committed ] && grep -q refs/heads/main && [ ! -e .git/once ]; then echo > .git/once; sleep 3; fi')
     for number, name in ((signal.SIGTERM, "ended"), (signal.SIGKILL, "killed")):
@@ -616,7 +783,9 @@ def nothing_is_lost():
         os.unlink(r.path(".git/once"))
         answer = r.note()
         rec(f"the checkpoint is {name} between the commit and the index: the fix is in the commit and is not staged as undone",
-            r.held() == ["a.py"] and not r.git("status", "--porcelain", "--", "a.py") and answer.returncode == 0, (r.git("status", "--porcelain"), answer))
+            r.held() == ["a.py"] and not r.git("status", "--porcelain", "--", "a.py") and r.refused(answer) and r.head() in answer.stderr, (r.git("status", "--porcelain"), answer))
+        r.looked_after()
+        r.note()
 
 
 def real_tools():
@@ -660,11 +829,11 @@ def real_tools():
 
 
 try:
-    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, real_tools):
+    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, stopped_anywhere, real_tools):
         try:
             part()
-        except Exception as why:  # one broken case must not hide the others
-            rec(f"{part.__name__} ran to its end", False, repr(why))
+        except Exception:  # one broken case must not hide the others
+            rec(f"{part.__name__} ran to its end", False, traceback.format_exc()[-700:])
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 print(f"checkpoint cases: {passed} passed, {failed} failed")

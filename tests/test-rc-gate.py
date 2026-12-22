@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -487,6 +488,38 @@ def main() -> int:
         dirty = make_project(env, "dirty")
         (dirty / "app.py").write_text("def shorten(url):\n    return url[:8]  # edited\n")
         expect_refused(env, "uncommitted change", dirty, "clean_tree", "app.py")
+        stopped = make_project(env, "stoppedcheckpoint")
+        script = [sys.executable, str(GATE.parent / "hardening-checkpoint.py"), str(stopped)]
+        subprocess.run([*script, "--before"], env=env.environ(), check=True)
+        committed = (stopped / "app.py").read_text()
+        (stopped / "app.py").write_text(committed + "# fixed\n")
+        hook = stopped / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho > .git/at-work\n/bin/sleep 2\n")
+        hook.chmod(0o755)
+        child = subprocess.Popen([*script, "m"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env.environ())
+        child.stdin.write(f"fixed {stopped / 'app.py'}\n".encode())
+        child.stdin.close()
+        for _ in range(300):
+            if (stopped / ".git" / "at-work").exists():
+                break
+            time.sleep(0.1)
+        child.kill()
+        child.wait()
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        (stopped / "app.py").write_text(committed)
+        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "conductor-hardening-saved")
+        (stopped / ".git" / "conductor-hardening-saved").rename(stopped / ".git" / "seen")
+        rc, res = gate(env, stopped)
+        rec("with the copies out of the way the gate goes on", rc == 0 and not any("copies" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
+        stopped = make_project(env, "endedcheckpoint")
+        for name in ("20260101-000000-1-00000000", "20260101-000001-1-11111111"):
+            folder = stopped / ".git" / "conductor-hardening-saved" / name
+            folder.mkdir(parents=True)
+            (folder / "files.json").write_text('{"told": true}')
+        rc, res = gate(env, stopped)
+        rec("copies of checkpoints that ended are a note with their number and place, no refusal", rc == 0 and any(
+            n.startswith("2 folders with copies") and "conductor-hardening-saved" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
         nogit = env.base / "nogit"
         nogit.mkdir()
         (nogit / "README.md").write_text(README)

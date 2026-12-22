@@ -188,8 +188,9 @@ const SCAN_SCHEMA = {
     status: { type: 'string' },
     score: { type: ['integer', 'null'] },
     qualityLevel: { type: ['string', 'null'] },
-    // What the command of step 4 wrote to standard error when it failed.
+    // What the command of step 4 wrote to standard error: when it failed, and when it did not.
     error: { type: ['string', 'null'] },
+    notice: { type: ['string', 'null'] },
     // The object that scripts/findings-in-repository.py printed.
     findings: {
       type: ['object', 'null'],
@@ -243,6 +244,7 @@ const CHECKPOINT_SCHEMA = {
         failed: { type: 'array', items: { type: 'object', required: ['file', 'reason'] } },
         mixed: { type: 'array', items: { type: 'string' } },
         notes: { type: 'array', items: { type: 'object', required: ['file', 'note'] } },
+        kept: { type: ['string', 'null'] },
       },
     },
   },
@@ -272,7 +274,7 @@ const scanPrompt = (iter) =>
   `Return ONLY: scanId (string, or null when no scan was started), status (string: the scan's status exactly as the last GET /api/v1/scans/<scanId> gave it, ` +
   `also when it is not "completed" or the 900s are over; "not_started" when no scan was started), score (integer 0-1000, ` +
   `or null when the scan has none; never make one up), qualityLevel (string, exactly as in the same answer; null when it has none), and findings (the JSON object that the command of ` +
-  `step 4 printed, complete and unchanged; null when it failed or was not run), and error (when that command failed: what it wrote to standard error, unchanged; else null). This is hardening iteration ${iter}.`
+  `step 4 printed, complete and unchanged; null when it failed or was not run), error (when that command failed: what it wrote to standard error, unchanged; else null), and notice (when it did not fail: what it wrote to standard error, unchanged; null when nothing). This is hardening iteration ${iter}.`
 
 const history = [];
 const droppedOutOfRoot = [];
@@ -280,11 +282,13 @@ const droppedUnsafe = [];
 const notCommitted = [];
 const alsoOperatorChanges = [];
 const checkpointNotes = [];
+let keptCopies = null; // how many folders with copies checkpoints have left, and where
 let lastScanId = null;
 let noResult = null;
 let attempts = 0;
 // Text of a command for the operator: file names in it come from the repository, so no control characters, and an end.
-const said = (text) => (typeof text === 'string' && text.trim() ? `. The command said: ${text.replace(/[^\P{C}\n]/gu, '?').trim().slice(0, 4000)}` : '');
+const plain = (text) => (typeof text === 'string' ? text.replace(/[^\P{C}\n]/gu, '?').trim().slice(0, 8000) : '');
+const said = (text) => (plain(text) ? `. The command said: ${plain(text)}` : '');
 const stopWithoutResult = (iteration, reason) => {
   noResult = { iteration, reason };
   log(`iteration ${iteration}: NO RESULT (${reason}); escalating to conductor`);
@@ -299,6 +303,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
     schema: SCAN_SCHEMA,
     agentType: 'conductor-dev:conductor-qa',
   });
+  if (scan && plain(scan.notice)) keptCopies = plain(scan.notice);
   // A scan that failed, was cancelled or did not finish has no findings either. It proves nothing, so it never converges.
   const got = scan && scan.findings;
   const count = (v) => Number.isInteger(v) && v >= 0;
@@ -448,6 +453,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   const mixed = list(done && done.mixed).map((file) => ({ iteration: iter, file: String(file), note: 'also contains your own changes from before' }));
   alsoOperatorChanges.push(...mixed);
   checkpointNotes.push(...list(done && done.notes).map((n) => ({ iteration: iter, file: String(n && n.file), note: String(n && n.note) })));
+  if (done && plain(done.kept)) keptCopies = plain(done.kept);
   if (mixed.length > 0) log(`NOTE: ${mixed.length} committed files also contain the operator's own changes from before — see alsoOperatorChanges`);
   if (leftOut.length > 0) log(`WARNING: ${leftOut.length} files are not in the commit — see notCommitted`);
   // A scan reads the files, but it is tied to the commit: without the fixes in it, the next scan would prove nothing.
@@ -457,6 +463,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   }
 }
 
+if (keptCopies) log(`NOTE: ${keptCopies}`);
 const last = history[history.length - 1];
 return {
   history,
@@ -473,4 +480,5 @@ return {
   notCommitted,
   alsoOperatorChanges,
   checkpointNotes,
+  keptCopies,
 };

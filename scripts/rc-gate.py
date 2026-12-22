@@ -621,7 +621,39 @@ class Gate:
             self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
                                     f"report reads .conductor/ and compliance-evidence/): {shown(stray)}; delete them "
                                     "(or commit them)")
+        stopped = self.stopped_checkpoints()
+        if stopped is None:
+            self.miss("git", "git rev-parse failed")
+        elif stopped:
+            self.miss("clean_tree", "a checkpoint of the hardening loop was stopped (or is still at work) and its copies of "
+                                    f"uncommitted files are still there: {shown(stopped)}. `python3 "
+                                    f"{Path(__file__).resolve().parent / 'hardening-checkpoint.py'} {self.root} --before` says which files "
+                                    "differ. Once you have what you need, move or remove that folder yourself")
         return True
+
+    def stopped_checkpoints(self) -> list[str] | None:
+        """The folders with copies of checkpoints of this worktree that did not end with a result
+        (scripts/hardening-checkpoint.py). None when git fails."""
+        places = git_out(self.root, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+        if places is None:
+            return None
+        own, common = places.split("\n")[:2]
+        mark = hashlib.sha256(os.fsencode(own)).hexdigest()[:8]
+        found, kept = [], 0
+        above = self.root / common / "conductor-hardening-saved"
+        for folder in sorted(above.glob("*-????????")):
+            try:
+                told = json.loads((folder / "files.json").read_text(encoding="utf-8"))["told"] is True
+            except (OSError, ValueError, KeyError, TypeError):
+                told = False
+            if told:
+                kept += 1
+            elif folder.name.endswith(f"-{mark}"):
+                found.append(str(folder))
+        if kept:
+            self.notes.append(f"{kept} folder{'s' * (kept > 1)} with copies of uncommitted files that changed during a checkpoint of the hardening "
+                              f"loop in {above}: move or remove them when you no longer need them")
+        return found
 
     def check_local_git(self) -> bool:
         """Refuse replace refs and grafts (they swap the history git shows), and filter or textconv drivers in
