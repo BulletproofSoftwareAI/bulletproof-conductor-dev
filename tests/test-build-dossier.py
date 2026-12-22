@@ -542,7 +542,7 @@ rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "nests"), "suites nested too deeply are named, no crash", doc)
 p = project("notjunit", junit="<coverage/>")
 rc, doc = build(p, env=SIGN)
-check(rc == 3 and gap(doc, "test_results", "not a JUnit file"), "another file in the results folder is named", doc)
+check(rc == 3 and gap(doc, "release_evidence", "not a JUnit file"), "another file in the results folder is named", doc)
 
 # 12. It writes only new files of its own, and a crash is never taken for a result.
 p = project("links", junit=FULL)
@@ -612,6 +612,17 @@ p = project("gonecheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "
 (p / ".conductor/runs/extra.json").unlink()
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and gap(doc, "check", "extra"), "a listed check record that is gone is a gap", doc)
+
+# The gate lists every .xml its test run leaves in junit/, without a look inside, so an intact one can be no JUnit file.
+for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty", "<testsuite/>", "holds no test"),
+                        ("broken", "<testsuite><testcase name='test_FR_1_second'>", "not well-formed")):
+    p = project(f"intact-{name}", junit=FULL)
+    put(p / RC / f"junit/{name}.xml", text)
+    seal(p)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 3 and gap(doc, "release_evidence", f"junit/{name}.xml", why)
+          and any("only JUnit XML" in g.get("fix", "") and "restore" not in g["fix"] for g in doc["gaps"]),
+          f"a listed, intact file that is no usable result stops the dossier ({name})", doc)
 
 p = project("nested", junit=FULL)
 put(p / RC / "junit/pkg/more.xml", TWO)

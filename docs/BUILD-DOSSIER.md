@@ -23,6 +23,21 @@ listed as missing.
 | A signing key | `bpc dossier keygen FILE` outside the project, then `BPC_DOSSIER_KEY=FILE` and `BPC_DOSSIER_PUBLIC_KEY=<the public key it prints>` | a dossier marked UNSIGNED; the script never makes a key |
 | `CONDUCTOR_KERNEL_ROOT` | the installed conductor-kernel | recorded checks and design rules are left out, each by name |
 
+## Not from a fresh clone
+
+Build the dossier in the folder in which the release was made. A fresh clone is usually not enough: the kernel keeps
+`.conductor/runs/` out of git, and without a listed design record there is no dossier, only the reason and the next
+step. A recorded check that is missing is a gap. So keep these two together, unchanged, for as long as you may have
+to build the dossier:
+
+- `.conductor/rc/<tag>/`, the evidence folder of the release: `rc-manifest.json`, `junit/`, `scans/` and the gate's
+  copy of `conductor-state.json`. `/conduct rc` has it committed.
+- `.conductor/runs/`, the recorded checks and design rules. Copy it to where you keep release evidence, and put it back
+  at the same path in the clone, with the tag fetched, before you build.
+
+An auditor needs neither. Hand over the finished dossier folder and your public key: `bpc dossier verify` checks it
+offline, without the repository.
+
 ## How a test counts for a requirement
 
 - its name carries the requirement's id: `test_FR_2_rejects_bad_urls`, or `FR-2: rejects bad urls` in JavaScript;
@@ -39,9 +54,8 @@ the requirement asks.
 The tag. Its message names the hash of `rc-manifest.json`, and that file lists the hash of every other piece of
 evidence: the JUnit files, the scan reports, the recorded checks and design rules, and the gate's copy of
 `conductor-state.json`. The requirements are read from the released commit itself. Only a file whose hash matches is
-used. A listed test result, design record or summary that is gone, changed or unreadable stops the dossier, because
-what it showed is not known; `.conductor/runs/` is often not in git, so a fresh clone can lack it. Everything else is
-a gap by name: a file that changed or was added later, evidence of a release that was
+used. A listed test result, design record or summary that is gone, changed, unreadable or of another kind stops the
+dossier, because what it showed is not known. Everything else is a gap by name: a file that changed or was added later, evidence of a release that was
 refused, and the build's own output in `artifacts/`. A moved tag, a changed manifest or a changed copy of the state
 stops the dossier.
 

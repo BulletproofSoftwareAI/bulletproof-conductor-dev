@@ -74,6 +74,8 @@ RECORD = 'python3 "$CONDUCTOR_KERNEL_ROOT/scripts/record-run.py"'
 RESTORE = "restore the file as it was (the folder in which the release was made still has it), or run /conduct rc again"
 WORDS = {"status": r"[A-Za-z]{1,12}", "result": r"[A-Za-z]{1,12}", "timestamp": r"[0-9TZ:.+ -]{1,40}"}  # never a sentence
 SCANNERS = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
+REPLACE = {".xml": "let the release gate's test run leave only JUnit XML with at least one test in $CONDUCTOR_JUNIT_DIR, "
+                   "then /conduct rc", ".json": "record the design run again, then /conduct rc"}
 GREEN = f"{RECORD} design --green (needs a conductor-kernel whose record-run.py has `design`)"
 
 
@@ -138,8 +140,8 @@ def no_doctype(*_: Any) -> None:
     raise Unreadable("has a DOCTYPE declaration")
 
 
-def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
-    """The file's test names, outcomes and commits and nothing a test printed; None when it is not a JUnit file. A
+def reduced_junit(raw: bytes, commit: str | None = None) -> bytes:
+    """The file's test names, outcomes and commits and nothing a test printed. A
     commit given is named for the whole file: the release gate ran these tests in a fresh checkout of it."""
     try:
         text = raw.decode("utf-8-sig")  # parsed as text, so no declared encoding can hide a DOCTYPE from this check
@@ -152,7 +154,7 @@ def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
     for el in root.iter():  # `{urn:x}failure` is a failure
         el.tag = el.tag.rsplit("}", 1)[-1]
     if root.tag not in ("testsuites", "testsuite"):
-        return None
+        raise Unreadable("is not a JUnit file")
     if root.find(".//testcase") is None:
         raise Unreadable("holds no test")
     for el in list(root.iter()):
@@ -287,25 +289,27 @@ class Run:
 
     def needed(self, path: Path, use: Any) -> Any:
         """use(the file's bytes). A listed file that cannot be used stops the dossier: what it showed is not known, and
-        without it a requirement it left unproven would look proven."""
+        without it a requirement it left unproven would look proven. That holds for an intact file too: the gate lists
+        what is in these folders without a look inside."""
+        todo = RESTORE
         try:
-            return use(self.evidence(path))
+            raw = self.evidence(path)
+            todo = REPLACE[path.suffix]  # it is as it was, so there is nothing to restore
+            return use(raw)
         except Unreadable as exc:
             rel = path.relative_to(self.root).as_posix()
             if rel in self.listed:
-                raise Stop(f"{rel} {exc}, so what it showed is not known", RESTORE) from None
+                raise Stop(f"{rel} {exc}, so what it showed is not known", todo) from None
             self.gap("test_results" if path.suffix == ".xml" else "recorded_run", f"{rel} {exc}; left out")
             return None
 
     def collect_tests(self) -> None:
         # Only the folder the gate gives its test runs. An XML file anywhere else, such as a build artifact, is no run.
         for path in self.on_disk_or_listed(self.release / "junit", ".xml") if self.release else ():
-            junit = self.needed(path, lambda raw: reduced_junit(raw, self.commit) or b"")
+            junit = self.needed(path, lambda raw: reduced_junit(raw, self.commit))
             if junit:
                 self.add("--run", path.name, junit)
                 self.proof = True
-            elif junit is not None:
-                self.gap("test_results", f"{path.relative_to(self.root)} is not a JUnit file; left out")
 
     def collect_scans(self, gate: dict[str, Any]) -> None:
         scans = as_dict(as_dict(gate.get("checks")).get("scans"))
