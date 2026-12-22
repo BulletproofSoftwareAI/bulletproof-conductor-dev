@@ -68,8 +68,7 @@ stops the dossier.
 
 **A dossier needs a release made by a gate that records these inputs** (JUnit files, the recorded runs and its copy
 of the state in `rc-manifest.json`). An older release has none of them, so it can get no dossier; run `/conduct rc`
-again with the newer gate. The release gate of this version does not record them yet: until it does, the script gives
-only the list described below.
+again with the newer gate. The release gate of this version records them.
 
 The project has to be the top folder of its repository, because the release gate takes no other. Integrations
 (`INT-...`) of the tracker are not joined to tests; the output names them as not covered.
