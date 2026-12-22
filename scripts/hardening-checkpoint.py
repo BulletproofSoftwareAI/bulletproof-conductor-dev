@@ -187,6 +187,14 @@ class Refused(Exception):
     """Nothing is committed; the text says why."""
 
 
+class NoRecord(OSError):
+    """git's own file about a linked worktree cannot be read."""
+
+
+class EmptyList(ValueError):
+    """The list is there, without a line."""
+
+
 class Log:
     """The list of the checkpoints of a repository, one line each: number, time, state, hash of what is stored, commit or -,
     worktree. It only grows. Numbers in a row show a line that is missing before others, not one that is missing at the end.
@@ -212,7 +220,7 @@ class Log:
             if not line or int(line[1]) != number:
                 raise ValueError(f"line {number} is damaged, or a line is missing before it")
         if not text.endswith("\n") and (text or not locked):
-            raise ValueError(f"line {len(found) + 1} is not complete" if text else "it is empty")
+            raise ValueError(f"line {len(found) + 1} is not complete") if text else EmptyList("it is empty")
         return [list(line.groups()) for line in found]
 
     def add(self, state, saved, new="-", worktree=None):
@@ -241,6 +249,8 @@ class Log:
                 return not os.path.exists(os.path.join(entry, fh.read().rstrip("\n")))
         except FileNotFoundError:
             return True
+        except OSError as why:
+            raise NoRecord(f"git's record of a worktree cannot be read: {why}") from why
 
     def stopped(self):
         """{hash: (its lines, whether it is of this worktree)} of those without an end that stop this worktree: its own ones, and
@@ -383,18 +393,23 @@ class Store:
         return found
 
 
+def made_by(top, store, new):
+    """({path: its entry in the commit `new`}, for the files that this commit of a checkpoint changed)."""
+    parent = committed(top, new + "^") if git(top, "rev-parse", "-q", "--verify", new + "^").returncode == 0 else {}
+    has = committed(top, new)
+    return {path: has.get(path) for path in store.staged if has.get(path) != parent.get(path)}
+
+
 def finish(top, store, lines, new):
     """The index step of a checkpoint that was stopped right after its commit `new`: without it, the fix looks undone.
     Returns (what to tell, the entries of that commit, whether the index has them)."""
-    parent = committed(top, new + "^") if git(top, "rev-parse", "-q", "--verify", new + "^").returncode == 0 else {}
-    has = committed(top, new)
-    made = {path: has.get(path) for path in store.staged if has.get(path) != parent.get(path)}
+    made = made_by(top, store, new)
     if git(top, "merge-base", "--is-ancestor", new, "HEAD").returncode != 0:
         return "", {}, False
     text, good = f"It had made the commit {new}.", True
     index, head = entries_of(top, made), committed(top, "HEAD")
     late = {path: entry for path, entry in made.items() if index.get(path) == store.staged[path] != entry == head.get(path)}
-    # Only once: later it can be the operator who has staged that.
+    # Only until it has worked once: later it can be the operator who has staged that. Before, nothing tells the two apart.
     if late and "indexed" not in {line[2] for line in lines}:
         answer = git(top, "update-index", "-z", "--index-info", stdin=index_lines(top, late, len(new)))
         good = answer.returncode == 0
@@ -420,6 +435,9 @@ def stopped(top, folder, root, log, exempt, only=None):
                 text += [done] * bool(done)
                 if good and "indexed" not in {line[2] for line in lines}:
                     log.add("indexed", saved, new)
+            elif new and "indexed" not in {line[2] for line in lines}:
+                text.append(f"It had made the commit {new}, and git's index of that worktree may not have it. If its folder comes back, run there, before any other commit: "
+                            f"git reset -q HEAD -- {shlex.join(made_by(top, store, new))}\nWithout that the fix looks undone, and the next commit there takes it out again.")
             text.append("A commit hook of it can still be running and change files later." if store.hooks else "There was no commit hook.")
             shown = store.differs(exempt, made) if own else {}
             text.append("Not as stored:" if shown else "At the moment nothing differs from what is stored. Stored are:" if own else "Stored are:")
@@ -732,7 +750,7 @@ def main():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        sys.exit(print("hardening-checkpoint.py: another checkpoint is at work in this repository: wait until it has ended", file=sys.stderr) or 2)
+        sys.exit(print("hardening-checkpoint.py: another checkpoint is at work in this worktree: wait until it has ended", file=sys.stderr) or 2)
     log = Log(os.path.realpath(os.path.join(root, git(root, "rev-parse", "--git-common-dir").stdout.rstrip("\n"))), folder)
     try:
         killed = stopped(top, folder, root, log, exempt, seen)
@@ -740,6 +758,13 @@ def main():
             print(killed.encode("utf-8", "replace").decode(), flush=True)
             log.add("seen", seen, worktree=log.stopped()[seen][0][0][5])
             return 0
+    except NoRecord as why:
+        sys.exit(say(f"{why}. So nobody can tell whether that worktree is gone and what its stopped checkpoint has left, and none starts here. Make it readable; the list of checkpoints is in order") or 2)
+    except EmptyList:
+        sys.exit(say(f"the list of checkpoints {log.path} is empty: the first one was stopped before it had begun, or the lines were lost. For the operator, never for an agent: if a "
+                     "checkpoint ever ran here, what it stored of your uncommitted files can still be there as git objects. This lists them: "
+                     f"git -C {shlex.quote(top)} fsck --unreachable | sed -n 's/^unreachable commit //p' | git -C {shlex.quote(top)} log --stdin --no-walk --author='hardening checkpoint' --format='%H %cd'\n"
+                     "(git cat-file commit <number> shows the files of one.) When you have what you need, move the list somewhere else") or 2)
     except (OSError, ValueError) as why:
         sys.exit(say(f"the list of checkpoints {log.path} cannot be used: {why}. So nobody can tell whether a checkpoint was stopped, and none starts here. For the operator, never for an "
                      "agent: the long numbers in it are git objects with your uncommitted files from before a checkpoint (git cat-file commit <number> lists them). Look at the last ones, then "

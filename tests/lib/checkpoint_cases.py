@@ -535,6 +535,57 @@ def stopped_anywhere():
     rec("that worktree is gone: every other one is refused, with the way back to its files", others.returncode == 2 and "which is gone" in others.stderr and "edited.py: To get it back" in others.stderr, others)
     rec("and goes on when the operator has seen it", main.see().returncode == 0 and main.note().returncode == 0, main.lines())
 
+    # Killed before the index step, and then the folder is away: whoever clears it from another worktree has to learn what is left to do.
+    main = Repo()
+    main.git("worktree", "add", "-q", "-b", "other", os.path.join(TMP, "w 3"))
+    r = Repo()
+    r.dir = r.target = os.path.join(TMP, "w 3")
+    r.note()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    new, aside = r.head(), r.dir + " aside"
+    os.rename(r.dir, aside)
+    others, seen = main.note(), main.see()
+    os.rename(aside, r.dir)
+    rec("killed before the index step, and that worktree is gone: the refusal and --seen name the commit and the command for its index",
+        others.returncode == 2 and all(new in x and "git reset -q HEAD -- a.py" in x for x in (others.stderr, seen.stdout)), (others, seen))
+    behind = r.git("status", "--porcelain", "--", "a.py")
+    r.git("reset", "-q", "HEAD", "--", "a.py")
+    write(r.path("later.py"), "later\n")
+    r.git("add", "later.py")
+    r.git("commit", "-q", "--no-verify", "-m", "later")
+    rec("and with that command the next commit there keeps the fix", behind.startswith("MM") and r.git("rev-parse", "HEAD:a.py") == r.git("rev-parse", new + ":a.py"), behind)
+
+    main = Repo()
+    main.git("worktree", "add", "-q", "-b", "other", os.path.join(TMP, "w 4"))
+    r = Repo()
+    r.dir = r.target = os.path.join(TMP, "w 4")
+    r.note()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    record = main.path(".git/worktrees/w 4/gitdir")
+    if os.geteuid():
+        os.chmod(record, 0)
+        others = main.note()
+        os.chmod(record, 0o644)
+        rec("git's record of a worktree cannot be read: refused with that reason, and without the advice to move the list away",
+            others.returncode == 2 and "record of a worktree" in others.stderr and "move it somewhere else" not in others.stderr, others)
+
+    r = Repo()
+    write(r.path("private.txt"), "made up\n")
+    r.note()
+    r.hook("pre-commit", "exit 0")
+    r.run("a.py")
+    saved, place = r.lines()[-1][3], r.path(".git/conductor-hardening-list")
+    write(place, "")
+    answer = r.note()
+    command = answer.stderr.partition("lists them: ")[2].split("\n")[0]
+    found = subprocess.run(["bash", "-c", command], env=ENV, capture_output=True, text=True) if command else None
+    rec("an empty list: refused with advice for an empty one, and its command finds what was stored", answer.returncode == 2 and "Look at the last ones" not in answer.stderr
+        and found is not None and found.returncode == 0 and saved in found.stdout and len(found.stdout.split("\n")) == 2, (answer, found))
+    os.unlink(place)
+    rec("and without the empty list the next one starts", r.note().returncode == 0)
+
 
 def stored_in_git():
     """Where the stored files can be seen, and where they go."""
