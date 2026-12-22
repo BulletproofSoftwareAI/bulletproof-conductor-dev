@@ -520,6 +520,8 @@ def since_cases(base):
     (repo.root / ".git" / "shallow").write_text(scanned + "\n")
     repo.git("commit", "-q", "--allow-empty", "-m", "nothing")
     rec("since the scan: in a shallow clone, where commits can be missing, the scan does not count", "shallow" in (since()[0] or ""), since())
+    far = gate._only_exceptions_since("3" * 40)
+    rec("since the scan: when the scanned commit is missing in a shallow clone, the reason says so", "--unshallow" in (far[0] or ""), far)
     (repo.root / ".git" / "shallow").unlink()
     repo.git("update-index", "--chmod=+x", conf)
     repo.git("commit", "-qm", "mode")

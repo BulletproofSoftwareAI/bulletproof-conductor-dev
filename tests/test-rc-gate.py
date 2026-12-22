@@ -663,8 +663,11 @@ def main() -> int:
             rc, res = gate(env, p, ch_env)
             copied = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
             text = gate(env, p, ch_env, "--format", "text")[1].get("_stdout", "")
-            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again",
-                f"commit only {conf}" in text and "do not scan again" in text, text[-900:])
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "critical", "scanner": "trivy"}]
+            crit = gate(env, p, ch_env)[1]
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again, also as JSON and for a CRITICAL finding",
+                all(f"commit only {conf}" in x and "do not scan again" in x for x in (text, str(res.get("missing")), str(crit.get("missing")))), text[-900:])
             state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
             (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
             put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
@@ -2851,10 +2854,17 @@ def main() -> int:
     rec("commands/conduct.md: after a refusal the state file stays uncommitted, and an exception needs no new scan",
         "leave it uncommitted" in refusal and "commit it" not in refusal and "without a new scan" in refusal, refusal[:900])
     rec("commands/conduct.md: the candidate scan is left out when only the exceptions file was committed since",
-        "**Leave this scan out**" in cand and "(for a commit of only `.conductor/rc-gate.json`, run the gate)" in cand and ".conductor/rc-gate.json" in cand.split("**Leave this scan out**", 1)[-1].split("\n", 1)[0], "")
+        order(cand, "**Leave this scan out**", "`hardening.lastScanId` completed", "changed nothing but `.conductor/rc-gate.json`", "git log -m --name-only --format=",
+              "the gate has not said that the scan does not count", "In every other case", "(for a commit of only `.conductor/rc-gate.json`, run the gate)")[0], cand[-900:])
+    ending = conductor.split("## CONDUCTOR SESSION END PROTOCOL (MANDATORY)", 1)[-1].split("\n## ", 1)[0]
+    summary = conductor.split("## SUMMARY.MD HISTORICAL RECORD", 1)[-1].split("\n## ", 1)[0]
+    stop = next((x for x in conductor.split("\n") if x.startswith("- `hard_stop`")), "")
+    rec("agents/conductor.md: the end of a session commits nothing after a refused gate",
+        order(ending, "**Commit State Files**", "**Not after the release candidate gate refused:** commit nothing", "`SUMMARY.md` and `BRD-tracker.json`")[0]
+        and "not after a refused release candidate gate" in summary and "not after a refused release candidate gate" in stop, ending)
     rcsub = conduct.split('### If `$ARGUMENTS` starts with "rc":', 1)[-1].split("\n### ", 1)[0]
     rec("commands/conduct.md: `/conduct rc` leaves the state file uncommitted after a refusal, and does not scan again for an exception",
-        "after a refusal leave it uncommitted" in rcsub and "unless only `.conductor/rc-gate.json` was committed since" in rcsub, rcsub[:900])
+        "after a refusal leave it uncommitted" in rcsub and "unless only `.conductor/rc-gate.json` was committed since the last one that completed" in rcsub, rcsub[:900])
     good, why = order(rcsub, "**Candidate scan**", "scripts/rc-gate.py")
     rec("commands/conduct.md: `/conduct rc` runs the candidate scan before the gate", good, why)
     step4 = phase7.split("4. **Release Candidate Gate", 1)[-1].split("\n5. ", 1)[0]

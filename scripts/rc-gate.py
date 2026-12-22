@@ -2106,11 +2106,11 @@ class Gate:
     def _only_exceptions_since(self, scanned: str) -> tuple[str | None, bool]:
         """(None, whether CONFIG_FILE has a new version) when every commit after `scanned` up to the tagged one, merges
         included, holds exactly the files of `scanned` except for CONFIG_FILE, a regular file; else (why not, False)."""
+        if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+            return "in a shallow clone git does not show every commit since then: run git fetch --unshallow", False
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scanned) \
                 or git_io(self.root, "merge-base", "--is-ancestor", scanned, self.commit)[0] != 0:
             return "which does not come after it", False
-        if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
-            return "in a shallow clone git does not show every commit since then: run git fetch --unshallow", False
         changed = False
         listing = git_out(self.root, "-c", "core.commitGraph=false", "rev-list", f"{scanned}..{self.commit}")
         if not (listing or "").strip():
@@ -2369,7 +2369,10 @@ class Gate:
                                            f"fix them, or list each key with a reason under exceptions in "
                                            f"{CONFIG_FILE}"
                                            + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
-                                           + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else ""))
+                                           + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
+                                           + (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do "
+                                              "not scan again: a new scan gives every finding a new id"
+                                              if any(f["key"].startswith("codehardener:") and id(f) not in waived for f in critical + high) else ""))
         if self.state_problem:
             problems.insert(0, self.state_problem)
         if problems:
@@ -3854,9 +3857,6 @@ def render_text(result: dict[str, Any]) -> str:
             lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
                       "  write the reason into it (an empty one is refused) and commit the file:",
                       ",\n".join("    " + json.dumps(e) for e in entries)]
-            if any(e["finding"].startswith("codehardener:") for e in entries):
-                lines.append(f"  For an entry that starts with codehardener: commit only {CONFIG_FILE}, not the state file, and do not scan again: "
-                             "a new scan gives every finding a new id.")
         if result.get("evidence_dir"):
             lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
     lines += [f"  note: {n}" for n in result.get("notes") or []]
