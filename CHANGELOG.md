@@ -4,7 +4,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
-Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
+Needs conductor-kernel 0.3.0 for the design step (its range is raised in the release commit).
 
 ### Added
 
@@ -15,6 +15,9 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
   the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the design gate
   judges the run: `design-status.json` says so, or the commit holds `.conductor/design.json` and tier and domain are
   judged. In every other run the result and the tag message say `design: no record`.
+- **The gate refuses code that the design gate has not judged** (item `design`). It compares the kernel's code fingerprint of
+  the commit with the one in `design-summary.json`, and needs the kernel for that (`CONDUCTOR_KERNEL_ROOT`, else the installed
+  one). What the design gate named for review, such as a test changed after its failing run, is in the result and the tag message.
 - `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
   with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
   `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. A dossier needs a release tagged by the gate of
@@ -26,9 +29,6 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 - **The builder's plan is the readback.** A `MODE: plan-only` dispatch writes a plan file, the conductor accepts it, and the implementing dispatch names it (`PLAN: <file>`). The plan file replaces the JSON plan and its second, presented form; confidence, alternatives, approval gates and open questions stay in it.
 - A closed review finding names the test that failed before the fix (`commands/conduct.md` §2.9). In Phase 3 that test goes into a new test file, because the kernel's record is per file.
 - `agents/conductor.md` holds the command that finds the kernel's `review-budget.py` once instead of five times; the other four use the path it prints.
-- All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
-- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
-- `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
 
 ### Fixed
 
@@ -38,11 +38,38 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
   where to get the file back. A run dropped on purpose (`/conduct reset`) needs the exception the refusal names
   (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it, and it does not cover a later run. A
   project that never had a run is judged as before, with a note.
+- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
+
+## 1.5.0 — 2026-12-22
+
+Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
+
+### Changed
+
+- All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
+- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
+- `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
+- `agents/conductor-builder.md`, `agents/conductor.md`: a spec that an interrupted builder left at `implementing` can be taken again, and the conductor sets a `blocked` spec back to `spec_created` when the cause is gone. Before, no builder could take either, so the run could not end.
+- **Version 1.4.2 -> 1.5.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+### Known limits
+
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags. The fix is a separate change and follows.
+
+## 1.4.2 — 2026-12-22
+
+Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
+
+### Fixed
+
 - **A time limit in the release candidate gate ends the child processes too.** Tests, build and scanners each run in a session of their own, and a time limit or a signal to the gate (SIGTERM, SIGINT, SIGHUP, now also SIGQUIT) ends the whole process group. Before, a scanner's own child processes (`semgrep-core`) ran on after the limit. A test that opens `/dev/tty` finds no terminal any more, as in CI. SIGKILL to the gate does not reach them.
 - **Clearer refusals from the scans.** A scan over its time limit names the limit and `CONDUCTOR_RC_SCAN_TIMEOUT`, a file that cannot be read is named, a refusal of `trivy` gives its version, and `gate-result.json` has semgrep's limit for one rule also when the scan fails.
 - **Long lists no longer stop the tag.** The tag message lists at most 50 files of a kind and gives the number of the others, which are in `gate-result.json`; git reads the message from standard input, so its length is not limited by the system.
 - **A secret in a merge commit counts as a copy only when its whole text is the same.** Before, only the first 50 lines were compared. When git cannot find the file under the name that `gitleaks` reports (a name that is not UTF-8), the finding of the merge counts on its own and needs its own exception.
-- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
+
+### Changed
+
+- **Version 1.4.1 -> 1.4.2** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ## 1.4.1 — 2026-12-22
 

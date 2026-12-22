@@ -3,6 +3,7 @@
 (MC-1, MC-2)."""
 
 import glob
+import json
 import os
 import re
 import sys
@@ -52,8 +53,37 @@ check(taken("spec_created", False) and not any(taken(s, False) for s in ("implem
 check(all(taken(s, True) for s in ("spec_created", "implementing", "implemented", "tested", "complete")),
       "work that a handoff file or review findings describe is continued", (fresh, continued))
 check(set(fresh + continued + never) == set(order) | {"blocked"}, "the builder names every status that conductor.md defines", order)
+# No status is a dead end: an interrupted spec is resumed, a blocked one is set back.
+builder, conductor = read("agents/conductor-builder.md"), read("agents/conductor.md")
+check('- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file. With or without one, read the code, `git log`, `git status` and claude_progress.txt first, and go on from there: a handoff file may be older than the last work.' in builder.splitlines(), "an interrupted spec is resumed from the work, not only from an old handoff file")
+check([l for l in conductor.splitlines() if l.startswith("- Each re-dispatch of an interrupted spec")] == [
+    "- Each re-dispatch of an interrupted spec and each reset of a blocked one counts as a retry of that spec (max 2). After the second retry, set the spec to `blocked` with the cause. Specs that wait for each other go to the architect. When only specs that stay blocked (the cause cannot be removed, or no retry is left) and work that depends on them remain, do not loop back to step 11: write the final report with the causes and end the run."],
+    "neither rule can go on for ever")
+check("First make sure that the earlier builder has returned or no longer runs." in conductor, "two builders never work on one spec")
+statuses = [r.split("|")[3].strip() for r in read("agents/conductor-qa.md").splitlines() if re.match(r"\| (REQ|INT)-\d+ \|", r) and "gap-" in r]
+check(statuses and set(statuses) <= set(order) | {"blocked"}, "the QA matrix has statuses that conductor.md defines", statuses)
+has("agents/conductor.md", "A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted.",
+    "`blocked` (set by a builder, or by you after the last retry, with the cause)", "When the cause is gone, you set the status back to `spec_created` and dispatch the spec again", "A cause that you cannot remove is a failed step (\"If Step Fails\"): the spec stays blocked and the run is not complete.",
+    "A gap whose status is `extracted` goes to the architect first, for its spec.")
+check("| Missing dependencies | When another spec still has to build it: report that and leave the status as it is. Otherwise document it and mark as blocked in BRD-tracker |" in builder,
+      "a dependency that is only not built yet does not block a spec")
+# Step 4, for a dispatch that names no spec, takes exactly these.
+step4 = builder.split("#### Step 4: Select Next Feature")[1].split("#### Step 5")[0].strip().splitlines()
+check([l for l in step4 if l.strip()][1:-1] == [
+    'When your dispatch names specs, take only those, once all their dependencies are implemented. Without a named spec, cross-reference feature_list.json with BRD-tracker.json and select the highest priority feature where:',
+    '- `"passes": false` in feature_list.json',
+    '- Status is `"spec_created"` in BRD-tracker, or `"implementing"` with a handoff file at `docs/handoffs/<spec>.md`',
+    '- All dependencies already implemented'], "without a named spec the builder selects one that is ready, and nothing else", step4)
+split_back = builder.split("### Split-Back Protocol")[1].split("### ")[0]
+check('2. Write the handoff file (below; `docs/handoffs/<spec>.md` when none was named) and include its path, which symptoms triggered, current progress and remaining work' in split_back.splitlines(), "a builder that splits back leaves a handoff file")
+check("When your dispatch names specs, build only those; otherwise only the one you selected in Step 4." in builder, "a dispatch without a spec is no contradiction")
+gap = re.search(r"(?m)^\*\*Current Status\*\*: \[(.*)\]$", read("agents/conductor-qa.md"))
+check(bool(gap) and set(gap[1].split(" | ")) <= set(order) | {"blocked"}, "a gap has a status that conductor.md defines", gap and gap[1])
+want = {json.dumps(d["version"]) for d in json.loads(read(".claude-plugin/plugin.json"))["dependencies"] if d["name"] == "conductor-kernel"}
+now = re.search(r"(\d+\.\d+\.\d+) needs kernel (\d+\.\d+\.\d+) or a later", read("docs/INSTALL.md"))
+check(bool(now) and want == {f'"^{now[2]}"'} and now[1] == json.loads(read(".claude-plugin/plugin.json"))["version"], "the upgrade note names this version and its kernel", now and now[0])
 has("agents/conductor-architect.md", "(~75K tokens max)")
-has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", "or `\"implementing\"` with a handoff file at `docs/handoffs/<spec>.md`", "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
+has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", "or `\"implementing\"` with a handoff file at `docs/handoffs/<spec>.md`", "When it names a handoff file, write that file before you finish",
     "If the chunk does not fit, stop at a green commit", "never `sleep` and look")
 has("commands/conduct.md", "### Context cap notice (`new` and `resume`)", "run `claude --autocompact 150k`, then", "without a terminal, `claude --autocompact 150k -p", "carry on without waiting",
     "### 2.10 Waiting for Agents (No Polling)", "**Cap: about 150,000 tokens for every agent")
