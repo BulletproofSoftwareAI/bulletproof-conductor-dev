@@ -299,6 +299,7 @@ run_suite "tests/test-session-start-preflight.sh (Code Hardener preflight)" bash
 run_suite "tests/test-adoption-default.py (adoption work defaults to tier MINOR)" python3 tests/test-adoption-default.py
 run_suite "tests/test-prd-intake.py (/conduct new --prd: section check, refused inputs, hook)" python3 tests/test-prd-intake.py
 run_suite "tests/test-review-budget-state.py (review budget state, gate mapping, cap-hit events)" python3 tests/test-review-budget-state.py
+run_suite "tests/test-scan-proof.py (a scan counts only when its output proves it is complete)" python3 tests/test-scan-proof.py
 if python3 -c "import pytest, coverage" 2>/dev/null; then
     run_suite "tests/test-rc-gate.py (release-candidate gate tags only a complete build)" python3 tests/test-rc-gate.py
 else

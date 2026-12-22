@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.4.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.4.0 requires `conductor-kernel` 0.2.16 or a later 0.2.x (declared as a plugin dependency, `^0.2.16`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.4.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.4.1 requires `conductor-kernel` 0.2.16 or a later 0.2.x (declared as a plugin dependency, `^0.2.16`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -78,7 +78,7 @@ Verify both are enabled:
 | Requirement | Status | Notes |
 |-------------|--------|-------|
 | `conductor-kernel` | **Required** | Supplies the agents `/conduct` dispatches. |
-| `git` | **Required** | Ratchet commits at phase boundaries. |
+| `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, Gemini steps are recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass — the workflow continues. |
 | Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
@@ -311,7 +311,7 @@ commit pins and nothing of the working tree.
 - An activated environment of the operator is never used: `VIRTUAL_ENV`, `CONDA_PREFIX` (and
   the stacked `CONDA_PREFIX_1`, ...), `CONDA_DEFAULT_ENV`, `PYENV_VIRTUAL_ENV`, `POETRY_ACTIVE`,
   `PIPENV_ACTIVE` and the like are not passed (`VIRTUAL_ENV` is the fresh virtualenv), and `PATH`
-  for every install, test, build and scan is an allowlist, nothing else of the operator's `PATH`:
+  for every install, test and build is an allowlist, nothing else of the operator's `PATH`:
   the fresh virtualenv's bin, the checkout's `node_modules/.bin`, a directory of the gate's own
   with a link to each tool it resolved (git, node, the package manager, uv, poetry and the
   scanners unless they live in a virtualenv, see below, the `test_command`'s and
@@ -404,10 +404,40 @@ file can stand in for them.
 Committed scanner suppressions are not honoured. The local scans run with the gate's own settings:
 `gitleaks` with its default rules but without their global allowlist (which skips `*.gitleaks.toml`,
 lock files and `node_modules/`; the gate reads the default config from the gitleaks binary and
-drops that table), `--ignore-gitleaks-allow`, and no `.gitleaks.toml` or `.gitleaksignore` (it
+drops that table, and the exceptions of single rules that go by a file's path alone), `--ignore-gitleaks-allow`, and no `.gitleaks.toml` or `.gitleaksignore` (it
 scans the history from an empty directory); `semgrep` with `--disable-nosem`,
 `--x-ignore-semgrepignore-files` and `--max-target-bytes=0` (files over 1 MB are scanned too);
-`trivy` with an empty `--config` and `--ignorefile`. The suppressions found in the commit are listed in a note and in
+`trivy` with an empty `--config` and `--ignorefile`. `gitleaks` reads the history through a git directory of the gate's own,
+so the settings, attributes and commit graph in the repository's `.git` do not change what it sees. The
+gate and its scanners use the operator's `git`, never a program in the project.
+
+These scanners exit 0 after giving up on a file, so a local scan counts only when its output proves that it is complete:
+
+- `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
+  code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
+  does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in the report and the tag message; it refuses
+  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed.
+- `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
+  shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
+  --refetch --no-filter`). A finding of a merge is not counted when a commit that the merge brought in has it too; the
+  report has a note.
+- `trivy` reported no file that it could not parse. A dependency file that it does not name (no pinned version in it, for
+  example) refuses when it is not valid JSON, XML or (with Python 3.11 or later) TOML, and is listed as "dependencies not
+  checked" otherwise. The gate knows these names, in upper or lower case: `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`,
+  `bun.lock`, `requirements*.txt` (`trivy` reads only `requirements.txt`), files in `requirements/`, `Pipfile.lock`,
+  `poetry.lock`, `uv.lock`, `pylock.toml`, `pylock.<name>.toml`, `environment.yml`, `environment.yaml`, `go.mod`,
+  `Cargo.lock`, `composer.lock`, `Gemfile.lock`, `pom.xml`, `*gradle.lockfile`, `build.sbt.lock`, `packages.lock.json`,
+  `packages.config`, `Packages.props`, `Directory.Packages.props`, `*.deps.json`, `pubspec.lock`, `mix.lock`,
+  `Podfile.lock`, `Package.resolved`, `conan.lock`, `Manifest.toml`.
+- Code Hardener covers a category only when its scan has a known quality level, one scanner of the category succeeded and
+  none gave up. One that had nothing to scan does not count against it; one that the profile left out is listed as "not run".
+
+Known limits: files with a NUL byte, UTF-16 text, commit and tag messages, and tags that point to a file or folder instead
+of a commit are not searched for secrets. `trivy` leaves development packages out, which is listed (or that it is unknown, when
+`trivy` does not say so), and does not mention lines of `requirements.txt` without an exact version. The logic of shell
+scripts is not checked. The default ruleset `p/default` had no CRITICAL rule in December 2026; with it, no local semgrep finding refuses a release.
+
+The suppressions found in the commit are listed in a note and in
 `checks.suppressions`. Code Hardener's scanners run elsewhere and may honour them, so its scan
 counts for a category only when every suppression of that category (`suppression:<path>` or
 `suppression:<path>:<line>`) is listed as an exception; otherwise the local scanner runs for it.
@@ -708,6 +738,7 @@ session start and on every request) that only a development-mode Code Hardener a
 | `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
 | `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
 | `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
+| `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` | 600 s | How long `semgrep` may take for one rule in one file, in whole seconds from 1 up. A rule that takes longer refuses the release. The whole scan stays within `CONDUCTOR_RC_SCAN_TIMEOUT`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 
