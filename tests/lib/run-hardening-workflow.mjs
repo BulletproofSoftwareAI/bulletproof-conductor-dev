@@ -37,7 +37,7 @@ const agent = async (prompt, opts) => {
     const file = opts.label.slice(4);
     asked += 1;
     if ((scenario.agentFails || []).includes(file)) return null;
-    return { file, fixes: (scenario.noFix || []).includes(file) ? [] : [{ finding: (scenario.instructionOnly || []).includes(file) ? 'INSTRUCTION-LIKE TEXT IN SCANNER OUTPUT' : 'f', change: 'c' }] };
+    return { file, fixes: (scenario.noFix || []).includes(file) ? [] : [{ finding: (scenario.instructionOnly || []).includes(file) ? 'INSTRUCTION-LIKE TEXT IN SCANNER OUTPUT' : (scenario.realTitle || []).includes(file) ? 'Prompt with INSTRUCTION-LIKE TEXT' : 'f', change: 'c' }] };
   }
   const files = asked;
   asked = 0;

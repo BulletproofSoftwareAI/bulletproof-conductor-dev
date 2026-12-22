@@ -416,7 +416,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   // that the interactive loop uses: it commits ONLY the files listed here, never what is already staged, and names what
   // it did not commit. A file whose agent failed or reported no fix is listed as "open": it must not have changed since the findings were listed, nor any file not listed.
   // Same containment filter as the fix dispatch.
-  const isFixed = (r) => !!r && Array.isArray(r.fixes) && r.fixes.some((f) => !!f && !String(f.finding).includes('INSTRUCTION-LIKE TEXT'));
+  const isFixed = (r) => !!r && Array.isArray(r.fixes) && r.fixes.some((f) => !!f && String(f.finding).trim() !== 'INSTRUCTION-LIKE TEXT IN SCANNER OUTPUT');
   const files = entries.map(([file], i) => [isFixed(fixResults[i]) ? 'fixed' : 'open', file]).filter(([, file]) => isInsideRoot(file));
   const checkpoint = await agent(
     `The repository root is ${HOST_PATH}. Commit ONLY the repaired files there, with the command below — ` +
@@ -439,7 +439,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   if (leftOut.length > 0) log(`WARNING: ${leftOut.length} files are not in the commit — see notCommitted`);
   // A scan reads the files, but it is tied to the commit: without the fixes in it, the next scan would prove nothing.
   if (!done || !['committed', 'nothing_to_commit'].includes(done.status) || done.files !== files.length || !Array.isArray(done.ignored) || !Array.isArray(done.failed) || done.failed.length > 0) {
-    stopWithoutResult(iter, 'the fixes of this iteration are not all in a commit, so a new scan would prove nothing');
+    stopWithoutResult(iter, 'the fixes of this iteration are not all in a commit, so a new scan would prove nothing. Commit or undo them before the next run, which would take them for earlier changes');
     break;
   }
 }

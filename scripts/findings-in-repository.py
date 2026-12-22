@@ -37,7 +37,8 @@ def inner_repository(root, path):
     of `root`, and its own settings can name commands that git runs: so it is recognised without git."""
     folder = os.path.dirname(path)
     while folder.startswith(root + "/"):
-        if os.path.lexists(folder + "/.git") or (os.path.isfile(folder + "/HEAD") and all(os.path.isdir(f"{folder}/{d}") for d in ("objects", "refs"))):
+        if os.path.lexists(folder + "/.git") or (os.path.isfile(folder + "/HEAD") and (
+                os.path.lexists(folder + "/commondir") or all(os.path.isdir(f"{folder}/{d}") for d in ("objects", "refs")))):
             return True
         folder = os.path.dirname(folder)
     return False

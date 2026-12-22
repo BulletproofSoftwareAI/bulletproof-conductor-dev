@@ -434,6 +434,8 @@ work() {  # what a fix agent does to <file>; prints the line for the list
         '') echo ;;
         open:*) echo "open $C/${1#open:}" ;;                                        # it did nothing
         broken:*) echo half >> "$C/${1#broken:}"; echo "open $C/${1#broken:}" ;;    # it changed the file, but reports no fix
+        lost:*) git -C "$C" checkout -q -- "${1#lost:}" 2>/dev/null || find "$C/${1#lost:}" -delete ;;  # it threw away what the operator had changed
+        idle:*) echo "fixed $C/${1#idle:}" ;;                                        # it reports a fix, but changed nothing
         stray:*) echo more >> "$C/${1#stray:}" ;;                                    # it changed a file it was not given
         rm:*) git -C "$C" rm -q --cached "${1#rm:}"; find "$C/${1#rm:}" -delete; echo "fixed $C/${1#rm:}" ;;
         gone.py) find "$C/gone.py" -delete; echo "fixed $C/$1" ;;
@@ -492,8 +494,21 @@ for kind in interactive workflow; do
         said "a change to $other, which no agent was given, is named and a failure" 1 2 '(.failed | map(.file | split("/")[-1])) == ["'"$other"'"] and (.failed[0].reason | contains("not on the list"))'
         [ "$IN" = "a.py " ] && ok "checkpoint ($kind): $other is not committed" || bad "checkpoint ($kind): $other: in the commit: $IN"
     done
-    fresh; checkpoint "$kind" a.py stray:b.py
-    said "a further change to a file that the operator had changed is noticed" 1 2 '.failed | map(.file | split("/")[-1]) == ["b.py"]'
+    for other in b.py new.py; do  # one is staged, for the other git's letters stay the same
+        fresh; checkpoint "$kind" a.py "stray:$other"
+        said "a further change to $other, which the operator had changed, is noticed" 1 2 '.failed | map(.file | split("/")[-1]) == ["'"$other"'"]'
+    done
+    for lost in x.py new.py; do
+        fresh late; echo mine >> "$C/x.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; checkpoint "$kind" a.py "lost:$lost"
+        said "an earlier change to $lost that is gone is named and a failure" 1 2 '(.failed | map(.file | split("/")[-1])) == ["'"$lost"'"] and (.failed[0].reason | contains("is gone"))'
+    done
+    fresh; checkpoint "$kind" x.py idle:a.py
+    said "a reported fix without a change commits nothing of the operator's" 0 2 '.status == "committed" and .failed == []'
+    [ "$IN" = "x.py " ] && ok "checkpoint ($kind): the operator's own change stays out of the commit" || bad "checkpoint ($kind): the operator's own change: in the commit: $IN"
+    fresh; printf '#!/bin/sh\necho hook >> same.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
+    said "a commit hook that changes another file is a failure that names it" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
+    fresh late; echo secret > "$C/locked.txt"; chmod 000 "$C/locked.txt"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before 2>/dev/null; checkpoint "$kind" a.py
+    said "a changed file that cannot be read does not stop it" 0 2 '.status == "committed" and .failed == []'
     fresh; mkdir -p "$C/.conductor"; checkpoint "$kind" a.py stray:conductor-state.json stray:.conductor/change-log.jsonl
     said "the files that the conductor writes meanwhile are no problem" 0 2 '.status == "committed" and .failed == []'
     for flag in skip-worktree assume-unchanged; do
@@ -509,9 +524,16 @@ for kind in interactive workflow; do
     said "a file that the agent removed with git rm is committed" 0 2 '.status == "committed" and .failed == []'
     if [ -e "$C/A.PY" ]; then
         fresh late; git -C "$C" checkout -q -- a.py; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; checkpoint "$kind" A.PY
-        said "a file in other letter case is a failure, not nothing" 1 1 '.status == "failed"'
+        said "a file in other letter case is committed under git's name for it" 0 2 '.status == "committed" and .failed == []'
+        [ "$IN" = "a.py " ] && ok "checkpoint ($kind): in other letter case, the file is in the commit" || bad "checkpoint ($kind): in other letter case: in the commit: $IN"
+        fresh; REAL="$C"; C="$(dirname "$C")/$(basename "$C" | tr c C)"; checkpoint "$kind" a.py; C="$REAL"
+        said "a repository path in other letter case is no problem" 0 2 '.status == "committed" and .failed == []'
     fi
 done
+ACCENT="$(printf 'cafe\314\201.py')"; kind=script; fresh late; echo a > "$C/$ACCENT"; git -C "$C" add -- "$ACCENT"; as_t git -C "$C" commit -qm accent -- "$ACCENT"
+python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo b > "$C/$ACCENT"
+SAID="$(echo "fixed $C/$ACCENT" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m)"; RC=$?; COMMITS="$(git -C "$C" rev-list --count HEAD)"
+said "a name with a separate accent is found" 0 3 '.status == "committed" and .failed == []'
 # A repository inside the target brings its own settings, and git runs the commands in them: no git call may read them.
 for inner in nested bare module; do
     fresh late; MARK="$TMP/mark $inner"; printf '#!/bin/sh\necho x >> "%s"\nexit 1\n' "$MARK" > "$TMP/cmd"; chmod +x "$TMP/cmd"
@@ -532,6 +554,9 @@ for inner in nested bare module; do
         | jq -e '(.fix | map(.id)) == ["2"] and (.outside | map(.id)) == ["1"]' >/dev/null && ok "inner repository ($inner): its findings are for the operator" || bad "inner repository ($inner): its findings go to a fix agent"
     [ ! -e "$MARK" ] && ok "inner repository ($inner): no command of its settings ran" || bad "inner repository ($inner): a command of its settings ran"
 done
+mkdir -p "$TMP/tree/wt"; touch "$TMP/tree/wt/HEAD" "$TMP/tree/wt/commondir" "$TMP/tree/wt/w.py"
+printf '{"data":[{"id":"1","filePath":"wt/w.py","severity":"high"}],"meta":{"total":1}}' | python3 "$ROOT/scripts/findings-in-repository.py" "$TMP/tree" /host-code/repo | jq -e '.fix == []' >/dev/null \
+    && ok "inner repository: a folder with HEAD and commondir is one, too" || bad "inner repository: HEAD and commondir are not recognised"
 fresh late
 SAID="$(echo "fixed $C/a.py" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m 2>/dev/null)"; RC=$?
 [ "$RC" = 2 ] && [ -z "$SAID" ] && [ "$(git -C "$C" rev-list --count HEAD)" = 1 ] && ok "checkpoint (script): without the state before the agents it refuses" || bad "checkpoint (script): no state before: rc $RC $SAID"
@@ -566,6 +591,8 @@ is "nothing to commit is no failure" '.result.converged and .result.iterations =
 jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
 is "a file whose agent reports no fix is not named as fixed" "$RATCHET | all(.prompt | contains(\"'open $REPO/src/a.py'\") and contains(\"'fixed $REPO/src/z.py'\"))"
+jq '.noFix = [] | .realTitle = [.args.hostPath + "/src/a.py"]' "$TMP/loop3.json" > "$TMP/loop4.json"; OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop4.json")"
+is "a finding whose title only contains those words is a fix" "$RATCHET | all(.prompt | contains(\"'fixed $REPO/src/a.py'\"))"
 jq '.noFix = [] | .instructionOnly = [.args.hostPath + "/src/a.py"]' "$TMP/loop3.json" > "$TMP/loop4.json"; OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop4.json")"
 is "a report of instruction-like text is no fix" "$RATCHET | all(.prompt | contains(\"'open $REPO/src/a.py'\") and contains(\"'fixed $REPO/src/z.py'\"))"
 is "the workflow's fix agent gets one file, too" "$FIX | length > 0 and all(.prompt | contains(\"Edit ONLY the file in the\") and (contains(\"Edit ONLY files under that root\") | not))"
