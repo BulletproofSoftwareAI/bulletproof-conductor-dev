@@ -653,14 +653,17 @@ def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: P
     return rc == 0
 
 
-def changed_commands(model: dict[str, Any]) -> set[str]:
-    """The tests of design rules whose command changed after the first run."""
-    return {r["test"] if r["test"].startswith(r["file"] + "::") else f"{r['file']}::{r['test']}"
-            for run in model.get("design", []) if run["run"] == "green" for r in run["rules"] if r.get("command_changed_after_red")}
+def rule_tests(model: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Of the tests of design rules: those whose command changed after the first run, and those with a run that did not
+    pass, was killed or was of other code."""
+    rules = [(r["test"] if r["test"].startswith(r["file"] + "::") else f"{r['file']}::{r['test']}", r)
+             for run in model.get("design", []) if run["run"] == "green" for r in run["rules"]]
+    return {t for t, r in rules if r.get("command_changed_after_red")}, \
+        {t for t, r in rules if r["result"] != "passed" or r.get("ended_badly") or r.get("other_code")}
 
 
-def standing(r: dict[str, Any], commands: set[str]) -> tuple[str, str]:
-    """(what one requirement of bpc's model has, what to do next). `commands`: see changed_commands()."""
+def standing(r: dict[str, Any], commands: set[str], stopped: set[str]) -> tuple[str, str]:
+    """(what one requirement of bpc's model has, what to do next). `commands`, `stopped`: see rule_tests()."""
     tests = r["tests"]
     if r["verdict"] == "proven":
         return "its tests passed", "nothing for this requirement; the release itself is what is missing"
@@ -675,7 +678,7 @@ def standing(r: dict[str, Any], commands: set[str]) -> tuple[str, str]:
          "a person looks at what changed in that test since its first run; no record can show that yet"),
         ("its test command changed after the first run", idle & commands,
          "a person looks at what changed in that command since the first run; no record can show that yet"),
-        ("no passing run of", idle - changed - commands, "make every test for it run and pass")) if names]
+        ("no passing run of", idle - changed - commands | idle & stopped, "make every test for it run and pass")) if names]
     if parts:
         return "; ".join(has for has, _ in parts), "; ".join(todo for _, todo in parts)
     return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
@@ -694,12 +697,12 @@ def without_release(run: Run, project: Path) -> tuple[str, list[dict[str, str]]]
     head = "NOT A DOSSIER, nothing is signed."
     if bpc and run.proof and make(run, bpc, None, project, draft):
         model = json.loads((draft / "dossier.json").read_text(encoding="utf-8"))
-        rows, commands = model["requirements"], changed_commands(model)
+        rows, told = model["requirements"], rule_tests(model)
         count = sum(r["verdict"] == "proven" for r in rows)
         doubt = run.open_rules
         count -= sum(r["verdict"] == "proven" and r["id"] in doubt for r in rows)
         return f"{head} The tests of {count} of {len(rows)} requirements passed{changed_tests(rows)}, but no release binds them.", [
-            dict(zip(("id", "has", "next"), (r["id"], *(standing(r, commands) if r["id"] not in doubt else
+            dict(zip(("id", "has", "next"), (r["id"], *(standing(r, *told) if r["id"] not in doubt else
                  (f"its design rule {doubt[r['id']]} did not plainly pass, and that run does not count", GREEN))))) for r in rows]
     has, todo = ("no result per test was recorded", "see test_results below") if bpc and not run.proof else \
         ("not known: a usable bpc is needed to work it out", "see bpc below")
@@ -786,7 +789,7 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
         for r in model["requirements"]:
             if r["verdict"] != "proven":
-                has, todo = standing(r, changed_commands(model))
+                has, todo = standing(r, *rule_tests(model))
                 run.gap("requirement", f"{r['id']} {'failing' if r['verdict'] == 'failing' else 'not proven'}: {has}", todo)
         for c in model.get("checks", []):
             if c["verdict"] != "passed":
