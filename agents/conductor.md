@@ -348,7 +348,7 @@ Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, se
 - **SAFETY CHECK**: No secrets in task payload, no destructive operations without confirmation
 - **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. What must be on disk first depends on the level; no level stops the run:
   - **L0–L1**: dispatch normally.
-  - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean.
+  - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean: the current spec, and the paths of everything the task or review needs.
   - **L3–L4 (≤7% / ≤3%)**: save first, then carry on. Write the handoff and `conductor-state.json` to disk. Compaction is expected here and is not a stop: afterwards re-read the state file and the handoff, and go on with the next open step. This holds in both run modes. Never end the run, skip a step or pass a gate because of the level: a gate that is open before the compaction is open after it, and still has to pass before the phase changes.
   - See `conductor-context-management` skill for the authoritative action matrix.
 
@@ -530,7 +530,7 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 **CRITICAL: Each TODO spec MUST be executed with a FRESH context (150k-token window).**
 
 When invoking builder for a TODO spec, spawn as an **isolated subagent** with fresh context:
-- Pass ONLY the specific spec file content
+- Pass the specific spec file content, and the paths of everything the task or review needs (a handoff file, findings)
 - Pass relevant BRD-tracker.json excerpt
 - Pass dependency interface summaries (NOT full code)
 - DO NOT pass entire codebase context
