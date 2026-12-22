@@ -678,9 +678,12 @@ def main() -> int:
             text = gate(env, p, ch_env, "--format", "text")[1].get("_stdout", "")
             FakeCodeHardener.findings = [{"id": "h1", "severity": "critical", "scanner": "trivy"}]
             crit = gate(env, p, ch_env)[1]
+            FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            secret = gate(env, p, ch_env)[1]
             FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
-            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again, also as JSON and for a CRITICAL finding",
-                all(f"commit only {conf}" in x and "do not scan again" in x for x in (text, str(res.get("missing")), str(crit.get("missing")))), text[-900:])
+            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again, also as JSON, for a CRITICAL finding and for a secret",
+                all(f"commit only {conf}" in x and "do not scan again" in x for x in (text, str(res.get("missing")), str(crit.get("missing")), str(secret.get("missing"))))
+                and [m["item"] for m in secret.get("missing", [])] == ["secret_findings"], f"{text[-900:]} {secret.get('missing')}")
             state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
             (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
             put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
@@ -3008,6 +3011,11 @@ def main() -> int:
     rec("agents/conductor.md: the end of a session commits nothing after a refused gate",
         order(ending, "**Commit State Files**", "**Not after the release candidate gate refused:** commit nothing", "`SUMMARY.md` and `BRD-tracker.json`")[0]
         and "not after a refused release candidate gate" in summary and "not after a refused release candidate gate" in stop, ending)
+    report = next((x for x in conductor.split("\n") if x.startswith("**Open-items report.**")), "")
+    unattended = next((x for x in (ROOT / "docs" / "UNATTENDED.md").read_text().split("\n") if x.startswith("- **hard_stop**")), "")
+    rec("the open-items report and docs/UNATTENDED.md: nothing is committed after a refused gate",
+        "not after a refused release candidate gate" in report and "not after a refused release candidate gate" in unattended, f"{report} {unattended}")
+    rec("commands/conduct.md: the scan's id goes into the file that the gate reads", "`hardening.lastScanId` in the run's state file" in cand, "")
     rcsub = conduct.split('### If `$ARGUMENTS` starts with "rc":', 1)[-1].split("\n### ", 1)[0]
     rec("commands/conduct.md: `/conduct rc` leaves the state file uncommitted after a refusal, and does not scan again for an exception",
         "after a refusal leave it uncommitted" in rcsub and "unless only `.conductor/rc-gate.json` was committed since the last one that completed" in rcsub, rcsub[:900])

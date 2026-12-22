@@ -2375,10 +2375,15 @@ class Gate:
         unnamed = [printable(k) for k in keys if not EXCEPTION_KEY.match(k)]
         self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched, **({"to_copy": entries} if entries else {})}
         self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical), "high": len(high)}
+        def same_scan(findings: list[dict[str, Any]]) -> str:
+            return (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do not scan again: "
+                    "a new scan gives every finding a new id"
+                    if any(f["key"].startswith("codehardener:") and id(f) not in waived for f in findings) else "")
+
         if left_secrets:
             self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
                                          f"secret (and rotate it), or list the key with a reason under exceptions "
-                                         f"in {CONFIG_FILE}")
+                                         f"in {CONFIG_FILE}" + same_scan(secrets))
         if left_critical:
             open_ones = sum(id(f) not in waived for f in critical + high)
             self.miss("critical_findings", f"{open_ones} open CRITICAL or HIGH finding(s): {shown(left_critical)}; "
@@ -2386,9 +2391,7 @@ class Gate:
                                            f"{CONFIG_FILE}"
                                            + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
                                            + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
-                                           + (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do "
-                                              "not scan again: a new scan gives every finding a new id"
-                                              if any(f["key"].startswith("codehardener:") and id(f) not in waived for f in critical + high) else ""))
+                                           + same_scan(critical + high))
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
         if problems:
