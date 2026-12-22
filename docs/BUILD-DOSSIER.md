@@ -49,8 +49,12 @@ A requirement is proven when every such test passed on the released commit, and 
 ran. That a test names a requirement is the builder's claim: the dossier does not show that the test really checks what
 the requirement asks. A test that passed in one result file and was skipped in another counts as passed.
 
-A green design run counts as a whole or not at all. When it cannot be tied to the release and holds a rule that did not
-plainly pass, there is no dossier; when all its rules passed, it is left out and each rule is a gap.
+A green design run counts as a whole or not at all. When it cannot be tied to the release, or is of an earlier workflow,
+and holds a rule that did not plainly pass, there is no dossier; when all its rules passed, it is left out and each rule
+is a gap.
+
+The rule behind this: damaged evidence never makes a dossier say more than the undamaged one. So a result file that the
+release lists stops the dossier when it cannot be read, holds no test, or is not what its name says.
 
 ## What ties it to the release
 
@@ -76,7 +80,7 @@ each requirement has and what to do next, and nothing is kept.
 A recorded check or design rule must also have run on the released code, by its code fingerprint, and a check with
 the command that the released `.conductor/checks.json` declares. Files that an
 earlier release attempt left in `.conductor/rc/` count as code there: commit or remove them before you record. Rules
-of an earlier workflow do not count. When the kernel wrote `design-summary.json`, every finding an operator
+of an earlier workflow prove nothing. When the kernel wrote `design-summary.json`, every finding an operator
 dropped is named and never counts as met.
 
 The dossier is of the release, not of the project as it is now: line 2 of the output names the commit.

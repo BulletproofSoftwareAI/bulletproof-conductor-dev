@@ -624,41 +624,6 @@ for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty
           and any("only JUnit XML" in g.get("fix", "") and "restore" not in g["fix"] for g in doc["gaps"]),
           f"a listed, intact file that is no usable result stops the dossier ({name})", doc)
 
-p = project("notests", junit=FULL)
-put(p / RC / "junit/none.xml", "<testsuites tests='0'><testsuite name='docs' tests='0' failures='0'/></testsuites>")
-seal(p)
-rc, doc = build(p, env=SIGN)
-check(rc == 1 and gap(doc, "test_results", "none.xml", "no test ran"), "a result file that says no test ran is a gap, no stop", doc)
-p = project("shapeless", junit=FULL)
-put(p / ".conductor/runs/design-green.json", {"format": "bulletproof.design-run.v1", "run": "green", "rules": [{"result": "failed"}]})
-seal(p)
-rc, doc = build(p, env=SIGN)
-check(rc == 3 and gap(doc, "release_evidence", "design-green.json", "no record"), "a design record without rules stops the dossier", doc)
-
-# A green run that is left out may hold a rule that failed. Its requirement must not look proven by another test.
-for name, second, kernel, change, stops in (
-        ("failed, output gone", "failed", KERNEL, "output", True), ("failed, no kernel", "failed", "", None, True),
-        ("crashed, not the first rule", "crashed", KERNEL, "first", True), ("test changed", "passed", KERNEL, "changed", True),
-        ("all passed, output gone", "passed", KERNEL, "output", False), ("an earlier workflow's", "failed", KERNEL, "workflow", False)):
-    p = project("left-" + name.replace(" ", "-").replace(",", "").replace("'", ""), junit=FULL,
-                before_gate=lambda p: fp.update(fingerprint(p)))
-    design(p, "green", fp, SEC_0=("FR-2", "passed"), SEC_1=("FR-1", second))
-    path = p / ".conductor/runs/design-green.json"
-    record = json.loads(path.read_text())
-    if change in ("output", "changed"):
-        (p / ".conductor/runs" / record["rules"]["SEC-1"]["output_file"]).unlink()
-    if change == "first":
-        (p / ".conductor/runs" / record["rules"]["SEC-0"]["output_file"]).unlink()
-    if change == "changed":
-        record["rules"]["SEC-1"]["test_changed_after_red"] = True
-    if change == "workflow":
-        for r in record["rules"].values():
-            r["workflow"] = "an-earlier-one"
-    put(path, record)
-    seal(p)
-    rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": kernel})
-    check((rc == 3 and gap(doc, "release_evidence", "SEC-1") and all(g.get("fix") for g in doc["gaps"])) if stops else
-          (rc == 1 and gap(doc, "design_rule", "SEC-1")), f"a green run that is left out: {name}", doc)
 p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "design-lint", "--", "true"))
 (p / ".conductor/runs/design-lint.json").unlink()
 rc, doc = build(p, env=SIGN)
@@ -745,6 +710,153 @@ p = project("shown", junit=FULL)
 put(p / ".conductor-dossier/.gitignore", "*.tmp\n")
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "output", "not ignored by git"), "an output folder git does not ignore is named", doc)
+
+# 15. THE RULE: damage to evidence never makes a dossier say more than the undamaged one. For every result file the manifest
+# lists and every damage: no dossier, or no requirement proven that was not, and a gap that names the file.
+# FR-2 is left unproven by second.xml only, FR-3 by design-red only, FR-4 by design-green only.
+PASSES = "<testsuite tests='4'>" + "".join(f"<testcase classname='t' name='test_FR_{n}_a'/>" for n in (1, 2, 3, 4)) + "</testsuite>"
+RUNS = ".conductor/runs"
+DROPPED = {"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop?", "words": "yes", "at": "2026-12-22T03:00:00Z"}
+
+
+def edit_json(path, change):
+    data = json.loads(path.read_text())
+    change(data)
+    put(path, data)
+
+
+def rule_of(data):  # the rule that did not pass, of a design record
+    return next((k, v) for k, v in data["rules"].items() if k != "SEC-5")
+
+
+def whole(data, new):
+    data.clear()
+    data.update(new)
+
+
+def no_output(p, f):
+    (f.parent / json.loads(f.read_text())["rules"]["SEC-5"]["output_file"]).unlink()
+
+
+def every_workflow(data):
+    for r in data["rules"].values():
+        r["workflow"] = "an-earlier-one"
+
+
+ANY = {"gone": lambda p, f: f.unlink(), "empty": lambda p, f: put(f, ""), "a list": lambda p, f: put(f, "[]"), "{}": lambda p, f: put(f, "{}"),
+       "cut off": lambda p, f: put(f, f.read_text()[:-40]), "not text": lambda p, f: f.write_bytes(b"\xff\xfe\x00"),
+       "a folder": lambda p, f: (f.unlink(), f.mkdir()), "a link": lambda p, f: (f.rename(f.with_suffix(".real")), f.symlink_to(f.with_suffix(".real")))}
+XML = {"another root": lambda p, f: put(f, "<test-run><test-case name='test_FR_2_b' result='Skipped'/></test-run>"),
+       "no test": lambda p, f: put(f, "<testsuites tests='0'><testsuite tests='0'/></testsuites>"),
+       "no test, no count": lambda p, f: put(f, "<testsuite/>"),
+       "another word": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' status='not run'/></testsuite>"),
+       "a word nobody knows": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' result='inconclusive'/></testsuite>"),
+       "a sentence as status": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' status='was not run, see #7'/></testsuite>")}
+WORDS = ("another word", "a word nobody knows", "a sentence as status")
+RULES = {"rules as a list": lambda d: d.update(rules=list(d["rules"].values())), "no rules": lambda d: d.update(rules={}),
+         "rules missing": lambda d: d.pop("rules"), "a rule as a text": lambda d: d["rules"].update({rule_of(d)[0]: "passed"}),
+         "result missing": lambda d: rule_of(d)[1].pop("result"), "result a number": lambda d: rule_of(d)[1].update(result=1),
+         "the other run": lambda d: d.update(run="red" if d["run"] == "green" else "green"),
+         "another format": lambda d: d.update(format="x"), "another workflow": every_workflow}
+SHAPE = {"check": {"another format": lambda d: d.update(format="x"), "verdict missing": lambda d: d.pop("verdict"),
+                   "another check": lambda d: d.update(check="other"), "a verdict of another type": lambda d: d.update(verdict=["passed"])},
+         "summary": {"another workflow": lambda d: d.update(workflow="an-earlier-one"), "dropped missing": lambda d: d.pop("dropped_by_operator"),
+                     "dropped as a text": lambda d: d.update(dropped_by_operator="none"), "files missing": lambda d: d.pop("files")}}
+FILES = {f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
+         f"{RUNS}/design-summary.json": SHAPE["summary"], f"{RUNS}/extra.json": SHAPE["check"]}
+
+
+def before(p):
+    fp.update(fingerprint(p))
+    recorder(p, "exec", "--project", ".", "--name", "extra", "--", "true")
+
+
+def proven(p, doc):
+    return {r["id"] for r in model(p, doc)["requirements"] if r["verdict"] == "proven"} if doc.get("dossier") else None
+
+
+def cell(base, allowed, file, name, damage, sealed=True, kernel=KERNEL):
+    p = TMP / "cell"
+    shutil.rmtree(p, ignore_errors=True)
+    shutil.copytree(base, p, symlinks=True)
+    damage(p, p / file)
+    if sealed:  # as if the damage had been there when the gate listed the file
+        seal(p)
+    rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": kernel})
+    now, stem = proven(p, doc), Path(file).name.removesuffix(".json")
+    named = any(stem in g["detail"] for g in doc["gaps"])
+    if name in WORDS:  # the file is used, and its test did not pass: the gap names that test
+        named = gap(doc, "requirement", "FR-2", "test_FR_2_b")
+    unlisted = sealed and name == "gone"  # then the release never had it, and nothing can say that it is gone
+    ok = "bad" not in doc and (rc == 3 and now is None or rc == 1 and now is not None and now <= allowed) and named
+    if not unlisted:
+        check(ok, f"damage never says more: {stem}, {name}{'' if sealed else ', after the tag'}", (rc, sorted(now or []), doc.get("gaps")))
+
+
+p = project("table", junit=PASSES, tracker={"requirements": [{"id": f"FR-{n}"} for n in (1, 2, 3, 4, 5)]}, before_gate=before)
+put(p / RC / "junit/second.xml", "<testsuite tests='1'><testcase classname='t' name='test_FR_2_b'><skipped/></testcase></testsuite>")
+design(p, "red", {"commit": None, "fingerprint": "sha256:" + "0" * 64}, SEC_3=("FR-3", "failed"))
+design(p, "green", fp, SEC_4=("FR-4", "failed"), SEC_5=("FR-5", "passed"))
+put(p / f"{RUNS}/design-summary.json", {**SUMMARY, "files": [], "dropped_by_operator": [DROPPED]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+control = proven(p, doc)
+check(rc == 1 and control == {"FR-1", "FR-5"} and gap(doc, "design_rule", "SEC-3", "no green run") and gap(doc, "design_rule", "F-1"),
+      "the table's control: each file leaves its own requirement unproven, a rule with only a red run too", (control, doc))
+shutil.rmtree(p / doc["dossier"])
+for file, shapes in FILES.items():
+    for name, damage in ANY.items():
+        cell(p, control, file, name, damage, sealed=False)
+        if name not in ("gone", "a folder", "a link"):
+            cell(p, control, file, name, damage)
+    for name, change in shapes.items():
+        cell(p, control, file, name, change if file.endswith(".xml") else lambda p, f, change=change: edit_json(f, change))
+green = f"{RUNS}/design-green.json"
+cell(p, control, green, "an output gone", no_output)
+cell(p, control, green, "no kernel", lambda p, f: None, kernel="")
+# the same green run, all passed as far as `result` says, but something else speaks against it
+for name, change in {"a test that changed": {"test_changed_after_red": True}, "a command that changed": {"command_changed_after_red": True},
+                     "a bad exit": {"exit_code": 137}, "an exit code of another type": {"exit_code": "0"}}.items():
+    q = TMP / "variant"
+    shutil.rmtree(q, ignore_errors=True)
+    shutil.copytree(p, q)
+    edit_json(q / green, lambda d: d["rules"]["SEC-4"].update({"result": "passed", **change}))
+    seal(q)
+    rc, doc = build(q, env=SIGN)
+    check(proven(q, doc) is not None and "FR-4" not in proven(q, doc), f"the table's control: {name} leaves FR-4 unproven", doc)
+    if doc.get("dossier"):
+        shutil.rmtree(q / doc["dossier"])
+    cell(q, control, green, f"{name}, an output gone", no_output)
+    cell(q, control, green, f"{name}, another workflow", lambda p, f: edit_json(f, every_workflow))
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(workflow="an-earlier-one"))
+edit_json(q / green, lambda d: d["rules"].pop("SEC-4"))
+no_output(q, q / green)
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(rc == 1 and gap(doc, "design_rule", "F-1", "another workflow"), "a dropped finding is named, whatever workflow it is of", doc)
+check(rc == 1 and gap(doc, "design_rule", "design-green.json", "SEC-5") and "FR-5" not in (proven(q, doc) or ()),
+      "a green run whose rules all passed is left out by name", doc)
+
+# The net under all of it: a listed result file that no step used or named stops the dossier.
+spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)
+script = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(script)
+script.Run.collect_checks = lambda self: None
+os.environ.update({"BPC_BIN": BPC, **SIGN})
+(TMP / "work").mkdir()
+doc = script.execute(p, TMP / "work")
+check(doc["status"] == "not_built" and gap(doc, "release_evidence", "extra.json", "neither used nor"), "a file no step looked at stops it", doc)
+
+# Without a release there is no stop, but the list does not call a requirement of an open rule fine.
+p = project("openlist", junit=FULL, tagged=False, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", {**fp, "fingerprint": "sha256:" + "9" * 64}, SEC_1=("FR-1", "failed"))
+rc, doc = build(p, env=SIGN)
+listed = {r["id"]: r for r in doc.get("requirements", [])}
+check(rc == 3 and "SEC-1" in listed.get("FR-1", {}).get("has", "") and "passed" in listed.get("FR-2", {}).get("has", ""),
+      "a refused release keeps its list, and an open rule shows in it", doc)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"{sum(results)} passed, {len(results) - sum(results)} failed")
