@@ -38,14 +38,16 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
   first is missing, as the kernel does. When neither names a run, these projects are refused from now on:
   - a project in whose history any commit touches `conductor-state.json`, even one that never held a real run, or that has
     other records of a Conductor run (`.conductor/design.json`, the kernel's records, the review budget's `docs/OPEN-ITEMS.md`);
-  - a project whose history git cannot show completely: a shallow clone (run `git fetch --unshallow`), a damaged repository, a
-    git command that fails, warns or takes over two minutes.
+  - a project where the gate cannot find out whether there was a run: a shallow clone (run `git fetch --unshallow`), a damaged
+    repository, a git command that fails, warns or takes over two minutes, or a record or its folder that cannot be read.
 
   There are two ways out. Put the state file of the run back, or, for a run dropped on purpose (`/conduct reset`), commit the
   exception that the refusal names (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it. The
   exception has to be renewed whenever another commit touches `conductor-state.json` or the records change, and it does not help
-  where the history is incomplete. A project with a state file is not asked for its history, and one that never had a run is
-  judged as before, with a note.
+  where the gate cannot find out. A project whose state file names a run is not asked for its history, and one that never had a
+  run is judged as before, with a note. **Not found:** a run that left only a `workflow-state.json`, removed since. The gate does
+  not look for that file in earlier commits, because other tools use the name; the note says so.
+- **The release candidate gate refuses when the only `git` on `PATH` is inside the project**, instead of running that one.
 - The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
 
 ## 1.5.0 — 2026-12-22

@@ -88,6 +88,7 @@ import argparse
 import ast
 import base64
 import contextlib
+import fnmatch
 import glob
 import hashlib
 import importlib.util
@@ -96,6 +97,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -672,7 +674,11 @@ class Gate:
 
     def check_repo(self) -> bool:
         global GIT
-        GIT = self.find_tool("git") or GIT
+        own = self.find_tool("git")
+        if own is None:
+            self.miss("git", self.tool_missing("git", "git was not found on PATH"))
+            return False
+        GIT = own
         top = git_out(self.root, "rev-parse", "--show-toplevel")
         if top is None:
             self.miss("git", f"{self.root} is not a git repository")
@@ -687,10 +693,11 @@ class Gate:
         self.commit = head.strip()
         # Not before GIT is the gate's own choice: git's history decides whether a run is missing.
         self.state, self.state_file, self.state_problem, self.state_missing, self.state_other = read_state(self.root, self.commit)
-        if self.state and self.state_file == STATE_FILE and os.path.lexists(self.root / STATE_FILES[1]):
+        if self.state and self.state_file == STATE_FILE and os.path.lexists(self.root / STATE_FILES[1]):  # for the note only
             self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
         if not names_run(self.state) and not self.state_problem:
-            self.notes.append("no state file of a Conductor run found, so no review budget was checked")
+            self.notes.append(f"no state file of a Conductor run found, so no review budget was checked; a {STATE_FILES[1]} that an "
+                              "earlier commit had is not looked for, because other tools use that name")
         flags = git_out(self.root, "ls-files", "-v", "-z")
         if flags is None:
             self.miss("git", "git ls-files -v failed")
@@ -3514,11 +3521,59 @@ def ask_history(root: Path, *args: str) -> tuple[list[str], str]:
     return proc.stdout.decode("utf-8", "replace").splitlines(), ""
 
 
-def had_run(root: Path, commit: str) -> tuple[str, list[str], str]:
-    """(HAD_RUN, NEVER_RUN or UNKNOWN_RUN, the commits that touch STATE_FILE, why it is unknown). Any commit in the history of
-    `commit` that touches the file counts; none is opened. Not asked for workflow-state.json: other tools use that name."""
+def look(root: Path, name: str) -> bytes | list[str] | None:
+    """What is at `name` below root: the bytes of a file, the names in a folder, or None when the system says that nothing is
+    there. Everything else is an OSError: no permission, a link to nothing, a pipe, a file that changes while it is read. The
+    usual calls (exists, is_file, glob, walk) answer "no" to those."""
+    path = root
+    for part in name.split("/"):
+        path = path / part
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):  # nor can anything be below a file
+            return None
+        try:
+            mode = os.stat(path).st_mode
+        except FileNotFoundError:
+            raise OSError(f"{rel(root, path)} is a link to nothing") from None
+    if stat.S_ISDIR(mode):
+        return os.listdir(path)
+    if not stat.S_ISREG(mode):
+        raise OSError(f"{name} is neither a file nor a folder")
+    with open(path, "rb") as fh:
+        before = os.fstat(fh.fileno())
+        data = fh.read()
+        after = os.fstat(fh.fileno())
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError(f"{name} changed while it was read")
+    return data
+
+
+def run_traces(root: Path) -> list[tuple[str, bytes]]:
+    """(name, content) of each of RUN_TRACES that is there; an OSError when that is not certain for all of them."""
+    traces = []
+    for trace in RUN_TRACES:
+        folder, _, pattern = trace.rpartition("/")
+        listed = look(root, folder) if "*" in pattern else [pattern]
+        for name in sorted(n for n in listed if fnmatch.fnmatchcase(n, pattern)) if isinstance(listed, list) else []:
+            data = look(root, f"{folder}/{name}")
+            if isinstance(data, list) or data is None and "*" in pattern:
+                raise OSError(f"{folder}/{name} is a folder or went away while it was read")
+            if data is not None and (name != "OPEN-ITEMS.md" or OPEN_ITEMS_HEAD in data.lstrip(b"\xef\xbb\xbf").splitlines()):
+                traces.append((f"{folder}/{name}", data))
+    return traces
+
+
+def had_run(root: Path, commit: str) -> tuple[str, list[tuple[str, bytes]], str]:
+    """(HAD_RUN, NEVER_RUN or UNKNOWN_RUN, what shows the run, why it is unknown). Any commit in the history of `commit` that
+    touches STATE_FILE counts, none is opened, and so does each of RUN_TRACES. Not asked for workflow-state.json: other tools use
+    that name, so a run that left only such a file, removed since, is not found. The one place that gives the answer."""
     if not commit:
         return UNKNOWN_RUN, [], "there is no commit"
+    try:
+        traces = run_traces(root)
+    except OSError as exc:
+        return UNKNOWN_RUN, [], f"{rel(root, Path(str(exc.filename)))}: {exc.strerror}" if exc.filename else str(exc)
     shallow, why = ask_history(root, "rev-parse", "--is-shallow-repository")
     if not why and shallow == ["true"]:
         why = "this clone is shallow, so older commits are missing: run git fetch --unshallow"
@@ -3531,7 +3586,8 @@ def had_run(root: Path, commit: str) -> tuple[str, list[str], str]:
         why = "git rev-list did not print commits"
     if why:
         return UNKNOWN_RUN, [], why
-    return (HAD_RUN if commits else NEVER_RUN), commits, ""
+    signs = [(f"commit {commits[0][:12]} touches {STATE_FILE}", "\n".join(sorted(commits)).encode())] if commits else []
+    return (HAD_RUN if signs + traces else NEVER_RUN), signs + traces, ""
 
 
 def read_state(root: Path, commit: str) -> RunState:
@@ -3539,34 +3595,26 @@ def read_state(root: Path, commit: str) -> RunState:
     unless the project never had a run (no commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
     unnamed = None
     for name in STATE_FILES:
-        if not os.path.lexists(root / name):
-            continue
         try:
-            state = json.loads((root / name).read_text(encoding="utf-8-sig")) if (root / name).is_file() else None
+            data = look(root, name)
+            if data is None:
+                continue
+            state = json.loads(data.decode("utf-8-sig")) if isinstance(data, bytes) else None
         except (OSError, ValueError, RecursionError):
-            state = None
-        else:
-            if (root / name).is_file() and name != STATE_FILE and not names_run(state):
-                continue  # another tool's file of that name
+            data, state = None, None
+        if isinstance(data, bytes) and name != STATE_FILE and not names_run(state):
+            continue  # another tool's file of that name
         if not isinstance(state, dict):
             return RunState(None, name, f"{name} is present but is not a readable JSON object")
         if names_run(state):
             return RunState(state, name)
         unnamed = state
     absent = f"there is no {STATE_FILE}" if unnamed is None else f"{STATE_FILE} names no run"
-    answer, commits, why = had_run(root, commit)
+    answer, signs, why = had_run(root, commit)
     if answer == UNKNOWN_RUN:  # no key, so no exception covers it
         return RunState(None, STATE_FILE, f"{absent}, and the gate could not find out whether this project had a Conductor run: {why}. "
                                           "With the state file of the run in place it need not ask", None, unnamed)
-    signs = [(f"commit {commits[0][:12]} touches {STATE_FILE}", "\n".join(sorted(commits)).encode())] if commits else []
-    for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
-        try:
-            data = path.read_bytes()
-            if path.name != "OPEN-ITEMS.md" or OPEN_ITEMS_HEAD in data.lstrip(b"\xef\xbb\xbf").splitlines():
-                signs.append((rel(root, path), data))
-        except OSError:
-            signs.append((rel(root, path) + ", which cannot be read", b""))
-    if answer == NEVER_RUN and not signs:
+    if answer == NEVER_RUN:
         return RunState(unnamed, STATE_FILE)
     # The key ends with the next commit that touches the state file and with the next change of the records.
     key = f"{STATE_MISSING}@{hashlib.sha256(json.dumps([[s, hashlib.sha256(b).hexdigest()] for s, b in signs]).encode()).hexdigest()[:12]}"

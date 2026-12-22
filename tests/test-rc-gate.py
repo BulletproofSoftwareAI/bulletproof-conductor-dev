@@ -26,9 +26,11 @@ Exit 0 = all pass.
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -320,7 +322,6 @@ def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
 
 def ckey(base: str, flagged: str) -> str:
     """A SARIF finding key: base (sarif:<tool>:<rule>@<path>:<line>...) and the hash of the flagged lines."""
-    import hashlib
     return base + "#" + hashlib.sha256(flagged.encode()).hexdigest()[:16]
 
 
@@ -458,7 +459,6 @@ def main() -> int:
         ev = repo / (res.get("evidence_dir") or "missing")
         subj = {s["name"]: s["digest"]["sha256"] for s in statement.get("subject", [])}
         src = ev / "complete-v1.2.3-rc.1.src.tar"
-        import hashlib
         rec("provenance: the subject digest is the source archive's sha256",
             src.is_file() and subj.get(src.name) == hashlib.sha256(src.read_bytes()).hexdigest(), f"subj={subj}")
         pred = statement.get("predicate", {})
@@ -1446,7 +1446,7 @@ def main() -> int:
         (p / ".conductor/runs/gate-status.json").chmod(0)
         rc, res = gate(env, p)
         rec("a trace that cannot be read refuses, without a crash", rc == 1 and any(
-            m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
+            m["item"] == "review_budget" and "could not find out" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
         (p / ".conductor/runs/gate-status.json").chmod(0o644)
         report = "## Open items carried forward by the review budget\n\nNone: no review gate or external validation reached its cap.\n\n"  # as the kernel prints it
         for name, text, lost in (("report", report, True), ("bom", "\ufeff" + report, True), ("title", "# Open items\n\n" + report, True),
@@ -1475,7 +1475,8 @@ def main() -> int:
                                          ".conductor/change-log.jsonl": "{}\n", ".conductor/runs/lint.json": "{}\n"})
         rc, res = gate(env, p)
         rec("a project that uses only the gate needs no state file", rc == 0, f"rc={rc} missing={res.get('missing')}")
-        rec("and the result says that none was found", any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"{res['notes']}")
+        rec("and the result says that none was found, and what was not looked for", any(n.startswith("no state file of a Conductor run")
+            and "workflow-state.json that an earlier commit had is not looked for" in n for n in res["notes"]), f"{res['notes']}")
         # What git says about a lost run: "had a run", or "could not find out", which refuses too. Never "never had one".
         def lostrun(name: str) -> Path:
             """A small repository whose first commit holds a state file and whose second removes it."""
@@ -1615,14 +1616,111 @@ def main() -> int:
                 ("prints no commit", f"{ask} echo rubbish; exit 0;; esac", "git rev-list", 60),
                 ("takes too long", f"{ask} exec {shutil.which('sleep')} 30;; esac", "within", 2),
                 ("cannot say whether the clone is shallow", 'case " $* " in *shallow*) exit 0;; esac', "shallow", 60),
+                ("is gone after the first question", f'case " $* " in *shallow*) {shutil.which("rm")} -- "$0"; echo false; exit 0;; esac', "git could not run", 60),
                 ("fails when asked whether the clone is shallow", 'case " $* " in *shallow*) exit 1;; esac', "git rev-parse", 60)):
             own = env.base / ("h-git-" + str(abs(hash(name))))
             own.mkdir()
             (own / "git").write_text(f'#!/bin/sh\n{body}\nexec "{real}" "$@"\n')
             (own / "git").chmod(0o755)
+            if "gone" in name:  # nothing else named git is left to find
+                got = history(env, p, {"PATH": str(own)}, commit=git(env, p, "rev-parse", "HEAD").strip())
+                rec(f"history, no answer refuses: git {name}", needle in got[1] and got[2:] == ["", False], str(got))
+                continue
             unknown(f"git {name}", needle, p, {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"}, limit=limit)
         got = history(env, p, {"PATH": str(env.base / "h-nowhere")}, commit=git(env, p, "rev-parse", "HEAD").strip())
         rec("history, no answer refuses: no git", got[0] == "could not find out" and "could not find out" in got[1] and got[2:] == ["", False], str(got))
+        # Every file and folder the reader looks at, in every state: only what is certainly not there counts as no run.
+        status, runs = ".conductor/runs/gate-status.json", ".conductor/runs"
+        text = "## Open items carried forward by the review budget\n"
+        yes, no, unsure = "had a run", "never had one", "could not find out"
+
+        def put(q: Path, what: str) -> None:
+            """Make `q` what the case says."""
+            q.parent.mkdir(parents=True, exist_ok=True)
+            if what in ("closed folder", "folder without listing", "folder", "folder without entry"):
+                q.mkdir(exist_ok=True)
+            elif what == "link to nothing":
+                q.symlink_to("nowhere")
+            elif what == "link to itself":
+                q.symlink_to(q.name)
+            elif what == "pipe":
+                os.mkfifo(q)
+            elif what == "link to a file":
+                (q.parent / "elsewhere").write_text("{}")
+                q.symlink_to("elsewhere")
+            elif what != "missing":
+                q.write_text({"empty": "", "broken": "{", "report": text}.get(what, "{}"))
+            if what in ("closed folder", "closed file"):
+                q.chmod(0)
+            elif what == "folder without listing":
+                q.chmod(0o311)
+            elif what == "folder without entry":
+                q.chmod(0o600)
+        cases = [(status, w, a) for w, a in (("missing", no), ("closed file", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", unsure),
+                                             ("pipe", unsure), ("link to a file", yes), ("empty", yes), ("broken", yes))]
+        cases += [(d, w, a) for d in (runs, ".conductor", ".conductor-cache", "docs") for w, a in (
+            ("closed folder", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", no), ("file", no))]
+        cases += [(runs, "folder without listing", unsure), (runs, "folder without entry", unsure), (".conductor/runs/design-x.json", "closed file", unsure),
+                  (".conductor/runs/design-x.json", "file", yes), (".conductor/runs/design-x.json", "link to nothing", unsure), ("docs/OPEN-ITEMS.md", "report", yes),
+                  ("docs/OPEN-ITEMS.md", "file", no), ("docs/OPEN-ITEMS.md", "closed file", unsure), ("docs/OPEN-ITEMS.md", "folder", unsure)]
+        for n, (name, what, want) in enumerate(cases if os.geteuid() else []):
+            p = plain(f"look{n}")
+            put(p / name, what)
+            got = history(env, p)
+            for q in (p / name, p / name.split("/")[0]):
+                if q.is_dir() and not q.is_symlink():
+                    q.chmod(0o755)
+            rec(f"history, {name} is a {what}: {want}", got[0] == want and bool(got[1]) == (want != no) and bool(got[2]) == (want == yes) and not got[3], str(got))
+        for n, (name, what) in enumerate([(f, w) for f in ("conductor-state.json", "workflow-state.json") for w in (
+                "closed file", "link to nothing", "link to itself", "folder", "pipe", "empty", "broken")] if os.geteuid() else []):
+            p = plain(f"state{n}")
+            put(p / name, what)
+            got = history(env, p)
+            rec(f"history, the state file {name} is a {what}: refused, and nothing excepts it",
+                f"{name} is present but is not a readable JSON object" in got[1] and got[2:] == ["", False], str(got))
+        # Read twice, a file has to be the same: one that changes meanwhile is no answer.
+        import types
+        spec = importlib.util.spec_from_file_location("rc_gate_look", GATE)
+        mod = sys.modules["rc_gate_look"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sizes = iter((1, 2))
+        mod.os = types.SimpleNamespace(**{**vars(os), "fstat": lambda fd: types.SimpleNamespace(st_size=next(sizes), st_mtime_ns=0)})
+        try:
+            said = str(mod.look(env.base / "h-none", "a"))
+        except OSError as exc:
+            said = f"refused: {exc}"
+        rec("history: a file that changes while it is read is no answer", said.startswith("refused: ") and "changed" in said, said)
+        # In the reader only look() touches files and only ask_history() runs a command: exists, is_file, glob and walk answer "no" to an error.
+        calls: dict[str, set[str]] = {}
+        for node in ast.parse(GATE.read_text()).body:
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_history", "had_run", "read_state", "names_run"):
+                calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
+                                    for c in ast.walk(node) if isinstance(c, ast.Call)}
+        plainly = {"RunState", "all", "any", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
+                   "loads", "lstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
+        known = {"run_traces": {"look"}, "had_run": {"ask_history", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run"}, "names_run": set()}
+        extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
+        rec("the reader reads files only through look() and runs git only through ask_history()", set(calls) == {*known, "look", "ask_history"} and not extra, f"{sorted(calls)} {extra}")
+        # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
+        for n, trace in enumerate((status, ".conductor-cache/conductor_last_phase") if os.geteuid() else ()):
+            p = make_project(env, f"closed{n}", extra={".gitignore": ".conductor/\n.conductor-cache/\nconductor-state.json\n"})
+            (p / "conductor-state.json").unlink()  # it was never committed
+            put(p / trace, "file")
+            (p / trace).parent.chmod(0)
+            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "review_budget", "could not find out")
+            (p / trace).parent.chmod(0o755)
+        # The only git on PATH is the project's own.
+        p = make_project(env, "onlyowngit", extra={".gitignore": "node_modules/\n"})
+        own, mark, rest = p / "node_modules/.bin/git", p.parent / "onlyowngit-ran", env.base / "h-nogit"
+        own.parent.mkdir(parents=True)
+        own.write_text(f"#!/bin/sh\n: > '{mark}'\nexec '{real}' \"$@\"\n")
+        own.chmod(0o755)
+        rest.mkdir()
+        for tool in env.sysbin.iterdir():
+            if tool.name != "git":
+                (rest / tool.name).symlink_to(tool.resolve())
+        expect_refused(env, "the only git is inside the project", p, "git", "git was found only at", {"PATH": f"{env.fakebin}{os.pathsep}{own.parent}{os.pathsep}{rest}"})
+        rec("and it never ran", not mark.exists())
         # The same through the whole gate, on a project that never had a run: no answer is not tagged, whatever is excepted.
         p = stateless("nohistory", extra={".gitignore": "x\n"})
         own = env.base / "h-git-gate"
@@ -3030,7 +3128,6 @@ def main() -> int:
             rc == 0, f"rc={rc} missing={res.get('missing')}")
 
         # ---- unit checks: credential scrubbing and malformed coverage ----
-        import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

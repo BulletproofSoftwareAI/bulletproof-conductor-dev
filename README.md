@@ -277,8 +277,10 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
   findings are open, so the gate says where to get it back. A run dropped on purpose needs the
   exception the refusal names, with a reason; another commit that touches the file ends the exception.
-  Without a state file the gate also refuses when git cannot show the whole history, as in a shallow
-  clone (`git fetch --unshallow`): it then cannot tell whether there was a run.
+  Without a state file that names a run the gate also refuses when it cannot tell whether there was
+  one: git cannot show the whole history, as in a shallow clone (`git fetch --unshallow`), or a record
+  cannot be read. It does not look for a `workflow-state.json` that an earlier commit had, because
+  other tools use that name: a run that left only that file is not found when it is gone.
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
