@@ -547,6 +547,15 @@ put(p / ".conductor/runs" / "design-green.json", edit)
 seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and doc["headline"].startswith("2 of 3 requirements proven, 1 passed"), "a field nobody defined does not make it reviewed", doc)
+p = project("changedrefused", junit=FULL, tagged=False, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())
+edit["rules"]["SEC-1"]["test_changed_after_red"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+rc, doc = build(p, env=SIGN)
+row = next((q for q in doc.get("requirements", []) if q["id"] == "FR-1"), {"has": "", "next": ""})
+check(rc == 3 and "The tests of 2 of 3 requirements passed, 1 passed with a changed test (review not recorded), but no release" in doc["headline"]
+      and "review not recorded" in row["has"] and "a person" in row["next"], "the list of a refused release counts a changed test apart too", doc)
 
 # 10. Every other gap has a test that notices when it is gone.
 p = project("rules", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
