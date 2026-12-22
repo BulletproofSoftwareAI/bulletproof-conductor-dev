@@ -1709,6 +1709,11 @@ def main() -> int:
         except OSError as exc:
             said = f"refused: {exc}"
         rec("history: a file that changes while it is read is no answer", said.startswith("refused: ") and "changed" in said, said)
+        p = plain("wentaway")
+        put(p / runs, "folder")
+        mod.os = types.SimpleNamespace(**{**vars(os), "listdir": lambda q: ["design-green.json"]})
+        got = mod.had_run(p, git(env, p, "rev-parse", "HEAD").strip())
+        rec("history: a listed record that is gone when it is read is no answer", got[0] == unsure and "went away" in got[2], str(got))
         # In the reader only look() touches files and only ask_history() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:

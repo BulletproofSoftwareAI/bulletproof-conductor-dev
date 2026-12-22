@@ -280,7 +280,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Without a state file that names a run the gate also refuses when it cannot tell whether there was
   one: git cannot show the whole history, as in a shallow clone (`git fetch --unshallow`), or a record
   cannot be read. It does not look for a `workflow-state.json` that an earlier commit had, because
-  other tools use that name: a run that left only that file is not found when it is gone.
+  other tools use that name: a run that left only that file is not found when it is gone. A clone or
+  another worktree in which neither the state file nor a record was ever committed shows no run and is
+  only noted, so release in the folder of the run.
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output

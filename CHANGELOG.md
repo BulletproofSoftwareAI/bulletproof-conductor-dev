@@ -46,7 +46,8 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
   exception has to be renewed whenever another commit touches `conductor-state.json` or the records change, and it does not help
   where the gate cannot find out. A project whose state file names a run is not asked for its history, and one that never had a
   run is judged as before, with a note. **Not found:** a run that left only a `workflow-state.json`, removed since. The gate does
-  not look for that file in earlier commits, because other tools use the name; the note says so.
+  not look for that file in earlier commits, because other tools use the name; the note says so. Nor is a run found in a clone or
+  another worktree when neither its state file nor its records were ever committed: release in the folder of the run.
 - **The release candidate gate refuses when the only `git` on `PATH` is inside the project**, instead of running that one.
 - The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
 
