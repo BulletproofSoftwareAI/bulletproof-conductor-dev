@@ -386,6 +386,9 @@ class Run:
         runs = self.root / RUNS
         found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
         found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
+        if "must-fix" in found and parsed(self.recorded("must-fix.json")).get("format") == "bulletproof.must-fix.v1":
+            found.remove("must-fix")  # review-budget.py's, no check: the release gate refuses while a finding in it is open
+            self.settled.add(f"{RUNS}/must-fix.json")
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
             record = parsed(raw)

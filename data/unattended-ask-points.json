@@ -511,7 +511,7 @@
       "anchor": "- **Attended run:** ask the operator with AskUserQuestion: the `ESCALATE:` text as the question",
       "asks": "The operator's answer to a review-budget escalation at a gate's cap (accept the open items, authorize one more round, or stop).",
       "unattended": "default",
-      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items (unless a phase exit needs the reviewer's passing verdict, where the run ends) and STOP ends the run."
+      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items (unless a phase exit needs the reviewer's passing verdict, where the run ends) and STOP ends the run. Before the code the script itself gives an open HIGH security finding one repair round and then lets the run build on; the release stays refused until a review closes it (kernel `docs/UNATTENDED.md`, \"Repair, then build on\")."
     },
     {
       "id": "conduct-budget-verdict-exit",

@@ -23,6 +23,8 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
   `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. A dossier needs a release tagged by the gate of
   this version; an older or refused release gets only a list per requirement.
 
+- **An unattended run builds on with a HIGH security finding open, and is not released.** After one repair round before the code the finding is a must-fix: the builder gets it, later reviewers judge everything else, and the release gate (item `review_budget`) refuses until a review of the same gate closes it, whatever run it came from. It also refuses when `.conductor/runs/must-fix.json` and the state differ. No exception lifts this. Needs conductor-kernel 0.3.0.
+
 ### Changed
 
 - **CI starts every test script in `tests/`.** Two new jobs run the ones no workflow started, with the pinned kernel and `bpc`. `tests/test-ci-starts-every-test.py` fails when a script is started by no workflow and is not listed with a reason.

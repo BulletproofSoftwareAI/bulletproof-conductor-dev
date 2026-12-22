@@ -1434,6 +1434,25 @@ def main() -> int:
         msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
         rec("a run dropped on purpose is released with the reason on the tag",
             rc == 0 and re.search(r"run_state:missing@[0-9a-f]{12}: run dropped with reset", msg), f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+        # A must-fix finding of the kernel is released by a review only: not by that exception, not by one for its item.
+        entry = {"id": "QA-1", "id_digest": "a" * 64, "severity": "HIGH", "gate": "2:qa_tests", "workflow": "wf-1", "closing_review": None}
+        for closed in (False, True):
+            fixes = json.dumps({"format": "bulletproof.must-fix.v1", "findings": [{**entry, "closing_review": {"round": 3} if closed else None}]})
+            p = make_project(env, f"mustfixnostate{closed}", extra={".conductor/runs/must-fix.json": fixes})
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "reset")
+            excepted(env, p)
+            if closed:
+                rc, res = gate(env, p)
+                rec("a dropped run whose must-fix finding was closed is released with that exception", rc == 0, f"rc={rc} missing={res.get('missing')}")
+            else:
+                expect_refused(env, "a dropped run with an open must-fix finding, although its missing state is excepted", p,
+                               "review_budget", "2:qa_tests:QA-1")
+        item = {"id": "QA-1", "id_digest": "a" * 64, "severity": "HIGH", "phase": "2", "gate": "qa_tests", "must_fix": True, "status": "blocks_run"}
+        p = make_project(env, "mustfixexcepted", state={"workflow_id": "wf-1", "review_budget": {"open_items": [item]}}, extra={
+            ".conductor/runs/must-fix.json": json.dumps({"format": "bulletproof.must-fix.v1", "findings": [entry]}),
+            ".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": "open_item:QA-1", "reason": "accepted"}]})})
+        expect_refused(env, "an open must-fix finding with an exception for its item", p, "review_budget", "no exception lifts this")
         # It is for that run only: a later one that is lost too is refused again.
         for name in ("records", "commit"):
             p = make_project(env, "later" + name, extra={".conductor/runs/gate-status.json": '{"conductor-state.json#1": {}}\n'})

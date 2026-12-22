@@ -444,10 +444,13 @@ check(gap(doc, "check", "lint", "another command") and [c["check"] for c in mode
 def copy_type(p):
     record_all(p)
     shutil.copy(p / ".conductor/runs/type.json", p / ".conductor/runs/lint.json")
+    (p / ".conductor/runs/must-fix.json").write_text(json.dumps({"format": "bulletproof.must-fix.v1", "findings": [
+        {"id": "QA-1", "severity": "HIGH", "gate": "2:qa_tests", "workflow": "earlier", "closing_review": {"round": 3}}]}))
 
 
 p = project("copied", junit=FULL, checks=LINT, before_gate=copy_type)
 rc, doc = build(p, env=SIGN)
+check(not gap(doc, "check", "must-fix"), "the kernel's list of must-fix findings is no check", doc["gaps"])
 check(gap(doc, "check", "lint", "another check, type"), "one check's record does not count for another", doc)
 p = project("refusedcheck", junit=FULL, checks=FALSE, before_gate=record_all)
 rc, doc = build(p, env=SIGN)

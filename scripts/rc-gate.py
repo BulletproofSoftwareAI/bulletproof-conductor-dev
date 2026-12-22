@@ -102,6 +102,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -117,8 +118,9 @@ STATE_FILE = "conductor-state.json"
 STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel reads them
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
+MUST_FIX_FILE = ".conductor/runs/must-fix.json"
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
+              MUST_FIX_FILE, ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
 STATE_MISSING = "run_state:missing"
 # A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none, nor is
 # started_at or created_at, which another tool's workflow-state.json can have.
@@ -2341,6 +2343,7 @@ class Gate:
                                            f"{CONFIG_FILE}")
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
+        problems += must_fix_problems(self.root, self.state)  # also without a state, and no exception lifts it
         if problems:
             self.miss("review_budget", "; ".join(problems))
 
@@ -3530,6 +3533,48 @@ def read_state(root: Path) -> RunState:
         f"{'there is no ' + STATE_FILE if unnamed is None else STATE_FILE + ' names no run'}, but this project had a Conductor run "
         f"({signs[0][0]}), so nothing shows whether its findings are closed. Copy the state file from the folder of that run or a "
         f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason"), key)
+
+
+def must_fix_problems(root: Path, state: dict[str, Any] | None) -> list[str]:
+    """Why findings an unattended run went on with (conductor-kernel, "Repair, then build on") refuse the release. The
+    kernel keeps each in MUST_FIX_FILE and, marked must_fix, in review_budget.open_items. An entry that no review closed
+    refuses whatever run it is from, so that another run id in the state does not drop it. For this run the two places
+    must hold the same findings, open or closed alike."""
+    def plain(text: Any) -> str:
+        return "".join(c if c.isprintable() else "?" for c in str(text))[:160]
+
+    budget = (state or {}).get("review_budget")
+    items = budget.get("open_items") if isinstance(budget, dict) else None
+    held = Counter((f"{i.get('phase')}:{i.get('gate')}:{i.get('id')}", str(i.get("severity")).strip().upper(), i.get("status") == "resolved")
+                   for i in (items if isinstance(items, list) else []) if isinstance(i, dict) and i.get("must_fix") is True)
+    path = root / MUST_FIX_FILE
+    if not os.path.lexists(path):
+        return [f"{MUST_FIX_FILE} is missing, but the state marks must-fix finding(s) {', '.join(sorted({plain(k[0]) for k in held}))}; "
+                "put the file back from the folder of that run or a backup"] if held else []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        entries = doc["findings"] if doc["format"] == "bulletproof.must-fix.v1" else None
+        if not isinstance(entries, list) or not all(isinstance(e[k], str) for e in entries for k in ("id", "severity", "gate", "workflow")):
+            raise ValueError("not in the form review-budget.py writes")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        return [f"{MUST_FIX_FILE} cannot be read as a list of must-fix findings ({plain(exc)}); put it back from a backup"]
+    runs = [v for k in ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+            for v in [(state or {}).get(k)] if isinstance(v, str) and v] or [""]
+    out = []
+    for e in entries:
+        if not isinstance(e.get("closing_review"), dict):
+            phase, _, gate = e["gate"].partition(":")
+            own = state is not None and e["workflow"] in runs
+            name = e["id"] if own else f"{e['workflow']}:{e['gate']}:{e['id']}"
+            out.append(f"must-fix finding {plain(e['gate'] + ':' + e['id'])} ({plain(e['severity'])}) of run {plain(e['workflow']) or 'without an id'} "
+                       f"is open in {MUST_FIX_FILE}: fix it, then record a review round of phase {plain(phase)}, gate {plain(gate)} that "
+                       f"lists \"{plain(name)}\" under \"resolved\" (review-budget.py round); no exception lifts this")
+    kept = Counter((f"{e['gate']}:{e['id']}", e["severity"].strip().upper(), isinstance(e.get("closing_review"), dict))
+                   for e in entries if e["workflow"] in runs)
+    if state is not None and kept != held:
+        names = sorted({plain(k[0]) for k in (kept - held) + (held - kept)})
+        out.append(f"{MUST_FIX_FILE} and the state disagree on must-fix finding(s) {', '.join(names)}: put back the one that was changed")
+    return out
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
