@@ -8,11 +8,11 @@ Needs the conductor-kernel release that adds `scripts/efficiency-guard.py` (fore
 
 ### Added
 
-- **Performance work sized to the requirements (MC-6).** The full `conductor-performance` phase runs when a requirement states a performance target, when the operator asks, or in doubt. Otherwise the conductor runs `scripts/concurrency-check.py`: 50 clients on each endpoint for 20 seconds; an error, a dropped connection or starved requests fail it. It replaces the phase, not the check (`agents/conductor.md`, step 13a).
+- **Performance work sized to the requirements (MC-6).** The full `conductor-performance` phase runs when a requirement states a performance target, when the operator asks, or in doubt. Otherwise the conductor runs `scripts/concurrency-check.py`: 50 clients on each endpoint for 20 seconds; an error, a dropped connection or starved requests fail it. It replaces the phase, not the check: the state file (`completed_tasks`) and the final report say whether it ran (`agents/conductor.md`, step 13a).
 
 ### Changed
 
-- All 19 agents set `autoCompactWindow: 150000`; a builder gets one or two specs and leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`).
+- All 19 agents set `autoCompactWindow: 150000`; a builder gets one or two specs and leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5), and a Code Hardener scan is waited for in one command.
 
 ## 1.4.0 — 2026-12-21

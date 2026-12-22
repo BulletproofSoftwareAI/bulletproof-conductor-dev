@@ -14,7 +14,8 @@ Scenario (JSON): {"setup": [step, ...], "steps": [step, ...]}
 A step fails on: a status outside "expect" (default 200-299), any 5xx, a dropped connection, a
 timeout, or starvation: 1% of the requests take over 0.1 s and over 50 times the median, which is how
 writers that block each other look before they become errors. Exit 0: pass. Exit 1: fail. Exit 2: the
-check did not run, which is not a pass. It is not a load test, and it can miss a rare fault.
+check did not run, which is not a pass. It is not a load test, and it can miss a rare fault. The
+starvation limits were tuned on one fault in one application.
 """
 
 import argparse

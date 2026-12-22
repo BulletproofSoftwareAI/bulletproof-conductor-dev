@@ -25,6 +25,11 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 ### Run mode flags (any subcommand)
 Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before routing, and remember which one was given. `new` and `resume` decide the run mode first (`agents/conductor.md`, RUN MODE: `scripts/run-mode.sh`, recorded in `conductor-state.json.run_mode`). In unattended mode nothing below waits on a person: every step that asks or confirms follows its entry in `data/unattended-ask-points.json` (`docs/UNATTENDED.md`). Interactive mode behaves exactly as written.
 
+### Context cap notice (`new` and `resume`)
+A plugin cannot cap this session's context, so a long run gets expensive. Print this first, in both run modes, then carry on without waiting for an answer:
+
+> Unless you started Claude Code with a context cap, this session has none, and a long run costs more tokens. To use one, exit and run `claude --autocompact 150k`, then `/conductor-dev:conduct` with the same arguments (or `resume`).
+
 ### If `$ARGUMENTS` is empty or blank:
 1. Check if `conductor-state.json` exists in the current working directory
 2. **If exists**: Display a brief status summary (project, tier, phase, step, completion %) and ask user what they want to do (resume, status details, or reset)

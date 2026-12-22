@@ -511,7 +511,7 @@ If 2+ checks fail: **TRIGGER SPLIT-BACK**.
 
 ### Handoff File (implement-only and plan-and-implement)
 
-Your dispatch names your specs and a handoff file. Build only those specs. Before you finish, write the handoff file: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost.
+Build only the specs your dispatch names. When it names a handoff file, write that file before you finish: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost.
 
 Your context is capped at about 150,000 tokens and compacted before that. If the chunk does not fit, stop at a green commit, list the rest under "remains" in the handoff file, and return. Run long commands in the foreground with a `timeout`; never `sleep` and look.
 

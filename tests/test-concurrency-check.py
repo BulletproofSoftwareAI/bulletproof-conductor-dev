@@ -105,9 +105,13 @@ def prose(path):
 conductor = prose("agents/conductor.md")
 for words in ("One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target",
               "or when you are not sure", "One of the two always runs", "Exit 2 means it did not run, which is not a pass",
-              "one dispatch per TODO spec, two at most"):
+              "one dispatch per TODO spec, two at most",
+              "`skipped` when it did not run for any reason", "the answer is `not run`: add the entry with `outcome` `skipped`"):
     check(words in conductor, f"conductor.md: {words}")
-check("write the handoff file" in prose("agents/conductor-builder.md"), "conductor-builder.md: the handoff file")
+check("When it names a handoff file, write that file before you finish" in prose("agents/conductor-builder.md"), "conductor-builder.md: the handoff file")
+command = prose("commands/conduct.md")
+check("### Context cap notice (`new` and `resume`)" in command and "run `claude --autocompact 150k`, then" in command and
+      "carry on without waiting" in command, "conduct.md tells the operator at the start how to get a context cap")
 agents = glob.glob(os.path.join(ROOT, "agents", "*.md"))
 missing = [os.path.basename(p) for p in agents if not re.search(r"(?m)\A---\n(?:.*\n)*?autoCompactWindow: 150000\n(?:.*\n)*?---\n", open(p, encoding="utf-8").read())]
 check(agents and not missing, "every agent sets autoCompactWindow: 150000", missing)

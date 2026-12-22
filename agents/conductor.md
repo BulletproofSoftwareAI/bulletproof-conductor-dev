@@ -74,7 +74,7 @@ Every `/conduct new` and `/conduct resume` decides the run mode before any other
 
 Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in an unattended workflow.
 
-**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, and `run_mode.stopped` when set. This sign-off comes after the work; it is the only human step the run expects.
+**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, `run_mode.stopped` when set, and the `Concurrency check:` line (Phase 7, step 3), also when the run ends early. This sign-off comes after the work; it is the only human step the run expects.
 
 ---
 
@@ -727,7 +727,7 @@ Before ending ANY conductor session:
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
 10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec, two at most. Name in the prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
+11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec, two at most. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
@@ -743,7 +743,7 @@ Before ending ANY conductor session:
 1. Write `docs/performance/concurrency-scenario.json` (format: the header of `scripts/concurrency-check.py`) with every endpoint that writes or authenticates, and the reads on the same data.
 2. Start the release candidate with empty test data and run, in the foreground with a `timeout` of 600000: `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json`. It takes 20 seconds per endpoint.
 3. Exit 1 is a HIGH finding for the builder; run the same check again after the fix. Exit 2 means it did not run, which is not a pass. A 429 from a limit that the requirements ask for is no finding: add it to `expect` and raise the limit through test configuration, never in the product.
-4. Name the result file and the commit in the phase summary. The check is short: do not call the software load-tested.
+4. Record it in `completed_tasks`: `name` "concurrency check", `outcome` `success`, `failed`, or `skipped` when it did not run for any reason, `deliverables` the result file. The check is short: do not call the software load-tested.
 
 A security finding about load (rate limits, DoS) still goes to `conductor-performance`.
 
@@ -772,7 +772,7 @@ After completeness validation passes (post Phase 6), run closeout sequence. Firs
 
 1. **Completeness Validation** - Already complete via `conductor-kernel:completeness-validator`
 2. **Compliance Overview Generation (MANDATORY for STANDARD/MAJOR)** - Launch `conductor-kernel:compliance-overview` agent. Auto-generates `docs/COMPLIANCE-OVERVIEW.md` with audit-trail snapshot in Appendix A; runs the operator-supplied doc-sync hook (`CONDUCTOR_DOC_SYNC_HOOK`) when one is set. Document is DRAFT until operator completes manual fields and signatures.
-3. **Open-Items Report** - Write `docs/OPEN-ITEMS.md` from `review-budget.py report` (see REVIEW BUDGET) and list its open items in the final summary.
+3. **Open-Items Report** - Write `docs/OPEN-ITEMS.md` from `review-budget.py report` (see REVIEW BUDGET) and list its open items in the final summary. The summary and that file also have the line `Concurrency check: passed | failed | not run (<reason>) | replaced by the full performance phase`. When `completed_tasks` has no entry for it and no performance phase ran, the answer is `not run`: add the entry with `outcome` `skipped`.
 4. **Release Candidate Gate (MANDATORY for STANDARD/MAJOR, on by default)** - When `CODEHARDENER_URL` is set, first run the gate's **Candidate scan** (`commands/conduct.md`, "Release Candidate Gate"): commit everything still owed, scan `HEAD` with Code Hardener, wait for the scan to finish, record its id as `hardening.lastScanId` with Write/Edit and commit nothing more before the gate runs, so the scanned commit is the tagged one; repeat it before every re-run. Then run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json` in the built project. It tags `vX.Y.Z-rc.N` (local, annotated, never pushed) and writes SLSA provenance only when tests pass with coverage recorded, the SAST, secrets and dependency scans ran with their reports attached, the README (and API docs for an API) exist, `bpc report` produced the compliance report, and no secrets finding or open CRITICAL finding remains without an exception in the committed `.conductor/rc-gate.json` (only the operator adds one); otherwise it refuses and lists every missing item. Record its `state_patch.release_candidate` with Write/Edit, remediate and re-run on refusal (at most two rounds), and never mark the workflow complete while it is refused. Full rules: `commands/conduct.md`, "Release Candidate Gate".
 5. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
 
