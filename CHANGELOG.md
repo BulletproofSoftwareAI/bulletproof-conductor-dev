@@ -25,6 +25,7 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
 
 ### Changed
 
+- **CI starts every test script in `tests/`.** Two new jobs run the ones no workflow started, with the pinned kernel and `bpc`. `tests/test-ci-starts-every-test.py` fails when a script is started by no workflow and is not listed with a reason.
 - **One design step for security, privacy and acceptance, before the code.** Needs the kernel's design gate (kernel `docs/DESIGN-GATE.md`, not in 0.2.17). The CISO review returns its rules, the architect writes them with its own to `.conductor/design.json`, QA writes one test each and records them failing, and the kernel's hook opens Phase 3 only then. This takes the place of a threat register, a rule list per spec and a test-plan document.
 - **The builder's plan is the readback.** A `MODE: plan-only` dispatch writes a plan file, the conductor accepts it, and the implementing dispatch names it (`PLAN: <file>`). The plan file replaces the JSON plan and its second, presented form; confidence, alternatives, approval gates and open questions stay in it.
 - A closed review finding names the test that failed before the fix (`commands/conduct.md` §2.9). In Phase 3 that test goes into a new test file, because the kernel's record is per file.
