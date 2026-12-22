@@ -4,6 +4,14 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
+### Added
+
+- **The release candidate gate records what a proof dossier needs.** Test runs get a folder for JUnit XML (`CONDUCTOR_JUNIT_DIR`), and
+  the gate's own pytest run writes there. `rc-manifest.json` also lists these files, the recorded runs in `.conductor/runs/` and a copy
+  of the run's state with this release's outcome. Recorded runs no longer make the working tree count as changed.
+- **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
+  the operator dropped. Without `.conductor/runs/design-summary.json` nothing changes.
+
 ### Fixed
 
 - **A time limit in the release candidate gate ends the child processes too.** Tests, build and scanners each run in a session of their own, and a time limit or a signal to the gate (SIGTERM, SIGINT, SIGHUP, now also SIGQUIT) ends the whole process group. Before, a scanner's own child processes (`semgrep-core`) ran on after the limit. A test that opens `/dev/tty` finds no terminal any more, as in CI. SIGKILL to the gate does not reach them.

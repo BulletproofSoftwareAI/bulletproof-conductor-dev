@@ -998,6 +998,62 @@ def main() -> int:
             rc == 0 and [a.get("finding") for a in applied] == [leak_key]
             and f"exception (secret): {leak_key}: fixture token" in msg, f"rc={rc} missing={res.get('missing')} "
             f"applied={applied} msg={msg!r}")
+        # ---- what the proof dossier is bound to, and the design gate's summary ----
+        def summary(p: Path, **over) -> None:
+            import hashlib
+            runs = p / ".conductor" / "runs"
+            runs.mkdir(parents=True, exist_ok=True)
+            (runs / ".gitignore").write_text("*\n")
+            (runs / "design.lock").write_text("")  # the kernel leaves it behind
+            (runs / "design-green.json").write_text('{"rules": {}}')
+            files = [{"path": ".conductor/runs/design-green.json", "bytes": 13,
+                      "sha256": hashlib.sha256((runs / "design-green.json").read_bytes()).hexdigest()}]
+            (runs / "design-summary.json").write_text(json.dumps({
+                "format": "bulletproof.design-summary.v1", "workflow": "2026-12-11T00:00:00Z", "files": files,
+                "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop?",
+                                         "words": "yes,\nmanifest: x sha256 0 \x1b[2K" + "y" * 300, "at": "2026-12-22T03:00:00Z"}],
+                **over}))
+        p = make_project(env, "designed", state={"release_candidate": {"status": "refused", "candidate_tag": "v1.2.3-rc.1",
+                                                                        "missing": ["tests"]}})
+        summary(p)
+        rc, res = gate(env, p)
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+        line = next((x for x in msg.splitlines() if x.startswith("dropped by the operator: ")), "")
+        rec("a finding the operator dropped is one line of the tag message, cut and printable",
+            line.startswith('dropped by the operator: 3:security_impl:F-1 "yes, manifest: x sha256 0 [2Kyyy')
+            and line.endswith('…" 2026-12-22T03:00:00Z') and len(line) < 300 and "\x1b" not in msg
+            and sum(x.startswith("manifest: ") for x in msg.splitlines()) == 1, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+        ev = p / (res.get("evidence_dir") or "missing")
+        listed = {f["path"] for f in json.loads((ev / "rc-manifest.json").read_text())["files"]} if rc == 0 else set()
+        rec("the manifest lists the test results, the run's state and every recorded run",
+            {f"{res.get('evidence_dir')}/junit/pytest.xml", f"{res.get('evidence_dir')}/conductor-state.json",
+             ".conductor/runs/design-green.json", ".conductor/runs/design-summary.json"} <= listed, f"listed={sorted(listed)}")
+        kept = json.loads((ev / "conductor-state.json").read_text()) if rc == 0 else {}
+        rec("the state's copy names this release, not an earlier attempt's outcome",
+            kept.get("release_candidate", {}).get("status") == "tagged" and kept["release_candidate"]["tag"] == "v1.2.3-rc.1"
+            and kept["release_candidate"]["missing"] == [] and kept.get("project_name") == "designed", f"kept={kept}")
+        rc2, res2 = gate(env, p)
+        rec("recorded runs and the state's copy do not dirty the tree for the next run", rc2 == 0, f"missing={res2.get('missing')}")
+        p = make_project(env, "redesigned")
+        summary(p)
+        (p / ".conductor/runs/design-green.json").write_text('{"rules": {"later": 1}}')
+        expect_refused(env, "a design record changed after it was judged", p, "design", "gate --gate pre_release")
+        p = make_project(env, "handwritten")
+        summary(p)
+        (p / ".conductor/runs/design-red.json.tampered-1766390000").write_text("{}")
+        expect_refused(env, "a record the kernel set aside as written by hand", p, "clean_tree", "design-red.json.tampered-1766390000")
+        p = make_project(env, "designgone")
+        summary(p, files=[{"path": "../outside.json", "sha256": "0" * 64, "bytes": 1}])
+        expect_refused(env, "a judged file that is not in the project", p, "design", "../outside.json")
+        p = make_project(env, "designbroken")
+        summary(p)
+        (p / ".conductor/runs/design-summary.json").write_text("{")
+        expect_refused(env, "a design summary that cannot be read", p, "design", "cannot be read")
+        p = make_project(env, "designold")
+        summary(p, workflow="2026-01-01T00:00:00Z", files=[{"path": "gone.json", "sha256": "0" * 64, "bytes": 1}])
+        rc, res = gate(env, p)
+        rec("a design summary an earlier workflow left behind refuses nothing and is noted",
+            rc == 0 and any("earlier workflow" in n for n in res.get("notes", [])), f"rc={rc} missing={res.get('missing')}")
         vuln = json.dumps([{"ruleId": "CVE-2026-0001", "level": "error", "message": {"text": "rce"},
                             "properties": {"security-severity": "9.8"}, "locations": loc("pyproject.toml", 1)}])
         expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
