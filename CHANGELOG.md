@@ -2,7 +2,9 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.6.0 — 2026-12-22
+
+No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`).
 
 ### Changed
 
@@ -10,6 +12,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **The rule "a Code Hardener scan counts only for exactly the commit it scanned" is loosened in one case.** A scan also counts for a later commit when every commit since then changed nothing but `.conductor/rc-gate.json`. Before, an exception for a Code Hardener finding could never be used: committing it moved `HEAD`, and a new scan gives every finding a new id. `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count. After a refusal `commands/conduct.md` leaves `conductor-state.json` uncommitted and starts no new scan for an exception: either would void it.
 - **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
 - **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
+- **Version 1.5.0 -> 1.6.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ### Fixed
 
@@ -19,6 +22,10 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   where to get the file back. A run dropped on purpose (`/conduct reset`) needs the exception the refusal names
   (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it, and it does not cover a later run. A
   project that never had a run is judged as before, with a note.
+
+### Known limits
+
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags. The fix is a separate change and follows.
 
 ## 1.5.0 — 2026-12-22
 

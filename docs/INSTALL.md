@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **[Claude Code](https://claude.com/claude-code)** — this is a Claude Code plugin.
-- **[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) 0.2.17 or a later 0.2.x** — the required orchestration engine. conductor-dev 1.5.0 declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.17`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
+- **[`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) 0.2.17 or a later 0.2.x** — the required orchestration engine. conductor-dev 1.6.0 declares it in `.claude-plugin/plugin.json` (`dependencies`, `^0.2.17`) and will not load without it; it references kernel agents and skills as `conductor-kernel:<name>`.
 - **POSIX shell + `jq`** — the hooks are bash and use `jq`. Present on macOS and Linux by default (install `jq` if missing).
 - **Python 3** — for the schema-validation and helper scripts (standard library only at runtime). The state-write hook uses `jsonschema` for schema validation when it is installed and otherwise falls back to a jq required-field check. The test suite additionally uses `pyyaml` and `jsonschema`.
 
@@ -44,7 +44,7 @@ claude plugin update conductor-dev@conductor-dev    # per-repo route
 
 then run `/reload-plugins` in any open session.
 
-Read [CHANGELOG.md](../CHANGELOG.md) before upgrading across a minor version: it lists the configuration a release expects you to change. Upgrade `conductor-kernel` and `conductor-dev` together — 1.5.0 needs kernel 0.2.17 or a later 0.2.x (1.4.x needed 0.2.16; 1.3.2 and 1.3.1 needed 0.2.15; 1.3.0 needed 0.2.14 or later; 1.2.x needed 0.2.x).
+Read [CHANGELOG.md](../CHANGELOG.md) before upgrading across a minor version: it lists the configuration a release expects you to change. Upgrade `conductor-kernel` and `conductor-dev` together — 1.6.0 and 1.5.0 need kernel 0.2.17 or a later 0.2.x (1.4.x needed 0.2.16; 1.3.2 and 1.3.1 needed 0.2.15; 1.3.0 needed 0.2.14 or later; 1.2.x needed 0.2.x).
 
 ## Local development
 
