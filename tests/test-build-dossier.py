@@ -566,9 +566,10 @@ for name, one, two, says, never in (
         ("a changed test and a skipped one", {"test_changed_after_red": True}, {"result": "skipped"},
          ["passed, test changed, review not recorded: tests/test_app.py::test_SEC_1", "no passing run of: tests/test_app.py::test_SEC_2", "a person", "make every test"], []),
         ("a changed command and skipped", {"command_changed_after_red": True, "result": "skipped"}, None,
-         ["its test command changed after the first run: tests/test_app.py::test_SEC_1", "no passing run of: tests/test_app.py::test_SEC_1", "make every test"], []),
-        ("a changed test that was killed", {"test_changed_after_red": True, "exit_code": 137}, None,
-         ["no passing run of: tests/test_app.py::test_SEC_1", "make every test"], []),
+         ["its test command changed after the first run: tests/test_app.py::test_SEC_1", "a run of it did not pass or does not count: tests/test_app.py::test_SEC_1", "make every test"], ["no passing run"]),
+        ("a changed test with a second run that was killed", {"test_changed_after_red": True}, {"test": "test_SEC_1", "exit_code": 137},
+         ["passed, test changed, review not recorded: tests/test_app.py::test_SEC_1", "a run of it did not pass or does not count: tests/test_app.py::test_SEC_1",
+          "a person", "make every test"], ["no passing run"]),
         ("a skipped test", {}, {"result": "skipped"}, ["no passing run of: tests/test_app.py::test_SEC_2", "make every test"], ["a person", "test_SEC_1"])):
     q = project("why-" + name.replace(" ", ""), junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
     design(q, "green", fp, SEC_1=("FR-1", "passed"), SEC_2=("FR-1", "passed"))

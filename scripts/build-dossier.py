@@ -655,11 +655,11 @@ def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: P
 
 def rule_tests(model: dict[str, Any]) -> tuple[set[str], set[str]]:
     """Of the tests of design rules: those whose command changed after the first run, and those with a run that did not
-    pass, was killed or was of other code."""
+    pass, was killed, was of other code or is contradicted by a first run on the same code."""
     rules = [(r["test"] if r["test"].startswith(r["file"] + "::") else f"{r['file']}::{r['test']}", r)
              for run in model.get("design", []) if run["run"] == "green" for r in run["rules"]]
     return {t for t, r in rules if r.get("command_changed_after_red")}, \
-        {t for t, r in rules if r["result"] != "passed" or r.get("ended_badly") or r.get("other_code")}
+        {t for t, r in rules if r["result"] != "passed" or r.get("ended_badly") or r.get("other_code") or r.get("contradicted")}
 
 
 def standing(r: dict[str, Any], commands: set[str], stopped: set[str]) -> tuple[str, str]:
@@ -678,7 +678,8 @@ def standing(r: dict[str, Any], commands: set[str], stopped: set[str]) -> tuple[
          "a person looks at what changed in that test since its first run; no record can show that yet"),
         ("its test command changed after the first run", idle & commands,
          "a person looks at what changed in that command since the first run; no record can show that yet"),
-        ("no passing run of", idle - changed - commands | idle & stopped, "make every test for it run and pass")) if names]
+        ("no passing run of", idle - changed - commands, "make every test for it run and pass"),
+        ("a run of it did not pass or does not count", idle & stopped & (changed | commands), "make every test for it run and pass")) if names]
     if parts:
         return "; ".join(has for has, _ in parts), "; ".join(todo for _, todo in parts)
     return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
