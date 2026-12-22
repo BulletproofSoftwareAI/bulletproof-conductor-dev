@@ -1065,6 +1065,12 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("the conductor's .conductor-cache files do not block the tag",
             rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):  # the mark that the kernel leaves when two state files name a run
+            p = make_project(env, f"cachemark{n}", extra={".gitignore": ignore})
+            (p / ".conductor-cache").mkdir()
+            (p / ".conductor-cache/two_runs").write_text("")
+            rc, res = gate(env, p)
+            rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
 
         # ---- a run that exits 0 counts as passed only when it shows a passing test ----
         for label, name, summary, needle in (
@@ -1520,7 +1526,7 @@ def main() -> int:
         rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
         for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
-                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/workflow_last_phase",
+                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
                                    ".conductor-cache/review-budget.lock")):
             expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
                            "review_budget", "from the folder of that run")
