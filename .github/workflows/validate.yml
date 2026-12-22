@@ -168,6 +168,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The docs-only fast path skips jobs for documentation only
         run: python3 tests/test-docs-only-rule.py
+      - name: The loop and the project setup commit only their own files
+        run: python3 tests/test-commit-scope.py
       - name: Dispatch ids resolve and /conduct pre-approves no unscoped shell
         run: python3 tests/test-command-refs.py
       - name: Every ask point in the prompts has a classified unattended behaviour

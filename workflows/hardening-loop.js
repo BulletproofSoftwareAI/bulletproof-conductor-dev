@@ -354,7 +354,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   // Stage ONLY the files repaired this iteration — never `git add -A`/`git add .`, so unrelated work never enters the commit.
   // Same containment filter as the fix dispatch, and `git -C HOST_PATH` so nothing is staged in the workflow's cwd.
   const repaired = entries.map(([file]) => file).filter(isInsideRoot);
-  const gitC = `git -C ${shq(HOST_PATH)}`;
+  const gitC = `git -C ${shq(HOST_PATH)} --literal-pathspecs`; // names, not patterns
   await agent(
     `The repository root is ${HOST_PATH}. Stage ONLY the repaired files and commit there, with the command below — ` +
       `do NOT use "git add -A" or "git add .", and do NOT run git in any other directory. ` +
@@ -362,7 +362,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
       `${RATCHET_DATA_ONLY}\n\n` +
       fence(
         repaired.map((f) => `${gitC} add -- ${shq(f)}`).join(' && ') +
-          ` && ${gitC} commit -m "chore: hardening iteration ${iter} — fix ${actionable.length} actionable findings"`,
+          ` && ${gitC} commit --only -m "chore: hardening iteration ${iter} — fix ${actionable.length} actionable findings" -- ${repaired.map((f) => shq(f)).join(' ')}`, // --only: nothing that is staged already
       ),
     { label: `ratchet:iter${iter}`, phase: 'Fix', agentType: 'conductor-dev:conductor-builder' },
   );

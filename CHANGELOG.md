@@ -37,6 +37,11 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
 - **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
   was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change.
 
+- **The loop and the project setup commit only their own files.** The interactive hardening loop and the first commit of a new
+  project took everything that was uncommitted, new files included. Now each names its files, and every other uncommitted file
+  is listed for the operator and left as it is, staged or not. The hardening workflow's commit no longer takes what was already
+  staged. A repaired file that already had changes of the operator is still committed with them; the interactive loop says so
+  before. The interactive loop and the setup need git 2.25 or later for this.
 - **A CRITICAL finding of a review round counts as open until a later round resolves it.** The gate counted it only once the
   rounds of its review were used up. Its key is `open_item:<phase>:<gate>:<id>`, as for
   the other open items from now on, and the refusal prints it. An exception with the short key `open_item:<id>` keeps working

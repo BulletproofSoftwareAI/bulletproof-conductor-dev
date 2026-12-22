@@ -855,9 +855,9 @@ bash "$CH" GET "/api/v1/scans/$SCAN_ID/findings?status=open" | jq '.data'
    - Each agent receives: file path, array of findings (title, description, line, fix description)
    - Prompt: "Read the file, understand each finding, apply the fix. Do not introduce new issues."
 
-6. **Git checkpoint** before each iteration:
+6. **Git checkpoint** before each iteration: commit only the files the fix agents repaired or created in this iteration. Write one line per file, `:(literal)<path from the repository root>`, to a file outside the repository with the Write tool (`FILE_LIST`): the names come from the scanned repository and never go into a shell command. Before the first fix of the loop, look at `git status --porcelain --untracked-files=all`, name every other uncommitted file to the operator once, and leave them as they are: the commit takes nothing of them, staged or not. When a repaired file already had uncommitted changes then, tell the operator before the commit that it will contain these changes, too.
 ```bash
-git add -A && git commit -m "chore: hardening iteration N — fix K findings"
+git add --pathspec-from-file="FILE_LIST" && git commit --only --pathspec-from-file="FILE_LIST" -m "chore: hardening iteration N — fix K findings"
 ```
 
 7. **Safety rails**:

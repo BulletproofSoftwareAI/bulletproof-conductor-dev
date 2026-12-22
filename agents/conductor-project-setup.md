@@ -1220,10 +1220,9 @@ Once setup is complete:
 
 1. **Update claude_progress.txt** with completion status including BRD extraction results
 
-2. **Commit all changes**:
+2. **Commit the files this setup created**, and no others. Write one line per file, `:(literal)<path from the repository root>`, to a file outside the repository with the Write tool (`FILE_LIST`). Then look at `git status --porcelain --untracked-files=all` and name every other uncommitted file to the user (one that was there before, for example a requirements document or an `.env`), and leave them as they are: the user decides whether they are committed. When you changed a file that already had uncommitted changes, say so before the commit.
 ```bash
-git add -A
-git commit -m "Initial project setup with Effective Harness infrastructure
+git add --pathspec-from-file="FILE_LIST" && git commit --only --pathspec-from-file="FILE_LIST" -m "Initial project setup with Effective Harness infrastructure
 
 - Created directory structure (TODO, COMPLETE, tests, docs, src)
 - Initialized git with comprehensive .gitignore
