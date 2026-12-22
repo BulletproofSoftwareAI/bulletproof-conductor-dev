@@ -13,7 +13,8 @@ Usage
     --seconds S      length of one burst and of the mixed load (default 20)
     --rounds R       how often the whole set runs, each part with new connections (default 1)
     --timeout S      per-request timeout (default 15)
-    --out FILE       also write the JSON result there
+    --out FILE       also write the JSON result there; a run that did not happen writes NOT_RUN there,
+                     so an older PASS never stands in for it
     --allow-remote   allow a host other than loopback (only a test system you own)
 
 Scenario file (JSON)
@@ -27,8 +28,9 @@ Scenario file (JSON)
   on a step that cannot repeat alone (a delete of the id the step before it created). Cover the
   paths that write and the paths that authenticate, not only a health endpoint.
 
-A request fails the check on a 5xx status, a connection error or timeout, or a status outside
-"expect" when that is given. In a burst, a request that took over 3 seconds AND over 50 times the
+A request fails the check on a status outside "expect" (without "expect": any status of 400 or
+above), a connection error, a reply that is not complete within --timeout, or one over 64 MB. Leave
+endless streams out of the scenario and say so in the report. In a burst, a request that took over 3 seconds AND over 50 times the
 burst's median also fails, as "stalled": it was starved, and the next one may hit a lock timeout.
 Other latency is reported for information and never fails the check. Exit codes: 0 no failures, 1 failures, 2 usage, scenario or setup
 error (the check did not run, so it is not a pass). Only the Python standard library is used.
@@ -40,15 +42,20 @@ import argparse
 import collections
 import http.client
 import json
+import os
 import re
+import select
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
 
 STALL_SECONDS, STALL_RATIO = 3.0, 50
+MAX_REPLY = 64 * 1024 * 1024
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 VAR = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -119,14 +126,22 @@ class Client:
         path = self.url.path.rstrip("/") + fill(step["path"], self.variables)
         started = time.monotonic()
         try:
+            # A server may close an idle connection at any time: that is no fault, so look before reuse.
+            if self.conn is not None and (self.conn.sock is None or select.select([self.conn.sock], [], [], 0)[0]):
+                self.close()
             if self.conn is None:
                 self.conn = self._connect()
             self.conn.request(str(step.get("method", "GET")).upper(), path, body, headers)
             reply = self.conn.getresponse()
-            payload = reply.read()
+            payload = bytearray()
+            while chunk := reply.read1(65536):  # a reply that trickles must not outlast the timeout
+                payload += chunk
+                if time.monotonic() - started > self.timeout or len(payload) > MAX_REPLY:
+                    self.close()
+                    return None, "ReplyTooLong", time.monotonic() - started
             if reply.will_close:
                 self.close()
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             self.close()
             return None, type(exc).__name__, time.monotonic() - started
         if step.get("save") and 200 <= reply.status < 300:
@@ -141,7 +156,7 @@ class Client:
 def failure(step, status, error):
     if error:
         return error
-    if status >= 500 or (step.get("expect") and status not in step["expect"]):
+    if (status not in step["expect"]) if step.get("expect") else status >= 400:
         return f"HTTP {status}"
     return None
 
@@ -158,18 +173,14 @@ def run(args, scenario, url):
     def set_up(client):
         for step in scenario.get("setup", []):
             status, error, _ = client.send(step)
-            bad = failure(step, status, error) or (f"HTTP {status}" if status >= 400 else None)
+            bad = failure(step, status, error)
             if bad:
                 problems.append(f"{label(step)}: {bad}")
                 return
 
     # Setup is not the test: a few clients at a time, so a fault here means a wrong scenario.
     for i in range(0, len(clients), 4):
-        batch = [threading.Thread(target=set_up, args=(c,)) for c in clients[i:i + 4]]
-        for t in batch:
-            t.start()
-        for t in batch:
-            t.join()
+        in_threads(set_up, clients[i:i + 4])
     if problems:
         raise ScenarioError(f"setup failed for {len(problems)} client(s), first: {problems[0]}")
 
@@ -188,6 +199,30 @@ def run(args, scenario, url):
             "failures": bad, "failures_by_kind": dict(failures.most_common(20))}
 
 
+def in_threads(work, clients):
+    """Run work(client) for every client at once. A crash in one of them ends the check."""
+    crashes = []
+
+    def guarded(client):
+        try:
+            work(client)
+        except Exception as exc:
+            crashes.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=guarded, args=(c,)) for c in clients]
+    started = []
+    for t in threads:
+        try:
+            t.start()
+            started.append(t)
+        except RuntimeError as exc:
+            crashes.append(f"cannot start a client: {exc}")
+    for t in started:
+        t.join()
+    if crashes:
+        raise ScenarioError(f"{len(crashes)} client(s) crashed, first: {crashes[0]}")
+
+
 def load(clients, name, steps, seconds, failures):
     """Every client repeats the steps for the given time. Returns one row of the result."""
     lock, barrier = threading.Lock(), threading.Barrier(len(clients))
@@ -196,7 +231,7 @@ def load(clients, name, steps, seconds, failures):
     def work(client):
         client.close()
         bad, times = collections.Counter(), []
-        barrier.wait()
+        barrier.wait(timeout=60)
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             for step in steps:
@@ -209,11 +244,7 @@ def load(clients, name, steps, seconds, failures):
             counts.update(bad)
             latencies.extend(times)
 
-    threads = [threading.Thread(target=work, args=(c,)) for c in clients]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    in_threads(work, clients)
     if not latencies:
         raise ScenarioError(f"{name} sent no request, so the check proves nothing")
     latencies.sort()
@@ -229,6 +260,24 @@ def load(clients, name, steps, seconds, failures):
     failures.update(counts)
     return {"part": name, "requests": len(latencies), "failures": sum(counts.values()),
             "latency_ms": {"p50": pct(0.5), "p99": pct(0.99), "max": pct(1.0)}}
+
+
+def commit_here():
+    done = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def save(path, result):
+    """Replace the evidence file in one step; a symlink there is replaced, never followed."""
+    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".concurrency-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(result, indent=2) + "\n")
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except OSError:
+        os.unlink(temporary)
+        raise
 
 
 def main(argv=None):
@@ -251,15 +300,18 @@ def main(argv=None):
             raise ScenarioError("--base-url must be an http(s) URL")
         if url.hostname not in LOOPBACK and not args.allow_remote:
             raise ScenarioError(f"{url.hostname} is not a loopback address; --allow-remote is for a test system you own")
-        result = run(args, load_scenario(args.scenario), url)
-        text = json.dumps(result, indent=2)
+        result = {**run(args, load_scenario(args.scenario), url), "commit": commit_here(), "scenario": args.scenario}
         if args.out:
-            with open(args.out, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            save(args.out, result)
     except (ScenarioError, OSError, ValueError) as exc:
         print(f"concurrency-check: NOT RUN: {exc}", file=sys.stderr)
+        if args.out:
+            try:
+                save(args.out, {"check": "concurrency", "verdict": "NOT_RUN", "reason": str(exc)})
+            except OSError as err:
+                print(f"concurrency-check: cannot write {args.out}: {err}", file=sys.stderr)
         return 2
-    print(text)
+    print(json.dumps(result, indent=2))
     return 1 if result["failures"] else 0
 
 

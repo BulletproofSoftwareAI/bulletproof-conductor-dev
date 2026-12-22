@@ -9,6 +9,7 @@ DEV_ROOT=<dir> runs the suite against another checkout (the negative control).
 Usage: python3 tests/test-scope-guard.py      Exit 0 = all pass.
 """
 
+import datetime
 import glob
 import http.server
 import json
@@ -64,12 +65,22 @@ FULL = ["The API answers 95% of requests in under 200 ms.", "p99 latency stays b
         "Support 500 concurrent users", "At least 50 requests per second", "Largest Contentful Paint: LCP under 2.5 s",
         "200 users at the same time can check out", "Search results appear within 2 seconds",
         "Memory usage stays under 512 MB", "The import handles 10,000 rows per minute", "Run a load test before release",
+        "No request may fail under a load of 500 concurrent users", "No more than 2 seconds of latency per search",
+        "Search must not take longer than 2 seconds", "A page load must not exceed 3 seconds", "Process 100 orders per second",
+        "The API sustains 200 req/s", "The system supports 10,000 users", "The report opens in two seconds",
+        "The batch import must finish within 2 minutes", "After acquiring a lock, checkout completes within 2 seconds",
+        "Reports are ready within 5 seconds", "Results appear within 2 seconds, even after the session expires",
+        "Supports many concurrent users with no performance degradation", "LCP under 2.5 s; no load balancer required.",
+        "The healthcare portal returns patient search results within 2 seconds.",
+        "After the user starts a search, results appear within 2 seconds.", "Process 200 writes/sec", "Ingest 50 MB/s",
+        "Target concurrency of 500", "Keep JS bundle under 250 KB", "Keep memory under 256 MB",
         "Scale to 1 million records", "Response time of the list page is acceptable", "SLA: 99.9%"]
 SHORT = ["`GET /healthz` returns 200, answering within 2 seconds, once the app is ready to serve requests.",
          "Running it starts the app in the foreground, ready within 30 seconds.",
          "After 5 failed logins within 15 minutes the account is locked and unlocks 900 seconds later.",
          "A password shorter than 10 characters returns 400.", "Sessions expire within 3600 seconds.",
-         "There is no performance target for this release.", "Users can export their expenses as CSV."]
+         "There is no performance target for this release.", "Load testing is out of scope.", "Limit each address to 10 requests per minute.",
+         "Health checks must complete within 200 ms.", "Allow at most 5 login attempts per minute.", "Users can export their expenses as CSV."]
 for text in FULL:
     check(mode(text) == "full", f"full: {text}")
 for text in SHORT:
@@ -84,7 +95,11 @@ check(out.get("mode") == "full" and out["targets"][0]["id"].startswith("PRD.md:"
       "a target the extraction missed is found in the PRD", out)
 write("outside.md", "p99 under 5 ms")
 tracker = write("q/BRD-tracker.json", {"brd_source": "../outside.md", "requirements": [{"id": "R1", "description": "Log in."}]})
-check(load(script("scope-guard.py", "decide", "--tracker", tracker).stdout).get("read") == ["tracker"], "brd_source outside the project is not read")
+out = load(script("scope-guard.py", "decide", "--tracker", tracker).stdout)
+check(out.get("read") == ["tracker"] and out.get("mode") == "full", "brd_source outside the project is not read, and unread means full", out)
+prd = write("h/PRD.md", "# App\n## Performance\nThe API answers within 200 ms.\n")
+check(load(script("scope-guard.py", "decide", "--tracker", "none", "--prd", prd).stdout).get("mode") == "full", "a target right under its heading is found")
+check(script("scope-guard.py", "decide", "--tracker", write("e/BRD-tracker.json", {"requirements": []})).returncode == 2, "an empty tracker decides nothing: exit 2")
 done = script("scope-guard.py", "decide", "--tracker", os.path.join(WORK, "none.json"))
 check(done.returncode == 2 and "full performance phase" in done.stderr, "nothing to read: exit 2, run the full phase", done.stderr)
 
@@ -94,7 +109,7 @@ with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
 
 
 def hook(event):
-    target = event["tool_name"] if event["hook_event_name"] == "PreToolUse" else event["agent_type"]
+    target = event["agent_type"] if event["hook_event_name"] == "SubagentStop" else event["tool_name"]
     for group in HOOKS.get(event["hook_event_name"], []):
         if not re.search(f"^(?:{group.get('matcher', '.*')})$", target):
             continue
@@ -119,6 +134,9 @@ write("proj/BRD-tracker.json", {"requirements": [{"id": "R1", "description": "Us
 result = dispatch("conductor-performance", "Load test it", P)
 check(result.get("permissionDecision") == "deny" and "Do not skip the check" in result["permissionDecisionReason"]
       and "concurrency-check.py" in result["permissionDecisionReason"], "no target: the full phase is denied and the short test demanded", result)
+write("proj/docs/security/ciso.md", "SEC-4: verify the rate limit")
+check(dispatch("conductor-performance", "FINDING: SEC-4 docs/security/ciso.md\nVerify it.", P) == ALLOWED, "a named security finding keeps its reviewer")
+check(dispatch("conductor-performance", "FINDING: SEC-9 docs/security/ciso.md", P).get("permissionDecision") == "deny", "a finding the report does not name does not")
 write("proj/conductor-state.json", {"performance_scope": {"mode": "full", "source": "requirements"}})
 check(dispatch("conductor-performance", "x", P).get("permissionDecision") == "deny", "the state cannot claim a target the requirements lack")
 write("proj/conductor-state.json", {"performance_scope": {"mode": "full", "source": "operator", "reason": "load test it"}})
@@ -140,6 +158,13 @@ CASES = [
     (HEAD + "SPECS: TODO/05..09-*.md\nHANDOFF: docs/handoffs/x.md", False, "a range of specs"),
     (HEAD + "SPECS: TODO/05-a.md", False, "no handoff file"),
     (HEAD + "SPECS: TODO/05-a.md\nHANDOFF: ../../x.md", False, "a handoff outside the project"),
+    (HEAD + "SPECS: TODO/05-a.md\nHANDOFF: README.md", False, "an ordinary file as handoff"),
+    (HEAD + "SPECS: none, A.md, B.md, C.md\nHANDOFF: docs/handoffs/x.md", False, "none mixed with specs"),
+    (HEAD + "SPECS: TODO/05-a.md, TODO/06-b, TODO/07-c\nHANDOFF: docs/handoffs/x.md", False, "specs without their suffix"),
+    (HEAD + "SPECS: none\nHANDOFF: docs/handoffs/x.md\nBuild TODO/05-a.md TODO/06-b.md TODO/07-c.md", False, "none, with specs in the body"),
+    ("**SPECS**: TODO/05-a.md\n**HANDOFF**: docs/handoffs/x.md", True, "a colon outside the bold"),
+    ("**MODE:** plan-only\nPlan it", True, "bold plan-only"),
+    ('{"mode": "plan-only", "task": "x"}', True, "the JSON form in the builder's own instructions"),
 ]
 for prompt, ok, name in CASES:
     result = dispatch("conductor-builder", prompt, P)
@@ -147,15 +172,87 @@ for prompt, ok, name in CASES:
 check(dispatch("conductor-builder", "fix the typo", os.path.join(WORK, "bare")) == ALLOWED, "outside a workflow a builder needs no chunk lines")
 check(dispatch("conductor-architect", "x", P) == ALLOWED, "other agents are untouched")
 
-log = write("agent.jsonl", json.dumps({"type": "user", "message": {"content": CASES[0][0]}}) + "\n")
+for name, state in (("finished", {"workflow_status": "completed"}), ("another session's", {"run_mode": {"session_id": "x"}})):
+    write("proj/conductor-state.json", state)
+    check(dispatch("conductor-builder", "fix the typo", P) == ALLOWED, f"a {name} workflow restricts nothing")
+write("proj/conductor-state.json", {"workflow_status": "in_progress"})
+
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+log = write("agent.jsonl", json.dumps({"type": "user", "timestamp": now, "message": {"content": CASES[0][0]}}) + "\n")
 stop = {"hook_event_name": "SubagentStop", "agent_type": "conductor-dev:conductor-builder", "agent_transcript_path": log, "cwd": P,
         "stop_hook_active": False}
 result = hook(stop)
 check(result.get("decision") == "block" and "docs/handoffs/05-06.md" in result["reason"], "a builder cannot finish without its handoff", result)
-check(hook({**stop, "stop_hook_active": True}) == ALLOWED, "it is asked once, never in a loop")
+check(hook({**stop, "stop_hook_active": True}).get("decision") == "block", "nor by stopping a second time")
+back = {"hook_event_name": "PostToolUse", "tool_name": "Agent", "cwd": P, "tool_input": {
+    "subagent_type": "conductor-dev:conductor-builder", "prompt": CASES[0][0], "run_in_background": False}}
+check("INCOMPLETE CHUNK" in hook(back).get("reason", ""), "a builder that returned without it left an incomplete chunk")
+handoff = write("proj/docs/handoffs/05-06.md", "old")
+os.utime(handoff, (1, 1))
+check(hook(stop).get("decision") == "block", "an old file is no handoff")
+os.unlink(handoff)
+os.symlink(write("outside.md", "p99 under 5 ms"), handoff)
+check(hook(stop).get("decision") == "block", "a symlink is no handoff")
+os.unlink(handoff)
 write("proj/docs/handoffs/05-06.md", "done")
+check(hook(back) == ALLOWED, "with it, the chunk is accepted")
 check(hook(stop) == ALLOWED, "with the handoff file it finishes")
 check(hook({**stop, "agent_type": "conductor-dev:conductor-qa"}).get("decision") is None, "other agents finish as before")
+
+# The performance step cannot disappear: phase exit, evidence, stale evidence
+G = os.path.join(WORK, "git")
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", G, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], capture_output=True, text=True).stdout.strip()
+
+
+write("git/app.py", "a = 1\n")
+write("git/BRD-tracker.json", {"requirements": [{"id": "R1", "description": "Users can log in."}]})
+git("init", "-q")
+git("add", "app.py")
+git("commit", "-qm", "one")
+FIRST = git("rev-parse", "HEAD")
+
+
+def exit_state(scope, number=4, tier="STANDARD", **extra):
+    state = {"workflow_status": "in_progress", "tier": tier, "current_phase": {"number": number}, **extra}
+    path = write("git/conductor-state.json", {**state, **({"performance_scope": scope} if scope is not None else {})})
+    return hook({"hook_event_name": "PostToolUse", "tool_name": "Write", "cwd": G, "tool_input": {"file_path": path}})
+
+
+def scope(**check_fields):
+    return {"mode": "concurrency-check", "source": "requirements", "check": check_fields}
+
+
+PASSED = scope(status="pass", evidence="docs/c.json")
+write("git/docs/c.json", {"check": "concurrency", "verdict": "PASS", "clients": 50, "seconds_per_part": 20.0, "commit": FIRST})
+check(exit_state(PASSED) == ALLOWED, "phase exit: a pass on the current code is accepted")
+for name, value in (("nothing recorded", None), ("decided but never run", scope()), ("failed", scope(status="fail", evidence="docs/c.json")),
+                    ("not run", scope(status="not_run", reason="no time")), ("a pass without evidence", scope(status="pass")),
+                    ("evidence that does not exist", scope(status="pass", evidence="docs/none.json")),
+                    ("not applicable without a reason", scope(status="not_applicable"))):
+    check("PERFORMANCE CHECK OPEN" in exit_state(value).get("reason", ""), f"phase exit blocked: {name}")
+check(exit_state(scope(status="not_applicable", reason="a library without concurrent callers")) == ALLOWED, "phase exit: not applicable, with a reason")
+check(exit_state(None, number=3) == ALLOWED, "still in phase 3: nothing is asked yet")
+check(exit_state(None, tier="MINOR") == ALLOWED, "MINOR has no performance step")
+write("git/docs/c.json", {"check": "concurrency", "verdict": "PASS", "clients": 2, "seconds_per_part": 0.01, "commit": FIRST})
+check("shortened run" in exit_state(PASSED).get("reason", ""), "phase exit blocked: a run with 2 clients is not the check")
+write("git/docs/c.json", {"check": "concurrency", "verdict": "NOT_RUN"})
+check("not a passing" in exit_state(PASSED).get("reason", ""), "phase exit blocked: the evidence says NOT_RUN")
+write("git/docs/c.json", {"check": "concurrency", "verdict": "PASS", "clients": 50, "seconds_per_part": 20.0, "commit": FIRST})
+write("git/docs/notes.md", "x")
+git("add", "docs")
+git("commit", "-qm", "docs")
+check(exit_state(PASSED) == ALLOWED, "documents changed after the check do not make it stale")
+write("git/app.py", "a = 2\n")
+git("commit", "-qam", "two")
+check("app.py changed after it" in exit_state(PASSED).get("reason", ""), "phase exit blocked: the code changed after the check")
+write("git/PRD.md", "# App\nIt answers within 200 ms.\n")
+check(dispatch("conductor-performance", "run", G) == ALLOWED, "a target that only PRD.md states allows the full phase")
+os.unlink(os.path.join(G, "PRD.md"))
+write("git/BRD-tracker.json", {"requirements": [{"id": "R1", "description": "p95 under 200 ms"}]})
+check("full phase is due" in exit_state(PASSED).get("reason", ""), "phase exit blocked: a target needs the full phase, not the short test")
 
 # 3. The concurrency check -----------------------------------------------------------------------
 class App(http.server.BaseHTTPRequestHandler):
@@ -177,6 +274,16 @@ class App(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/drip":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b"1\r\nx\r\n")
+                    time.sleep(0.2)
+            except OSError:
+                return None
         if self.path == "/login":
             return self.reply(200, b'{"token": "t1"}')
         if self.headers.get("Authorization") != "Bearer t1":
@@ -193,6 +300,9 @@ class App(http.server.BaseHTTPRequestHandler):
 
 
 class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        """A client that hangs up is part of the test."""
+
     request_queue_size = 256
     daemon_threads = True
 
@@ -224,6 +334,23 @@ App.fault = "starve"
 done = concurrency()
 check(done.returncode == 1 and any("stalled" in k for k in load(done.stdout).get("failures_by_kind", {})), "a starved request is found before it becomes an error", done.stdout)
 App.fault = "none"
+rejected = write("rejected.json", {"steps": [{"method": "POST", "path": "/items"}]})
+check(concurrency(rejected).returncode == 1, "a service that rejects every client does not pass, even without `expect`")
+drip = write("drip.json", {"steps": [{"method": "POST", "path": "/drip"}]})
+started = time.monotonic()
+done = concurrency(drip, URL, "--timeout", "1")
+check(done.returncode == 1 and "ReplyTooLong" in done.stdout and time.monotonic() - started < 30, "an endless reply ends at the timeout and fails", done.stdout or done.stderr)
+evidence = os.path.join(WORK, "result.json")
+done = concurrency(write("bad.json", {"steps": []}), URL, "--out", evidence)
+with open(evidence, encoding="utf-8") as fh:
+    check(done.returncode == 2 and json.load(fh)["verdict"] == "NOT_RUN", "a run that did not happen replaces the older evidence")
+os.unlink(evidence)
+os.symlink(write("victim.txt", "keep"), evidence)
+concurrency(scenario, URL, "--out", evidence)
+with open(os.path.join(WORK, "victim.txt"), encoding="utf-8") as fh:
+    check(fh.read() == "keep" and not os.path.islink(evidence), "the evidence file is never written through a symlink")
+crash = write("crash.json", {"steps": [{"path": "/items", "json": {}, "headers": {"X-A": "line\nbreak"}, "expect": [200]}]})
+check(concurrency(crash).returncode != 0, "a client that cannot send its request never counts as a pass")
 for name, bad, url in (("setup fails", {**SCENARIO, "setup": [{"method": "POST", "path": "/items"}]}, URL), ("no steps", {"steps": []}, URL),
                        ("nothing listens", SCENARIO, "http://127.0.0.1:1"), ("not loopback", SCENARIO, "http://example.com")):
     done = concurrency(write("bad.json", bad), url)
@@ -238,9 +365,9 @@ def text(*parts):
 
 conductor = " ".join(text("agents", "conductor.md").split())
 for phrase in ("scripts/scope-guard.py decide", "scripts/concurrency-check.py --base-url", "Exit 2 means the check did not run",
-               "it is never a pass", "do not call the software load-tested", "`HANDOFF: docs/handoffs/05.md`"):
+               "it is never a pass", "The phase cannot be left without it", "do not call the software load-tested", "`HANDOFF: docs/handoffs/05.md`"):
     check(phrase in conductor, f"conductor prompt: {phrase}")
-check("A hook does not let you finish without it" in text("agents", "conductor-builder.md"), "builder prompt: handoff file")
+check("A hook sends you back while it is missing" in text("agents", "conductor-builder.md"), "builder prompt: handoff file")
 command = text("commands", "conduct.md")
 check("### 2.10 Waiting for Agents (No Polling)" in command, "the synced canonical block carries the no-polling rule")
 agents = glob.glob(os.path.join(ROOT, "agents", "*.md"))

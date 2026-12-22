@@ -727,7 +727,7 @@ Before ending ANY conductor session:
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
 10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per chunk of one TODO spec, two at most. The prompt has the lines `SPECS: TODO/05-example.md` (or `SPECS: none` for a fix of listed findings) and `HANDOFF: docs/handoffs/05.md`; give the next builder the previous handoff file, not a summary. A hook refuses a dispatch without them
+11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per chunk of one TODO spec, two at most. The prompt has the lines `SPECS: TODO/05-example.md` (or `SPECS: none` for a fix of listed findings) and `HANDOFF: docs/handoffs/05.md`; give the next builder the previous handoff file, not a summary. A hook refuses a dispatch without them. A builder that returns without its handoff file has not finished its chunk
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
@@ -738,15 +738,17 @@ Before ending ANY conductor session:
 15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
-**Performance, sized to the requirements (step 13a).** Run `python3 <conductor-dev>/scripts/scope-guard.py decide` in the project and record the result in `conductor-state.json.performance_scope` (`mode`, `source`, `targets`).
+**Performance, sized to the requirements (step 13a).** Run `python3 <conductor-dev>/scripts/scope-guard.py decide` in the project and record the result in `conductor-state.json.performance_scope` (`mode`, `source`, `targets`). When the tracker's `brd_source` does not name the requirements document, pass `--prd FILE` and record that path as `prd`.
 
 - **`full`** (a requirement states a load, latency, throughput, concurrency, page-speed or size target, or exit code 2): launch `conductor-performance` against those targets.
 - **`concurrency-check`** (no requirement does): do not launch it. Run one short test yourself, in the foreground:
   1. Write `docs/performance/concurrency-scenario.json` (format: the header of `scripts/concurrency-check.py`). Cover every endpoint that writes and the ones that authenticate; add the reads that touch the same data.
-  2. Start the service from the release candidate with empty test data, then run `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json` with a Bash `timeout` of 600000. It uses 50 clients and takes 20 seconds per endpoint. For more than 20 endpoints, split the scenario into several files.
-  3. Exit 0 is a pass. Exit 1 (a 5xx, a connection error, an unexpected status or a starved request) is a HIGH finding for the builder, with a regression test; after the fix run the same check again. Exit 2 means the check did not run: fix the scenario; it is never a pass.
+  2. Start the service from the release candidate with empty test data, then run `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json` with a Bash `timeout` of 600000. It uses 50 clients and takes 20 seconds per endpoint. For more than 20 endpoints, split the scenario into several files, each with its own `--out` file, and list all of them as evidence.
+  3. Exit 0 is a pass. Exit 1 (an error status, a connection error, an unexpected status or a starved request) is a HIGH finding for the builder, with a regression test; after the fix run the same check again. Exit 2 means the check did not run: fix the scenario; it is never a pass.
   4. Record `performance_scope.check` {`status`: `pass` | `fail` | `not_run` | `not_applicable`, `evidence`, `commit`, `reason`}. `not_applicable` is only for software that serves no concurrent callers (a library, a single-user command), with the reason.
 - An intermittent fault can pass a short test. Say so in the report; do not call the software load-tested.
+- The phase cannot be left without it: at STANDARD and above a hook answers every state write past phase 3 with a block until the check has passed on the current code (product files changed after it make it out of date) or `not_applicable` has a reason.
+- To verify a **security** finding about load (rate limits, DoS), dispatch `conductor-performance` with the line `FINDING: <id> <report file that names it>`; that is not the full phase.
 - Only the operator can ask for the full phase without a stated target: record `{"mode": "full", "source": "operator", "reason": "<their words>"}`.
 
 ### Phase 3.5: Content Accuracy & Honesty Verification

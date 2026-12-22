@@ -1182,7 +1182,7 @@
           "type": "object",
           "properties": {
             "status": {"type": "string", "enum": ["pass", "fail", "not_run", "not_applicable"]},
-            "evidence": {"type": ["string", "null"]},
+            "evidence": {"type": ["string", "array", "null"], "items": {"type": "string"}},
             "commit": {"type": ["string", "null"]},
             "reason": {"type": ["string", "null"]}
           },

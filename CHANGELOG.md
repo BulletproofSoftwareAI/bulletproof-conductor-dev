@@ -8,8 +8,8 @@ Needs the conductor-kernel release that adds `hooks/scripts/efficiency-guard.sh`
 
 ### Added
 
-- **Performance work sized to the requirements (MC-6).** `scripts/scope-guard.py decide` reads the requirements. With a stated performance target the full `conductor-performance` phase runs as before. Without one, the conductor runs `scripts/concurrency-check.py`: 50 clients hit each endpoint alone and then all mixed, and any 5xx, connection error, unexpected status or starved request fails it. A hook refuses the full phase without a target. The check itself is never dropped; `performance_scope` in the state records it.
-- **Small builder chunks with handoff files (MC-2).** A code-writing `conductor-builder` dispatch names at most two specs (`SPECS:`) and a handoff file (`HANDOFF:`), enforced by a hook; the builder cannot finish before the file exists.
+- **Performance work sized to the requirements (MC-6).** `scripts/scope-guard.py decide` reads the requirements. With a stated performance target the full `conductor-performance` phase runs as before. Without one, the conductor runs `scripts/concurrency-check.py`: 50 clients hit each endpoint alone and then all mixed, and any 5xx, connection error, unexpected status or starved request fails it. A hook refuses the full phase without a target, except to verify a named security finding. The check cannot be dropped silently: at STANDARD and above, a hook answers every state write past phase 3 with a block until `performance_scope` in the state shows a pass on the current code, with evidence, or a reason why it does not apply. A workflow already past phase 3 is asked for this check after the upgrade.
+- **Small builder chunks with handoff files (MC-2).** A code-writing `conductor-builder` dispatch names at most two specs (`SPECS:`) and a handoff file (`HANDOFF:`), enforced by a hook. A builder is sent back while the file is missing, and a chunk that still returns without it is reported as incomplete.
 
 ### Changed
 
