@@ -152,7 +152,8 @@ DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has t
         "First commit everything still owed, then run the three commands of Phase 4 step 5b again on the final commit",
         "never delete `.conductor/runs/`",
         "then add every `dropped` finding again",
-        "delete `review-budget.lock`, `round-findings.json` and `escalation-*.txt` in `.conductor-cache/`",
+        "names something to be reviewed that the PRE-RELEASE critic has not seen",
+        "delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself in `.conductor-cache/`",
         "then run the gate's **Candidate scan**",
     ],
     ("conductor-architect.md", "3.2.1 Interface Level and Security and Failure Modes"): [
@@ -178,12 +179,14 @@ for (name, heading), sentences in DESIGN.items():
     check(not gone, f"{name}: '{heading or 'anywhere'}' carries the design gate's steps", f"missing: {gone}")
 
 with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
-    conduct = re.sub(r"\s+", " ", f.read().split("<!-- END_CANONICAL -->\n")[-1])
+    conduct = re.sub(r"\s+", " ", f.read())
 check(NEW_FILE in conduct and WHY in conduct and "in a new test file" in conduct,
       "conduct.md: a finding's test goes into a new file, with the reason, also for the fix agents")
 
 check("at most two rounds, after each fix running the three commands of Phase 4 step 5b (`agents/conductor.md`), "
-      "then re-running the candidate scan and then the gate" in conduct and "`design` → " in conduct
+      "then re-running the candidate scan and then the gate" in conduct
+      and "a changed test they name for review goes to `conductor-kernel:critic` before the gate" in conduct
+      and "delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself" in conduct and "`design` → " in conduct
       and "`*.tampered-*`" in conduct,
       "conduct.md: a fix after a refused release gate is judged by the design gate again, and set-aside records may go")
 DESIGN_FIRST = "`record-run.py design --green`, `record` and `gate --gate pre_release`"
