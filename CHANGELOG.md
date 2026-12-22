@@ -25,7 +25,7 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
 
 ### Known limits
 
-- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags. The fix is a separate change and follows.
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags, or of an earlier one when only `.conductor/rc-gate.json` changed since. The fix is a separate change and follows.
 
 ## 1.5.0 — 2026-12-22
 

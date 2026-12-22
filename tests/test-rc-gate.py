@@ -679,11 +679,12 @@ def main() -> int:
             FakeCodeHardener.findings = [{"id": "h1", "severity": "critical", "scanner": "trivy"}]
             crit = gate(env, p, ch_env)[1]
             FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
-            secret = gate(env, p, ch_env)[1]
+            by_gitleaks = gate(env, p, ch_env)[1]
             FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            advice = {name: f"commit only {conf}" in x and "do not scan again" in x for name, x in (
+                ("text", text), ("JSON", str(res.get("missing"))), ("CRITICAL", str(crit.get("missing"))), ("gitleaks", str(by_gitleaks.get("missing"))))}
             rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again, also as JSON, for a CRITICAL finding and for a secret",
-                all(f"commit only {conf}" in x and "do not scan again" in x for x in (text, str(res.get("missing")), str(crit.get("missing")), str(secret.get("missing"))))
-                and [m["item"] for m in secret.get("missing", [])] == ["secret_findings"], f"{text[-900:]} {secret.get('missing')}")
+                all(advice.values()) and [m["item"] for m in by_gitleaks.get("missing", [])] == ["secret_findings"], f"has the advice: {advice}")
             state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
             (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
             put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
@@ -1450,7 +1451,7 @@ def main() -> int:
             {"finding": leak_key, "reason": "one"}, {"finding": leak_key, "reason": "two"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
         rec("two secrets that share a key are not waived by listing it twice",
-            rc == 1 and {"config", "secret_findings"} <= {m.get("item") for m in res.get("missing", [])}, f"rc={rc} {res.get('missing')}")
+            rc == 1 and {"config", "secret_findings"} <= {m.get("item") for m in res.get("missing", [])}, f"rc={rc} items={[m.get('item') for m in res.get('missing', [])]}")
         sast = json.dumps([{"ruleId": "demo.os-system", "level": "error", "message": {"text": "x"},
                             "locations": loc("app.py", 2)}])
         expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",

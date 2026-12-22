@@ -641,13 +641,13 @@ def real_gitleaks(base, exe):
     before = commit(repo, "b.txt", "b\n")
     commit(repo, conf, '{"exceptions": []}\n')
     r = repo.scan("gitleaks", None, exe, since=before)
-    rec("since a commit: a clean exceptions file, and the token of an older commit is not read", r["ran"] and r["findings"]["total"] == 0, r)
+    rec("since a commit: a clean exceptions file, and the token of an older commit is not read", r["ran"] and r["findings"]["total"] == 0, f"ran={r['ran']}, {(r.get('findings') or {}).get('total')} findings")
     leak = commit(repo, conf, json.dumps({"exceptions": [], "note": token}) + "\n")
     commit(repo, conf, '{"exceptions": []}\n')
     r = repo.scan("gitleaks", None, exe, since=before)
     hits = g.sarif_findings(repo.root / r["report"], "gitleaks", None, content=repo.gate.flagged_text) if r["ran"] else []
     rec("since a commit: a secret in one version of the exceptions file is found, also when the next one has it no more",
-        len(hits) == 1 and conf in hits[0]["key"] and leak in hits[0]["key"] and token not in json.dumps([r, hits]), (r, hits))
+        len(hits) == 1 and conf in hits[0]["key"] and leak in hits[0]["key"] and token not in json.dumps([r, hits]), f"{len(hits)} findings; the value is shown: {token in json.dumps([r, hits])}")
     # The merge of a branch that has the token: one finding, and an exception for it is enough.
     repo = Repo(base, {"a.txt": "a\n"})
     repo.git("checkout", "-qb", "side")
