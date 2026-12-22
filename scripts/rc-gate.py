@@ -56,7 +56,7 @@ Optional project settings, .conductor/rc-gate.json:
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
-SIGHUP), with an empty HOME and empty npm config. The project's dependencies
+SIGHUP, and on SIGQUIT), with an empty HOME and empty npm config. The project's dependencies
 are installed fresh into that checkout from its committed lockfile (npm ci,
 pnpm install --frozen-lockfile, yarn install --immutable, uv sync --locked,
 poetry install, pinned requirements), never taken from the operator's .venv/,
@@ -448,8 +448,9 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
     The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
     only when `secrets` is true, so the project's tests, build and scanners never see them. A `project`
     process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, with HOME and
-    npm's config replaced by PROJECT_HOME, plus `env`. It gets a process group of its own, and a time limit or
-    a signal to the gate ends the whole group: a scanner's or test's own children would run on otherwise."""
+    npm's config replaced by PROJECT_HOME, plus `env`. It gets a session of its own, without a terminal, and a
+    time limit or a signal that main() catches ends its process group: its own children would run on otherwise. A
+    child in a session of its own is not reached, and nothing is when the gate itself gets SIGKILL."""
     if project:
         full_env = {k: v for k, v in os.environ.items() if k in PROJECT_ENV or k.startswith("LC_")}
         full_env.update(PROJECT_HOME)
@@ -2158,13 +2159,13 @@ class Gate:
             elif tool == "trivy":
                 why, notes = trivy_unproven(out, tracked, self.work)
                 if why:
-                    why += f" (trivy {run([exe, 'version'], self.work, timeout=60, project=True)[1].split(chr(10))[0][:40]})"
+                    why += f" (trivy {run([exe, 'version'], own, timeout=60, project=True)[1].split(chr(10))[0][:40]})"
             else:
                 why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
                     why += "; in a partial clone, run git fetch --refetch --no-filter first"
                 if why:
-                    why += f" (gitleaks {run([exe, 'version'], self.work, timeout=60, project=True)[1].strip()[:40]})"
+                    why += f" (gitleaks {run([exe, 'version'], own, timeout=60, project=True)[1].strip()[:40]})"
         except OSError as exc:
             name = str(exc.filename or "no name given").replace(f"{self.work}{os.sep}", "")
             why = f"a file could not be read ({exc.strerror}: {name}); did a test change it?"
@@ -3213,8 +3214,8 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
                    unknown_is_critical: bool = True) -> list[dict[str, Any]]:
     """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL and whether its
     severity was unknown (see CRITICAL_SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
-    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit)` returns the flagged source lines
-    for the key's content hash; without it, or when it has none, the result's snippet, else its message, is
+    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit[, most])` returns the flagged source
+    lines, for the key's content hash and for "text", the hash of all of them; without it, or when it has none, the result's snippet, else its message, is
     hashed."""
     data = read_json(path) if path.is_file() else None
     out: list[dict[str, Any]] = []
@@ -3260,7 +3261,7 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
                 known, critical = True, critical or stated == "CRITICAL"
             unknown = not known and unknown_is_critical
             out.append({"key": key, "critical": critical or unknown, "unknown": unknown,
-                        "text": hashlib.sha256(whole.encode("utf-8", "surrogateescape")).hexdigest() if whole else None})
+                        "text": hashlib.sha256(whole.encode("utf-8", "surrogateescape")).hexdigest() if whole is not None else None})
     return out
 
 
@@ -3787,9 +3788,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
         return 2
     gate = Gate(root, args.version)
-    # SIGTERM, SIGINT and SIGHUP end the run through the finally below, so the fresh checkout and its worktree
+    # SIGTERM, SIGINT, SIGHUP and SIGQUIT end the run through the finally below, so the fresh checkout and its worktree
     # registration are removed (a running child is killed by subprocess first); nothing is tagged.
-    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None), getattr(signal, "SIGQUIT", None)) if s is not None]
     for s in caught:
         signal.signal(s, _interrupted)
     try:

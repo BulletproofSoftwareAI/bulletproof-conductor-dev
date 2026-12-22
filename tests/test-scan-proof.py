@@ -376,24 +376,28 @@ def long_secrets(base):
     hits = g.sarif_findings(report, "gitleaks", None, content=repo.gate.flagged_text)
     rec("merge: long secrets that differ after line 50 are not copies", hits[0]["key"].split("#")[1] == hits[1]["key"].split("#")[1]
         and g.without_merge_copies(hits, {two: {one}}) == hits, hits)
+    blank = g.sarif_findings(report, "gitleaks", None, content=lambda *a: "")
+    rec("merge: a copy whose flagged lines are blank is a copy", g.without_merge_copies(blank, {two: {one}}) == blank[:1], blank)
 
 
 def process_cases():
     """A time limit or a signal ends what a project process started, not only the process itself."""
     def stopped(d):
         time.sleep(0.5)
+        if not (d / "child").is_file():
+            return False
         state = subprocess.run(["ps", "-o", "stat=", "-p", (d / "child").read_text().strip()], capture_output=True, text=True).stdout.strip()
         return not state or state.startswith("Z")
     argv = ["bash", "-c", "echo hello; sleep 60 & echo $! > child; wait"]
     g.PROJECT_HOME.clear()
     g.PROJECT_HOME.update({"PATH": os.environ["PATH"]})
     with tempfile.TemporaryDirectory() as d:
-        rc, out = g.run(argv, Path(d), timeout=2, project=True)
-        rec("run: at the time limit the output is kept", rc is None and out.startswith("hello\n") and "timed out after 2s" in out, (rc, out))
+        rc, out = g.run(argv, Path(d), timeout=4, project=True)
+        rec("run: at the time limit the output is kept", rc is None and out.startswith("hello\n") and "timed out after 4s" in out, (rc, out))
         rec("run: at the time limit a grandchild ends too", stopped(Path(d)))
     with tempfile.TemporaryDirectory() as d:
         before = signal.signal(signal.SIGALRM, g._interrupted)
-        signal.setitimer(signal.ITIMER_REAL, 2)
+        signal.setitimer(signal.ITIMER_REAL, 4)
         try:
             g.run(argv, Path(d), timeout=50, project=True)
             ended = False

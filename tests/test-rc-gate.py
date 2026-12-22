@@ -2279,32 +2279,41 @@ def main() -> int:
         else:
             print(f"SKIP: real Yarn 1 or node is not installed (yarn --version: {yver!r}); the Yarn 1 file:/link: and "
                   "workspace-root runs were not exercised")
-        # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
-        p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({
-            "test_command": ["python3", "-c", "import time; time.sleep(60)"]})})
-        (env.fakebin / "control.json").write_text("{}")
-        proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
-                                env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        checkout = None
+        # A signal during the test run: the checkout and its worktree registration are removed, nothing is tagged, and
+        # what the tests started ends too.
+        import signal as _signal
         import time as _time
-        for _ in range(300):
-            lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
-                     if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
-            if lines and (Path(lines[0]) / "app.py").is_file():
-                checkout = Path(lines[0])
-                break
-            _time.sleep(0.1)
-        _time.sleep(0.5)
-        proc.terminate()
-        try:
-            proc.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-        left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
-        rec("SIGTERM during the test run: exit 143, the checkout and its worktree registration are removed",
-            checkout is not None and proc.returncode == 143 and left == 1 and not checkout.parent.exists()
-            and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+        for sig in (_signal.SIGTERM, _signal.SIGQUIT):
+            child = env.base / f"child-{sig.name}"
+            p = make_project(env, sig.name.lower(), extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", "import subprocess, time; c = subprocess.Popen(['sleep', '120']); "
+                                 f"open({str(child)!r}, 'w').write(str(c.pid)); time.sleep(60)"]})})
+            (env.fakebin / "control.json").write_text("{}")
+            proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                                    env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            checkout = None
+            for _ in range(300):
+                lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
+                         if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
+                if lines and child.is_file() and child.read_text():
+                    checkout = Path(lines[0])
+                    break
+                _time.sleep(0.1)
+            proc.send_signal(sig)
+            try:
+                proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+            rec(f"{sig.name} during the test run: exit {128 + sig}, the checkout and its worktree registration are removed",
+                checkout is not None and proc.returncode == 128 + sig and left == 1 and not checkout.parent.exists()
+                and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+            _time.sleep(0.5)
+            state = subprocess.run(["ps", "-o", "stat=", "-p", child.read_text() if child.is_file() else "0"],
+                                   capture_output=True, text=True).stdout.strip()
+            rec(f"{sig.name} during the test run: a process that the tests started ends too",
+                child.is_file() and (not state or state.startswith("Z")), f"state={state!r}")
         # Review budget: only what the review budget writes closes an item.
         p = make_project(env, "rbresolvedstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
