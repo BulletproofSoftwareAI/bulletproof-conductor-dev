@@ -33,6 +33,11 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 
 ### Fixed
 
+- **The release candidate gate no longer passes a run whose state file is gone.** Without `conductor-state.json` its review
+  budget check found no open finding, so an open one did not stop the tag. Now the gate reads `workflow-state.json` when the
+  first is missing, as the kernel does, and refuses when neither is there but the project shows a Conductor run. The refusal
+  names the way to put the file back. A run dropped on purpose (`/conduct reset`) needs the exception `run_state:missing` with a
+  reason in `.conductor/rc-gate.json`; the tag shows it. A project that never had a run is judged as before.
 - **A time limit in the release candidate gate ends the child processes too.** Tests, build and scanners each run in a session of their own, and a time limit or a signal to the gate (SIGTERM, SIGINT, SIGHUP, now also SIGQUIT) ends the whole process group. Before, a scanner's own child processes (`semgrep-core`) ran on after the limit. A test that opens `/dev/tty` finds no terminal any more, as in CI. SIGKILL to the gate does not reach them.
 - **Clearer refusals from the scans.** A scan over its time limit names the limit and `CONDUCTOR_RC_SCAN_TIMEOUT`, a file that cannot be read is named, a refusal of `trivy` gives its version, and `gate-result.json` has semgrep's limit for one rule also when the scan fails.
 - **Long lists no longer stop the tag.** The tag message lists at most 50 files of a kind and gives the number of the others, which are in `gate-result.json`; git reads the message from standard input, so its length is not limited by the system.

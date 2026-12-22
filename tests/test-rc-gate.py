@@ -1309,6 +1309,61 @@ def main() -> int:
             (p / "conductor-state.json").write_text(state_text if isinstance(state_text, str)
                                                     else json.dumps(state_text))
             expect_refused(env, label, p, item, needle)
+        # Which run this is: conductor-state.json, else workflow-state.json, as the kernel reads it.
+        blocked = {"review_budget": {"open_items": [{"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}
+
+        def stateless(name: str, **kw) -> Path:
+            """A project that never had a state file."""
+            p = make_project(env, name, **kw)
+            git(env, p, "rm", "-q", "--cached", "conductor-state.json")
+            (p / "conductor-state.json").unlink()
+            git(env, p, "commit", "-q", "--amend", "-m", "no state")
+            return p
+        p = make_project(env, "wsblocks", state=blocked)
+        git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+        git(env, p, "commit", "-qm", "other state file")
+        expect_refused(env, "an open finding that only workflow-state.json holds", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = stateless("wsbroken", extra={"workflow-state.json": "{"})
+        expect_refused(env, "a truncated workflow-state.json", p, "review_budget", "workflow-state.json is present but is not a readable")
+        p = make_project(env, "statebom", state=blocked)
+        (p / "conductor-state.json").write_bytes(b"\xef\xbb\xbf" + (p / "conductor-state.json").read_bytes())
+        expect_refused(env, "a state file with a byte order mark is read", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = make_project(env, "statelink")
+        (p / "conductor-state.json").unlink()
+        (p / "conductor-state.json").symlink_to("nowhere.json")
+        expect_refused(env, "a state file that is a dead link", p, "review_budget", "conductor-state.json is present but is not a readable")
+        # No state file: a problem where the repository shows a run, none where there was never one.
+        p = make_project(env, "stategone")
+        last = git(env, p, "rev-parse", "HEAD").strip()
+        (p / "conductor-state.json").unlink()
+        expect_refused(env, "a deleted state file", p, "review_budget", f"git checkout {last[:12]} -- conductor-state.json")
+        git(env, p, "commit", "-qam", "reset")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", f"git checkout {last[:12]} -- conductor-state.json")
+        git(env, p, "checkout", last[:12], "--", "conductor-state.json")
+        rc, res = gate(env, p)
+        rec("the command the refusal names lifts it", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
+                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")):
+            expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
+                           "review_budget", "in the folder of the run")
+        p = stateless("neverrun", extra={".conductor/rc-gate.json": "{}\n", ".conductor/checks.json": "{}\n", "BRD-tracker.json": "{}\n",
+                                         ".conductor/change-log.jsonl": "{}\n", ".conductor/runs/lint.json": "{}\n"})
+        rc, res = gate(env, p)
+        rec("a project that uses only the gate needs no state file", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # A run dropped on purpose (/conduct reset) has no state to put back: a committed reason, shown on the tag.
+        config = {".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": "run_state:missing", "reason": "run dropped with reset"}]})}
+        p = make_project(env, "stateexcepted", extra=config)
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "reset")
+        rc, res = gate(env, p)
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("a run dropped on purpose is released with the reason on the tag",
+            rc == 0 and "run_state:missing: run dropped with reset" in msg, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+        p = make_project(env, "exceptedbroken", extra=config)
+        (p / "conductor-state.json").write_text("{")
+        expect_refused(env, "that exception does not cover a state file that is there", p, "review_budget", "not a readable JSON object")
+        p = make_project(env, "exceptedblocked", extra=config, state=blocked)
+        expect_refused(env, "nor an open finding", p, "review_budget", "open item Y (HIGH) blocks the run")
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})
