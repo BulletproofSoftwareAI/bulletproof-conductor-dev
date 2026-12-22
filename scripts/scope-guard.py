@@ -6,7 +6,8 @@
         "full" when a requirement states a performance target (load, latency, throughput,
         concurrency, percentiles, web vitals, bundle size, a time limit on an operation, or any
         requirement recorded with category "performance"). A limit on start-up, readiness or a
-        health endpoint, an expiry or a lockout is not a performance target. In doubt: "full".
+        health endpoint, an expiry or a lockout is not a performance target. Any other
+        stated duration is one, and in doubt the answer is "full".
         Without --prd, the tracker's brd_source is read too; one that cannot be read means "full".
         Exit 0; 2 when neither a tracker nor a PRD can be read (run the full phase then).
   hook  Claude Code hook. Acts only in a session with an unfinished workflow. Always exits 0.
@@ -28,22 +29,25 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 MAX_SPECS = 2
 MIN_CLIENTS, MIN_SECONDS = 50, 20  # the defaults of concurrency-check.py
 MAX_BYTES = 4 * 1024 * 1024
 FINISHED = {"completed", "complete", "released", "failed", "cancelled", "stopped"}
-NUMBER = r"(?:\d[\d,.]*|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|sixty|half a|a|an)"
-UNIT = r"(?:ms|msecs?|milliseconds?|s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?)"
+NUMBER = r"(?:\d[\d,.]*|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|sixty|half a)"
+UNIT = r"(?:ms|msecs?|milli-?seconds?|s|secs?|seconds?|min|mins|minutes?)"
 # Words that only make sense for load, speed or size.
 STRONG = re.compile(
-    r"\bp(?:50|75|90|95|99)(?:\.\d+)?\b|\bpercentile|\b(?:rps|qps|tps|iops)\b|\bthroughput\b|\blatenc(?:y|ies)\b"
+    r"\bp(?:50|75|90|95|99)(?:\.\d+)?\b|\bpercentile|\b(?:rps|qps|tps|iops)\b|\bthroughput\b"
+    r"|\blatenc(?:y|ies)\b(?=.*(?:\d|\btarget|\bbudget|\brequire|\blow|\bminim))|(?:\d.*|\b(?:low|minimal|minimum|reduced?)\s+(?:\w+\s+)?)\blatenc(?:y|ies)\b"
     r"|\bresponse[- ]times?\b"
     r"|\b(?:concurrent|simultaneous|parallel)(?:ly)?\s+(?:\w+\s+)?(?:users?|clients?|requests?|connections?|sessions?|"
     r"writers?|readers?|uploads?|logins?|visitors?|customers?)\b"
@@ -54,21 +58,30 @@ STRONG = re.compile(
     r"|\b(?:load|stress|soak|spike|performance|scalability|capacity)[- ]test|\bperformance\s+(?:target|budget|goal|requirement)"
     r"|\bconcurrency\s+(?:of|target|level)\b|\b\d[\d,.]*\s*[kmg]i?b(?:its?)?(?:/s|ps)\b"
     r"|\bbundle\b.{0,40}\b\d+\s*[km]i?b\b|\b(?:memory|ram|heap)\b.{0,30}\b\d+\s*[mg]i?b\b"
-    r"|\blighthouse\b|\bcore web vitals\b|\b(?:LCP|INP|CLS|TTFB|FID|TTI)\b|\bbundle size\b|\bSL[AO]s?\b|\bapdex\b"
+    r"|\bcpu\b.{0,30}\b\d+\s*(?:%|percent|cores?)|\b(?:peak|maximum|max|expected)\s+(?:load|traffic|users)\b"
+    r"|\blighthouse\b|\bcore web vitals\b|(?-i:\b(?:LCP|INP|CLS|TTFB|FID|TTI)\b)|\bbundle size\b|\bSL[AO]s?\b|\bapdex\b"
     r"|\b(?:memory|cpu|ram)\s+(?:usage|use|footprint|consumption|budget|limit)\b|\bscal(?:e|es|able)\s+to\b", re.I)
 RATE = re.compile(r"\b\d[\d,.]*\s*[km]?\s+(?:\w+\s+)?\w+\s*(?:per|/|each|every|a)\s*(?:second|sec|s|minute|min|hour|h)\b", re.I)
-TIMED = re.compile(
-    rf"\b(?:within|under|below|less than|at most|no more than|(?:no|not)(?: \w+)? (?:longer|more) than|not exceed|"
-    rf"never exceeds?|faster than|in|max(?:imum)?(?: of)?)\s+(?:\w+\s+){{0,2}}?{NUMBER}\s*{UNIT}\b"
-    rf"|[<≤]=?\s*\d[\d,.]*\s*{UNIT}\b|\b\d[\d,.]*\s*(?:ms|msecs?|milliseconds?)\b", re.I)
+DURATION = rf"\b{NUMBER}[\s-]*{UNIT}\b"
+LIMIT = r"(?:within|under|below|less than|at most|no more than|no longer than|not exceed|faster than|in|than)"
+TIMED = re.compile(rf"{DURATION}|\b{LIMIT}\s+an?\s+(?:second|minute)\b|\bsub-?(?:second|minute)\b"
+                   rf"|\b{LIMIT}\s+(?:\w+\s+){{0,2}}?(?:{NUMBER}|an?)\s*(?:h|hrs?|hours?)\b", re.I)
+# Durations that are no speed: a window or an interval. They are taken out before the search.
+WINDOW = re.compile(rf"\b(?:(?:in|over|from|for|of|during|across|within)\s+)?the\s+(?:last|past|previous|next)\s+{NUMBER}[\s-]*\w+"
+                    rf"|\b(?:last|past|previous)\s+{NUMBER}[\s-]*{UNIT}\b|\bevery\s+{NUMBER}[\s-]*\w+", re.I)
 # A limit on start-up, readiness or a health endpoint: read for the whole sentence.
 SERVICE = r"(?:app|application|server|service|container|process|daemon|system|api|it)"
-START_UP = re.compile(rf"\bhealth(?:z|y|[- ]?checks?)?\b|\breadiness\b|\bstart(?:s|ed|ing)?\s+(?:up\s+)?(?:the\s+)?{SERVICE}\b"
-                      rf"|\b{SERVICE}\s+(?:\w+\s+)?(?:starts?|started|boots?|is ready|becomes ready)\b|\bstart-?up\b|\bshut ?down\b|^ready\b", re.I)
-# A time or rate that is a rule, not a speed: read only for the clause that holds the number.
-RULE = re.compile(r"\bexpir\w*|\block(?:ed|out|s)\b|\bunlock\w*|\btime-?out\b|\brate[- ]?limit\w*|\bthrottl\w*|\bretr(?:y|ies)\b|\bttl\b"
-                  r"|\bfailed\b|\battempts?\b|\bvalid for\b|\bcool-?down\b|\bretention\b|\b(?:last|past|previous|next)\b|\blogged out\b"
+START_UP = re.compile(rf"\bhealth[- ]?(?:checks?|endpoints?|probes?|status)\b|/healthz?\b|\breadiness\b|\bstart-?up\b|\bshut ?down\b|^ready\b"
+                      rf"|\bstart(?:s|ed|ing)?\s+(?:up\s+)?(?:the\s+)?{SERVICE}\b"
+                      rf"|\b{SERVICE}\s+(?:\w+\s+)?(?:starts?|started|boots?|is ready|becomes ready)\s*(?:up\b|within\b|in\b|after\b|and\b|[.,;]|$)", re.I)
+# A time or rate that is a rule: read only for the clause that holds the number.
+RULE = re.compile(r"\bexpir\w*|\block(?:ed|s)?[- ]?out\b|\blocked\b|\bunlock\w*|\btime-?outs?\b|\btimes?\s+out\b|\brate[- ]?limit\w*|\bthrottl\w*"
+                  r"|\bretr(?:y|ies)\b|\bttl\b|\bfailed\s+(?:\w+\s+)?(?:logins?|attempts?|passwords?|sign-?ins?|tries)\b"
+                  r"|\b(?:login|sign-?in|password)\s+attempts?\b|\battempts?\b|\bvalid\s+for\b|\bcool-?down\b|\blogged\s+out\b"
                   r"|\blimit(?:s|ed)?\s+(?:\w+\s+){0,4}to\b|\bper\s+(?:ip|user|account|client|address|key)\b", re.I)
+# ... unless the clause says how fast something is done.
+DONE_IN = re.compile(rf"\b(?:complet|return|render|load|respond|open|finish|appear|answer|display|show|process|import|export|search)\w*\b.{{0,40}}\b"
+                     rf"(?:within|under|below|in|less than|at most|no more than|faster than)\s+(?:{NUMBER}|an?)[\s-]*{UNIT}\b", re.I)
 MEASURE = r"(?:performance|latency|throughput|load|speed|scalability|response[- ]time)"
 NO_TARGET = re.compile(rf"\b(?:no|without|not an?|not any)\s+(?:\w+\s+){{0,3}}?{MEASURE}[\s-]+(?:\w+\s+)?(?:targets?|requirements?|goals?|tests?|"
                        rf"testing|budgets?|numbers?|SLOs?)\b|\b{MEASURE}\b.{{0,40}}\b(?:out of scope|not required|not needed)\b", re.I)
@@ -76,9 +89,9 @@ NO_TARGET = re.compile(rf"\b(?:no|without|not an?|not any)\s+(?:\w+\s+){{0,3}}?{
 
 def target_in(text, category=""):
     """Why this requirement states a performance target, or None. In doubt it does."""
-    text = " ".join(str(text).split())
+    text = " ".join(str(text).replace("|", " ").split())  # a label and its value are two cells of one row
     declined = False
-    for sentence in re.split(r"(?<=[.;!?])\s+|\|", text):
+    for sentence in re.split(r"(?<=[.;!?])\s+", text):
         if NO_TARGET.search(sentence) and not re.search(r"\d", sentence):
             declined = True
             continue
@@ -88,9 +101,9 @@ def target_in(text, category=""):
         if START_UP.search(sentence):
             declined = True
             continue
-        for clause in re.split(r",(?!\d)", sentence):
+        for clause in re.split(r",(?!\d)", WINDOW.sub(" ", sentence)):
             found = TIMED.search(clause) or RATE.search(clause)
-            if found and not RULE.search(clause):
+            if found and (DONE_IN.search(clause) or not RULE.search(clause)):
                 return found.group(0)
     return "category performance" if category.strip().lower() == "performance" and not declined else None
 
@@ -125,11 +138,14 @@ def decide(tracker_path, prd_path=None):
             if why:
                 targets.append({"id": str(item.get("id", "?")), "because": why})
         source = tracker.get("brd_source")
-        if not prd_path and isinstance(source, str) and re.fullmatch(r"\S+\.(?:md|markdown|txt)", source.strip()):
+        if not prd_path and isinstance(source, str) and source.strip().lower() not in ("", "none", "n/a"):
             prd_path = inside(os.path.dirname(os.path.abspath(tracker_path)), source.strip())
-            if not prd_path:
-                targets.append({"id": "brd_source", "because": "the requirements document cannot be read"})
-    if prd_path and os.path.isfile(prd_path):
+            if not prd_path or not re.search(r"\.(?:md|markdown|txt|rst|adoc)$", prd_path, re.I):
+                targets.append({"id": "brd_source", "because": f"{source.strip()[:80]} cannot be read as text"})
+                prd_path = None
+    if prd_path and not os.path.isfile(prd_path):
+        targets.append({"id": "prd", "because": f"{prd_path} cannot be read"})
+    elif prd_path:
         read.append("prd")
         # Item by item, without headings: a limit and the thing it limits are often on two lines.
         text, line = read_text(prd_path), 1
@@ -162,16 +178,19 @@ def deny(reason):
                                    "permissionDecisionReason": reason}}
 
 
-def active_state(event):
-    """(project directory, state) of this session's unfinished workflow, or (None, None)."""
-    path = upward(event.get("cwd"), "conductor-state.json")
-    if not path:
-        return None, None
+def read_state(path):
     try:
         state = json.loads(read_text(path))
     except (OSError, ValueError):
-        return None, None
-    if not isinstance(state, dict) or state.get("workflow_complete") is True:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def active_state(event):
+    """(project directory, state) of this session's unfinished workflow, or (None, None)."""
+    path = upward(event.get("cwd"), "conductor-state.json")
+    state = read_state(path) if path else None
+    if state is None or state.get("workflow_complete") is True:
         return None, None
     if str(state.get("workflow_status") or "").lower() in FINISHED:
         return None, None
@@ -180,9 +199,24 @@ def active_state(event):
     return (os.path.dirname(path), state) if not owner or owner == event.get("session_id") else (None, None)
 
 
+def private_file(event, name):
+    """A path in a directory that only this user can write, or None."""
+    owner = os.getuid() if hasattr(os, "getuid") else 0
+    folder = os.path.join(tempfile.gettempdir(), f"conductor-scope-{owner}")
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or stat.S_IMODE(info.st_mode) & 0o077:
+        return None
+    return os.path.join(folder, re.sub(r"[^\w-]", "", f"{event.get('session_id', '')}-{name}")[:120])
+
+
 def field(prompt, name):
-    m = re.search(rf"(?m)^[ \t>*_-]*{name}[*_`]*:[ \t*_`]*(\S.*?)[ \t]*$", prompt)
-    return m.group(1).strip("`*_ ") if m else None
+    """The value after `name:`, on its line or as the bullets below it, without markdown marks."""
+    m = re.search(rf"(?m)^[ \t>*_-]*{name}[*_`]*:[ \t*_`]*(.*(?:\n[ \t]*[-*][ \t]+(?!\w+:).*)*)", prompt)
+    return " ".join(re.sub(r"(?m)^[ \t]*[-*][ \t]+|[`*]", " ", m.group(1)).split()).strip("_ ") or None if m else None
 
 
 def decide_for(root, state):
@@ -190,8 +224,8 @@ def decide_for(root, state):
     scope = state.get("performance_scope")
     named = scope.get("prd") if isinstance(scope, dict) else None
     tracker = os.path.join(root, "BRD-tracker.json")
-    if isinstance(named, str) and inside(root, named):
-        return decide(tracker, inside(root, named))
+    if isinstance(named, str) and named:
+        return decide(tracker, inside(root, named) or named)
     decision = decide(tracker)
     if (not decision or "prd" not in decision["read"]) and inside(root, "PRD.md"):
         return decide(tracker, inside(root, "PRD.md"))
@@ -199,7 +233,10 @@ def decide_for(root, state):
 
 
 def is_plan(prompt):
-    return (field(prompt, "MODE") or "").lower().startswith("plan-only") or re.search(r'"mode"\s*:\s*"plan-only"', prompt) is not None
+    mode = field(prompt, "MODE")
+    if mode:
+        return mode.lower().startswith("plan-only")
+    return re.search(r'(?m)^\s*\{?\s*"mode"\s*:\s*"plan-only"', prompt) is not None
 
 
 def check_performance(root, state, prompt):
@@ -207,9 +244,9 @@ def check_performance(root, state, prompt):
     if isinstance(scope, dict) and scope.get("mode") == "full" and scope.get("source") == "operator":
         return None
     # A security finding that is about load (rate limits, DoS) keeps its reviewer.
-    finding = re.fullmatch(r"(\S+)\s+(\S+)", field(prompt, "FINDING") or "")
+    finding = re.fullmatch(r"([A-Za-z][\w-]*\d[\w-]*)\s+(\S+)", field(prompt, "FINDING") or "")
     source = inside(root, finding.group(2)) if finding else None
-    if source and finding.group(1) in read_text(source):
+    if source and re.search(rf"(?<![\w-]){re.escape(finding.group(1))}(?![\w-])", read_text(source)):
         return None
     decision = decide_for(root, state)
     if not decision or decision["mode"] == "full":
@@ -233,19 +270,32 @@ def handoff_name(prompt):
     return words[0] if words and re.fullmatch(r"docs/handoffs/[\w-][\w.-]*\.md", words[0]) else None
 
 
-def check_builder(prompt):
+def check_builder(event, root, prompt):
     if is_plan(prompt):
         return None
+    marker = private_file(event, "incomplete")
+    if marker and os.path.isfile(marker):
+        name, since = read_text(marker).split("\n")[:2]
+        if name != handoff_name(prompt) and not fresh_file(root, name, float(since)):
+            return deny(f"INCOMPLETE CHUNK: the last builder returned without writing {name}. First dispatch a fresh builder "
+                        f"with `HANDOFF: {name}` for the same specs, or write that file yourself with what is done and "
+                        "what remains.")
+        os.unlink(marker)
     specs, handoff = field(prompt, "SPECS"), field(prompt, "HANDOFF")
     if not specs or not handoff:
         return deny(f"SMALL CHUNKS: a builder dispatch that writes code names its specs and its handoff file. {FORM}")
-    names = [n for n in re.split(r"[,\s]+", re.sub(r"\s*\(.*$", "", specs)) if n]
-    if [n.lower() for n in names] == ["none"]:
+    names = [n for n in re.split(r"[,\s]+", re.sub(r"\([^()]*\)", " ", specs)) if n and n != "and"]
+    if re.match(r"none\b(?!\s*,)", specs, re.I) and not any(n.endswith(".md") for n in names):
         named = set(re.findall(r"\bTODO/[\w.-]+\.md\b", prompt))
         if len(named) > MAX_SPECS:
             return deny(f"SMALL CHUNKS: `SPECS: none` is for a fix, but the prompt names {len(named)} specs. {FORM}")
-    elif len(names) > MAX_SPECS or not all(re.fullmatch(r"[\w./-]+\.md", n) and ".." not in n for n in names):
+    elif not names or len(names) > MAX_SPECS or not all(re.fullmatch(r"[\w./-]+\.md", n) and ".." not in n for n in names):
         return deny(f"SMALL CHUNKS: list each spec file by name, at most {MAX_SPECS} for one builder. {FORM}")
+    orders = [n for line in prompt.splitlines() if re.search(r"\b(?:implement|build|complete|code)\b", line, re.I)
+              and not re.search(r"\b(?:not|never|later|next|don't|already|other)\b", line, re.I)
+              for n in re.findall(r"\bTODO/[\w.-]+\.md\b", line)]
+    if len(set(orders) | {n for n in names if n.startswith("TODO/")}) > MAX_SPECS:
+        return deny(f"SMALL CHUNKS: the prompt orders more specs than SPECS lists. {FORM}")
     if not handoff_name(prompt):
         return deny(f"SMALL CHUNKS: HANDOFF must be a .md file under docs/handoffs/. {FORM}")
     return None
@@ -282,42 +332,80 @@ def dispatch_of(path):
 
 
 def check_handoff(event, root):
-    """Blocks every stop without a handoff. Claude Code itself ends a row of eight blocked stops."""
+    """Sends the builder back up to three times; check_returned_builder deals with what is left."""
     if not event.get("agent_transcript_path"):
         return None
     prompt, started = dispatch_of(event["agent_transcript_path"])
     name = handoff_name(prompt)
     if not name or is_plan(prompt) or fresh_file(root, name, started - 1):
         return None
+    counter = private_file(event, f"stops-{event.get('agent_id', '')}")
+    asked = len(read_text(counter)) if counter and os.path.isfile(counter) else 0
+    if asked >= 3:
+        return None
+    if counter:
+        with open(counter, "a", encoding="ascii") as fh:
+            fh.write(".")
     return {"decision": "block", "reason": f"Write the handoff file {name} (a regular file, in this run) before you finish: "
             "what is done, files changed, checks run and their result, checks not run, decisions, what remains. Commit it."}
 
 
 def check_returned_builder(event, root):
     """After a foreground builder: a chunk without its handoff is not finished."""
-    given = event.get("tool_input") or {}
+    given, answer = event.get("tool_input") or {}, event.get("tool_response")
+    answer = answer if isinstance(answer, dict) else {}
     name = handoff_name(str(given.get("prompt") or ""))
-    if given.get("run_in_background") is not False or not name or fresh_file(root, name, 0):
+    if not name or is_plan(str(given.get("prompt"))) or given.get("run_in_background") is True or answer.get("status") == "async_launched":
         return None
-    return {"decision": "block", "reason": f"INCOMPLETE CHUNK: the builder returned without {name}. Do not mark its specs as "
-            "implemented and do not start the next chunk: dispatch a fresh builder for the same SPECS and HANDOFF."}
+    since, transcript = 0.0, str(event.get("transcript_path") or "")
+    if re.fullmatch(r"[\w-]+", str(answer.get("agentId") or "")) and transcript.endswith(".jsonl"):
+        log = os.path.join(transcript[:-len(".jsonl")], "subagents", f"agent-{answer['agentId']}.jsonl")
+        since = dispatch_of(log)[1] - 1 if os.path.isfile(log) else 0.0
+    if fresh_file(root, name, since):
+        return None
+    marker = private_file(event, "incomplete")
+    if marker:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(f"{name}\n{since}\n")
+    return {"decision": "block", "reason": f"INCOMPLETE CHUNK: the builder returned without writing {name}. Do not mark its "
+            "specs as implemented and do not start the next chunk: dispatch a fresh builder for the same SPECS and HANDOFF."}
 
 
 # -- the check cannot disappear --------------------------------------------------------------
 
-NOT_PRODUCT = re.compile(r"^(?:docs|TODO|COMPLETE|tests?|\.conductor[\w-]*)/|\.md$|^(?:conductor-state|BRD-tracker|feature_list)\.json$|"
-                         r"^claude_progress\.txt$|(?:^|/)test_[^/]*$")
+NOT_PRODUCT = re.compile(
+    r"^(?:docs|TODO|COMPLETE|\.github|\.gitlab|\.conductor[\w-]*)/|(?:^|/)(?:tests?|__tests__|spec|e2e)/|\.(?:md|txt|rst)$|(?:^|/)LICENSE[^/]*$"
+    r"|(?:^|/)test_[^/]*$|[._-](?:test|spec)\.\w+$|(?:^|/)openapi\.(?:ya?ml|json)$|(?:^|/)\.gitlab-ci\.yml$"
+    r"|^(?:conductor-state|workflow-state|BRD-tracker|feature_list)\.json$|^\.git(?:ignore|attributes)$")
 
 
 def changed_since(root, commit):
-    """Product files changed after the commit, or None when git cannot say."""
+    """Product files that commits after this one changed, or None when git cannot say. What is not
+    committed yet (a data file the service writes, for one) counts once it is committed."""
     if not re.fullmatch(r"[\da-f]+", str(commit or "")) or len(commit) < 7:
         return None
-    done = subprocess.run(["git", "-C", root, "diff", "--name-only", commit], capture_output=True, text=True, check=False,
-                          timeout=8)
+    done = subprocess.run(["git", "-C", root, "diff", "--name-only", "--relative", commit, "HEAD", "--", "."],
+                          capture_output=True, text=True, check=False, timeout=8)
     if done.returncode != 0:
         return None
     return [f for f in done.stdout.splitlines() if not NOT_PRODUCT.search(f)]
+
+
+def at_least(value, least):
+    return isinstance(value, (int, float)) and value >= least
+
+
+def digest(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def gated(state):
+    """The tier and domain rules of hooks/scripts/post-state-write.sh: unknown means enforced."""
+    governance = state.get("governance")
+    tier = state.get("tier") or (governance.get("conductor_tier") if isinstance(governance, dict) else None)
+    domain = "".join(str(state.get("domain") or "").lower().split())
+    return tier not in ("TRIVIAL", "MINOR") and domain not in ("soc", "clue", "clue-soc")
 
 
 def open_performance(root, state):
@@ -325,12 +413,16 @@ def open_performance(root, state):
     scope = state.get("performance_scope")
     if not isinstance(scope, dict) or scope.get("mode") not in ("full", "concurrency-check"):
         return "performance_scope is not recorded"
-    if scope["mode"] == "concurrency-check":
-        decision = decide_for(root, state)
-        if decision and decision["mode"] == "full":
-            return f"a requirement states a performance target ({decision['targets'][0]['because']}), so the full phase is due"
+    decision = decide_for(root, state)
+    target = "no tracker or PRD can be read" if not decision else (
+        decision["targets"][0]["because"] if decision["mode"] == "full" else None)
+    full = scope["mode"] == "full"
+    if not full and target:
+        return f"there is a performance target or no way to rule one out ({target}), so the full phase is due"
+    if full and not target and scope.get("source") != "operator":
+        return "mode is full, but no requirement states a target and no operator asked for it: the short check is due"
     check = scope.get("check") if isinstance(scope.get("check"), dict) else {}
-    if check.get("status") == "not_applicable":
+    if check.get("status") == "not_applicable" and not full:
         return None if len(str(check.get("reason") or "").strip()) >= 15 else "not_applicable needs its reason"
     if check.get("status") != "pass":
         return f"performance_scope.check.status is {check.get('status') or 'missing'}"
@@ -342,33 +434,45 @@ def open_performance(root, state):
         path = inside(root, str(name))
         if not path:
             return f"evidence {name} does not exist in the project"
-        if scope["mode"] == "full":
-            continue
-        try:
-            result = json.loads(read_text(path))
-        except ValueError:
-            result = None
-        if not isinstance(result, dict) or result.get("check") != "concurrency" or result.get("verdict") != "PASS":
-            return f"{name} is not a passing concurrency-check result"
-        if (result.get("clients") or 0) < MIN_CLIENTS or (result.get("seconds_per_part") or 0) < MIN_SECONDS:
-            return f"{name} is a shortened run (at least {MIN_CLIENTS} clients and {MIN_SECONDS} s for each part)"
-        changed = changed_since(root, result.get("commit"))
+        commit = check.get("commit")
+        if full:
+            if not os.path.relpath(path, os.path.realpath(root)).startswith(os.path.join("docs", "performance") + os.sep):
+                return f"{name} is no performance report (docs/performance/)"
+        else:
+            try:
+                result = json.loads(read_text(path))
+            except ValueError:
+                result = None
+            if not isinstance(result, dict) or result.get("check") != "concurrency" or result.get("verdict") != "PASS":
+                return f"{name} is not a passing concurrency-check result"
+            if not (at_least(result.get("clients"), MIN_CLIENTS) and at_least(result.get("seconds_per_part"), MIN_SECONDS)
+                    and at_least(result.get("requests"), 1) and result.get("failures") == 0):
+                return f"{name} is a shortened run (at least {MIN_CLIENTS} clients and {MIN_SECONDS} s for each part)"
+            commit, scenario = result.get("commit"), inside(root, str(result.get("scenario") or ""))
+            if not scenario or digest(scenario) != result.get("scenario_sha256"):
+                return f"the scenario of {name} is missing or was changed after the run"
+        changed = changed_since(root, commit)
         if changed is None:
-            return f"{name} names no commit of this repository"
+            return f"{name}: no commit of this repository is recorded for it"
         if changed:
             return f"{name} is out of date: {', '.join(changed[:3])} changed after it"
     return None
 
 
 def check_phase_exit(event):
-    path = str((event.get("tool_input") or {}).get("file_path") or "")
-    if os.path.basename(path) != "conductor-state.json":
+    """After any write of the state file, the one that completes the workflow included."""
+    given = event.get("tool_input") or {}
+    if event.get("tool_name") == "Bash":
+        path = upward(event.get("cwd"), "conductor-state.json") if "conductor-state" in str(given.get("command")) else None
+    else:
+        path = os.path.join(event.get("cwd") or ".", str(given.get("file_path") or ""))
+    if not path or os.path.basename(path) != "conductor-state.json":
         return None
-    root, state = active_state({**event, "cwd": os.path.dirname(os.path.join(event.get("cwd") or ".", path))})
-    if not root or str(state.get("tier") or "").upper() not in ("STANDARD", "MAJOR", "CRITICAL"):
+    root, state = os.path.dirname(path), read_state(path)
+    if state is None or not gated(state):
         return None
     phase = state.get("current_phase")
-    number = re.match(r"\d+(?:\.\d+)?", str(phase.get("number") if isinstance(phase, dict) else phase))
+    number = re.search(r"\d+(?:\.\d+)?", str(phase.get("number") if isinstance(phase, dict) else phase))
     if not number or float(number.group(0)) <= 3:
         return None
     why = open_performance(root, state)
@@ -378,7 +482,7 @@ def check_phase_exit(event):
 
 def hook(event):
     name, tool = event.get("hook_event_name"), event.get("tool_name")
-    if name == "PostToolUse" and tool in ("Write", "Edit", "MultiEdit"):
+    if name == "PostToolUse" and tool in ("Write", "Edit", "MultiEdit", "Bash"):
         return check_phase_exit(event)
     root, state = active_state(event)
     if not root:
@@ -390,7 +494,7 @@ def hook(event):
         return None
     kind, prompt = str(given.get("subagent_type") or ""), str(given.get("prompt") or "")
     if kind == "conductor-dev:conductor-builder":
-        return check_returned_builder(event, root) if name == "PostToolUse" else check_builder(prompt)
+        return check_returned_builder(event, root) if name == "PostToolUse" else check_builder(event, root, prompt)
     if kind == "conductor-dev:conductor-performance" and name == "PreToolUse":
         return check_performance(root, state, prompt)
     return None

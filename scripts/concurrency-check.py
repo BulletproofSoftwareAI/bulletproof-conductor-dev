@@ -28,11 +28,12 @@ Scenario file (JSON)
   on a step that cannot repeat alone (a delete of the id the step before it created). Cover the
   paths that write and the paths that authenticate, not only a health endpoint.
 
-A request fails the check on a status outside "expect" (without "expect": any status of 400 or
-above), a connection error, a reply that is not complete within --timeout, or one over 64 MB. Leave
-endless streams out of the scenario and say so in the report. In a burst, a request that took over 3 seconds AND over 50 times the
-burst's median also fails, as "stalled": it was starved, and the next one may hit a lock timeout.
-Other latency is reported for information and never fails the check. Exit codes: 0 no failures, 1 failures, 2 usage, scenario or setup
+A request fails the check on a status outside "expect" (without "expect": outside 200-299), on
+every 5xx, a connection error, a truncated reply, a reply that is not complete within --timeout, or one over 64 MB. Leave
+endless streams out of the scenario and say so in the report. A burst also fails when clients are
+starved, because the next one may hit a lock timeout: one request over 3 s and over 50 times the
+median ("stalled"), or 1% of them over 0.1 s and over 50 times the median ("starved"). Other latency
+is reported and never fails the check. Exit codes: 0 no failures, 1 failures, 2 usage, scenario or setup
 error (the check did not run, so it is not a pass). Only the Python standard library is used.
 """
 
@@ -40,11 +41,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import http.client
 import json
 import os
 import re
-import select
+import selectors
+import socket
 import ssl
 import subprocess
 import sys
@@ -54,8 +57,12 @@ import time
 import urllib.parse
 import uuid
 
-STALL_SECONDS, STALL_RATIO = 3.0, 50
+STALL_SECONDS, STALL_RATIO = 3.0, 50   # one request this slow, and this many times the median
+STARVED_SECONDS = 0.1                  # 1% of the requests this slow, and that many times the median
 MAX_REPLY = 64 * 1024 * 1024
+# A dropped connection is a finding and is never retried. So a connection is renewed before the
+# usual server limits (100 requests or a few idle seconds) would end it.
+MAX_REUSE, MAX_IDLE = 50, 1.0
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 VAR = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -100,7 +107,25 @@ def load_scenario(path):
 class Client:
     def __init__(self, url, timeout, variables):
         self.url, self.timeout, self.variables = url, timeout, variables
-        self.conn = None
+        self.conn = self.sock = self.deadline = None
+        self.used, self.last = 0, 0.0
+
+    def stale(self):
+        """True when the kept connection must not carry another request."""
+        if self.conn.sock is None or self.used >= MAX_REUSE or time.monotonic() - self.last > MAX_IDLE:
+            return True
+        with selectors.DefaultSelector() as ready:  # readable while idle: the server closed it
+            ready.register(self.conn.sock, selectors.EVENT_READ)
+            return bool(ready.select(0))
+
+    def cut_off(self, now):
+        """End a request that is past its deadline, whatever the server still sends."""
+        deadline, sock = self.deadline, self.sock
+        if deadline is not None and now > deadline and sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
 
     def close(self):
         if self.conn is not None:
@@ -126,11 +151,13 @@ class Client:
         path = self.url.path.rstrip("/") + fill(step["path"], self.variables)
         started = time.monotonic()
         try:
-            # A server may close an idle connection at any time: that is no fault, so look before reuse.
-            if self.conn is not None and (self.conn.sock is None or select.select([self.conn.sock], [], [], 0)[0]):
+            if self.conn is not None and self.stale():
                 self.close()
             if self.conn is None:
-                self.conn = self._connect()
+                self.conn, self.used = self._connect(), 0
+                self.conn.connect()
+            self.sock, self.deadline = self.conn.sock, started + self.timeout
+            self.used += 1
             self.conn.request(str(step.get("method", "GET")).upper(), path, body, headers)
             reply = self.conn.getresponse()
             payload = bytearray()
@@ -139,11 +166,21 @@ class Client:
                 if time.monotonic() - started > self.timeout or len(payload) > MAX_REPLY:
                     self.close()
                     return None, "ReplyTooLong", time.monotonic() - started
+            if time.monotonic() - started >= self.timeout:  # cut off: an end inside the headers looks like a reply
+                self.close()
+                return None, "TooSlow", time.monotonic() - started
+            if reply.length:  # what Content-Length promised and never came
+                self.close()
+                return None, "TruncatedReply", time.monotonic() - started
             if reply.will_close:
                 self.close()
+            self.last = time.monotonic()
         except (OSError, http.client.HTTPException, ValueError) as exc:
             self.close()
-            return None, type(exc).__name__, time.monotonic() - started
+            late = time.monotonic() - started >= self.timeout
+            return None, "TooSlow" if late else type(exc).__name__, time.monotonic() - started
+        finally:
+            self.deadline = None
         if step.get("save") and 200 <= reply.status < 300:
             try:
                 answer = json.loads(payload)
@@ -156,7 +193,7 @@ class Client:
 def failure(step, status, error):
     if error:
         return error
-    if (status not in step["expect"]) if step.get("expect") else status >= 400:
+    if status >= 500 or ((status not in step["expect"]) if step.get("expect") else not 200 <= status < 300):
         return f"HTTP {status}"
     return None
 
@@ -217,8 +254,10 @@ def in_threads(work, clients):
             started.append(t)
         except RuntimeError as exc:
             crashes.append(f"cannot start a client: {exc}")
-    for t in started:
-        t.join()
+    while any(t.is_alive() for t in started):
+        for client in clients:
+            client.cut_off(time.monotonic())
+        next(t for t in reversed(started) if t.is_alive() or t is started[0]).join(0.2)
     if crashes:
         raise ScenarioError(f"{len(crashes)} client(s) crashed, first: {crashes[0]}")
 
@@ -255,8 +294,12 @@ def load(clients, name, steps, seconds, failures):
     if name != "mixed":
         limit = max(STALL_SECONDS, STALL_RATIO * latencies[len(latencies) // 2])
         stalled = sum(1 for t in latencies if t > limit)
+        limit = max(STARVED_SECONDS, STALL_RATIO * latencies[len(latencies) // 2])
+        starved = sum(1 for t in latencies if t > limit)
         if stalled:
-            counts[f"{label(steps[0])}: stalled over {round(limit, 1)} s"] += stalled
+            counts[f"{label(steps[0])}: stalled over {STALL_SECONDS} s and {STALL_RATIO} times the median"] += stalled
+        elif starved > len(latencies) / 100:
+            counts[f"{label(steps[0])}: starved, 1% waited over {STALL_RATIO} times the median"] += starved
     failures.update(counts)
     return {"part": name, "requests": len(latencies), "failures": sum(counts.values()),
             "latency_ms": {"p50": pct(0.5), "p99": pct(0.99), "max": pct(1.0)}}
@@ -269,7 +312,11 @@ def commit_here():
 
 def save(path, result):
     """Replace the evidence file in one step; a symlink there is replaced, never followed."""
-    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".concurrency-")
+    folder = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    if not os.path.isabs(path) and os.path.commonpath([folder, os.path.realpath(".")]) != os.path.realpath("."):
+        raise ScenarioError(f"--out {path} leads out of the project")
+    path = os.path.join(folder, os.path.basename(path))
+    handle, temporary = tempfile.mkstemp(dir=folder, prefix=".concurrency-")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(result, indent=2) + "\n")
@@ -300,7 +347,15 @@ def main(argv=None):
             raise ScenarioError("--base-url must be an http(s) URL")
         if url.hostname not in LOOPBACK and not args.allow_remote:
             raise ScenarioError(f"{url.hostname} is not a loopback address; --allow-remote is for a test system you own")
-        result = {**run(args, load_scenario(args.scenario), url), "commit": commit_here(), "scenario": args.scenario}
+        scenario = load_scenario(args.scenario)
+        with open(args.scenario, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        commit = commit_here()
+        if args.out:  # a run that is killed must not leave an older PASS behind
+            save(args.out, {"check": "concurrency", "verdict": "NOT_RUN", "reason": "started, not finished"})
+        result = {**run(args, scenario, url), "commit": commit, "scenario": args.scenario, "scenario_sha256": digest}
+        if commit_here() != commit:
+            raise ScenarioError("the commit changed during the run, so the result belongs to neither")
         if args.out:
             save(args.out, result)
     except (ScenarioError, OSError, ValueError) as exc:
@@ -308,7 +363,7 @@ def main(argv=None):
         if args.out:
             try:
                 save(args.out, {"check": "concurrency", "verdict": "NOT_RUN", "reason": str(exc)})
-            except OSError as err:
+            except (ScenarioError, OSError) as err:
                 print(f"concurrency-check: cannot write {args.out}: {err}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

@@ -837,8 +837,12 @@ SCAN_ID=$(bash "$CH" POST /api/v1/scans \
   "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
 ```
 
-2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes):
+2. **Wait until complete, in one call** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes). Use a Bash `timeout` of 600000 and set `CH` and `SCAN_ID` in the same call. If the scan still runs at the end, send the call once more:
 ```bash
+for i in $(seq 1 45); do
+  STATUS=$(bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq -r '.data.status')
+  case "$STATUS" in pending|queued|running|in_progress) sleep 10 ;; *) break ;; esac
+done
 bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.status, .data.score, .data.findingsCount'
 ```
 

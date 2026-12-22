@@ -1178,6 +1178,7 @@
         "source": {"type": "string", "enum": ["requirements", "operator"]},
         "reason": {"type": "string"},
         "targets": {"type": "array", "items": {"type": "object"}},
+        "prd": {"type": "string", "description": "The requirements document, when the tracker's brd_source does not name it."},
         "check": {
           "type": "object",
           "properties": {
