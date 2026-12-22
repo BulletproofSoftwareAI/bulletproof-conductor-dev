@@ -69,6 +69,8 @@ code = int(opt("FAKE_" + name.upper() + "_EXIT", "0"))
 if code:
     print(name + ": simulated failure"); sys.exit(code)
 args = sys.argv[1:]
+if args[:1] == ["show"]:
+    print("severity = `Error"); sys.exit(0)
 out = None
 for flag in ("--output", "--report-path"):
     if flag in args:
@@ -78,7 +80,7 @@ results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo find
 if opt("FAKE_" + name.upper() + "_RESULTS"):
     results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
 with open(out, "w") as fh:
-    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results,
+    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name, "rules": [{"id": "r"}]}}, "results": results,
                                              **({"invocations": [{"executionSuccessful": True}]} if name == "semgrep" else {})}]}, fh)
 # What the real scanners print about a complete scan (tests/test-scan-proof.py has the incomplete ones).
 if name == "gitleaks":
@@ -97,7 +99,8 @@ if side:
     with open(side[0], "w") as fh:
         json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
                                 "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results],
-                   "errors": [], "paths": {"scanned": ["app.py"], "skipped": []}}, fh)
+                   "errors": [{"code": 3, "level": "warn", "type": "Syntax error", "path": "app.py"}] if opt("FAKE_SEMGREP_UNREAD") else [],
+                   "paths": {"scanned": ["app.py"], "skipped": []}}, fh)
 ''' + ('# What the gitleaks binary embeds: its default config, with a global allowlist the gate leaves out.\n'
        '_EMBEDDED = """title = "gitleaks config"\nminVersion = "v8.0.0"\n\n[allowlist]\n'
        'description = "global allow lists"\npaths = ["package-lock[.]json"]\n\n[[rules]]\n'
@@ -631,10 +634,97 @@ def main() -> int:
             rec("the one that the profile left out is named in the report", res["checks"]["scans"]["codehardener"].get("not_run") == ["bandit"],
                 res["checks"]["scans"]["codehardener"])
             FakeCodeHardener.scanners = full
-            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "high", "scanner": "trivy"} for i in range(55)] \
-                + [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "medium", "scanner": "trivy"} for i in range(55)] \
+                + [{"id": "s1", "severity": "high", "scanner": "gitleaks"}]  # refused as a secret only, not as a HIGH finding too
             expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
                            "secret_findings", "codehardener:s1", ch_env)
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            expect_refused(env, "a HIGH finding of Code Hardener", ch_project("chhigh"), "critical_findings", "codehardener:h1 (HIGH)", ch_env)
+            # Its way out: the scan still counts when only .conductor/rc-gate.json changed since, and gitleaks read that file.
+            before_since = FakeCodeHardener.scanners
+            FakeCodeHardener.scanners = [{"scanner": x, "status": "success"} for x in ("opengrep", "gitleaks", "trivy")]
+            conf = ".conductor/rc-gate.json"
+
+            def put(p: Path, files: dict[str, str | None], msg: str = "c") -> None:
+                for name, text in files.items():
+                    (p / name).parent.mkdir(parents=True, exist_ok=True)
+                    if text is None:
+                        (p / name).unlink()
+                    else:
+                        (p / name).write_text(text)
+                    git(env, p, "add", "--", name)
+                git(env, p, "commit", "-qm", msg, "--allow-empty")
+
+            def entry(reason: str = "no fixed version yet") -> str:
+                return json.dumps({"exceptions": [{"finding": "codehardener:h1", "reason": reason}]})
+
+            env.fakes("gitleaks", "bpc")
+            p = ch_project("chsince")
+            rc, res = gate(env, p, ch_env)
+            copied = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+            put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
+            put(p, {conf: entry("a better reason")})
+            put(p, {}, "nothing changed")
+            rc2, res = gate(env, p, ch_env)
+            rec("Code Hardener: the printed entry, committed after the scan, is applied and the scan still counts",
+                rc == 1 and [e["finding"] for e in copied] == ["codehardener:h1"] and rc2 == 0
+                and any("only .conductor/rc-gate.json changed" in n for n in res.get("notes") or [])
+                and res["checks"]["scans"]["codehardener"].get("commit") == FakeCodeHardener.commit, f"rc={rc},{rc2} {res.get('missing')} {res.get('notes')}")
+            p = ch_project("chsinceempty")
+            put(p, {}, "nothing changed")
+            FakeCodeHardener.findings = []
+            rc, res = gate(env, p, ch_env)
+            rec("Code Hardener: commits without a change after the scan are no problem", rc == 0, f"rc={rc} {res.get('missing')}")
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            p = ch_project("chsincesecret")
+            put(p, {conf: entry()})
+            leaked = json.dumps([{"ruleId": "generic-api-key", "message": {"text": "s"}, "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": conf}, "region": {"startLine": 1}}}]}])
+            expect_refused(env, "a secret in the exceptions file committed after Code Hardener's scan", p, "secret_findings",
+                           f"sarif:gitleaks:generic-api-key@{conf}:1", {**ch_env, "FAKE_GITLEAKS_RESULTS": leaked})
+            env.fakes("bpc")
+            expect_refused(env, "the exceptions file changed after Code Hardener's scan and gitleaks is missing", p, "scan_sast",
+                           "could not be checked for secrets: gitleaks: not installed", ch_env, also=("scan_secrets", "scan_dependencies"))
+            env.fakes("gitleaks", "bpc")
+            for name, what, steps in (
+                    ("chsinceother", "app.py: changed too", [{conf: entry(), "app.py": "def shorten(url):\n    return url[:8]  # edited\n"}]),
+                    ("chsinceback", "app.py: changed and changed back", [{"app.py": "x = 1\n"}, {"app.py": None}, {conf: entry()}]),
+                    ("chsinceconductor", "another file in .conductor/", [{conf: entry(), ".conductor/other.json": "{}"}])):
+                p = ch_project(name)
+                same = (p / "app.py").read_text()
+                for step in steps:
+                    put(p, {k: same if v is None else v for k, v in step.items()})
+                expect_refused(env, f"after Code Hardener's scan, {what}", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
+            p = ch_project("chsincelink")
+            (p / "docs").mkdir(exist_ok=True)
+            (p / ".conductor").mkdir(exist_ok=True)
+            (p / conf).symlink_to("../app.py")
+            git(env, p, "add", "--", conf)
+            git(env, p, "commit", "-qm", "a link")
+            rc, res = gate(env, p, ch_env)
+            rec("after Code Hardener's scan, the exceptions file became a link: the scan does not count",
+                rc == 1 and any(m["item"] == "scan_sast" and "not a regular file" in m["detail"] for m in res.get("missing", [])), f"{res.get('missing')}")
+            for name, side, want in (("chsincemerge", {conf: entry()}, 0), ("chsincemerge2", {"app.py": "x = 1\n"}, 1)):
+                p = ch_project(name)
+                main_branch = git(env, p, "branch", "--show-current").strip()
+                same = (p / "app.py").read_text()
+                git(env, p, "switch", "-qc", "side")
+                put(p, side)
+                if "app.py" in side:
+                    put(p, {"app.py": same, conf: entry()})
+                git(env, p, "switch", "-q", main_branch)
+                put(p, {}, "main went on")
+                git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "side")
+                rc, res = gate(env, p, ch_env)
+                rec(f"after Code Hardener's scan, a merged branch that changed {'another file, and changed it back' if want else 'only the exceptions file'}: "
+                    + ("the scan does not count" if want else "it counts"), rc == want, f"rc={rc} {res.get('missing')}")
+            p = ch_project("chsinceapart")
+            head = git(env, p, "rev-parse", "HEAD").strip()
+            git(env, p, "commit", "-q", "--amend", "--no-edit", "--date", "2020-01-01T00:00:00Z")
+            FakeCodeHardener.commit = head
+            expect_refused(env, "Code Hardener's scan of a commit that is not in the history", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
+            FakeCodeHardener.scanners = before_since
+            FakeCodeHardener.findings = [{"id": f"m{i}", "severity": "medium", "scanner": "trivy"} for i in range(56)]
             FakeCodeHardener.total_override = 60
             env.fakes(*ALL_FAKES)  # its scan is then not used: the local scanners cover the categories
             expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
@@ -1003,6 +1093,69 @@ def main() -> int:
         expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
                        "critical_findings", "sarif:trivy:CVE-2026-0001@pyproject.toml:1",
                        {"FAKE_TRIVY_RESULTS": vuln})
+        for score, name in (("7.0", "highsarif"), ("8.9", "highsarif2")):
+            expect_refused(env, f"a HIGH trivy finding (security-severity {score})", make_project(env, name),
+                           "critical_findings", "(HIGH)", {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", score)})
+        p = make_project(env, "mediumsarif")
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", "6.9")})
+        rec("a trivy finding below HIGH (security-severity 6.9) does not refuse", rc == 0, f"rc={rc} {res.get('missing')}")
+        # The way out of a HIGH finding: the entry as printed, with a reason, in the committed config.
+        high = vuln.replace("9.8", "7.5")
+        route = "app/[id]/page.tsx"
+        paths = {route: "export default 1\n"}
+        for name, results, count in (("highway", high.replace("pyproject.toml", route), 1),
+                                     ("hightwins", json.dumps([{**r, "message": {"text": f"Package: {x}"}} for r in json.loads(high) for x in "ab"]), 2)):
+            p = make_project(env, name, extra=paths)
+            rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+            entries = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+            rec(f"{name}: a HIGH finding refuses, with an entry to copy for each finding",
+                rc == 1 and [e.get("reason") for e in entries] == [""] * count and tags(env, p) == [], f"rc={rc} {entries}")
+            for label, reason, want in (("as printed, without a reason", "", 1), ("with a reason", "no fixed version yet", 0)):
+                (p / ".conductor").mkdir(exist_ok=True)
+                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": reason} for e in entries]}))
+                git(env, p, "add", ".conductor/rc-gate.json")
+                git(env, p, "commit", "-qm", label, "--allow-empty")
+                rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+                rec(f"{name}: the entry {label}: {'refused' if want else 'tagged'}", rc == want, f"rc={rc} {res.get('missing')}")
+            msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+            rec(f"{name}: the tag names each exception with its reason",
+                msg.count(f"exception (high): {entries[0]['finding'] if entries else '?'}: no fixed version yet") == count, msg)
+        p = make_project(env, "highonce", extra={".conductor/rc-gate.json": json.dumps({"exceptions": entries[:1] and [{**entries[0], "reason": "one of two"}]})})
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+        rec("a key that two HIGH findings share, listed once, waives none", rc == 1 and "list it once for each" in str(res.get("missing"))
+            and len(res["checks"]["exceptions"]["to_copy"]) == 1, f"rc={rc} {res.get('missing')}")
+        rec("the refusal counts both findings of a shared key", "2 open CRITICAL or HIGH" in str(res.get("missing")) and "(x2)" in str(res.get("missing")), str(res.get("missing")))
+        # One is listed already: only the missing entry is printed, and with it the gate passes.
+        p = make_project(env, "highmore", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{**entries[0], "reason": "one of two"}] if entries else []})})
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+        more = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+        for extra_entries, want in ((more, 0), (more * 2, 1)):
+            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in entries[:1] + extra_entries]}))
+            git(env, p, "add", ".conductor/rc-gate.json")
+            git(env, p, "commit", "-qm", "entries", "--allow-empty")
+            rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+            rec(f"a shared key listed {1 + len(extra_entries)} times for 2 findings: {'refused, with how many to remove, and no entry to copy' if want else 'tagged'}",
+                len(more) == 1 and rc == want and (not want or ("remove 1" in str(res.get("missing")) and not res["checks"]["exceptions"].get("to_copy"))), f"rc={rc} {more} {res.get('missing')}")
+        # A HIGH and a lower finding share a key: an exception has to be listed for each of them.
+        pair = json.dumps([{**json.loads(high)[0], "properties": {"security-severity": x}} for x in ("7.5", "5.0")])
+        p = make_project(env, "highlow")
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
+        both = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+        put_conf = p / ".conductor" / "rc-gate.json"
+        put_conf.parent.mkdir(exist_ok=True)
+        put_conf.write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in both]}))
+        git(env, p, "add", ".conductor/rc-gate.json")
+        git(env, p, "commit", "-qm", "entries")
+        rc2, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
+        rec("a HIGH and a lower finding with one key: the printed entries are enough", rc == 1 and len(both) == 2 and rc2 == 0, f"rc={rc},{rc2} {both} {res.get('missing')}")
+        p = make_project(env, "unread")
+        rc, res = gate(env, p, {"FAKE_SEMGREP_UNREAD": "1"})
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("a file that semgrep cannot read, no CRITICAL rule: tagged, named in a note and in the tag message",
+            rc == 0 and any("app.py (100% unread)" in n for n in res.get("notes") or []) and "partly read: app.py (100%" in msg, f"rc={rc} {res.get('notes')} {msg}")
+        text = gate(env, make_project(env, "hightext"), {"FAKE_TRIVY_RESULTS": high}, "--format", "text")[1].get("_stdout", "")
+        rec("the text output says that fixing comes first and prints the entry",
+            "Fix each HIGH finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": ""}' in text, text[-900:])
         expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
             env, "critopen", state={"review_budget": {"open_items": [
                 {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
@@ -1065,11 +1218,21 @@ def main() -> int:
         rec("an exception whose key matches two findings is refused as config and waives neither",
             rc == 1 and "matches 2 findings" in cfg
             and "secret_findings" in [m.get("item") for m in res.get("missing", [])], f"rc={rc} {res.get('missing')}")
+        p = make_project(env, "duptwice", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "one"}, {"finding": leak_key, "reason": "two"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
+        rec("two secrets that share a key are not waived by listing it twice",
+            rc == 1 and {"config", "secret_findings"} <= {m.get("item") for m in res.get("missing", [])}, f"rc={rc} {res.get('missing')}")
         sast = json.dumps([{"ruleId": "demo.os-system", "level": "error", "message": {"text": "x"},
                             "locations": loc("app.py", 2)}])
         expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",
                        make_project(env, "sgcrit"), "critical_findings", "sarif:semgrep:demo.os-system@app.py:2",
                        {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": "CRITICAL"})
+        for sev in ("HIGH", "ERROR"):
+            expect_refused(env, f"a semgrep finding of a severity {sev} rule (only in its JSON)",
+                           make_project(env, "sg" + sev.lower()), "critical_findings",
+                           "sarif:semgrep:demo.os-system@app.py:2",
+                           {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": sev})
         expect_refused(env, "a trivy finding with no stated severity (counted as CRITICAL)",
                        make_project(env, "trivyunknown"), "critical_findings", "severity not stated",
                        {"FAKE_TRIVY_RESULTS": json.dumps([{"ruleId": "CVE-X", "message": {"text": "x"},
@@ -2471,9 +2634,10 @@ def main() -> int:
                          "partialFingerprints": {"primaryLocationLineHash": "abc123"}},
                         {"ruleIndex": 1, "level": "error"}]}]}))
         got_f = mod.sarif_findings(crit, "trivy")
-        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 does not",
-            [(f["key"], f["critical"]) for f in got_f]
-            == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True), ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False)], f"{got_f}")
+        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 is HIGH",
+            [(f["key"], f["critical"], f.get("high")) for f in got_f]
+            == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True, False),
+                ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False, True)], f"{got_f}")
         bare = env.base / "bare.sarif"
         bare.write_text(json.dumps({"runs": [{"results": [
             {"ruleId": "R3", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "b"},
@@ -2486,9 +2650,9 @@ def main() -> int:
             f"{got_b}")
         chf = mod.codehardener_findings([{"id": "f9", "severity": "critical", "scanner": "gitleaks"},
                                          {"id": "f8", "severity": "high", "scanner": "opengrep"}])
-        rec("codehardener_findings: severity critical and a secrets scanner are read",
-            [(f["key"], f["critical"], f["secrets"]) for f in chf]
-            == [("codehardener:f9", True, True), ("codehardener:f8", False, False)], f"{chf}")
+        rec("codehardener_findings: severity critical, severity high and a secrets scanner are read",
+            [(f["key"], f["critical"], f.get("high"), f["secrets"]) for f in chf]
+            == [("codehardener:f9", True, False, True), ("codehardener:f8", False, True, False)], f"{chf}")
         chu = mod.codehardener_findings([{"id": "u1", "scanner": "opengrep"},
                                          {"id": "u2", "severity": "bogus", "scanner": "opengrep", "status": "fixed"}])
         rec("codehardener_findings: a missing or unknown severity is CRITICAL; the status is kept",

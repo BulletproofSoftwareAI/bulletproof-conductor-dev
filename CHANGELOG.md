@@ -2,6 +2,15 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **The release candidate gate refuses on open HIGH findings too**, not only on CRITICAL ones: `security-severity` 7.0 or more, severity HIGH, `semgrep`'s ERROR, and Code Hardener's high. An exception in `.conductor/rc-gate.json`, by key and with a reason, works as before. Open items of the review budget still refuse at CRITICAL only. The refusal prints the missing exception entry of each HIGH finding to copy; its reason is empty and has to be filled in.
+- **The rule "a Code Hardener scan counts only for exactly the commit it scanned" is loosened in one case.** A scan also counts for a later commit when every commit since then changed nothing but `.conductor/rc-gate.json`. Before, an exception for a Code Hardener finding could never be used: committing it moved `HEAD`, and a new scan gives every finding a new id. `gitleaks` reads every new version of that file, and without `gitleaks` the scan does not count.
+- **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
+- **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
+
 ## 1.5.0 — 2026-12-22
 
 Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).

@@ -259,18 +259,25 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
   `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit
   being tagged, so before every gate run the conductor commits what it still owes, scans `HEAD`,
-  waits for the scan and records it as `hardening.lastScanId` without another commit;
+  waits for the scan and records it as `hardening.lastScanId` without another commit.
+  **One exception:** a scan of an earlier commit still counts when every commit since then,
+  merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must
+  be a regular file). Without this, an exception for a Code Hardener finding could never be
+  used, because committing it moves `HEAD` and a new scan gives every finding a new id.
+  `gitleaks` reads every new version of that file; without `gitleaks` the scan does not count;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
-- no secrets finding and no open CRITICAL finding (from the attached scans, every page of Code
-  Hardener's findings, or the review budget's open items in `conductor-state.json`), unless the
+- no secrets finding, no open CRITICAL or HIGH finding (from the attached scans and every page of Code
+  Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
+  in `conductor-state.json`, unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
   matching when different code is flagged at the same place. The hash covers only the flagged
   lines (at most 50) and the key holds the line number: a change elsewhere (a taint source above a
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
-  than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
+  than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
+  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
@@ -419,7 +426,7 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
 - `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
   code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
   does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in `gate-result.json` and the tag message (at most 50 files of a list there); it refuses
-  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed.
+  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH finding in an unread part is not seen; a note of the gate names these files (the ten with the largest unread share; `gate-result.json` has them all).
 - `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
   shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
   --refetch --no-filter`). A finding of a merge is not counted when a commit that the merge brought in has it too; the
@@ -441,7 +448,7 @@ Tested with `semgrep` 1.174.0 and 1.187.0, `gitleaks` 8.18.4, 8.24.0 and 8.30.1,
 Known limits: files with a NUL byte, UTF-16 text, commit and tag messages, and tags that point to a file or folder instead
 of a commit are not searched for secrets. `trivy` leaves development packages out, which is listed (or that it is unknown, when
 `trivy` does not say so), and does not mention lines of `requirements.txt` without an exact version. The logic of shell
-scripts is not checked. The default ruleset `p/default` had no CRITICAL rule in December 2026; with it, no local semgrep finding refuses a release.
+scripts is not checked. Findings below HIGH do not refuse a release, apart from secrets and findings whose severity nothing states.
 
 The suppressions found in the commit are listed in a note and in
 `checks.suppressions`. Code Hardener's scanners run elsewhere and may honour them, so its scan
