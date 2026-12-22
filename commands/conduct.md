@@ -28,7 +28,7 @@ Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before ro
 ### Context cap notice (`new` and `resume`)
 A plugin cannot cap this session's context, so a long run gets expensive. Print this first, in both run modes, then carry on without waiting for an answer:
 
-> Unless you started Claude Code with a context cap, this session has none, and a long run costs more tokens. To use one, exit and run `claude --autocompact 150k`, then `/conductor-dev:conduct` with the same arguments (or `resume`).
+> Unless you started Claude Code with a context cap, this session has none, and a long run costs more tokens. To use one, exit and run `claude --autocompact 150k`, then `/conductor-dev:conduct` with the same arguments (or `resume`); without a terminal, `claude --autocompact 150k -p "/conductor-dev:conduct ..."`.
 
 ### If `$ARGUMENTS` is empty or blank:
 1. Check if `conductor-state.json` exists in the current working directory

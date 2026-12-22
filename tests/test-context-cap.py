@@ -34,18 +34,36 @@ check(agents and not missing, "every agent sets autoCompactWindow: 150000", miss
 has("agents/conductor.md", "with a FRESH context (150k-token window)", "Every agent, you included, stays under about 150,000 tokens, and nobody polls",
     "one dispatch per TODO spec.", "a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads",
     "Maximum 50% of context window (~75K tokens)", "no level stops the run", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
-# "a later status" is read from the order that conductor.md defines.
+# The builder does not read conductor.md, so its rule names the statuses. The rule is read from the text and applied.
+rule = re.search(r'- BRD-tracker shows requirement as "(\w+)"\. To continue work that a handoff file \(.*?\) or review findings describe, also ((?:"\w+"(?:, | or )?)+)\. Never ("\w+") or ("\w+")',
+                 read("agents/conductor-builder.md"))
+fresh, continued, never = ([rule[1]], re.findall(r"\w+", rule[2].replace(" or ", " ")), re.findall(r"\w+", rule[3] + rule[4])) if rule else ([], [], [])
+
+
+def taken(status, continues):
+    return status not in never and (status in fresh or (continues and status in continued))
+
+
 order = re.findall(r"`(\w+)`", re.search(r"(?m)^- Status values: (.*)$", read("agents/conductor.md")).group(1))
-at = order.index("spec_created")
-check(order[:at] == ["extracted"] and order[at + 1:] == ["implementing", "implemented", "tested", "complete"],
-      "later than spec_created: implementing, implemented, tested, complete; not extracted, and blocked is no step of the order", order)
+check(not taken("blocked", False) and not taken("blocked", True), "a blocked spec is never built", never)
+check(not taken("extracted", False) and not taken("extracted", True), "an extracted requirement without a spec is never built", never)
+check(taken("spec_created", False) and not any(taken(s, False) for s in ("implementing", "implemented", "tested", "complete")),
+      "a finished spec is not built again without a handoff file or review findings", (fresh, continued))
+check(all(taken(s, True) for s in ("spec_created", "implementing", "implemented", "tested", "complete")),
+      "work that a handoff file or review findings describe is continued", (fresh, continued))
+check(set(fresh + continued + never) == set(order) | {"blocked"}, "the builder names every status that conductor.md defines", order)
 has("agents/conductor-architect.md", "(~75K tokens max)")
-has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", 'BRD-tracker shows requirement as "spec_created" or a later status', "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
+has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", "or `\"implementing\"` with a handoff file at `docs/handoffs/<spec>.md`", "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
     "If the chunk does not fit, stop at a green commit", "never `sleep` and look")
-has("commands/conduct.md", "### Context cap notice (`new` and `resume`)", "run `claude --autocompact 150k`, then", "carry on without waiting",
+has("commands/conduct.md", "### Context cap notice (`new` and `resume`)", "run `claude --autocompact 150k`, then", "without a terminal, `claude --autocompact 150k -p", "carry on without waiting",
     "### 2.10 Waiting for Agents (No Polling)", "**Cap: about 150,000 tokens for every agent")
-inputs = [l for l in read("agents/conductor.md").splitlines() if re.match(r"  - \*\*L2 |- Pass the specific spec file", l)]
-check(len(inputs) == 2 and all("the paths of everything the task or review needs" in l for l in inputs) and "(a handoff file, findings)" in inputs[1] and "Pass ONLY the specific" not in read("agents/conductor.md"), "at every context level a dispatch keeps the inputs of its task or review")
+lines = read("agents/conductor.md").splitlines()
+level2 = [l for l in lines if l.startswith("  - **L2 ")]
+check(len(level2) == 1 and level2[0].endswith("then dispatch lean: the paths of everything the task or review needs."),
+      "at a low context level a dispatch keeps the inputs of its task or review", level2)
+bullet = [l for l in lines if l.startswith("- Pass the specific spec file")]
+check(len(bullet) == 1 and "the paths of everything the task or review needs (a handoff file, findings)" in bullet[0] and not any("Pass ONLY the specific" in l for l in lines),
+      "a builder dispatch passes a handoff file and findings too", bullet)
 check("**do NOT dispatch.**" not in read("agents/conductor.md") and "instruct the user to continue in a fresh session" not in read("agents/conductor.md"),
       "a compaction that the cap brings on does not end the run")
 has("docs/UNATTENDED.md", 'claude --autocompact 150k -p "/conductor-dev:conduct new ..."')

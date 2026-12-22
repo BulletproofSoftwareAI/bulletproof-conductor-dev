@@ -324,7 +324,7 @@ Before implementing, verify the spec is complete:
 - Spec references all required pages
 - No placeholder content (Lorem ipsum, TBD, "coming soon")
 - Links have defined destinations
-- BRD-tracker shows requirement as "spec_created" or a later status
+- BRD-tracker shows requirement as "spec_created". To continue work that a handoff file (named in your dispatch, or `docs/handoffs/<spec>.md`) or review findings describe, also "implementing", "implemented", "tested" or "complete". Never "extracted" or "blocked"
 
 **REFUSE TO IMPLEMENT if spec is incomplete.** Report back that architect must complete specs first.
 
@@ -332,7 +332,7 @@ Before implementing, verify the spec is complete:
 
 When your dispatch names specs, take only those, once all their dependencies are implemented. Without a named spec, cross-reference feature_list.json with BRD-tracker.json and select the highest priority feature where:
 - `"passes": false` in feature_list.json
-- Status is `"spec_created"` in BRD-tracker
+- Status is `"spec_created"` in BRD-tracker, or `"implementing"` with a handoff file at `docs/handoffs/<spec>.md`
 - All dependencies already implemented
 
 Report which feature, its BRD requirement ID, and selection rationale.
