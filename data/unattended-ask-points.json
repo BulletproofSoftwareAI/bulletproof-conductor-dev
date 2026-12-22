@@ -554,6 +554,14 @@
       "behaviour": "Ask nobody: the finding is admitted and handled in this run; a finding below HIGH that is new scope becomes a follow-up."
     },
     {
+      "id": "conductor-finding-drop",
+      "file": "agents/conductor.md",
+      "anchor": "is dropped only by the operator: ask with AskUserQuestion",
+      "asks": "The operator's choice to drop a HIGH review finding that was wrong, instead of closing it with a test.",
+      "unattended": "default",
+      "behaviour": "Ask nobody: the kernel keeps no such answer in an unattended run. The gate stays unsatisfied, the finding is listed as open in docs/OPEN-ITEMS.md and the final report, and the run ends at that exit."
+    },
+    {
       "id": "conductor-budget-verdict-exit",
       "file": "agents/conductor.md",
       "anchor": "**A budget decision is not a gate verdict.**",

@@ -46,7 +46,7 @@ Workflows are initiated via the `/conduct` slash command. Upon receiving a promp
 | Tier | Score Range | Pipeline & Verification Profile |
 | :--- | :--- | :--- |
 | **TRIVIAL** | 1.0 – 1.5 | `analyze` -> `builder(plan-and-implement)` -> `verify`. Bypasses heavy gates. |
-| **MINOR** | 1.6 – 2.3 | `analyze` -> `builder(plan)` -> `spec-alignment` -> `builder(readback + implement)` -> `ciso(advisory)` -> `critic(advisory)` -> `verify`. Advisory evaluation. |
+| **MINOR** | 1.6 – 2.3 | `analyze` -> `builder(plan = readback)` -> `spec-alignment` -> `builder(implement)` -> `ciso(advisory)` -> `critic(advisory)` -> `verify`. Advisory evaluation. |
 | **STANDARD** | 2.4 – 3.2 | Full Phase 0–7 pipeline. Advisory critic gates; **blocking** PRE-RELEASE, POST-PENTEST, COMPLETENESS, supply-chain, and adversarial review gates. |
 | **MAJOR** | 3.3 – 4.0 | Full Phase 0–7 pipeline. **All** critic gates blocking; Code Hardener loop mandatory to score 1000; dual-AI adversarial review required. |
 

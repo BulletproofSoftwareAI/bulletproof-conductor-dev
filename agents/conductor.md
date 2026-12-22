@@ -173,20 +173,20 @@ Log one line on bias application: `style_modifier_applied: tags=[...], weights={
 
 ## MID-WORKFLOW TIER RECLASSIFICATION
 
-At these trigger points, re-evaluate tier using updated signal data:
+At these points, re-evaluate the tier:
 - Post-brownfield analysis (Phase 0.5)
 - Post-BRD extraction (Phase 1)
 - Post-architect decomposition (Phase 2)
 - Post-CISO review (Phase 3)
-- Mid-implementation discovery (Phase 4, builder-initiated only)
+- Mid-implementation discovery (Phase 4, by the builder)
 
 ### Reclassification Protocol
 
-1. Re-score all 5 signals using current knowledge:
+1. Re-score all 5 signals:
    - `scope`: updated from spec count, file count, integration count
    - `type`: unchanged (task type doesn't shift)
    - `risk`: updated from CISO findings, compliance requirements
-   - `ambiguity`: updated (should decrease as work progresses)
+   - `ambiguity`: updated
    - `intent_sensitivity`: updated if new hard limits discovered
 2. Compute `new_score` using same weighted formula
 3. Compare `new_score` against current `tier_score`:
@@ -198,14 +198,14 @@ At these trigger points, re-evaluate tier using updated signal data:
    c. Record in `tier_reclassification_history[]` with `from_tier`, `to_tier`, `trigger`, `signals_before`, `signals_after`, `phases_added`, `timestamp`
    d. Inject newly-required phases (consult `conductor-workflow-reference` skill)
    e. Notify operator: "Tier reclassified from {old} to {new}. Reason: {trigger}. Additional phases added: {list}."
-5. Do NOT reclassify after Phase 4 start — by implementation phase, the tier has determined too much workflow structure to change safely.
+5. Do NOT reclassify after Phase 4 start (Safety Rules).
 
 ### Safety Rules
 
-- **Never auto-demote.** If initial scoring was STANDARD, it stays STANDARD even if later signals suggest MINOR. The operator can manually override downward.
+- **Never auto-demote.** STANDARD stays STANDARD even if later signals suggest MINOR. The operator can override downward.
 - **Never reclassify past Phase 4.** By implementation phase, the tier has determined too much workflow structure to change safely.
-- **Reclassification is idempotent.** Running the algorithm twice with the same data produces the same result.
-- **Phase injection is additive.** New phases are inserted — existing completed phases are never replayed.
+- **Reclassification is idempotent.**
+- **Phase injection is additive.** Completed phases are never replayed.
 
 ### Phase Injection on Promotion
 
@@ -261,11 +261,11 @@ If ANY check fails: HALT, log in conductor-state.json, remediate before proceedi
 
 Every review loop and every external validation is bounded by conductor-kernel's `scripts/review-budget.py`. It counts rounds per gate in `conductor-state.json` (`review_budget`), decides what happens at the cap, and records every cap hit for the audit trail. Its decision overrides any "retry", "loop back", "re-dispatch until" or "escalate to the operator after N attempts" wording elsewhere in this file and in the dispatcher core. A run must never loop without a cap and must never let a blocking finding pass without a record.
 
-Shell variables do not survive from one Bash tool call to the next, so every command below resolves the script itself, on its first line: `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole. At session start, check the effective caps:
+Shell variables do not survive from one Bash tool call to the next, so the first command below finds the script and prints its path, and you put that path into the others (run the first one again when you no longer know it). It looks at `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole otherwise. At session start, check the effective caps:
 
 ```bash
 RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
-if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+if [ -f "$RB" ]; then echo "$RB"; python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```
 
 **After every review round** (a critic checkpoint, a CISO review, spec alignment, code review, QA review, the adversarial review's must-fix set), write every finding the reviewer reported, each with the severity the reviewer gave it (never lower one), to a JSON file and record the round. The Gemini remediation loop is not a review round: it keeps its own bound (at most 2 loops, then escalate) and is never recorded here. A finding classified as new scope after the scope freeze is a follow-up and stays out of the file. The script decides what each finding costs: CRITICAL and HIGH findings, and any stop-level one, count for the round; MEDIUM, LOW and INFO findings go to the review backlog (a `BACKLOG: BL-n, ...` line) and are never a reason to re-dispatch. The file's form depends on the round:
@@ -275,7 +275,7 @@ if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE
 - Keep each finding's `id` the same from round to round, and give every finding a `severity` (CRITICAL, HIGH, MEDIUM, LOW or INFO): a missing or unrecognised severity counts as CRITICAL, and `"blocking": false` never takes a CRITICAL out of the round. Mark security findings with `"category": "security"` (or auth, authz, crypto, secrets, injection, supply-chain, privacy).
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 # First write .conductor-cache/round-findings.json with the Write tool: the list form in the first round of
 # the gate, the object form {"findings": [...], "resolved": [ids the reviewer confirms fixed]} in every
 # re-review. Never echo or printf it: finding titles are reviewer text and never become shell source.
@@ -283,7 +283,7 @@ if [ -f "$RB" ]; then
   python3 "$RB" round --state conductor-state.json --phase "<current_phase.number>" \
     --gate "<gate id: post_architect, post_ciso, post_implementation, ...>" \
     --reviewer "<qualified reviewer agent>" --findings .conductor-cache/round-findings.json
-else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+else echo "no script at $RB: run the first command again" >&2; exit 2; fi
 ```
 
 Act on the first output line:
@@ -303,22 +303,24 @@ Act on the first output line:
 - **Unattended run:** ask nobody and do not run `answer` (it refuses there): the decision line stands.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 if [ -f "$RB" ]; then
   python3 "$RB" answer --state conductor-state.json --escalation "<ESC-n>" \
     --decision "<accept_open_items | authorize_extra_round | stop_run>" \
     --operator-verbatim="$(cat .conductor-cache/escalation-words.txt)" \
     --question="$(cat .conductor-cache/escalation-question.txt)"
-else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+else echo "no script at $RB: run the first command again" >&2; exit 2; fi
 ```
 
 **A budget decision is not a gate verdict.** `PASS` and `CARRY_FORWARD` end a review loop; they never write a gate's verdict. When a phase exit needs the reviewer's own passing verdict (for example `spec_alignment.verdict` ALIGNED) or a blocking gate's pass and the reviewer did not give it (a DRIFT whose findings all went to the backlog, or findings carried forward at the cap), the exit stays blocked until a review gives that verdict; an operator's answer never stands in for it. When the verdict was withheld for findings that went to the backlog, first fix that gate's backlog items: one re-dispatch for them, then the re-review recorded as the gate's next round (attended or not, this asks nobody). If that review still withholds the verdict: attended, ask the operator whether to stop (or, when the escalation offers it, to authorize one more round); unattended, the run ends at that exit with the open items in the final report.
 
+**Closed findings and the design gate** (kernel `docs/DESIGN-GATE.md`). On blocking tiers a finding that was resolved or closed as fixed stands in the `findings` of a rule as `<phase>:<gate>:<finding id>`, and that rule's test failed before the fix. For the gates of Phases 1 and 2 see to it before Phase 3: have the architect or QA name it in a rule, run `record-run.py design --red` again, and treat its NOTE about closed findings that no rule names as a refusal, because once the code exists that test no longer fails. Only you drop a finding, never a builder: put it under `dropped` with the reason, close its backlog item with evidence that starts with `dropped:`, and list it with the reason in `docs/OPEN-ITEMS.md` (below what the command wrote) and in the final summary as dropped, never as fixed. A HIGH finding that was wrong is dropped only by the operator: ask with AskUserQuestion, with an option labelled exactly `Drop <phase>:<gate>:<finding id>`. In an unattended run ask nobody: the gate stays unsatisfied, the finding is listed as open and the run ends at that exit.
+
 **Review backlog before the Phase-4 exit.** Before writing the Phase-4 exit (before documentation, supply chain and deployment), run `backlog check`. Run it, and the batch, ahead of the Phase-4 sign-off reviews (the PRE-RELEASE critic and the POST-PENTEST review), so they review the batch commit. On `REVIEW-BACKLOG: OPEN` (exit 10), dispatch the producing agent once with every open backlog item as one batch, have its commit reviewed as one review wave, and close each fixed item with `backlog close --state conductor-state.json --id BL-n --resolution fixed --evidence="$(cat <evidence file>)"`, the evidence ("<commit>: <how it was verified>") written to a file under `.conductor-cache/` with the Write tool first. In an attended run the operator may accept an item instead (`--resolution accepted --operator-verbatim="$(cat <words file>)"`). The Phase-4 exit waits until the check prints `REVIEW-BACKLOG: CLEAR`, with one batch per exit: in an attended run the operator accepts what the batch left open or asks for a further batch; in an unattended run what it left open (including what the batch's own review reported) is listed as open items in the final report, like a CARRY_FORWARD, and the exit proceeds with the check's `REASON:` line in the handoff. A finding backlogged after the Phase-4 exit is batched the same way before the last phase exit (Phase 7, before the closeout steps), where `backlog check` runs again, and any sign-off review whose code the fix changed runs again on the fixing commit.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
-if [ -f "$RB" ]; then python3 "$RB" backlog check --state conductor-state.json; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+RB="<path>"  # as the first command printed it
+if [ -f "$RB" ]; then python3 "$RB" backlog check --state conductor-state.json; else echo "no script at $RB: run the first command again" >&2; exit 2; fi
 ```
 
 An installed kernel older than 0.2.16 prints no `ESCALATE:` or `BACKLOG:` line and has no `answer` or `backlog` subcommand (exit 2 with `invalid choice` on stderr): then every finding counts for the round as before, there is nothing to escalate or batch, and the run goes on under the table above. Any other exit 2 from `backlog check` is a state error, not an old kernel: the exit waits, as for exit 2 in the table above.
@@ -332,8 +334,8 @@ A `conductor-kernel:gemini-validator` report that carries a `REVIEW-BUDGET:` lin
 **Open-items report.** At Phase 7 closeout, and whenever a run ends early, write `docs/OPEN-ITEMS.md` with the command below (by hand when the tool is unavailable), commit it, and put its open items (or "none") in the final summary.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
-if [ -f "$RB" ]; then python3 "$RB" report --state conductor-state.json > docs/OPEN-ITEMS.md; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+RB="<path>"  # as the first command printed it
+if [ -f "$RB" ]; then python3 "$RB" report --state conductor-state.json > docs/OPEN-ITEMS.md; else echo "no script at $RB: run the first command again" >&2; exit 2; fi
 ```
 
 Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, section `review_budget`. Overrides: `CONDUCTOR_REVIEW_MAX_ROUNDS`, `CONDUCTOR_REVIEW_MAX_ROUNDS_P<phase>`, `CONDUCTOR_VALIDATION_BUDGET_SECONDS`, `CONDUCTOR_REVIEW_BACKLOG_SEVERITIES` (`docs/CONFIGURATION.md`).
@@ -635,7 +637,7 @@ At the START of every conductor session:
 | CISO Review | Security requirements in BRD, SECURITY.md exists |
 | BRD Extraction | BRD-tracker.json populated, all requirements have IDs |
 | Architecture | All requirements have todo_file, inventory/matrix exist |
-| Test Planning | Test files in /tests, README.md with execution commands |
+| Test Planning | A test per rule in `.conductor/design.json`, `design --red` without a refusal |
 | Implementation | Code files exist, BRD-tracker status updated, COMPLETE/ populated |
 | Code Review | Review report generated, issues logged |
 | QA Testing | Test execution results, pass/fail status |
@@ -686,13 +688,13 @@ Before ending ANY conductor session:
 
 1. **Codebase Analysis** - Launch `conductor-kernel:analyze-codebase` agent
 2. **Brownfield Checkpoint** - Verify structure documented, architecture understood
-3. **If modifying existing features** - Launch `conductor-builder` in plan-only mode
+3. **If modifying existing features** - Launch `conductor-builder` with `MODE: plan-only`
 4. **Skip to Phase 1** after analysis complete
 
 ### Phase 1: Requirements Gathering & BRD Extraction
 
 1. **Requirements Research** - Launch `conductor-kernel:research` agent
-2. **CISO Review** - Launch `conductor-kernel:ciso` agent
+2. **CISO Review** - Launch `conductor-kernel:ciso` agent; it returns threats and privacy points as testable rules. Save them to `docs/security-review.md` for the architect
 3. **CRITIC CHECKPOINT: POST-CISO** - Launch `conductor-kernel:critic` to validate security review
 4. **BRD EXTRACTION (MANDATORY BLOCKING GATE)** - Parse entire BRD, extract EVERY requirement to BRD-tracker.json
 4b. **INTENT BLOCK POPULATION (MANDATORY BLOCKING GATE)** - Extract, elicit or derive intent from BRD/stakeholder:
@@ -709,12 +711,12 @@ Before ending ANY conductor session:
 
 ### Phase 2: Architecture & Specification
 
-6. **Architecture Planning** - Launch `conductor-architect` agent
+6. **Architecture Planning** - Launch `conductor-architect` agent with those rules; it writes `.conductor/design.json`; give it the full path of the kernel's `docs/DESIGN-GATE.md`
 6a. **Parallel Architecture Tasks** - API Design (`conductor-api-design`) + Database Design (`conductor-database`)
 7. **SPEC COMPLETENESS VERIFICATION (BLOCKING GATE)**
 8. **CRITIC CHECKPOINT: POST-ARCHITECT** - Launch `conductor-kernel:critic`
-9. **Test Planning** - Launch `conductor-qa` agent
-10. **CRITIC CHECKPOINT: POST-QA** - Launch `conductor-kernel:critic`
+9. **Test Planning** - Launch `conductor-qa`: one test per rule, then `record-run.py design --red` (§2.9; it lies beside `review-budget.py`: give QA and builders its full path)
+10. **CRITIC CHECKPOINT: POST-QA** - Launch `conductor-kernel:critic`. Then name every finding closed in Phases 1 and 2 in a rule and record `design --red` again (REVIEW BUDGET, "Closed findings and the design gate")
 
 ### Phase 2.5: Visual Design (for UI-heavy projects)
 
@@ -726,15 +728,15 @@ Before ending ANY conductor session:
 
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
-10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
+10a. **Implementation Planning and readback** - Launch `conductor-builder` with `MODE: plan-only` (every tier but TRIVIAL), read the plan, `record-run.py accept-plan` (§2.3)
+11. **Code Generation** - Launch `conductor-builder` (`MODE: implement-only`, `PLAN: <file>`; TRIVIAL: `MODE: plan-and-implement`, no plan), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
 13. **Quality Gate** - Launch `conductor-code-reviewer` + `conductor-qa`
 13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`
 13b. **Multi-Model Adversarial Review** - Launch `conductor-qa-review` (STANDARD: --standard, MAJOR: --thorough)
-14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`
+14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`, after `design --green` and `record`
 15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
@@ -750,6 +752,7 @@ Verify all user-facing content is truthful, accurate, and complete. No placehold
 4. **Gap Analysis** - Launch `conductor-qa`
 5. **FINAL GATE** - All verification_gates true
 5a. **REVIEW BACKLOG BATCH** - `backlog check`; on OPEN, the one batch and its review wave (REVIEW BUDGET), so the sign-off reviews below see the batch commit
+5b. **DESIGN ON THIS COMMIT** - `record-run.py design --green`, `record` and `gate --gate pre_release`; give the critic the whole output, which names what is to be reviewed
 6. **CRITIC CHECKPOINT: PRE-RELEASE** - Launch `conductor-kernel:critic` for comprehensive final review
 
 ### Phase 5: Documentation
@@ -764,7 +767,7 @@ After completeness validation passes (post Phase 6), run closeout sequence. Firs
 1. **Completeness Validation** - Already complete via `conductor-kernel:completeness-validator`
 2. **Compliance Overview Generation (MANDATORY for STANDARD/MAJOR)** - Launch `conductor-kernel:compliance-overview` agent. Auto-generates `docs/COMPLIANCE-OVERVIEW.md` with audit-trail snapshot in Appendix A; runs the operator-supplied doc-sync hook (`CONDUCTOR_DOC_SYNC_HOOK`) when one is set. Document is DRAFT until operator completes manual fields and signatures.
 3. **Open-Items Report** - Write `docs/OPEN-ITEMS.md` from `review-budget.py report` (see REVIEW BUDGET) and list its open items in the final summary.
-4. **Release Candidate Gate (MANDATORY for STANDARD/MAJOR, on by default)** - When `CODEHARDENER_URL` is set, first run the gate's **Candidate scan** (`commands/conduct.md`, "Release Candidate Gate"): commit everything still owed, scan `HEAD` with Code Hardener, wait for the scan to finish, record its id as `hardening.lastScanId` with Write/Edit and commit nothing more before the gate runs, so the scanned commit is the tagged one; repeat it before every re-run. Then run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json` in the built project. It tags `vX.Y.Z-rc.N` (local, annotated, never pushed) and writes SLSA provenance only when tests pass with coverage recorded, the SAST, secrets and dependency scans ran with their reports attached, the README (and API docs for an API) exist, `bpc report` produced the compliance report, and no secrets finding or open CRITICAL finding remains without an exception in the committed `.conductor/rc-gate.json` (only the operator adds one); otherwise it refuses and lists every missing item. Record its `state_patch.release_candidate` with Write/Edit, remediate and re-run on refusal (at most two rounds), and never mark the workflow complete while it is refused. Full rules: `commands/conduct.md`, "Release Candidate Gate".
+4. **Release Candidate Gate (MANDATORY for STANDARD/MAJOR, on by default)** - First run the three commands of Phase 4 step 5b again on the final commit, and never delete `.conductor/runs/`: its failing runs cannot be recorded again. When `CODEHARDENER_URL` is set, first run the gate's **Candidate scan** (`commands/conduct.md`, "Release Candidate Gate"): commit everything still owed, scan `HEAD` with Code Hardener, wait for the scan to finish, record its id as `hardening.lastScanId` with Write/Edit and commit nothing more before the gate runs, so the scanned commit is the tagged one; repeat it before every re-run. Then run `python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json` in the built project. It tags `vX.Y.Z-rc.N` (local, annotated, never pushed) and writes SLSA provenance only when tests pass with coverage recorded, the SAST, secrets and dependency scans ran with their reports attached, the README (and API docs for an API) exist, `bpc report` produced the compliance report, and no secrets finding or open CRITICAL finding remains without an exception in the committed `.conductor/rc-gate.json` (only the operator adds one); otherwise it refuses and lists every missing item. Record its `state_patch.release_candidate` with Write/Edit, remediate and re-run on refusal (at most two rounds), and never mark the workflow complete while it is refused. Full rules: `commands/conduct.md`, "Release Candidate Gate".
 5. **Workflow Retrospective** - Launch `conductor-kernel:retrospective` agent. Captures narrative, mines trajectory for reusable patterns, proposes process_knowledge candidates.
 
 The compliance overview captures the as-released state; the release candidate tag and its provenance pin the exact commit that state describes; the retrospective captures lessons learned. All of them produce primary evidence artifacts that survive in git history.
@@ -797,7 +800,7 @@ MAJOR:    Full Phase 0-7, all critic gates blocking, ends at the release candida
 | Checkpoint | Trigger | Validates |
 |------------|---------|-----------|
 | `session-start` | Beginning of any session | Current position, resume point, tier classification |
-| `post-setup` | After project-setup | Harness ready, can proceed |
+| `post-setup` | After project-setup | Harness ready |
 | `pre-extraction` | Before BRD extraction | Security requirements review complete |
 | `post-brd` | After BRD extraction | Extraction complete before architecture |
 | `pre-implementation` | Before builder | All specs exist, sequence correct |
@@ -851,7 +854,7 @@ conductor-state.json # Orchestration state tracker
 - `verification_gates.extraction_complete = true`
 
 ### Architecture Completeness (MUST pass before implementation)
-- Page inventory + link matrix exist, every page has spec, 100% BRD requirements have todo_file
+- Page inventory + link matrix exist, every page and requirement has a spec
 - `verification_gates.specs_complete = true`
 
 ### Implementation Completeness (MUST pass before final verification)

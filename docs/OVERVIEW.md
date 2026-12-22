@@ -45,7 +45,7 @@ Five-signal weighted matrix: `scope` 0.25 + `type` 0.20 + `risk` 0.20 + `ambigui
 | Tier | Score | Workflow profile |
 |------|-------|------------------|
 | TRIVIAL | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
-| MINOR | 1.6–2.3 | analyze → builder(plan) → spec-alignment → builder(readback + implement) → ciso(advisory) → critic(advisory) → verify |
+| MINOR | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
 | MAJOR | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
 

@@ -14,9 +14,12 @@ failure.
 Usage: python3 tests/test-tests-as-plan-prompts.py      Exit 0 = all pass.
 """
 
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENTS = os.environ.get("AGENTS_DIR") or os.path.join(ROOT, "agents")
@@ -119,6 +122,84 @@ conductor = re.sub(r"\s+", " ", read("conductor.md"))
 check("Only when QA finds the test contradicts the spec, re-dispatch the builder naming the approved change;" in conductor
       and "never weakened to pass" in conductor,
       "conductor.md: a TEST CHANGE REQUESTED is decided by QA against the spec, never by weakening the test")
+
+NEW_FILE = "From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already"
+WHY = "the record is kept per file, so one added test marks every other rule of that file as changed after its failing run"
+DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has to say
+    ("conductor.md", ""): [
+        "in the `findings` of a rule as `<phase>:<gate>:<finding id>`",
+        "treat its NOTE about closed findings that no rule names as a refusal",
+        "Only you drop a finding, never a builder",
+        "evidence that starts with `dropped:`",
+        "as dropped, never as fixed",
+        "In an unattended run ask nobody: the gate stays unsatisfied, the finding is listed as open and the run ends at that exit",
+    ],
+    ("conductor.md", "Phase 0.5: Brownfield Analysis"): ["Launch `conductor-builder` with `MODE: plan-only`"],
+    ("conductor.md", "Phase 2: Architecture & Specification"): [
+        "it writes `.conductor/design.json`; give it the full path of the kernel's `docs/DESIGN-GATE.md`",
+        "one test per rule, then `record-run.py design --red`",
+        "name every finding closed in Phases 1 and 2 in a rule",
+    ],
+    ("conductor.md", "Phase 3: Implementation Loop"): [
+        "Launch `conductor-builder` with `MODE: plan-only` (every tier but TRIVIAL), read the plan, `record-run.py accept-plan`",
+        "(`MODE: implement-only`, `PLAN: <file>`; TRIVIAL: `MODE: plan-and-implement`, no plan)",
+        "after `design --green` and `record`",
+    ],
+    ("conductor.md", "Phase 4: Final BRD Verification"): [
+        "`record-run.py design --green`, `record` and `gate --gate pre_release`; give the critic the whole output",
+    ],
+    ("conductor.md", "Phase 7: Final Validation, Compliance, and Closeout"): [
+        "run the three commands of Phase 4 step 5b again on the final commit",
+        "never delete `.conductor/runs/`",
+    ],
+    ("conductor-architect.md", "3.2.1 Interface Level and Security and Failure Modes"): [
+        "as a rule in `.conductor/design.json`", "`\"format\": \"bulletproof.design.v1\"`", "under `none`",
+    ],
+    ("conductor-qa.md", "2. Test Planning & Strategy"): [
+        "Then run `record-run.py design --red` until it reports no refusal and no NOTE about closed findings",
+        NEW_FILE,
+    ],
+    ("conductor-builder.md", "TESTS AS PLAN (implement-only and plan-and-implement)"): [
+        "When `.conductor/design.json` exists:",
+        "run `record-run.py design --red` before the code and `design --green` after it",
+        "Rules of specs outside your dispatch may still fail: report them. Yours must pass.",
+        "Never drop a finding yourself",
+        NEW_FILE, WHY,
+        "Change an existing test only when it is wrong itself",
+        "a test file that no rule names is covered only by the declared checks",
+    ],
+}
+texts["conductor.md"] = read("conductor.md")
+for (name, heading), sentences in DESIGN.items():
+    gone = missing(section(texts[name], heading) if heading else re.sub(r"\s+", " ", texts[name]), sentences)
+    check(not gone, f"{name}: '{heading or 'anywhere'}' carries the design gate's steps", f"missing: {gone}")
+
+with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
+    conduct = re.sub(r"\s+", " ", f.read().split("<!-- END_CANONICAL -->\n")[-1])
+check(NEW_FILE in conduct and WHY in conduct and "in a new test file" in conduct,
+      "conduct.md: a finding's test goes into a new file, with the reason, also for the fix agents")
+
+# The plan file the builder is told to write is one the kernel accepts.
+kernel = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
+recorder = os.path.join(kernel, "scripts", "record-run.py")
+pin = next(d["version"] for d in json.load(open(os.path.join(ROOT, ".claude-plugin", "plugin.json"),
+                                                encoding="utf-8"))["dependencies"] if d["name"] == "conductor-kernel")
+template = re.search(r"^```markdown\n(# Plan: .*?)^```$", texts["conductor-builder.md"], re.M | re.S)
+if not (kernel and os.path.isfile(recorder) and "accept-plan" in open(recorder, encoding="utf-8").read()):
+    # a kernel before 0.3.0 has no design gate; with a pin on one that has it, this may not be skipped
+    check(re.match(r"\^0\.2\.", pin), f"builder plan: NOT RUN, no kernel with accept-plan (allowed only while the pin is ^0.2.x, it is {pin})")
+else:
+    with tempfile.TemporaryDirectory() as d:
+        plan = template.group(1).replace("[Anything unclear, or none]", "none") if template else ""
+        for path, content in (("plan.md", plan), ("bad.md", plan.replace("## Questions", "## Open points")),
+                              ("conductor-state.json", json.dumps({"tier": "STANDARD", "initiated_at": "x", "current_phase": {"number": 3}}))):
+            with open(os.path.join(d, path), "w", encoding="utf-8") as f:
+                f.write(content)
+        codes = [subprocess.run([sys.executable, recorder, "accept-plan", "--project", d, "--plan", n],
+                                capture_output=True, text=True) for n in ("plan.md", "bad.md")]
+        check(codes[0].returncode == 0 and codes[1].returncode != 0,
+              "builder plan: the kernel accepts the template, and not without its Questions heading",
+              str([(c.returncode, c.stdout[-200:], c.stderr[-200:]) for c in codes]))
 
 # Self-checks: weakening one obligation must fail exactly the case that holds it.
 baseline = {msg: ok for msg, ok, _ in run_cases(texts)}

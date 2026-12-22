@@ -18,6 +18,10 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 
 ### Changed
 
+- **One design step for security, privacy and acceptance, before the code.** Needs the kernel's design gate (kernel `docs/DESIGN-GATE.md`, not in 0.2.17). The CISO review returns its rules, the architect writes them with its own to `.conductor/design.json`, QA writes one test each and records them failing, and the kernel's hook opens Phase 3 only then. This takes the place of a threat register, a rule list per spec and a test-plan document.
+- **The builder's plan is the readback.** A `MODE: plan-only` dispatch writes a plan file, the conductor accepts it, and the implementing dispatch names it (`PLAN: <file>`). The plan file replaces the JSON plan and its second, presented form; confidence, alternatives, approval gates and open questions stay in it.
+- A closed review finding names the test that failed before the fix (`commands/conduct.md` §2.9). In Phase 3 that test goes into a new test file, because the kernel's record is per file.
+- `agents/conductor.md` holds the command that finds the kernel's `review-budget.py` once instead of five times; the other four use the path it prints.
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
@@ -28,6 +32,7 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 - **Clearer refusals from the scans.** A scan over its time limit names the limit and `CONDUCTOR_RC_SCAN_TIMEOUT`, a file that cannot be read is named, a refusal of `trivy` gives its version, and `gate-result.json` has semgrep's limit for one rule also when the scan fails.
 - **Long lists no longer stop the tag.** The tag message lists at most 50 files of a kind and gives the number of the others, which are in `gate-result.json`; git reads the message from standard input, so its length is not limited by the system.
 - **A secret in a merge commit counts as a copy only when its whole text is the same.** Before, only the first 50 lines were compared. When git cannot find the file under the name that `gitleaks` reports (a name that is not UTF-8), the finding of the merge counts on its own and needs its own exception.
+- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
 
 ## 1.4.1 — 2026-12-22
 

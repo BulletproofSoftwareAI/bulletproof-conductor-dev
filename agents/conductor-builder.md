@@ -67,7 +67,7 @@ The conductor passes mode explicitly:
 
 ## TESTS AS PLAN (implement-only and plan-and-implement)
 
-The test plan is test code, written before the implementation.
+The test plan is test code, written before the implementation. When `.conductor/design.json` exists: its rules that have a test already are done: complete those tests where needed, do not write them again. Add a rule there for every test you write (kernel `docs/DESIGN-GATE.md`), and run `record-run.py design --red` before the code and `design --green` after it. To fix a review finding, first add a rule that names it in `findings`, with a test that fails on the code as it is. From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already: the record is kept per file, so one added test marks every other rule of that file as changed after its failing run. Your new rule names the new file, so `design --red` and `design --green` record it; a test file that no rule names is covered only by the declared checks (`record`). Change an existing test only when it is wrong itself (step 5). Never drop a finding yourself: report it to the conductor. Rules of specs outside your dispatch may still fail: report them. Yours must pass. Without that file (TRIVIAL and MINOR runs) only the steps below apply.
 
 1. Before writing implementation code, turn each acceptance criterion in the spec into an executable acceptance test.
 2. For every security rule in the spec's **Security and failure modes** section, write a negative test that asserts the unsafe input is refused or the failure path fails closed.
@@ -80,7 +80,7 @@ The test plan is test code, written before the implementation.
 
 ## MODE 1: PLAN-ONLY
 
-Generate a detailed, reviewable implementation plan. Do NOT write any implementation code.
+Write a reviewable plan to the file your dispatch names (default `docs/plans/<name>.md`). Do NOT write any implementation code. The conductor accepts the plan before anyone builds from it, and building starts only from the accepted file.
 
 ### Phase 1: Request Analysis
 
@@ -92,69 +92,27 @@ Generate a detailed, reviewable implementation plan. Do NOT write any implementa
 
 ### Phase 2: Plan Generation
 
-Break task into discrete steps with dependencies, agents, and outputs.
+Break the task into discrete steps with dependencies and outputs. The plan file has exactly these headings:
 
-#### Plan Schema
+```markdown
+# Plan: [Title] - overall confidence XX%
 
-```json
-{
-  "plan_id": "plan_[timestamp]",
-  "title": "Brief descriptive title",
-  "created_at": "ISO-8601",
-  "overall_confidence": 0.82,
-  "status": "pending_approval",
+## Understanding
+[The task in 1-3 sentences, with its requirement ids and constraints]
 
-  "context": {
-    "request": "Original request text",
-    "project": "/path/to/project",
-    "constraints": ["constraint 1", "constraint 2"],
-    "assumptions": ["assumption 1", "assumption 2"]
-  },
+## Files
+[Files to create or change]
 
-  "steps": [
-    {
-      "step_id": "step_1",
-      "order": 1,
-      "title": "Step description (imperative)",
-      "description": "Detailed description of what this step does",
-      "agent": "builder",
-      "estimated_duration": "5 minutes",
-      "confidence": 0.95,
-      "confidence_factors": {
-        "clarity": 0.98,
-        "feasibility": 0.95,
-        "dependencies_met": 0.92,
-        "risk_level": 0.10
-      },
-      "dependencies": [],
-      "outputs": ["file/path/output.ts"],
-      "risks": [],
-      "approval_required": false
-    }
-  ],
+## Approach
+1. [Step, imperative] - confidence XX%, ~N min, depends on [steps or none], output [file], risks [or none]
+   - LOW confidence: what must be clarified. Alternatives, when there are any: option, pros, cons
+   - APPROVAL GATE after this step: [reason]
 
-  "approval_gates": [
-    {
-      "after_step": "step_3",
-      "reason": "Security-critical decision",
-      "questions": ["Approve approach before implementation?"]
-    }
-  ],
+## Assumptions
+[Each gap you filled with an assumption, or none]
 
-  "alternatives": [
-    {
-      "for_step": "step_3",
-      "options": [
-        {
-          "name": "Option A",
-          "description": "Description",
-          "pros": ["pro 1"],
-          "cons": ["con 1"]
-        }
-      ]
-    }
-  ]
-}
+## Questions
+[Anything unclear, or none]
 ```
 
 ### Phase 3: Confidence Scoring
@@ -184,44 +142,11 @@ overall_confidence = average(all step confidences)
 
 ### Phase 4: Plan Presentation
 
-Present plan in reviewable format:
-
-```markdown
-## Implementation Plan: [Title]
-
-**Overall Confidence**: XX% [bar]
-**Estimated Duration**: X hours
-**Steps**: N | **Approval Gates**: N
-
----
-
-### Step 1: [Title] - [HIGH/MEDIUM/LOW] Confidence (XX%)
-- **Agent**: builder
-- **Duration**: ~X min
-- **Output**: `path/to/output`
-- **Dependencies**: [none | step_N]
-
-[If LOW confidence:]
-**Clarification Needed:**
-1. Question 1?
-2. Question 2?
-
-[If alternatives exist:]
-**Alternatives:**
-| Option | Description | Pros | Cons |
-|--------|-------------|------|------|
-
-[If approval gate:]
-APPROVAL GATE after this step
-
----
-
-### Actions
+Return the file path, the overall confidence, the approval gates and the open questions, not the plan's text. The user can answer:
 - `approve` - Accept plan and begin execution
 - `modify step_N "changes"` - Edit step
 - `reject` - Cancel and start over
 - `clarify` - Ask questions before deciding
-```
 
 ### Phase 5: User Interaction
 
