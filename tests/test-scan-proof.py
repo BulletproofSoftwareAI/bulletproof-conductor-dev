@@ -692,6 +692,7 @@ def tag_cases():
         and lines.count("  and 10 more, see gate-result.json") == 1, lines)
     with tempfile.TemporaryDirectory() as d:
         repo = Repo(d, {"a": "a\n"})
+        repo.git("config", "user.name", "t"), repo.git("config", "user.email", "t@example.com")  # a CI runner has no identity
         gate.root, gate.commit, gate.missing = repo.root, repo.git("rev-parse", "HEAD").strip(), []
         body = "title\n\n" + "a long line of the message\n" * 60000
         done = gate.create_tag(body)
