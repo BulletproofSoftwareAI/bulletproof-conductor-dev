@@ -505,7 +505,7 @@ for kind in interactive workflow; do
     said "a reported fix without a change commits nothing of the operator's" 0 2 '.status == "committed" and .failed == []'
     [ "$IN" = "x.py " ] && ok "checkpoint ($kind): the operator's own change stays out of the commit" || bad "checkpoint ($kind): the operator's own change: in the commit: $IN"
     fresh; printf '#!/bin/sh\necho hook >> same.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
-    said "a commit hook that changes another file: it is named, and the loop goes on" 0 2 '.status == "committed" and .failed == [] and (.notes | map(.file | split("/")[-1])) == ["same.py"]'
+    said "a commit hook that changes another file: it is named, and the loop goes on" 0 2 '.status == "committed" and .failed == [] and (.notes | map(.file | split("/")[-1])) == ["same.py", "conductor-hardening-list"]'
     fresh late; echo secret > "$C/locked.txt"; chmod 000 "$C/locked.txt"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before 2>/dev/null; checkpoint "$kind" a.py
     said "a changed file that cannot be read does not stop it" 0 2 '.status == "committed" and .failed == []'
     fresh; mkdir -p "$C/.conductor"; checkpoint "$kind" a.py stray:conductor-state.json stray:.conductor/change-log.jsonl
@@ -638,9 +638,9 @@ after '{"printed":{"status":"committed","files":2,"ignored":["/r/c.local"],"fail
 is "an ignored file is in the result, and the loop goes on" '.result.converged and .result.iterations == 2 and .result.notCommitted == [{iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
 after '{"printed": {"status": "committed", "files": 2, "ignored": [], "failed": [], "mixed": ["/r/a.py"], "notes": [{"file": "/r/doc.md", "note": "by a hook"}]}}'
 is "a committed file that had the operator's changes is in the result, and the loop goes on" '.result.converged and .result.notCommitted == [] and .result.alsoOperatorChanges == [{iteration: 1, file: "/r/a.py", note: "also contains your own changes from before"}] and .result.checkpointNotes == [{iteration: 1, file: "/r/doc.md", note: "by a hook"}]'
-after '{"printed":null,"error":"an earlier checkpoint was stopped\n  /r/a.py: As it was: /r/copy\u001b[31m"}'
-is "what the checkpoint says when it refuses reaches the operator, without control characters" '.result.noResult.reason | contains("As it was: /r/copy?[31m") and contains("do not count as fixed")'
-# A checkpoint that was really killed: what its next start says stops both loops, with the folder and the way out.
+after '{"printed":null,"error":"an earlier checkpoint was stopped\n  /r/a.py: To get it back: git x\u001b[31m"}'
+is "what the checkpoint says when it refuses reaches the operator, without control characters" '.result.noResult.reason | contains("To get it back: git x?[31m") and contains("do not count as fixed")'
+# A checkpoint that was really killed: what its next start says stops both loops, with the file and the way out.
 fresh; printf '#!/bin/sh\necho > .git/away\nsleep 3\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"
 echo "mine" >> "$C/b.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo "fix" >> "$C/a.py"; echo "fixed $C/a.py" > "$TMP/killed.list"
 for set in "user.name t" "user.email t@example.com" "commit.gpgsign false"; do git -C "$C" config ${set% *} "${set#* }"; done
@@ -651,15 +651,17 @@ SAID="$(python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before 2>&1 >/dev
 [ "$RC" = 2 ] && ok "a killed checkpoint: --before, which both loops run before each scan's fixes, fails" || bad "a killed checkpoint: rc $RC $SAID"
 jq --arg e "$SAID" '.scans = [{scanId: "s", status: "completed", score: 1000, qualityLevel: "excellent", findings: null, error: $e}]' "$TMP/loop2.json" > "$TMP/loop3.json"
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
-is "a killed checkpoint: the unattended loop stops, is no pass, and names the folder, the file and the way out" '.result.converged == false and .result.finalScore == null and (.calls | length == 1) and (.result.noResult.reason | contains("conductor-hardening-saved/") and contains("b.py") and contains("diff ") and contains("move or remove this folder yourself"))'
+is "a killed checkpoint: the unattended loop stops, is no pass, and names the file and the way out" '.result.converged == false and .result.finalScore == null and (.calls | length == 1) and (.result.noResult.reason | contains("b.py") and contains("cat-file blob") and contains("--seen ") and contains("never for an agent"))'
 jq '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good", findings: null, error: "an earlier checkpoint was stopped: /r/copy"}]' "$TMP/loop2.json" > "$TMP/loop3.json"
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
 is "what --before says when it refuses reaches the operator, too" '.result.converged == false and (.calls | length == 1) and (.result.noResult.reason | contains("no readable findings. The command said: an earlier checkpoint was stopped: /r/copy"))'
-after '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[],"mixed":[],"notes":[],"kept":"2 folders with copies in /r/.git/x"}}'
-is "how many folders with copies there are is in the final summary, and the loop goes on" '.result.converged and .result.keptCopies == "2 folders with copies in /r/.git/x" and (.logs | any(contains("2 folders with copies")))'
-jq '.scans = [{scanId: "s", status: "completed", score: 1000, qualityLevel: "excellent", findings: .clean, error: null, notice: "3 folders with copies in /r/.git/x"}]' "$TMP/loop2.json" > "$TMP/loop3.json"
-OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
-is "also when nothing had to be fixed" '.result.converged and .result.keptCopies == "3 folders with copies in /r/.git/x"'
+after '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[],"mixed":[],"notes":[],"saved":{"hash":"abcdef0123","list":"/r/.git/list"}}}'
+is "the hash of what was stored before the commit is in the final summary, and the loop goes on" '.result.converged and .result.savedFiles == [{iteration: 1, hash: "abcdef0123", list: "/r/.git/list"}] and (.logs | any(contains("abcdef0123")))'
+after '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[],"mixed":[],"notes":[],"saved":{"hash":"x; y","list":"/r"}}}'
+is "what is no hash is not shown as one" '.result.savedFiles == []'
+# --seen is for the operator: every prompt that has the command says so.
+is "the scan and the commit prompt of the workflow forbid --seen" '[.calls[] | select(.prompt | contains("hardening-checkpoint.py"))] | length >= 2 and all(.[]; .prompt | contains("never run the command with --seen"))'
+[ "$(grep -c 'NEVER run it with `--seen` yourself\|runs the command with `--seen` that it names, never you' "$ROOT/commands/conduct.md")" = 2 ] && ok "the interactive loop forbids --seen at both steps" || bad "conduct.md does not forbid --seen at both steps"
 after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
 is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
 jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"

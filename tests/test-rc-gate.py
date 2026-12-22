@@ -508,18 +508,15 @@ def main() -> int:
         child.wait()
         hook.write_text("#!/bin/sh\nexit 0\n")
         (stopped / "app.py").write_text(committed)
-        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "conductor-hardening-saved")
-        (stopped / ".git" / "conductor-hardening-saved").rename(stopped / ".git" / "seen")
+        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "was stopped")
+        log = stopped / ".git" / "conductor-hardening-list"
+        whole = log.read_text()
+        log.write_text(whole + "half a li")
+        expect_refused(env, "a list of checkpoints that is damaged", stopped, "clean_tree", "cannot be used")
+        log.write_text(whole)
+        subprocess.run([*script, "--seen", whole.split()[3]], env=env.environ(), check=True, stdout=subprocess.DEVNULL)
         rc, res = gate(env, stopped)
-        rec("with the copies out of the way the gate goes on", rc == 0 and not any("copies" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
-        stopped = make_project(env, "endedcheckpoint")
-        for name in ("20260101-000000-1-00000000", "20260101-000001-1-11111111"):
-            folder = stopped / ".git" / "conductor-hardening-saved" / name
-            folder.mkdir(parents=True)
-            (folder / "files.json").write_text('{"told": true}')
-        rc, res = gate(env, stopped)
-        rec("copies of checkpoints that ended are a note with their number and place, no refusal", rc == 0 and any(
-            n.startswith("2 folders with copies") and "conductor-hardening-saved" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
+        rec("the gate goes on when the operator has seen the stopped checkpoint", rc == 0, f"rc={rc} {res.get('missing')} {res.get('notes')}")
         nogit = env.base / "nogit"
         nogit.mkdir()
         (nogit / "README.md").write_text(README)
