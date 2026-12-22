@@ -19,6 +19,7 @@ import time
 import traceback
 
 SCRIPT = os.path.join(os.path.abspath(sys.argv[1]), "scripts", "hardening-checkpoint.py")
+os.umask(0o077)  # what these cases and git create here is for its owner only
 TMP = os.path.realpath(tempfile.mkdtemp())
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
@@ -67,7 +68,7 @@ class Repo:
             write(self.path("both.py"), "both.py: staged and more\n")
             write(self.path("new.py"), "new.py: mine\n")
             os.unlink(self.path("removed.py"))
-            os.chmod(self.path("run.sh"), 0o755)
+            os.chmod(self.path("run.sh"), 0o700)
             os.unlink(self.path("link"))
             os.symlink("edited.py", self.path("link"))
         self.note()
@@ -84,7 +85,7 @@ class Repo:
         return answer
 
     def hook(self, name, text, folder=None):
-        write(os.path.join(folder or self.path(".git/hooks"), name), text if text.startswith("#!") else "#!/bin/sh\n" + text + "\n", 0o755)
+        write(os.path.join(folder or self.path(".git/hooks"), name), text if text.startswith("#!") else "#!/bin/sh\n" + text + "\n", 0o700)
 
     def work(self, top=None):
         """Everything in the working folder: text, permissions, links."""
@@ -95,7 +96,8 @@ class Repo:
                 path = os.path.join(folder, name)
                 info = os.lstat(path)
                 text = os.readlink(path) if stat.S_ISLNK(info.st_mode) else hashlib.sha256(open(path, "rb").read()).hexdigest()
-                found[os.path.relpath(path, top)] = (oct(info.st_mode), text)
+                # A link's own permissions mean nothing; macOS sets them by the umask.
+                found[os.path.relpath(path, top)] = (oct(stat.S_IFMT(info.st_mode) if stat.S_ISLNK(info.st_mode) else info.st_mode), text)
         return found
 
     def staged(self):
@@ -184,8 +186,8 @@ class Repo:
             return False
         was, here = self.before[name], self.work()
         for shell in ("/bin/bash", "/bin/sh") + (("/bin/zsh",) if os.path.exists("/bin/zsh") else ()):
-            done = subprocess.run([shell, "-c", command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
-            again = subprocess.run([shell, "-c", command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
+            done = subprocess.run([shell, "-c", "umask 022\n" + command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
+            again = subprocess.run([shell, "-c", "umask 022\n" + command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
             if command[2]:
                 subprocess.run([shell, "-c", command[2]], cwd=TMP, env=ENV, check=True)
             after = self.work()
@@ -289,11 +291,11 @@ def what_a_hook_adds():
         elif "listed" in what:
             if os.getuid() == 0:
                 continue
-            os.mkdir(r.path(".git/own"), 0o311)
+            os.mkdir(r.path(".git/own"), 0o300)
             r.git("config", "core.hooksPath", r.path(".git/own"))
         else:  # only for the question about hooks
             folder = os.path.join(TMP, "no settings")
-            write(os.path.join(folder, "git"), f'#!/bin/bash\ncase "$*" in *get-regexp*) echo "fatal: bad config" >&2; exit 128;; esac\nexec "{shutil.which("git")}" "$@"\n', 0o755)
+            write(os.path.join(folder, "git"), f'#!/bin/bash\ncase "$*" in *get-regexp*) echo "fatal: bad config" >&2; exit 128;; esac\nexec "{shutil.which("git")}" "$@"\n', 0o700)
             env = {"PATH": folder + os.pathsep + ENV["PATH"]}
         r.run("a.py", env=env)
         rec(f"{what}: every uncommitted file is stored", r.rc == 0 and set(r.copies()) >= {"a.py", "edited.py", "staged.py", "both.py", "new.py", "run.sh", "link"}, (sorted(r.copies()), r.said, r.err[-300:]))
@@ -584,7 +586,7 @@ def stopped_anywhere():
     if os.geteuid():
         os.chmod(record, 0)
         others = main.note()
-        os.chmod(record, 0o644)
+        os.chmod(record, 0o600)
         rec("git's record of a worktree cannot be read: refused with that reason, and without the advice to move the list away",
             others.returncode == 2 and "record of a worktree" in others.stderr and "move it somewhere else" not in others.stderr, others)
 
@@ -689,7 +691,7 @@ def stored_in_git():
     if sys.platform != "darwin":
         odd += [os.fsdecode(b"not-utf8-\xff.py"), "Case.py", "case.py"]
     for name in odd:
-        write(r.path(name), f"mine: {name}\r\n".encode("utf-8", "surrogateescape") + b"\x00 no end", 0o755 if name.startswith("deep") else None)
+        write(r.path(name), f"mine: {name}\r\n".encode("utf-8", "surrogateescape") + b"\x00 no end", 0o700 if name.startswith("deep") else None)
     write(r.path("private.txt"), "made up\n", 0o600)
     os.symlink("no such 'target' $x", r.path("a link"))
     r.note()
@@ -776,12 +778,12 @@ def the_other_hooks():
 
     # An older git cannot start hooks by name.
     old, real = os.path.join(TMP, "old"), shutil.which("git")
-    write(os.path.join(old, "git"), f'#!/bin/bash\nfor a in "$@"; do case "$a" in hook) echo "git: hook is not a git command" >&2; exit 1;; version) echo "git version 2.34.1"; exit 0;; -*|/*) ;; *) break;; esac; done\nexec "{real}" "$@"\n', 0o755)
+    write(os.path.join(old, "git"), f'#!/bin/bash\nfor a in "$@"; do case "$a" in hook) echo "git: hook is not a git command" >&2; exit 1;; version) echo "git version 2.34.1"; exit 0;; -*|/*) ;; *) break;; esac; done\nexec "{real}" "$@"\n', 0o700)
     path = {"PATH": old + os.pathsep + ENV["PATH"]}
     r = Repo()
     for name in ("pre-commit", "post-commit"):
         r.hook(name, f'echo "{name} $(basename "$PWD") $(git diff --cached --name-only | tr "\\n" " ")" >> .git/log')
-    write(r.path(".git/hooks/commit-msg"), 'echo "no first line" >> "$1"\n', 0o755)
+    write(r.path(".git/hooks/commit-msg"), 'echo "no first line" >> "$1"\n', 0o700)
     r.run("a.py", env=path)
     said = open(r.path(".git/log")).read()
     rec("a git before 2.36: the hooks run all the same", r.fine("a.py") and [x.split()[0] for x in said.split("\n")[:-1]] == ["pre-commit", "post-commit"] and "no first line" in r.git("log", "-1", "--format=%B"), (r.why, said))
@@ -789,7 +791,7 @@ def the_other_hooks():
     r.hook("pre-commit", "exit 1")
     r.run("a.py", env=path)
     rec("a git before 2.36: a hook can refuse", r.nothing() and "refused" in r.reasons["a.py"], r.why)
-    os.chmod(r.path(".git/hooks/pre-commit"), 0o644)
+    os.chmod(r.path(".git/hooks/pre-commit"), 0o600)
     r.note()
     r.run("a.py", env=path)
     rec("a git before 2.36: a hook that is not executable is named", r.rc == 0 and "not executable" in r.notes.get(".git/hooks/pre-commit", ""), r.said)
@@ -1016,7 +1018,7 @@ def nothing_is_lost():
         r.hook("pre-commit", "echo > .git/ran")
         child = r.start("a.py")
         out, err = child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
-        os.chmod(r.path("new.py"), 0o644)
+        os.chmod(r.path("new.py"), 0o600)
         rec("an open file that cannot be stored: it stops before the hooks and before the commit, and says which",
             child.returncode != 0 and "new.py" in out + err and not os.path.exists(r.path(".git/ran")) and r.git("rev-list", "--count", "HEAD") == "1\n", (out, err[-400:]))
 
@@ -1078,10 +1080,10 @@ def nothing_is_lost():
     child = r.start("a.py")
     r.before, r.index_before, r.old = r.work(), r.staged(), r.head()
     for at in shut:
-        os.chmod(at, 0o555)
+        os.chmod(at, 0o500)
     out, r.err = child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
     for at in shut:
-        os.chmod(at, 0o755)
+        os.chmod(at, 0o700)
     r.rc, r.said = child.returncode, json.loads(out or "{}")
     if os.getuid() != 0:
         rec("git's folder for objects cannot be written: no hook runs, nothing is committed", r.nothing() and not r.lines(), r.why)

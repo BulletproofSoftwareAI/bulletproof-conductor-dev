@@ -325,7 +325,8 @@ grep -q 'Only the findings under `fix` go to fix agents' "$ROOT/commands/conduct
     && ok "interactive loop: findings outside go to the operator" || bad "interactive loop: nothing says what happens to findings outside"
 
 # ---------------------------------------------------------------- F. the workflow's findings come from the script, and all are accounted for
-rows() { jq -n --argjson rows "$1" --argjson total "$2" '{data: $rows, meta: {total: $total}}' > "$TMP/findings.json"; }
+# The rows on stdin: Linux takes no single argument over 128 KB.
+rows() { printf '%s' "$1" | jq --argjson total "$2" '{data: ., meta: {total: $total}}' > "$TMP/findings.json"; }
 row() { jq -nc --arg f "$1" --arg s "$2" --arg c "${3:-semgrep}" '{id: "\($f) \($s) \($c)", filePath: $f, severity: $s, scanner: $c, title: "t", lineNumber: 1}'; }
 # loop <jq change to the printed object>: runs the command of the scan prompt as written, then the workflow with what it printed
 loop() {
