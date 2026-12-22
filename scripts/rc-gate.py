@@ -697,8 +697,9 @@ class Gate:
             self.notes.append("no state file of a Conductor run found, so no review budget was checked. In a clone, this gate only sees what "
                               "git holds. Commit the state file, or run the gate where the run took place. A "
                               f"{STATE_FILES[1]} that an earlier commit had is not looked for, because other tools use that name")
-        if self.state_file == STATE_FILE and not self.state_problem and os.path.lexists(self.root / STATE_FILES[1]):
-            self.notes.append(f"{STATE_FILES[1]} names no run ({', '.join(RUN_KEYS)}), so it counts as another tool's and was not judged")
+        for name in STATE_FILES if not self.state_problem else ():
+            if name != self.state_file and os.path.lexists(self.root / name):
+                self.notes.append(f"{name} names no run ({', '.join(RUN_KEYS)}), so it was not judged")
         flags = git_out(self.root, "ls-files", "-v", "-z")
         if flags is None:
             self.miss("git", "git ls-files -v failed")
@@ -721,7 +722,7 @@ class Gate:
         if closed:  # for a folder that it cannot open git only warns, and lists none of the files in it
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
         if dirty:
-            states = " and ".join(p for p in dirty if p in STATE_FILES)
+            states = " and ".join(p for p in dirty if p in STATE_FILES and not self.same_run(p))
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; commit them" + (
                 f". The commit's run is not the one that {states} shows now, if it is there at all: commit the removal of {states}, or "
                 "bring it back; the state file of a new run has to be committed" if states else ""))
@@ -790,18 +791,20 @@ class Gate:
         return not exempt(path) and path.startswith(IGNORED_DIRS + BPC_INPUTS)
 
     def same_run(self, name: str) -> bool:
-        """Does the state file in the folder name the run, by its id, that the commit's names? Not when one of them cannot be read."""
+        """Does the state file in the folder name the run that the commit's names? Each id that both have is equal, and there is one:
+        a run can get another id later. Not when one of the files cannot be read."""
         held, why = ask_git(self.root, "cat-file", "blob", f"{self.commit}:{name}")
         try:
-            here = json.loads((look(self.root, name) or b"").decode("utf-8-sig"))
-            there = json.loads("\n".join(held).lstrip("\ufeff"), strict=False)  # splitlines also splits inside a text
+            here = run_ids(json.loads((look(self.root, name) or b"").decode("utf-8-sig")))
+            there = run_ids(json.loads("\n".join(held).lstrip("\ufeff"), strict=False))  # splitlines also splits inside a text
         except (OSError, ValueError, AttributeError, RecursionError):
             return False
-        return not why and run_id(here) is not None and run_id(here) == run_id(there)
+        both = here.keys() & there.keys()
+        return not why and bool(both) and all(here[k] == there[k] for k in both)
 
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
-        status = git_out(self.root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+        status = git_out(self.root, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
         if status is None:
             return None
         dirty: list[str] = []
@@ -3527,8 +3530,8 @@ def names_run(state: Any) -> bool:
     return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
 
 
-def run_id(state: Any) -> str | None:
-    return next((v for k in RUN_KEYS[:3] if isinstance(state, dict) and isinstance(v := state.get(k), str) and v), None)
+def run_ids(state: Any) -> dict[str, str]:
+    return {k: state[k] for k in RUN_KEYS[:3] if isinstance(state.get(k), str) and state[k]} if isinstance(state, dict) else {}
 
 
 def ask_git(root: Path, *args: str) -> tuple[list[str], str]:
@@ -3641,7 +3644,7 @@ def read_state(root: Path, commit: str) -> RunState:
         else:
             unnamed = state
     if len(runs) > 1:
-        said = " and ".join(f"{name} names " + (f"the run {json.dumps(i[:80])}" if (i := run_id(s)) else "a run without an id") for s, name in runs)
+        said = " and ".join(f"{name} names " + (f"the run {json.dumps([*i.values()][0][:80])}" if (i := run_ids(s)) else "a run without an id") for s, name in runs)
         return RunState(None, STATE_FILE, f"{said}, so nothing shows whose findings count. Move the state file of the finished run out of the "
                                           "project and commit that; if both are finished, keep the one of the run this release comes from; if it is one run, remove one of them")
     if runs:
