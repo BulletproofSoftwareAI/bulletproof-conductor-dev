@@ -47,6 +47,7 @@ a SessionStart hook never blocks a session.
 | `<url>/health` (or `<url>/api/v1/health`) answers and `CODEHARDENER_API_KEY` is set | silent |
 | it answers and `CODEHARDENER_API_KEY` is **not** set | `WARNING:` — the gate will fall back to `X-User-Id`, which only a development-mode Code Hardener accepts |
 | `CODEHARDENER_URL` set and unreachable | `PREFLIGHT:` notice — the gate will block |
+| `CODEHARDENER_URL` with a user name, password, query or fragment | `PREFLIGHT:` notice — the URL is refused and not printed; the gate will block |
 | `CODEHARDENER_URL` **not set**, default `http://localhost:4000` answers | as the first two rows (zero-config local install) |
 | `CODEHARDENER_URL` **not set**, nothing answers | `WARNING:` — "Code Hardener is not configured", names the variable and the override |
 

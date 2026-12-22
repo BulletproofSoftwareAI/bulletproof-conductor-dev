@@ -126,9 +126,19 @@ OUT="$(run_hook "$TMP/bin-down")"
 printf '%s' "$OUT" | jq -e '.systemMessage | startswith("WARNING:")' >/dev/null 2>&1 \
     && ok "tier MAJOR runs the preflight" || bad "tier MAJOR: got '$OUT'"
 
+# 7b. A URL that may hold a secret is refused, and no part of it is printed.
+write_state STANDARD
+for secret in 'http://u:EXAMPLE-changeme@ch.example.com' 'http://ch.example.com/?access=EXAMPLE-changeme' 'http://ch.example.com/#EXAMPLE-changeme'; do
+    for bin in bin-down bin-up; do
+        OUT="$(run_hook "$TMP/$bin" "CODEHARDENER_URL=$secret")"
+        printf '%s' "$OUT" | jq -e '.systemMessage | contains("CODEHARDENER_URL is refused")' >/dev/null 2>&1 && [ "${OUT#*changeme}" = "$OUT" ] \
+            && ok "a URL that may hold a secret is refused and not printed ($bin)" || bad "secret in URL ($bin): got '$OUT'"
+    done
+done
+
 # 8. A URL containing a double quote cannot corrupt the hook's JSON output.
 OUT="$(run_hook "$TMP/bin-down" 'CODEHARDENER_URL=http://x"y.example.com')"
-printf '%s' "$OUT" | jq -e '.systemMessage | contains("x\"y.example.com")' >/dev/null 2>&1 \
+printf '%s' "$OUT" | jq -e '.systemMessage | contains("CODEHARDENER_URL is refused")' >/dev/null 2>&1 \
     && ok "quote in CODEHARDENER_URL still yields valid JSON" || bad "quoted URL: got '$OUT'"
 
 # 10. The status summary fails (here: current_phase is a string, so the jq that

@@ -172,7 +172,7 @@ const SCAN_SCHEMA = {
     status: { type: 'string' },
     score: { type: ['integer', 'null'] },
     findings: {
-      type: 'array',
+      type: ['array', 'null'],
       items: {
         type: 'object',
         required: ['file', 'title', 'severity', 'scanner'],
@@ -233,7 +233,8 @@ const scanPrompt = (iter) =>
   `Note the default page size is small — pass limit explicitly or you will silently under-report.\n` +
   `Return ONLY: scanId (string), status (string: the scan's status exactly as the last GET /api/v1/scans/<scanId> gave it, ` +
   `also when it is not "completed" or the 900s are over; "not_started" when no scan was started), score (integer 0-1000, ` +
-  `or null when the scan has none; never make one up), and findings (array of ` +
+  `or null when the scan has none; never make one up), and findings (null when they could not be read; [] only when ` +
+  `the request succeeded and there are none), findings being (array of ` +
   `{file,line,title,description,severity}). Report every open finding; the workflow does its own ` +
   `severity filtering. This is hardening iteration ${iter}.`
 
@@ -242,9 +243,11 @@ const droppedOutOfRoot = [];
 const droppedUnsafe = [];
 let lastScanId = null;
 let noResult = null;
+let attempts = 0;
 
 for (let iter = 1; iter <= MAX_ITER; iter++) {
   phase('Scan');
+  attempts = iter;
   const scan = await agent(scanPrompt(iter), {
     label: `scan:iter${iter}`,
     phase: 'Scan',
@@ -388,7 +391,7 @@ return {
   converged: !noResult && !!last && last.actionableFindings === 0,
   actionableRemaining: last && !noResult ? last.actionableFindings : null,
   severityFloor: [...ACTIONABLE],
-  iterations: history.length,
+  iterations: attempts,
   hostPath: HOST_PATH,
   droppedOutOfRoot,
   droppedUnsafe,

@@ -236,10 +236,35 @@ done
 raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.noResult == {iteration: 2, reason: "scan status: failed"} and .result.lastScanId == "s1"' \
     && ok "no result: a failed rescan does not fall back to the scan before the fixes" || bad "failed rescan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
-jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up")] == [true]' \
+jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up") and contains("null when they could not be read")] == [true]' \
     && ok "prompt: the scan agent has to return the status" || bad "prompt: the scan agent is not asked for the status"
-grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`' "$ROOT/commands/conduct.md" \
+raw "[{\"scanId\":\"s1\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
+jqok "$OUT" '.result.iterations == 1' && ok "no result: the failed attempt is counted" || bad "attempts: $(printf '%s' "$OUT" | jq -c '.result')"
+grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`.*or the score is not a number from 0 to 1000, or the open findings cannot be read, there is no result: set `hardening.status` to `"failed"`.*leave the loop; it is never a pass\. If score = 1000' "$ROOT/commands/conduct.md" \
     && ok "interactive loop: the status is checked before the score" || bad "interactive loop: the status is not checked"
+
+# ---------------------------------------------------------------- E. interactive loop: only files inside the repository
+# The documented command of step 4 runs as it is written, with a stand-in for the request helper.
+REPO="$TMP/target repo"
+mkdir -p "$REPO/src" "$TMP/sibling" "$TMP/target repo-evil" "$TMP/plugin/scripts"
+touch "$REPO/src/a.py" "$TMP/sibling/b.py"
+ln -s "$TMP/sibling" "$REPO/link"
+ln -s src "$REPO/inner"
+cp "$ROOT/scripts/findings-in-repository.py" "$TMP/plugin/scripts/" 2>/dev/null
+jq -n --arg r "$REPO" '{data: (["src/a.py", "/host-code/repo/src/a.py", ($r + "/src/a.py"), "inner/a.py", "src/$(touch PWNED).py",
+    "../sibling/b.py", "link/b.py", "/etc/hosts", "/host-code/repo-evil/a.py", ($r + "-evil/a.py"), "/host-code/repo/../x.py", ".", "", null, "src/a\nb.py"]
+    | to_entries | map({id: .key, filePath: .value}))}' > "$TMP/findings.json"
+printf 'cat "%s"\n' "$TMP/findings.json" > "$TMP/helper.sh"
+STEP4="$(awk '/^4\. \*\*Fetch open findings/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
+STEP4="${STEP4//HOST_PATH/$REPO}"
+STEP4="${STEP4//PROJECT_PATH//host-code/repo}"
+SEEN="$(cd "$TMP/run" && CH="$TMP/helper.sh" SCAN_ID=s CLAUDE_PLUGIN_ROOT="$TMP/plugin" bash -c "$STEP4" 2>&1)"
+printf '%s' "$SEEN" | jq -e '([.fix[].id] == [0,1,2,3,4]) and ([.outside[].id] == [range(5; 15)]) and ([.fix[0:4][].hostFile | endswith("/target repo/src/a.py")] | all)' >/dev/null 2>&1 \
+    && [ -z "$(ls -A "$TMP/run")" ] \
+    && ok "interactive loop: only findings inside the repository, symlinks resolved, are for a fix agent" \
+    || bad "interactive loop: files outside the repository: $(printf '%s' "$SEEN" | jq -c '{fix: [.fix[].id], outside: [.outside[].id]}' 2>/dev/null || echo "$SEEN" | head -3)"
+grep -q 'Only the findings under `fix` go to fix agents' "$ROOT/commands/conduct.md" \
+    && ok "interactive loop: findings outside go to the operator" || bad "interactive loop: nothing says what happens to findings outside"
 
 echo "hardening-loop: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

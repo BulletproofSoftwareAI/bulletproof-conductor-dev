@@ -7,6 +7,8 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 ### Fixed
 
 - **A Code Hardener scan without a result is reported as no result.** `workflows/hardening-loop.js` asks for the scan's status and converges only on a completed scan with a valid score. Otherwise it returns the new `noResult` (`{ iteration, reason }`) with `converged: false` and `finalScore: null`. The hardening loop in `commands/conduct.md` checks the status before the score.
+- **The interactive hardening loop sends an agent only to files inside the target repository.** The new `scripts/findings-in-repository.py` resolves symlinks and lists every other finding for the operator, as the workflow already did.
+- **`CODEHARDENER_URL` is printed only when it is just a host, port and path.** `scripts/codehardener-curl.sh` refuses any other URL without repeating it, for every request, for the new `url` command that the conductor uses, and for the session-start notice.
 
 ## 1.4.0 — 2026-12-21
 

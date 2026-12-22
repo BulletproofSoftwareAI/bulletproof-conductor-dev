@@ -193,5 +193,23 @@ else
     bad "node and jq are required for the workflow checks"
 fi
 
+# ---------------------------------------------------------------- the base URL is printed only when it cannot hold a secret
+url() { env -u CODEHARDENER_URL ${1+"CODEHARDENER_URL=$1"} bash "$ROOT/scripts/codehardener-curl.sh" "${@:2}" 2>&1; }
+[ "$(url)" != "" ] && [ "$(env -u CODEHARDENER_URL bash "$ROOT/scripts/codehardener-curl.sh" url)" = "http://localhost:4000" ] \
+    && ok "url: the default" || bad "url: default"
+for good in http://ch_1.example.com:4000 https://ch.example.com/base/path 'http://[::1]:4000'; do
+    [ "$(url "$good/" url)" = "$good" ] && ok "url: $good is printed" || bad "url: $good: $(url "$good/" url)"
+done
+for secret in 'http://u:EXAMPLE-changeme@h:4000' 'https://EXAMPLE-changeme@h' 'http://h/?access=EXAMPLE-changeme' 'http://h?EXAMPLE-changeme' \
+              'http://h/#EXAMPLE-changeme' $'http://h\nEXAMPLE-changeme' 'EXAMPLE-changeme'; do
+    for command in url health 'GET /api/v1/projects'; do
+        # shellcheck disable=SC2086
+        OUT="$(url "$secret" $command)"; RC=$?
+        [ "$RC" = 2 ] && [ "${OUT#*changeme}" = "$OUT" ] && ok "url: refused by '$command', not printed" || bad "url: '$command' rc $RC: $OUT"
+    done
+done
+! grep -n 'echo "\$CODEHARDENER_URL"' "$ROOT/commands/conduct.md" && grep -q 'codehardener-curl.sh" url`' "$ROOT/commands/conduct.md" \
+    && ok "url: conduct.md reads the URL through the check" || bad "url: conduct.md prints CODEHARDENER_URL itself"
+
 echo "codehardener-client: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
