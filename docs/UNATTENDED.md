@@ -4,7 +4,7 @@ The conductor can run with nobody at the keyboard: `claude -p "/conductor-dev:co
 
 Interactive runs (a person in a terminal session) behave exactly as before.
 
-**Start it with a context cap:** `claude --autocompact 150k -p "/conductor-dev:conduct new ..."`. Without the flag, a conductor that passes 150,000 tokens saves its state and ends the run at that point, with every open check still open, and the driver continues it with `/conductor-dev:conduct resume`.
+**Start it with a context cap:** `claude --autocompact 150k -p "/conductor-dev:conduct new ..."`. The flag is what keeps the conductor under about 150,000 tokens.
 
 ## Run mode
 

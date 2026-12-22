@@ -291,8 +291,8 @@ jobs:
         run: python3 tests/test-review-budget-state.py
       - name: The architect, builder and QA prompts carry interface-level architecture and tests as plan (P7)
         run: python3 tests/test-tests-as-plan-prompts.py
-      - name: Performance work is sized to the requirements, and builder chunks are small (MC-6, MC-2)
-        run: python3 tests/test-scope-guard.py
+      - name: The short concurrency check finds what it must, and the performance and context rules are in the prompts (MC-6, MC-2)
+        run: python3 tests/test-concurrency-check.py
 
   rc-gate:
     name: Release-candidate gate (tags only a complete build, names every missing item)

@@ -4,18 +4,16 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
-Needs the conductor-kernel release that adds `hooks/scripts/efficiency-guard.sh` (no polling, context cap).
+Needs the conductor-kernel release that adds `scripts/efficiency-guard.py` (foreground agents, no polling).
 
 ### Added
 
-- **Performance work sized to the requirements (MC-6).** `scripts/scope-guard.py decide` reads the requirements. With a stated performance target the full `conductor-performance` phase runs as before. Without one, the conductor runs `scripts/concurrency-check.py`: 50 clients hit each endpoint alone and then all mixed, and any 5xx, connection error, unexpected status or starved request fails it. A hook refuses the full phase without a target, except to verify a named security finding. The check cannot be dropped silently: at STANDARD and above, a hook answers every state write past phase 3 with a block until `performance_scope` in the state shows a pass on the current code, with evidence, or a reason why it does not apply. A workflow already past phase 3 is asked for this check after the upgrade.
-- **Small builder chunks with handoff files (MC-2).** A code-writing `conductor-builder` dispatch names at most two specs (`SPECS:`) and a handoff file (`HANDOFF:`), enforced by a hook. A builder is sent back while the file is missing, and a chunk that still returns without it is reported as incomplete.
+- **Performance work sized to the requirements (MC-6).** The full `conductor-performance` phase runs when a requirement states a performance target, when the operator asks, or in doubt. Otherwise the conductor runs `scripts/concurrency-check.py`: 50 clients on each endpoint for 20 seconds; an error, a dropped connection or starved requests fail it. It replaces the phase, not the check (`agents/conductor.md`, step 13a).
 
 ### Changed
 
-- All 19 agents set `autoCompactWindow: 150000` (MC-2); models are unchanged.
-- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10 no polling, §5 context cap).
-- **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`).
+- All 19 agents set `autoCompactWindow: 150000`; a builder gets one or two specs and leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`).
+- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5), and a Code Hardener scan is waited for in one command.
 
 ## 1.4.0 — 2026-12-21
 

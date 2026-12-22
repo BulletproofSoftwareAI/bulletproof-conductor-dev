@@ -1170,28 +1170,6 @@
         }
       }
     },
-    "performance_scope": {
-      "type": "object",
-      "description": "Phase 3 step 13a: full performance phase, or one short concurrency test when no requirement states a performance target (scripts/scope-guard.py decide).",
-      "properties": {
-        "mode": {"type": "string", "enum": ["full", "concurrency-check"]},
-        "source": {"type": "string", "enum": ["requirements", "operator"]},
-        "reason": {"type": "string"},
-        "targets": {"type": "array", "items": {"type": "object"}},
-        "prd": {"type": "string", "description": "The requirements document, when the tracker's brd_source does not name it."},
-        "check": {
-          "type": "object",
-          "properties": {
-            "status": {"type": "string", "enum": ["pass", "fail", "not_run", "not_applicable"]},
-            "evidence": {"type": ["string", "array", "null"], "items": {"type": "string"}},
-            "commit": {"type": ["string", "null"]},
-            "reason": {"type": ["string", "null"]}
-          },
-          "required": ["status"]
-        }
-      },
-      "required": ["mode", "source"]
-    },
     "spike": {
       "type": "object",
       "description": "Spike before architecture (P4, lib/dispatcher-core.md §2.7): a time-boxed, read-only live probe of the design's risky assumptions. STANDARD and MAJOR record completed with the evidence file; TRIVIAL and MINOR may record skipped.",

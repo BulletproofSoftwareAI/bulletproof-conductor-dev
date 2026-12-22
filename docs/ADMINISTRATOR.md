@@ -13,11 +13,6 @@ Acts only on a prompt of the form `/conductor-dev:conduct new --prd <path> ...` 
 ### `PreToolUse` (matcher `AskUserQuestion`) → `ask-guard.sh`
 Refuses AskUserQuestion in an unattended conductor workflow, and only when a `conductor-state.json` exists at or above the working directory (so `CONDUCTOR_UNATTENDED=1` never blocks questions in unrelated sessions). Inside a workflow it refuses when `scripts/run-mode.sh` reads an unattended environment (`CONDUCTOR_UNATTENDED=1`, `CLAUDE_CODE_SESSION_ATTENDED=0`, or `claude -p`), or when the state records `--unattended` given in this session (`run_mode.source` `flag --unattended` and `run_mode.session_id` equal to the hook payload's `session_id`). A state written by a headless run never blocks a question in an interactive session; `CONDUCTOR_UNATTENDED=0` always lets questions through, and so does `--interactive` given in this session (`run_mode.source` `flag --interactive` with the payload's `session_id`), whatever the environment says. The deny reason sends the agent to the ask-point table in [UNATTENDED.md](UNATTENDED.md). Fails open. 10-second timeout.
 
-### `PreToolUse`, `PostToolUse` and `SubagentStop` → `hooks/scripts/scope-guard.sh` (runs `scripts/scope-guard.py hook`)
-Refuses to launch `conductor-performance` when no requirement in `BRD-tracker.json` (or its `brd_source`) states a performance target; the conductor then runs `scripts/concurrency-check.py` instead. An operator's request for the full phase is recorded as `performance_scope` {`mode`: `full`, `source`: `operator`}. In a workflow it also refuses a code-writing builder dispatch without `SPECS:` (at most two spec files) and `HANDOFF:` lines, sends that builder back while its handoff file is missing, and reports a chunk that returned without it as incomplete. After a write of `conductor-state.json` at STANDARD or above, it blocks while the workflow is past phase 3 and the performance check has not passed on the current code (or been marked `not_applicable` with a reason). It acts only in the session of an unfinished workflow. Fails open with a message on stderr.
-
-Polling and the context cap are handled by conductor-kernel's `efficiency-guard.sh` (its `docs/EFFICIENCY.md`).
-
 ### `PostToolUse` (matcher `Write|Edit`) → `post-state-write.sh`
 Runs on every write. When the written file is `conductor-state.json` it:
 
