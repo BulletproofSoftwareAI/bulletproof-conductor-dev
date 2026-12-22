@@ -3,6 +3,7 @@ name: conductor-api-docs
 description: >
   Use this agent to generate comprehensive API documentation using OpenAPI 3.0 specifications, Swagger UI integration, and interactive endpoint testing.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash"]
 ---
 

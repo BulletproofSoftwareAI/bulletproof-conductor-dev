@@ -3,6 +3,7 @@ name: conductor-n8n
 description: >
   Use this agent when the user describes an automation workflow idea and wants to convert it into an importable n8n JSON workflow file.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Skill", "mcp__n8n-mcp__search_nodes", "mcp__n8n-mcp__get_node", "mcp__n8n-mcp__search_templates", "mcp__n8n-mcp__validate_workflow", "mcp__n8n-mcp__n8n_validate_workflow", "mcp__n8n-mcp__n8n_autofix_workflow"]
 ---
 

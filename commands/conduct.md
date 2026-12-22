@@ -25,6 +25,11 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 ### Run mode flags (any subcommand)
 Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before routing, and remember which one was given. `new` and `resume` decide the run mode first (`agents/conductor.md`, RUN MODE: `scripts/run-mode.sh`, recorded in `conductor-state.json.run_mode`). In unattended mode nothing below waits on a person: every step that asks or confirms follows its entry in `data/unattended-ask-points.json` (`docs/UNATTENDED.md`). Interactive mode behaves exactly as written.
 
+### Context cap notice (`new` and `resume`)
+A plugin cannot cap this session's context, so a long run gets expensive. Print this first, in both run modes, then carry on without waiting for an answer:
+
+> Unless you started Claude Code with a context cap, this session has none, and a long run costs more tokens. To use one, exit and run `claude --autocompact 150k`, then `/conductor-dev:conduct` with the same arguments (or `resume`); without a terminal, `claude --autocompact 150k -p "/conductor-dev:conduct ..."`.
+
 ### If `$ARGUMENTS` is empty or blank:
 1. Check if `conductor-state.json` exists in the current working directory
 2. **If exists**: Display a brief status summary (project, tier, phase, step, completion %) and ask user what they want to do (resume, status details, or reset)
@@ -262,12 +267,12 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   Duplicated here verbatim per API.md §9 design decision.
   DO NOT EDIT this block in isolation — edit the canonical source first,
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
-  Last sync:     2026-12-21T00:00:00Z
-  Kernel version: 0.2.16
-  sync_hash:     501a5707eb0fdf0fc5a1efdff1316ffe7af841234d5cacb175a5fd41e8d3c69b
+  Last sync:     2026-12-22T00:00:00Z
+  Kernel version: 0.2.17
+  sync_hash:     3e29bb0268887ba3137d4d32ce329d4205588912ca4889bfc6d2d4ca52659de3
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="501a5707eb0fdf0fc5a1efdff1316ffe7af841234d5cacb175a5fd41e8d3c69b" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="3e29bb0268887ba3137d4d32ce329d4205588912ca4889bfc6d2d4ca52659de3" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -577,6 +582,15 @@ Scope freezes at the Phase-1 exit, after the spike. Record `scope_freeze` {`stat
 
 The architecture stays at the interface level: contracts, data shapes, file and module boundaries, acceptance criteria. It always has a "Security and failure modes" section: for each new field or input, its writer, reader, type, behaviour when absent or malformed, and the trust boundaries it crosses. The test plan is test code: the acceptance tests are written first (tests-as-plan), by the implementer or, where the domain's ladder gives that step to QA before implementation, by QA, whose tests the implementer then completes, including a negative, fail-closed test for every security rule, and the QA review reads that test code and checks each negative test fails when its rule is removed. QA removes rules only in a disposable checkout of the reviewed commit outside the project tree (for example `git worktree add <temporary directory> <revision_sha>`, removed afterwards), never in the checkout the other reviewers read.
 
+### 2.10 Waiting for Agents (No Polling)
+
+A turn that only sleeps and looks re-sends the whole conversation and does no work. Never wait with `sleep`, and never read a running task's output file to see whether it is done.
+
+- **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
+- **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
+- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. Split a command that needs more than 10 minutes into parts. If that is impossible, start it in the background, stay until it has finished, and take the result from its exit code, never from its output.
+- Wait for a starting service in ONE command, with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
+
 ---
 
 ## 3. Gate Enforcement
@@ -621,7 +635,10 @@ The base state schema is `schemas/workflow-state.schema.json` (kernel v3.0). Dom
 The `conductor-kernel:context-management` skill is the canonical reference for context-budget rules. Key invariants:
 
 - Maximum 3 specs per planning session.
-- Monitor context budget (60% rule — the orchestrator stops absorbing new context at 60% of the model's window and starts shedding via handoff documents).
+- **Cap: about 150,000 tokens for every agent, the orchestrator included when it was started with the cap**, whatever the model's window. Each kernel and domain agent sets `autoCompactWindow: 150000` in its frontmatter, so Claude Code compacts it before the cap. The orchestrator is the session itself and has no frontmatter: start it with `claude --autocompact 150k`. The cap never drops a check: an open check stays open in the state.
+- State lives on disk, not in the conversation: after a compaction, or in a new session, re-read the state file and the latest handoff, not the old transcript.
+- Below the cap, the 60% rule applies to the effective window: stop absorbing new context at 60% of it and start shedding via handoff documents.
+- Small chunks: one implementer dispatch covers one TODO spec and, when another one follows, ends with a handoff file that the next one reads.
 - Generate handoff documents at phase boundaries.
 - Spawn subagents with fresh context for each TODO spec.
 

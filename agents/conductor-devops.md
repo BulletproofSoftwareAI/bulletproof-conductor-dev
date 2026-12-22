@@ -3,6 +3,7 @@ name: conductor-devops
 description: >
   Use this agent for CI/CD pipeline management, deployment orchestration, infrastructure automation, and DevOps best practices. Handles GitHub Actions, GitLab CI, Jenkins, Docker, Kubernetes, blue-green deployments, canary releases, and rollback automation.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash", "mcp__claude-memory__memory_recall", "mcp__bulletproof-memory__memory_recall"]
 ---
 

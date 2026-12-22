@@ -3,6 +3,7 @@ name: conductor-refactor
 description: >
   Use this agent when code needs restructuring, cleanup, or modernization following best practices and design patterns.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash"]
 ---
 

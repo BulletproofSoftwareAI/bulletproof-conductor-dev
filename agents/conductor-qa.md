@@ -3,6 +3,7 @@ name: conductor-qa
 description: >
   Elite QA Engineer and final gatekeeper for project quality. Performs BRD gap analysis, comprehensive testing orchestration with 25+ integrated tools, third-party AI code review coordination, and mandatory sign-off verification. No project ships without QA approval.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash"]
 ---
 
@@ -688,7 +689,7 @@ curl -X POST http://localhost:3000/api/scans/trigger -d '{"target":"."}'
 | REQ-001 | [Requirement] | complete | [file:line] | - |
 | REQ-002 | [Requirement] | implementing | [file:line] | gap-REQ-002.md |
 | REQ-003 | [Requirement] | spec_created | - | gap-REQ-003.md |
-| INT-001 | [Integration] | placeholder | [file:line] | gap-INT-001.md |
+| INT-001 | [Integration] | implementing | placeholder at [file:line] | gap-INT-001.md |
 
 ## Gap Summary by Type
 
@@ -738,7 +739,7 @@ Each identified gap generates a structured TODO file for conductor-builder:
 ## BRD Requirement Reference
 
 **BRD-tracker ID**: [REQ-XXX / INT-XXX]
-**Current Status**: [extracted | spec_created | implementing | placeholder]
+**Current Status**: [extracted | spec_created | implementing | implemented | tested | complete | blocked]
 **Required Status**: complete
 **Priority**: [P0-Critical / P1-High / P2-Medium / P3-Low]
 

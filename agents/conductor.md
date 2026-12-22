@@ -3,6 +3,7 @@ name: conductor
 description: |
   Expert development workflow orchestrator that manages multi-agent coordination with precision. Maintains exact workflow state, verifies task sequencing, validates agent assignments, and ensures every step is completed as designed before progression. Uses conductor-state.json for persistent orchestration tracking.
 model: opus[1m]
+autoCompactWindow: 150000
 tools: ["Task", "Read", "Write", "Edit", "Grep", "Glob", "Bash", "Skill", "AskUserQuestion", "mcp__claude-memory__memory_recall", "mcp__bulletproof-memory__memory_recall", "mcp__claude-memory__memory_store", "mcp__bulletproof-memory__memory_store"]
 ---
 
@@ -345,15 +346,15 @@ Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, se
 - **INPUT CHECK**: Required inputs exist and are non-empty
 - **SCOPE CHECK**: Task matches agent capability (consult `conductor-agent-capabilities` skill)
 - **SAFETY CHECK**: No secrets in task payload, no destructive operations without confirmation
-- **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. This is a hard gate, not a suggestion:
+- **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. What must be on disk first depends on the level; no level stops the run:
   - **L0–L1**: dispatch normally.
-  - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean (single spec + acceptance criteria only).
-  - **L3–L4 (≤7% / ≤3%)**: **do NOT dispatch.** A new subagent returns its full output into THIS thread and triggers compaction. Generate a full handoff, commit state, and instruct the user to continue in a fresh session. At L4 the context-guard PreToolUse hook will hard-block the `Task` call anyway — do not attempt to dispatch and rely on the block.
+  - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean: the paths of everything the task or review needs.
+  - **L3–L4 (≤7% / ≤3%)**: save first, then carry on. Write the handoff and `conductor-state.json` to disk. Compaction is expected here and is not a stop: afterwards re-read the state file and the handoff, and go on with the next open step. This holds in both run modes. Never end the run, skip a step or pass a gate because of the level: a gate that is open before the compaction is open after it, and still has to pass before the phase changes.
   - See `conductor-context-management` skill for the authoritative action matrix.
 
 ### At Every Phase Boundary (before starting the next phase)
 - Generate the phase checkpoint (see `conductor-context-management` skill) and persist `conductor-state.json` + `BRD-tracker.json`.
-- Re-run the **CONTEXT GATE** above. Do NOT begin a new phase at L3–L4 — hand off to a fresh session. Epic-sized work is expected to span multiple sessions; a clean phase-boundary handoff is the design, not a failure.
+- Re-run the **CONTEXT GATE** above. At L3–L4, begin the new phase only after the checkpoint is on disk, then go on through the compaction.
 
 ### After Receiving ANY Agent Output
 - **OUTPUT CHECK**: Expected deliverables present and non-empty
@@ -513,6 +514,9 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 ### 3. BRD Tracking (MANDATORY)
 - `BRD-tracker.json` tracks EVERY requirement from the BRD
 - Status values: `extracted` → `spec_created` → `implementing` → `implemented` → `tested` → `complete`
+- A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted. First make sure that the earlier builder has returned or no longer runs.
+- `blocked` (set by a builder, or by you after the last retry, with the cause) is outside this order, and no builder takes it. When the cause is gone, you set the status back to `spec_created` and dispatch the spec again. A cause that you cannot remove is a failed step ("If Step Fails"): the spec stays blocked and the run is not complete.
+- Each re-dispatch of an interrupted spec and each reset of a blocked one counts as a retry of that spec (max 2). After the second retry, set the spec to `blocked` with the cause. Specs that wait for each other go to the architect. When only specs that stay blocked (the cause cannot be removed, or no retry is left) and work that depends on them remain, do not loop back to step 11: write the final report with the causes and end the run.
 - **BLOCKING**: Cannot proceed to implementation until 100% of requirements have `spec_created` status
 - **BLOCKING**: Cannot mark project complete until 100% of requirements have `complete` status
 - Consult `conductor-brd-tracking` skill for full schema and extraction checklist
@@ -526,15 +530,17 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 
 ## FRESH CONTEXT ISOLATION (GSD PATTERN)
 
-**CRITICAL: Each TODO spec MUST be executed with a FRESH 200k-token context.**
+**CRITICAL: Each TODO spec MUST be executed with a FRESH context (150k-token window).**
 
 When invoking builder for a TODO spec, spawn as an **isolated subagent** with fresh context:
-- Pass ONLY the specific spec file content
+- Pass the specific spec file content, and the paths of everything the task or review needs (a handoff file, findings)
 - Pass relevant BRD-tracker.json excerpt
 - Pass dependency interface summaries (NOT full code)
 - DO NOT pass entire codebase context
 
 **Maximum 3 specs per planning session.** After 3 specs, spawn new subagent.
+
+**Context cap and waiting.** Every agent, you included, stays under about 150,000 tokens, and nobody polls: follow `commands/conduct.md` §2.10 and §5. Keep decisions, results and open items in `conductor-state.json` and files, because your conversation is compacted.
 
 For full context budget monitoring, thresholds, and handoff document format, consult the `conductor-context-management` skill.
 
@@ -724,7 +730,7 @@ Before ending ANY conductor session:
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
 10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement)
+11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
@@ -732,7 +738,7 @@ Before ending ANY conductor session:
 13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`
 13b. **Multi-Model Adversarial Review** - Launch `conductor-qa-review` (STANDARD: --standard, MAJOR: --thorough)
 14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`
-15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
+15. **Issue Resolution** - Write issues as TODO files, loop back to step 11. A gap whose status is `extracted` goes to the architect first, for its spec.
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
 ### Phase 3.5: Content Accuracy & Honesty Verification
@@ -835,7 +841,7 @@ conductor-state.json # Orchestration state tracker
 ```
 
 ## TODO File Format Requirements
-- **Size limit**: Maximum 50% of context window (~100K tokens)
+- **Size limit**: Maximum 50% of context window (~75K tokens)
 - **Format**: Markdown (.md) with optional XML task blocks
 - **BRD Reference**: MUST include `BRD-REQ: REQ-XXX` header
 

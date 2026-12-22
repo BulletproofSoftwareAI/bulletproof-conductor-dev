@@ -3,6 +3,7 @@ name: conductor-architect
 description: >
   Elite Feature Architect that transforms concepts into exhaustively complete, implementation-ready specifications. Creates detailed specs with BRD-tracker integration, page inventories, link matrices, and completeness verification. Ensures zero gaps for downstream implementation agents.
 model: opus[1m]
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob"]
 ---
 
@@ -839,7 +840,7 @@ Before saving ANY specification, you MUST complete this checklist:
 
 ### Size Limit
 
-Each spec file must use **≤50% of context window** (~100K tokens max). Split large features into multiple specs.
+Each spec file must use **≤50% of context window** (~75K tokens max). Split large features into multiple specs.
 
 ---
 
