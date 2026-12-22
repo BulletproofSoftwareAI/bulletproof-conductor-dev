@@ -120,8 +120,11 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
               ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock",
               "docs/OPEN-ITEMS.md")
-OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # review-budget.py report; else the project's own list
+OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
 STATE_MISSING = "run_state:missing"
+# The three answers to: did this repository ever have a Conductor run? Only NEVER_RUN lets the gate go on without a state file.
+HAD_RUN, NEVER_RUN, UNKNOWN_RUN = "had a run", "never had one", "could not find out"
+HISTORY_LIMIT = 120  # seconds for each git command that looks for it
 # A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none, nor is
 # started_at or created_at, which another tool's workflow-state.json can have.
 RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")
@@ -683,13 +686,11 @@ class Gate:
             return False
         self.commit = head.strip()
         # Not before GIT is the gate's own choice: git's history decides whether a run is missing.
-        self.state, self.state_file, self.state_problem, self.state_missing, self.state_other = read_state(self.root)
+        self.state, self.state_file, self.state_problem, self.state_missing, self.state_other = read_state(self.root, self.commit)
         if self.state and self.state_file == STATE_FILE and os.path.lexists(self.root / STATE_FILES[1]):
             self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
-        if not self.state and not self.state_problem:
-            self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
-                "; this clone is shallow, so an earlier commit may hold one"
-                if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() == "true" else ""))
+        if not names_run(self.state) and not self.state_problem:
+            self.notes.append("no state file of a Conductor run found, so no review budget was checked")
         flags = git_out(self.root, "ls-files", "-v", "-z")
         if flags is None:
             self.miss("git", "git ls-files -v failed")
@@ -2318,8 +2319,9 @@ class Gate:
             matches = [f for f in found if f["key"] == e["finding"]]
             if not matches:
                 unmatched.append(e)
+                lost_run = self.state_problem and e["finding"].startswith(STATE_MISSING)  # may be right for a clone with other records
                 self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not "
-                                  "applied (remove it)")
+                                  "applied" + ("" if lost_run else " (remove it)"))
             elif len(matches) > 1:
                 self.miss("config", f"exception {e['finding']!r} in {CONFIG_FILE} matches {len(matches)} findings, not "
                                     "one, so it waives none of them; an exception must name exactly one finding")
@@ -3495,26 +3497,46 @@ def names_run(state: Any) -> bool:
     return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
 
 
-def last_state(root: Path, name: str) -> tuple[str, str]:
-    """(the newest commit whose `name` names a run, its day), or empty. A later file that names none, as a refusal or a
-    recorded scan leaves it, does not hide the run. A STATE_FILE that cannot be parsed counts."""
-    for line in (git_out(root, "log", "--no-show-signature", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
-                 or "").splitlines():
-        commit, _, day = line.partition(" ")
-        if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
-            continue
-        try:
-            known = names_run(json.loads((git_out(root, "show", f"{commit}:./{name}") or "").lstrip("\ufeff")))
-        except (ValueError, RecursionError):
-            known = name == STATE_FILE
-        if known:
-            return commit, day
-    return "", ""
+def ask_history(root: Path, *args: str) -> tuple[list[str], str]:
+    """(the lines a git command prints, why they are no answer or ""). Nothing from the environment can point it at another
+    repository, history or setting (GIT_*), and anything but exit 0 without a word on stderr is no answer."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    try:
+        proc = subprocess.run([GIT, "--no-replace-objects", "-c", "core.commitGraph=false", *args], cwd=str(root), stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=HISTORY_LIMIT, env={**env, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"})
+    except subprocess.TimeoutExpired:
+        return [], f"git {args[0]} did not end within {HISTORY_LIMIT} seconds"
+    except OSError as exc:
+        return [], f"git could not run ({exc.strerror})"
+    said = re.sub(r"//[^/\s@]*@", "//", " ".join(proc.stderr.decode("utf-8", "replace").split()))[:300]  # no credentials of a URL
+    if proc.returncode or said:
+        return [], f"git {args[0]} ended with exit {proc.returncode}" + (f" and said: {said}" if said else "")
+    return proc.stdout.decode("utf-8", "replace").splitlines(), ""
 
 
-def read_state(root: Path) -> RunState:
-    """The run's state: the first of STATE_FILES that names a run, as the kernel looks for it. Without one, a problem when
-    the project shows a run (a state file in an earlier commit, or RUN_TRACES), because its open findings are then unknown."""
+def had_run(root: Path, commit: str) -> tuple[str, list[str], str]:
+    """(HAD_RUN, NEVER_RUN or UNKNOWN_RUN, the commits that touch STATE_FILE, why it is unknown). Any commit in the history of
+    `commit` that touches the file counts; none is opened. Not asked for workflow-state.json: other tools use that name."""
+    if not commit:
+        return UNKNOWN_RUN, [], "there is no commit"
+    shallow, why = ask_history(root, "rev-parse", "--is-shallow-repository")
+    if not why and shallow == ["true"]:
+        why = "this clone is shallow, so older commits are missing: run git fetch --unshallow"
+    elif not why and shallow != ["false"]:
+        why = "git rev-parse did not say whether this clone is shallow"
+    commits: list[str] = []
+    if not why:
+        commits, why = ask_history(root, "rev-list", "--full-history", commit, "--", STATE_FILE)
+    if not why and not all(re.fullmatch(r"[0-9a-f]{40,64}", c) for c in commits):
+        why = "git rev-list did not print commits"
+    if why:
+        return UNKNOWN_RUN, [], why
+    return (HAD_RUN if commits else NEVER_RUN), commits, ""
+
+
+def read_state(root: Path, commit: str) -> RunState:
+    """The run's state: the first of STATE_FILES that names a run, as the kernel looks for it. Without one, a problem
+    unless the project never had a run (no commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
     unnamed = None
     for name in STATE_FILES:
         if not os.path.lexists(root / name):
@@ -3531,28 +3553,29 @@ def read_state(root: Path) -> RunState:
         if names_run(state):
             return RunState(state, name)
         unnamed = state
-    signs, older = [], ""
-    for name in STATE_FILES:
-        last, day = last_state(root, name)
-        if last:
-            signs.append((f"commit {last[:12]} holds {name}", last.encode()))
-            older = older or f"; `git restore --source={last[:12]} -- {name}` gives the state of {day}, without what was found later"
+    absent = f"there is no {STATE_FILE}" if unnamed is None else f"{STATE_FILE} names no run"
+    answer, commits, why = had_run(root, commit)
+    if answer == UNKNOWN_RUN:  # no key, so no exception covers it
+        return RunState(None, STATE_FILE, f"{absent}, and the gate could not find out whether this project had a Conductor run: {why}. "
+                                          "With the state file of the run in place it need not ask", None, unnamed)
+    signs = [(f"commit {commits[0][:12]} touches {STATE_FILE}", "\n".join(sorted(commits)).encode())] if commits else []
     for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
         try:
             data = path.read_bytes()
-            if path.name != "OPEN-ITEMS.md" or data.startswith(OPEN_ITEMS_HEAD):
+            if path.name != "OPEN-ITEMS.md" or OPEN_ITEMS_HEAD in data.lstrip(b"\xef\xbb\xbf").splitlines():
                 signs.append((rel(root, path), data))
         except OSError:
             signs.append((rel(root, path) + ", which cannot be read", b""))
-    if not signs:
+    if answer == NEVER_RUN and not signs:
         return RunState(unnamed, STATE_FILE)
-    # The key holds for this run only: the next one changes the records or the last commit with a state.
+    # The key ends with the next commit that touches the state file and with the next change of the records.
     key = f"{STATE_MISSING}@{hashlib.sha256(json.dumps([[s, hashlib.sha256(b).hexdigest()] for s, b in signs]).encode()).hexdigest()[:12]}"
+    keep = "; keep the `hardening` part of the present one, which names the last scan" if "hardening" in (unnamed or {}) else ""
     return RunState(None, STATE_FILE, (
-        f"{'there is no ' + STATE_FILE if unnamed is None else STATE_FILE + ' names no run'}, but this project had a Conductor run "
-        f"({signs[0][0]}), so nothing shows whether its findings are closed. Copy the state file from the folder of that run or a "
-        f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason; a clone without "
-        "the run's ignored records can name another key, and both may be listed"), key, unnamed)
+        f"{absent}, but this project had a Conductor run ({signs[0][0]}), so nothing shows whether its findings are closed. Copy the "
+        "state file from the folder of that run, a backup or an earlier commit, which does not know what was found later "
+        f"(`git log --full-history -- {STATE_FILE}` lists them){keep}. If the run was dropped on purpose, commit {CONFIG_FILE} with the "
+        f"exception {key} and the reason; a clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:

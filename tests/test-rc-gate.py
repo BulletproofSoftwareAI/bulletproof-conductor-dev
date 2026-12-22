@@ -27,6 +27,7 @@ Exit 0 = all pass.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.server
 import json
 import os
@@ -346,6 +347,25 @@ def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, ext
     rec(f"{label}: the refusal says why ({needle!r})", needle in detail, f"detail={detail!r}")
     rec(f"{label}: no tag and no provenance left behind", tags(env, repo) == [] and attestations(repo) == [],
         f"tags={tags(env, repo)} att={attestations(repo)}")
+
+
+HISTORY_PROBE = """import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("rc_gate", sys.argv[1])
+g = sys.modules["rc_gate"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+g.HISTORY_LIMIT = float(sys.argv[4])
+root = Path(sys.argv[2]).resolve()
+found = g.read_state(root, sys.argv[3])
+print(json.dumps([g.had_run(root, sys.argv[3])[0], found.problem or "", found.missing or "", found.state is not None]))
+"""
+
+
+def history(env: Env, p: Path, extra: dict[str, str] | None = None, limit: float = 60, commit: str = "") -> list:
+    """What the gate's reader finds in `p`: [its answer about the history, the refusal, the exception's key, a state]."""
+    commit = commit or subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=p, env=env.environ(), capture_output=True, text=True).stdout.strip()
+    run = subprocess.run([sys.executable, "-B", "-c", HISTORY_PROBE, str(GATE), str(p), commit, str(limit)], env=env.environ(extra), capture_output=True, text=True)
+    return json.loads(run.stdout) if run.returncode == 0 else ["crash", run.stderr[-300:], "", False]
 
 
 def excepted(env: Env, p: Path) -> dict[str, str]:
@@ -1359,16 +1379,15 @@ def main() -> int:
         expect_refused(env, "a state file that is a dead link", p, "review_budget", "conductor-state.json is present but is not a readable")
         # No state file: a problem where the repository shows a run, none where there was never one.
         p = make_project(env, "stategone")
-        last = git(env, p, "rev-parse", "HEAD").strip()
         (p / "conductor-state.json").unlink()
         expect_refused(env, "a deleted state file", p, "review_budget", "from the folder of that run")
-        expect_refused(env, "a deleted state file, an older one in a commit", p, "review_budget",
-                       f"`git restore --source={last[:12]} -- conductor-state.json` gives the state of 20")
         git(env, p, "commit", "-qam", "reset")
-        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", f"git restore --source={last[:12]} -- conductor-state.json")
-        git(env, p, "restore", f"--source={last[:12]}", "--", "conductor-state.json")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", "`git log --full-history -- conductor-state.json`")
+        (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
+        expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
+        (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
         rc, res = gate(env, p)
-        rec("the command the refusal names lifts it", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        rec("the state file of an earlier commit lifts it", rc == 0, f"rc={rc} missing={res.get('missing')}")
         # What the refusal's next step writes (conduct.md) names no run, so it lifts nothing.
         only = '{"release_candidate": {"status": "refused"}}\n'
         p = make_project(env, "patchonly")
@@ -1409,8 +1428,15 @@ def main() -> int:
         (p / "conductor-state.json").write_text(only)
         git(env, p, "add", "conductor-state.json")
         git(env, p, "commit", "-qm", "outcome of a release")
+        expect_refused(env, "any committed conductor-state.json counts as a run", p, "review_budget", "had a Conductor run")
+        excepted(env, p)
         rc, res = gate(env, p)
-        rec("a release's outcome in a project without a run is no run", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        rec("and the exception releases it, with a note that no budget was checked", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = stateless("patchloose")
+        (p / "conductor-state.json").write_text(only)
+        rc, res = gate(env, p)
+        rec("a release's outcome that is not committed is no run, and the note says so", rc == 0
+            and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
         p = make_project(env, "twostates", extra={"workflow-state.json": '{"tier": "MAJOR"}\n'})
         rc, res = gate(env, p)
         rec("a second state file is named as not read", rc == 0 and any("workflow-state.json was not read" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
@@ -1422,30 +1448,12 @@ def main() -> int:
         rec("a trace that cannot be read refuses, without a crash", rc == 1 and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
         (p / ".conductor/runs/gate-status.json").chmod(0o644)
-        for n, stub in enumerate((only, '{"hardening": {"lastScanId": "scan-1"}}\n', "{}\n")):
-            p = make_project(env, f"stubcommitted{n}", state=blocked)
-            held = git(env, p, "rev-parse", "HEAD").strip()
-            for text in (stub, stub + "\n"):
-                (p / "conductor-state.json").write_text(text)
-                git(env, p, "commit", "-qam", "names no run")
-            expect_refused(env, f"a committed file that names no run does not hide the lost run ({n})", p, "review_budget",
-                           f"git restore --source={held[:12]} -- conductor-state.json")
-        # A signed commit, with the setting that puts the check of the signature into git log's output.
-        p = make_project(env, "signed")
-        raw = git(env, p, "cat-file", "commit", "HEAD")
-        head, _, body = raw.partition("\n\n")
-        raw = f"{head}\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\n{body}"
-        made = subprocess.run(["git", "-C", str(p), "hash-object", "-t", "commit", "-w", "--stdin"], input=raw, env=env.environ(),
-                              capture_output=True, text=True, check=True).stdout.strip()
-        git(env, p, "update-ref", "HEAD", made)
-        git(env, p, "config", "log.showSignature", "true")
-        git(env, p, "rm", "-q", "conductor-state.json")
-        git(env, p, "commit", "-qm", "gone")
-        expect_refused(env, "a lost run in a signed commit", p, "review_budget", f"git restore --source={made[:12]}")
-        for name, text, lost in (("report", "## Open items carried forward by the review budget\n\n| ID |\n", True), ("own", "# Open items\n", False)):
+        report = "## Open items carried forward by the review budget\n\nNone: no review gate or external validation reached its cap.\n\n"  # as the kernel prints it
+        for name, text, lost in (("report", report, True), ("bom", "\ufeff" + report, True), ("title", "# Open items\n\n" + report, True),
+                                 ("own", "# Open items\n", False)):
             p = stateless("items" + name, extra={"docs/OPEN-ITEMS.md": text})
             if lost:
-                expect_refused(env, "the review budget's report is a trace of a run", p, "review_budget", "docs/OPEN-ITEMS.md")
+                expect_refused(env, f"the review budget's report is a trace of a run ({name})", p, "review_budget", "docs/OPEN-ITEMS.md")
             else:
                 rc, res = gate(env, p)
                 rec("a list of open items of one's own is none", rc == 0, f"rc={rc} missing={res.get('missing')}")
@@ -1468,12 +1476,185 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("a project that uses only the gate needs no state file", rc == 0, f"rc={rc} missing={res.get('missing')}")
         rec("and the result says that none was found", any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"{res['notes']}")
-        p = make_project(env, "deep")
+        # What git says about a lost run: "had a run", or "could not find out", which refuses too. Never "never had one".
+        def lostrun(name: str) -> Path:
+            """A small repository whose first commit holds a state file and whose second removes it."""
+            p = env.base / ("h-" + name)
+            p.mkdir()
+            git(env, p, "init", "-q", "-b", "main")
+            (p / "a").write_text("1\n")
+            (p / "conductor-state.json").write_text('{"tier": "MAJOR"}\n')
+            git(env, p, "add", "-A")
+            git(env, p, "commit", "-qm", "one")
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "gone")
+            return p
+
+        def plain(name: str) -> Path:
+            """One without any."""
+            p = lostrun(name)
+            git(env, p, "checkout", "-q", "--orphan", "clean")
+            git(env, p, "commit", "-qm", "clean")
+            return p
+
+        def had(label: str, p: Path, extra: dict[str, str] | None = None) -> None:
+            got = history(env, p, extra)
+            rec(f"history, a run is found: {label}", got[0] == "had a run" and "had a Conductor run" in got[1] and bool(got[2]) and not got[3], str(got))
+
+        def unknown(label: str, needle: str, p: Path, extra: dict[str, str] | None = None, **kw) -> None:
+            got = history(env, p, extra, **kw)
+            rec(f"history, no answer refuses and nothing excepts it: {label}", got[0] == "could not find out" and "could not find out" in got[1]
+                and needle in got[1] and got[2:] == ["", False], str(got))
+        got = history(env, plain("none"))
+        rec("history: never a run", got == ["never had one", "", "", False], str(got))
+        had("removed", lostrun("plain"))
+        settings = (("log.showRoot", "false"), ("log.date", "bogus"), ("log.diffMerges", "bogus"), ("diff.orderFile", "/nonexistent"),
+                    ("log.showSignature", "true"), ("diff.algorithm", "bogus"), ("diff.renameLimit", "bogus"), ("log.follow", "true"),
+                    ("diff.external", "false"), ("format.pretty", "%s"))
+        for n, (key, value) in enumerate(settings):
+            p = lostrun(f"set{n}")
+            git(env, p, "config", key, value)
+            had(f"{key}={value}", p)
+        p = plain("mergeadds")
+        git(env, p, "checkout", "-qb", "side")
+        git(env, p, "commit", "-q", "--allow-empty", "-m", "side")
+        git(env, p, "checkout", "-q", "clean")
+        git(env, p, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (p / "conductor-state.json").write_text("{}\n")
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "merge")
         git(env, p, "rm", "-q", "conductor-state.json")
         git(env, p, "commit", "-qm", "gone")
-        subprocess.run(["git", "clone", "-q", "--depth", "1", p.as_uri(), str(p.parent / "shallow")], env=env.environ(), check=True)
-        rc, res = gate(env, p.parent / "shallow")
-        rec("a shallow clone, which cannot tell, says so", any("shallow" in n for n in res["notes"]), f"rc={rc} {res['notes']}")
+        had("added only by a merge", p)
+        p = plain("mergedrops")
+        git(env, p, "checkout", "-qb", "side")
+        (p / "conductor-state.json").write_text("{}\n")
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "run")
+        git(env, p, "checkout", "-q", "clean")
+        git(env, p, "merge", "-q", "--no-ff", "--no-commit", "side")
+        git(env, p, "rm", "-qf", "conductor-state.json")
+        git(env, p, "commit", "-qm", "merge")
+        had("dropped by the merge", p)
+        p = plain("renamed")
+        (p / "conductor-state.json").write_text('{"tier": "MAJOR", "project_name": "renamed"}\n')
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "run")
+        git(env, p, "mv", "conductor-state.json", "old-state.json")
+        git(env, p, "commit", "-qm", "renamed")
+        had("renamed", p)
+        src = lostrun("source")
+        git(env, src, "worktree", "add", "-q", "--detach", str(env.base / "h-worktree"))
+        had("a worktree", env.base / "h-worktree")
+        p = plain("super")
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", src.as_uri(), "sub"], cwd=p,
+                       env=env.environ({"PATH": os.environ["PATH"]}), check=True, capture_output=True)  # it is a shell script
+        had("a submodule", p / "sub")
+        git(env, src, "config", "uploadpack.allowFilter", "true")
+        for how, name in (("blob:none", "noblobs"), ("tree:0", "notrees")):
+            git(env, src, "clone", "-q", "--no-checkout", f"--filter={how}", src.as_uri(), str(env.base / f"h-{name}"))
+            git(env, env.base / f"h-{name}", "remote", "set-url", "origin", "file:///nonexistent")
+        had("a clone without blobs, its remote gone", env.base / "h-noblobs")
+        unknown("a clone without trees, its remote gone", "git rev-list", env.base / "h-notrees")
+        p = lostrun("damaged")
+        first = git(env, p, "rev-parse", "HEAD~1").strip()
+        (p / ".git/objects" / first[:2] / first[2:]).rename(p / "away")
+        unknown("an older commit is missing", "git rev-list", p)
+        p = env.base / "h-empty"
+        p.mkdir()
+        git(env, p, "init", "-q", "-b", "main")
+        unknown("a repository without a commit", "no commit", p)
+        rc, res = gate(env, p)
+        rec("the gate refuses a repository without a commit", rc == 1 and [m["item"] for m in res.get("missing", [])] == ["git"], f"rc={rc} {res}")
+        # The environment: a graft, another repository or settings from it do not change the answer.
+        p = lostrun("env")
+        (env.base / "h-graft").write_text(git(env, p, "rev-parse", "HEAD"))
+        had("GIT_GRAFT_FILE hides the parent", p, {"GIT_GRAFT_FILE": str(env.base / "h-graft")})
+        had("GIT_GRAFT_FILE=/dev/null", p, {"GIT_GRAFT_FILE": os.devnull})
+        had("GIT_SHALLOW_FILE hides the parent", p, {"GIT_SHALLOW_FILE": str(env.base / "h-graft")})
+        had("GIT_DIR names another repository", p, {"GIT_DIR": str(env.base / "h-none/.git")})
+        had("GIT_OBJECT_DIRECTORY", p, {"GIT_OBJECT_DIRECTORY": str(env.base / "h-none/.git/objects")})
+        had("GIT_LITERAL_PATHSPECS and a prefix", p, {"GIT_LITERAL_PATHSPECS": "1", "GIT_NAMESPACE": "x"})
+        had("settings from the environment", p, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree", "GIT_CONFIG_VALUE_0": "/nonexistent"})
+        tree = git(env, p, "rev-parse", "HEAD^{tree}").strip()
+        git(env, p, "replace", git(env, p, "rev-parse", "HEAD").strip(), git(env, p, "commit-tree", tree, "-m", "no parent").strip())
+        had("a replaced commit", p)
+        # A commit graph that says no commit has a parent.
+        p = lostrun("graph")
+        git(env, p, "commit-graph", "write", "--reachable")
+        graph = p / ".git/objects/info/commit-graph"
+        data = bytearray(graph.read_bytes())
+        chunk = {bytes(data[8 + 12 * i:12 + 12 * i]): int.from_bytes(data[12 + 12 * i:20 + 12 * i], "big") for i in range(data[6])}
+        for i in range(2):
+            data[chunk[b"CDAT"] + 36 * i + 20:chunk[b"CDAT"] + 36 * i + 24] = (0x70000000).to_bytes(4, "big")
+        data[-20:] = hashlib.sha1(data[:-20]).digest()
+        graph.chmod(0o644)
+        graph.write_bytes(data)
+        had("a commit graph without parents", p)
+        # An older run that a merge brings in later ends the exception too.
+        p = lostrun("oldermerged")
+        before = history(env, p)[2]
+        git(env, p, "checkout", "-qb", "old")
+        old = env.environ({"GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"})
+        (p / "conductor-state.json").write_text('{"tier": "CRITICAL"}\n')
+        git(env, p, "add", "conductor-state.json")
+        subprocess.run(["git", "commit", "-qm", "older run"], cwd=p, env=old, check=True)
+        git(env, p, "rm", "-q", "conductor-state.json")
+        subprocess.run(["git", "commit", "-qm", "older run gone"], cwd=p, env=old, check=True)
+        git(env, p, "checkout", "-q", "main")
+        git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "old")
+        rec("history: the key changes with an older run merged later", history(env, p)[2] not in ("", before), f"{before} {history(env, p)}")
+        unknown("the commit is not in this repository", "git rev-list", p, commit="1" * 40)
+        # A git that fails, in each way.
+        real = shutil.which("git", path=env.environ()["PATH"])
+        p = plain("failing")
+        ask = 'case " $* " in *" rev-list "*)'
+        for name, body, needle, limit in (
+                ("exits 1 and says nothing", f"{ask} exit 1;; esac", "git rev-list", 60), ("is killed", f"{ask} kill -9 $$;; esac", "git rev-list", 60),
+                ("exits 0 with a warning", f"{ask} echo 'warning: history is cut' >&2; exit 0;; esac", "history is cut", 60),
+                ("prints no commit", f"{ask} echo rubbish; exit 0;; esac", "git rev-list", 60),
+                ("takes too long", f"{ask} exec {shutil.which('sleep')} 30;; esac", "within", 2),
+                ("cannot say whether the clone is shallow", 'case " $* " in *shallow*) exit 0;; esac', "shallow", 60),
+                ("fails when asked whether the clone is shallow", 'case " $* " in *shallow*) exit 1;; esac', "git rev-parse", 60)):
+            own = env.base / ("h-git-" + str(abs(hash(name))))
+            own.mkdir()
+            (own / "git").write_text(f'#!/bin/sh\n{body}\nexec "{real}" "$@"\n')
+            (own / "git").chmod(0o755)
+            unknown(f"git {name}", needle, p, {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"}, limit=limit)
+        got = history(env, p, {"PATH": str(env.base / "h-nowhere")}, commit=git(env, p, "rev-parse", "HEAD").strip())
+        rec("history, no answer refuses: no git", got[0] == "could not find out" and "could not find out" in got[1] and got[2:] == ["", False], str(got))
+        # The same through the whole gate, on a project that never had a run: no answer is not tagged, whatever is excepted.
+        p = stateless("nohistory", extra={".gitignore": "x\n"})
+        own = env.base / "h-git-gate"
+        own.mkdir()
+        (own / "git").write_text(f'#!/bin/sh\ncase " $* " in *" rev-list "*"conductor-state.json"*) exit 128;; esac\nexec "{real}" "$@"\n')
+        (own / "git").chmod(0o755)
+        expect_refused(env, "git cannot tell whether there was a run", p, "review_budget", "could not find out", {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
+        for n, (key, value) in enumerate(settings[:4]):
+            p = make_project(env, f"lostset{n}", state=blocked)
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "gone")
+            git(env, p, "config", key, value)
+            expect_refused(env, f"a lost run with {key}={value}", p, "review_budget", "had a Conductor run")
+        # A shallow clone matters only when no state file is there.
+        p = make_project(env, "deep")
+        shallow = p.parent / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", p.as_uri(), str(shallow)], env=env.environ(), check=True)
+        rc, res = gate(env, shallow)
+        rec("a shallow clone with the state file is not asked for its history (the secrets scan needs it)",
+            [m["item"] for m in res.get("missing", [])] == ["scan_secrets"], f"rc={rc} missing={res.get('missing')}")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "gone")
+        excepted(env, p)
+        for depth in ("1", "2"):
+            shallow = p.parent / f"shallow{depth}"
+            subprocess.run(["git", "clone", "-q", "--depth", depth, p.as_uri(), str(shallow)], env=env.environ(), check=True)
+            expect_refused(env, f"a shallow clone without it (depth {depth})", shallow, "scan_secrets", "shallow", also=("review_budget",))
+            got = history(env, shallow)
+            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and "git fetch --unshallow" in got[1] and got[2] == "", str(got))
+        git(env, shallow, "fetch", "-q", "--unshallow")
+        rc, res = gate(env, shallow)
+        rec("and with its history the exception counts", rc == 0, f"rc={rc} missing={res.get('missing')}")
         # A run dropped on purpose (/conduct reset) has no state to put back: a committed reason, shown on the tag.
         p = make_project(env, "stateexcepted", extra={".conductor/runs/gate-status.json": '{"conductor-state.json#1": {}}\n'})
         git(env, p, "rm", "-q", "conductor-state.json")
@@ -1499,6 +1680,8 @@ def main() -> int:
                 git(env, p, "rm", "-q", "conductor-state.json")
                 git(env, p, "commit", "-qm", "lost")
             expect_refused(env, f"the exception ends with the next run ({name})", p, "review_budget", "had a Conductor run")
+            notes = [n for n in gate(env, p)[1].get("notes", []) if "matched no finding" in n]
+            rec(f"and the note does not say to remove it, as it may be right for another clone ({name})", len(notes) == 1 and "remove it" not in notes[0], str(notes))
         p = make_project(env, "exceptedbroken", extra=config)
         (p / "conductor-state.json").write_text("{")
         expect_refused(env, "that exception does not cover a state file that is there", p, "review_budget", "not a readable JSON object")
