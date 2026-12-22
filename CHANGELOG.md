@@ -14,8 +14,7 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 - **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
   the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the design gate
   judges the run: `design-status.json` says so, or the commit holds `.conductor/design.json` and tier and domain are
-  judged. Without a state file it refuses only when `design-status.json` names a judged run. In every other run the result and
-  the tag message say `design: no record`.
+  judged. In every other run the result and the tag message say `design: no record`.
 - `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
   with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
   `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. A dossier needs a release tagged by the gate of

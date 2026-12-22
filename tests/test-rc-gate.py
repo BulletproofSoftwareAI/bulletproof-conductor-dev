@@ -1196,14 +1196,16 @@ def main() -> int:
             status_of(p, applies)
             (p / ".conductor/runs/design-status.json").write_text(text)
             expect_refused(env, f"a damaged design-status.json does not lift the refusal ({name})", p, "design", "design-status.json cannot be read")
-        # Without a state file nothing says which run this is, and the kernel then writes no summary.
-        for name, entries in (("plain", []), ("older", [ours])):
+        # Without a state file nothing says which run this is: refused for that alone, and released with a reason.
+        for name, entries in (("plain", []), ("older", [ours]), ("applies", [applies])):
             p = make_project(env, "designnostate" + name, extra=design)
             git(env, p, "rm", "-q", "conductor-state.json")
             git(env, p, "commit", "-qm", "no state")
             status_of(p, *entries)
+            expect_refused(env, f"no state file and no summary ({name})", p, "review_budget", "-- conductor-state.json")
+            excepted(env, p)
             rc, res = gate(env, p)
-            rec(f"no state file and no summary: noted, not refused ({name})",
+            rec(f"a run dropped on purpose has no design record: noted ({name})",
                 rc == 0 and any(n.startswith("design: no record") for n in res["notes"]), f"rc={rc} missing={res.get('missing')}")
         # The kernel also reads workflow-state.json: then that file says which run this is, and the same rules hold.
         def renamed(name: str, content: str | None = None, **state) -> Path:
@@ -1218,8 +1220,9 @@ def main() -> int:
                                               ("empty", "{}\n", {}, [applies]), ("nullid", '{"workflow_id": null, "tier": "MINOR"}\n', {}, [applies]), ("broken", "{\n", {}, [applies])):
             p = renamed(name, content, **state)
             status_of(p, *entries)
-            expect_refused(env, f"another state file does not lift the refusal ({name})", p, "design",
-                           "gate --gate pre_release" if name in ("applies", "due") else "workflow-state.json names no run")
+            item, why = {"empty": ("review_budget", "had a Conductor run"), "nullid": ("design", "workflow-state.json names no run"),
+                         "broken": ("review_budget", "workflow-state.json is present but is not a readable")}.get(name, ("design", "gate --gate pre_release"))
+            expect_refused(env, f"another state file does not lift the refusal ({name})", p, item, why)
         for name, state, entries in (("minor", {"tier": "MINOR"}, []), ("older", {}, [ours]), ("bom", {}, [ours])):
             p = renamed(name, **state)
             if name == "bom":  # the kernel reads past a byte order mark
@@ -1241,17 +1244,14 @@ def main() -> int:
         summary(p)
         rc, res = gate(env, p)
         rec("a judged run that only the other state file names is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        kept = json.loads((p / res["evidence_dir"] / "conductor-state.json").read_text()) if rc == 0 else {}
+        rec("and the release's copy of the state names that run", kept.get("initiated_at") == "2026-12-11T00:00:00Z", f"kept={kept}")
         p = renamed("code")
         summary(p)
         (p / "app.py").write_text((p / "app.py").read_text() + "\n# later\n")
         git(env, p, "commit", "-qam", "later")
         expect_refused(env, "code changed after the design was judged, the run named only by the other state file", p, "design",
                        "the code changed after the design gate judged it")
-        p = make_project(env, "designstategone", extra=design)
-        git(env, p, "rm", "-q", "conductor-state.json")
-        git(env, p, "commit", "-qm", "no state")
-        status_of(p, applies)
-        expect_refused(env, "a judged run whose state file is gone", p, "design", "put conductor-state.json back")
         p = make_project(env, "designnofiles")
         summary(p)
         f = p / ".conductor/runs/design-summary.json"
