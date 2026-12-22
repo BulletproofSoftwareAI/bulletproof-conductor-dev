@@ -7,9 +7,10 @@ Reads Code Hardener's answer to GET /api/v1/scans/<id>/findings on stdin and pri
   outside   all others, also those without a file or in a .git directory (hooks there run as commands): they are
             for the operator, and nobody edits their files
   leftOut   how many the options left out: {"severity": N, "scanner": N}. An unknown severity is never left out.
+  withoutId how many of all these have no id, or one that an earlier row had: they do not count as findings
   notShown  how many did not fit into the output. The ones to fix come first, the most severe before the others.
   policy    the options, so that a reader can see which findings were asked for
-All findings are accounted for only when total = fix + outside + leftOut + notShown.
+All findings are accounted for only when total = fix + outside + leftOut + notShown - withoutId.
 
 An answer without a list of findings and their total is an error (exit 1), never "no findings".
 File names come from the scanned repository, so they are compared here and never become part of a shell command.
@@ -26,9 +27,14 @@ MAX_TEXT = 400
 MAX_OUTPUT = 24000  # an agent's shell tool cuts longer output
 
 
+def no_plain_text(name):
+    """True for a name with a control character (a line break, for example) or one that is no valid text."""
+    return any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) < 0xE000 for c in name)
+
+
 def host_file(name, root, scanner_root):
     """The path of a reported file below the repository, symlinks resolved, or None when it is not there."""
-    if not isinstance(name, str) or not name or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) < 0xE000 for c in name):
+    if not isinstance(name, str) or not name or no_plain_text(name):
         return None
     # Code Hardener scans a copy at /scan-target, and opengrep reports its paths there.
     for prefix in (scanner_root + "/", "/scan-target/"):
@@ -38,7 +44,7 @@ def host_file(name, root, scanner_root):
     real = os.path.realpath(root)
     path = os.path.realpath(os.path.join(root, name))
     inside = path[len(real) + 1:]
-    if not path.startswith(real + "/") or ".git" in f"{name}/{inside}".lower().split("/"):
+    if not path.startswith(real + "/") or no_plain_text(inside) or ".git" in f"{name}/{inside}".lower().split("/"):
         return None
     return f"{root}/{inside}"
 
@@ -61,6 +67,8 @@ def main():
     except (KeyError, TypeError, ValueError):
         sys.exit("findings-in-repository.py: the answer has no list of findings with their total; this scan has no result")
     left, kept = {"severity": 0, "scanner": 0}, []
+    ids = [r.get("id") for r in rows]
+    distinct = len({str(i) for i in ids if type(i) in (str, int) and i != ""})
     for row in rows:
         severity = str(row.get("severity")).lower()
         if str(row.get("scanner")).lower() in a.exclude_scanners:
@@ -76,7 +84,7 @@ def main():
             rank = SEVERITIES.index(severity) if severity in SEVERITIES else 0
             kept.append((path is None, rank, {**shown, "hostFile": path} if path else shown))
     kept.sort(key=lambda k: k[:2])
-    out = {"policy": ",".join(a.severities) + "|" + ",".join(a.exclude_scanners), "total": total, "leftOut": left, "notShown": 0, "fix": [], "outside": []}
+    out = {"policy": ",".join(a.severities) + "|" + ",".join(a.exclude_scanners), "total": total, "leftOut": left, "notShown": 0, "withoutId": len(rows) - distinct, "fix": [], "outside": []}
     size = 0
     for is_outside, _, row in kept:
         size += len(json.dumps(row)) + 2

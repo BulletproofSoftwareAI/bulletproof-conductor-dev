@@ -52,7 +52,7 @@ BUILDER="conductor-dev:conductor-builder"
 
 # What scripts/findings-in-repository.py prints for these rows. The reported name stands in for hostFile, so the
 # workflow's own path check is what these cases test. Section F runs the real script.
-SCRIPT_ANSWER='{policy: "critical,high,medium|deepeval,keploy,threatmodel,typos,selenium-gen", total: length, leftOut: {severity: 0, scanner: 0}, notShown: 0, fix: map(. + {hostFile: .filePath}), outside: []}'
+SCRIPT_ANSWER='{policy: "critical,high,medium|deepeval,keploy,threatmodel,typos,selenium-gen", total: length, leftOut: {severity: 0, scanner: 0}, notShown: 0, withoutId: 0, fix: map(. + {hostFile: .filePath}), outside: []}'
 
 # scenario <name> <jq filter producing the findings array> [nonce or "" for none]
 #   -> writes $TMP/<name>.json and sets OUT to the harness output.
@@ -176,6 +176,7 @@ mkdir -p "$TMP/bin" "$TMP/run"
 cat > "$TMP/bin/git" <<'STUB'
 #!/usr/bin/env bash
 { printf 'CALL\n'; printf 'ARG %s\n' "$@"; } >> "$GIT_LOG"
+[ "$3" != check-ignore ]
 STUB
 chmod +x "$TMP/bin/git"
 : > "$TMP/git.log"
@@ -198,9 +199,9 @@ else
     grep -qxF -- "ARG $HOST/$P_DASH" "$TMP/git.log" \
         && ok "quoting: a path reported with a leading dash reaches git as an absolute path" \
         || bad "quoting: git did not receive $HOST/$P_DASH"
-    [ "$(grep -cx 'ARG --' "$TMP/git.log")" = "6" ] \
-        && ok "quoting: every staged path follows a -- separator" \
-        || bad "quoting: expected 6 'git add -- <path>' calls, saw $(grep -cx 'ARG --' "$TMP/git.log")"
+    [ "$(grep -cx 'ARG --' "$TMP/git.log")" = 8 ] && [ "$(grep -cxF -- "ARG $HOST/$P_DASH" "$TMP/git.log")" = 3 ] \
+        && ok "quoting: every path follows a -- separator (6 checks, add, commit)" \
+        || bad "quoting: expected 8 calls with --, saw $(grep -cx 'ARG --' "$TMP/git.log")"
 fi
 
 # A file name with a newline or another control character cannot be shown to an
@@ -239,6 +240,11 @@ jqok "$OUT" '.result.converged == false and .result.finalScore == null and .resu
     && ok "no result: a failed rescan does not fall back to the scan before the fixes" || bad "failed rescan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
 jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up") and contains("qualityLevel (string, exactly as in the same answer") and contains("null when it failed or was not run")] == [true]' \
     && ok "prompt: the scan agent has to return the status" || bad "prompt: the scan agent is not asked for the status"
+for path in / // '' host-code/repo /host-code/../.. ; do
+    jq --arg p "$path" '.args.projectPath = $p' "$TMP/raw.json" > "$TMP/root.json"
+    node "$HARNESS" "$WORKFLOW" "$TMP/root.json" | jq -e '(.error | contains("projectPath")) and .calls == []' >/dev/null \
+        && ok "workflow: the projectPath '$path' is refused before anything starts" || bad "workflow: the projectPath '$path' is accepted"
+done
 raw "[{\"scanId\":\"s1\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '.result.iterations == 1' && ok "no result: the failed attempt is counted" || bad "attempts: $(printf '%s' "$OUT" | jq -c '.result')"
 grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`.*or the score is not a number from 0 to 1000, or `qualityLevel` is not `excellent`, `good`, `moderate`, `poor` or `critical` .*, or step 4 cannot read the open findings (its command fails), there is no result: set `hardening.status` to `"failed"`.*leave the loop; it is never a pass\. Run step 4 before you decide\. If score = 1000' "$ROOT/commands/conduct.md" \
@@ -278,7 +284,7 @@ GITF="$(for p in .git/hooks/pre-commit /host-code/repo/.GIT/config sub/.git src/
 scenario git-dir "$GITF"
 jqok "$OUT" "([.calls[] | select(.label | startswith(\"fix:\")) | .label] | sort) == [\"fix:$HOST/.github/x.yml\", \"fix:$HOST/src/.gitignore\"] and (.result.droppedOutOfRoot | length == 4)" \
     && ok "workflow: no agent is sent to a file in a .git directory" || bad "workflow: .git: $(printf '%s' "$OUT" | jq -c '{error, labels: [.calls[].label]}')"
-for answer in '{"data":[],"meta":{"total":0}}|0|{"policy":"critical,high,medium,low,info~","total":0,"leftOut":{"severity":0,"scanner":0},"notShown":0,"fix":[],"outside":[]}' '{"data":{},"meta":{"total":0}}|1|' '{"data":"","meta":{"total":0}}|1|' \
+for answer in '{"data":[],"meta":{"total":0}}|0|{"policy":"critical,high,medium,low,info~","total":0,"leftOut":{"severity":0,"scanner":0},"notShown":0,"withoutId":0,"fix":[],"outside":[]}' '{"data":{},"meta":{"total":0}}|1|' '{"data":"","meta":{"total":0}}|1|' \
               '{"data":[]}|1|' '{"data":[],"meta":{"total":null}}|1|' '{"data":[{}],"meta":{"total":0}}|1|' '{"data":[1],"meta":{"total":1}}|1|' '{"error":"503"}|1|' '|1|' '[]|1|'; do
     IFS='|' read -r body want text <<< "$answer"; text="${text/\~/|}"
     printf '%s' "$body" > "$TMP/findings.json"
@@ -311,7 +317,7 @@ grep -q 'Only the findings under `fix` go to fix agents' "$ROOT/commands/conduct
 
 # ---------------------------------------------------------------- F. the workflow's findings come from the script, and all are accounted for
 rows() { jq -n --argjson rows "$1" --argjson total "$2" '{data: $rows, meta: {total: $total}}' > "$TMP/findings.json"; }
-row() { jq -nc --arg f "$1" --arg s "$2" --arg c "${3:-semgrep}" '{filePath: $f, severity: $s, scanner: $c, title: "t", lineNumber: 1}'; }
+row() { jq -nc --arg f "$1" --arg s "$2" --arg c "${3:-semgrep}" '{id: "\($f) \($s) \($c)", filePath: $f, severity: $s, scanner: $c, title: "t", lineNumber: 1}'; }
 # loop <jq change to the printed object>: runs the command of the scan prompt as written, then the workflow with what it printed
 loop() {
     jq -n --arg host "$REPO" --arg nonce "$NONCE" --arg p "$TMP/plugin" \
@@ -331,7 +337,7 @@ rows "[$(row src/a.py high),$(row link/b.py medium),$(row gitdir/config low),$(r
 loop
 is "the scan agent's command resolves symlinks; what it leaves out is counted" "([.calls[].label] | index(\"fix:$REPO/src/a.py\")) and .result.history[0] == {scanId: \"s\", score: 900, openFindings: 5, actionableFindings: 2, leftOut: {severity: 2, scanner: 1}} and (.result.droppedOutOfRoot | map(.file)) == [\"link/b.py\"]"
 rows "[$(row gitdir/hooks/pre-commit high)]" 1; loop
-is "a symlink to .git gets no fix agent" '([.calls[].label] | map(select(startswith("fix:"))) == []) and (.result.converged == false or .result.iterations > 1) and (.result.droppedOutOfRoot | length == 1)'
+is "a symlink to .git gets no fix agent" '([.calls[].label] | map(select(startswith("fix:"))) == []) and .result.converged == false and .result.iterations == 1 and (.result.droppedOutOfRoot | length == 1)'
 rows "[$(row x low),$(row x info),$(row x high typos)]" 3; loop
 is "findings that need no fix do not stop the loop" '.result.converged and .result.history[0].leftOut == {severity: 2, scanner: 1}'
 for severity in urgent '' HIGHEST; do
@@ -347,10 +353,25 @@ rows "[$(row src/a.py high),$(row x low)]" 2; loop '.fix = []'
 is "a row lost on the way is no pass" "$NOPASS == \"1 of 2 open findings are accounted for\")"
 rows "[$(row src/a.py high),$(row src/c.py high)]" 2; loop '.fix |= .[:1]'
 is "the rows that did arrive are still fixed" "([.calls[].label] | index(\"fix:$REPO/src/a.py\")) and (.logs | any(contains(\"1 of 2 open findings\")))"
+TWICE="$(row src/a.py high)"
+rows "[$TWICE,$TWICE]" 2; loop
+is "two rows with one id are one finding: no pass, and it is still fixed" "([.calls[].label] | index(\"fix:$REPO/src/a.py\")) and (.logs | any(contains(\"1 of 2 open findings\")))"
+rows "[$(row x low),$(row x low)]" 2; loop
+is "an id that comes twice among the findings left out is no pass" "$NOPASS == \"1 of 2 open findings are accounted for\")"
+for id in null '""' 'true' '[]'; do
+    rows "[$(row x low | jq -c ".id = $id")]" 1; loop
+    is "a finding with the id $id is not accounted for" "$NOPASS == \"0 of 1 open findings are accounted for\")"
+done
+rows "[$(row x low | jq -c '.id = 1'),$(row x low | jq -c '.id = 2')]" 2; loop
+is "numbers are ids, too" '.result.converged'
+rows "[$(row x low)]" 1; loop '.leftOut.severity = 0 | .fix = [{id: "z", hostFile: "'"$REPO"'/src/a.py", severity: "low", scanner: "semgrep"}]'
+is "a finding that the workflow drops itself is no pass" "$NOPASS | contains(\"0 of 1 open findings\"))"
+rows '[]' 0; loop 'del(.withoutId)'
+is "an answer without the count of missing ids is no result" "$NOPASS | contains(\"readable\"))"
 rows "[$(row x low)]" 1; loop '.policy = "critical|"'
 is "another choice of findings is no pass" "$NOPASS | contains(\"other options\"))"
 rows '[]' 0; loop '.notShown = 1 | .total = 1'
-is "findings that were not shown are no pass" '.result.converged == false or .result.history[0].actionableFindings == 1'
+is "findings that were not shown are no pass" '.result.converged == false and .result.history[0].actionableFindings == 1'
 loop '.leftOut.scanner = null'
 is "a count that is missing is no result" "$NOPASS | contains(\"readable\"))"
 loop '.leftOut.scanner = -1 | .notShown = 1'
@@ -376,6 +397,15 @@ printf '%s' "$PRINTED" | jq -e '(.notShown > 0) and (.outside == []) and ([.fix[
 printf '{"data":[{"filePath":"src/\\ud800.py","severity":"high"},{"filePath":"src/a.py","severity":"high"}],"meta":{"total":2}}' > "$TMP/findings.json"; loop
 printf '%s' "$PRINTED" | jq -e '(.fix | length == 1) and (.outside | length == 1)' >/dev/null && ok "accounted: a file name that is no valid text does not hide the others" || bad "accounted: invalid file name: $PRINTED"
 
+BREAK="$REPO/src/two
+lines.py"; touch "$BREAK"; ln -s "$BREAK" "$REPO/src/link.py"
+rows "[$(row src/link.py high)]" 1; loop
+printf '%s' "$PRINTED" | jq -e '(.fix == []) and (.outside | length == 1)' >/dev/null && ok "a symlink to a name with a line break is for the operator" || bad "symlink to a line break: $PRINTED"
+# A fix, then a clean second scan: that is a pass.
+jq --argjson c "$(jq -nc "[] | $SCRIPT_ANSWER")" --argjson f "$(jq -nc "[$F1] | $SCRIPT_ANSWER")" '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good", findings: $f}] | .clean = $c' "$TMP/loop.json" > "$TMP/loop2.json"
+OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop2.json")"
+is "a fix and then a clean scan converge" '.result.converged and .result.iterations == 2 and .result.finalScore == 1000 and .result.lastScanId == "clean" and ([.calls[].label] | map(select(startswith("fix:"))) | length == 1)'
+
 # The checkpoint of the interactive loop, as written, in two real repositories.
 STEP6="$(awk '/^6\. \*\*Git checkpoint/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
 G=(-c user.name=t -c user.email=t@example.com -c commit.gpgsign=false)
@@ -391,6 +421,36 @@ STEP6="${STEP6//HOST_PATH/$TMP/checkpoint target}"; STEP6="${STEP6//FILE_LIST/$T
 [ "$(git -C "$TMP/checkpoint target" show --name-only --format= HEAD)" = '[ab].py' ] && [ "$(git -C "$TMP/elsewhere" rev-list --count HEAD)" = 1 ] \
     && ok "interactive loop: the checkpoint commits only the fixed file, in the target repository" \
     || bad "interactive loop: checkpoint: $(git -C "$TMP/checkpoint target" show --name-only --format= HEAD | tr '\n' ' ')/ elsewhere $(git -C "$TMP/elsewhere" rev-list --count HEAD)"
+
+# Both checkpoints in a real repository: a file that somebody else has staged, one that git ignores, one that did not change.
+as_t() { env GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false "$@"; }
+checkpoint() {  # checkpoint <interactive|workflow> <files that were to be fixed>: runs its command in a fresh repository
+    kind="$1"; shift; C="$TMP/cp $kind $#"; mkdir -p "$C"; git init -q "$C"; printf 'ignored.*\n' > "$C/.gitignore"
+    printf 'a\n' | tee "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/same.py" "$C/ignored.tracked" >/dev/null
+    as_t git -C "$C" add -f -- .gitignore b.py ':(literal)[ab].py' "it's \"q\".py" same.py ignored.tracked; as_t git -C "$C" commit -qm base
+    printf 'x\n' | tee "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/ignored.txt" "$C/ignored.tracked" >/dev/null
+    git -C "$C" add b.py
+    if [ "$kind" = interactive ]; then
+        for f in "$@"; do printf '%s\n' "$C/$f"; done > "$TMP/list"; CMD="${STEP6_TEXT//HOST_PATH/$C}"; CMD="${CMD//FILE_LIST/$TMP/list}"
+    else
+        HOST="$C" raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":$(for f in "$@"; do finding "$f" t d; done | jq -s -c .)}]"
+        CMD="$(printf '%s' "$OUT" | jq -r --arg open "$OPEN" --arg close "$CLOSE" '[.calls[] | select(.label | startswith("ratchet:")) | .prompt][0] // "" | split($open + "\n")[1] // "" | split("\n" + $close)[0]')"
+    fi
+    SAID="$(cd "$TMP/elsewhere" && as_t bash -c "$CMD" 2>&1)"
+    COMMITS="$(git -C "$C" rev-list --count HEAD)"; IN="$(git -C "$C" -c core.quotePath=false show --name-only --format= HEAD | sort | tr '\n' ' ')"; STAGED="$(git -C "$C" diff --cached --name-only | tr '\n' ' ')"
+}
+STEP6_TEXT="$(awk '/^6\. \*\*Git checkpoint/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
+for kind in interactive workflow; do
+    checkpoint "$kind" '[ab].py' "it's \"q\".py" ignored.txt ignored.tracked same.py
+    [ "$COMMITS" = 2 ] && [ "$IN" = "\"it's \\\"q\\\".py\" [ab].py ignored.tracked " ] \
+        && ok "checkpoint ($kind): the fixed files are committed, an ignored one does not stop them" || bad "checkpoint ($kind): $COMMITS commits, in it: $IN; $SAID"
+    [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): what somebody else has staged stays staged, and is not committed" || bad "checkpoint ($kind): staged: $STAGED, committed: $IN"
+    printf '%s' "$SAID" | grep -q 'ignored by git.*ignored\.txt' && ok "checkpoint ($kind): the ignored file is named" || bad "checkpoint ($kind): the ignored file is not named: $SAID"
+    checkpoint "$kind" same.py
+    [ "$COMMITS" = 1 ] && [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): no commit when no fixed file changed" || bad "checkpoint ($kind): a commit without a fix: $COMMITS, staged: $STAGED"
+    checkpoint "$kind" ignored.txt same.py  # two files, so a folder of its own
+    [ "$COMMITS" = 1 ] && [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): no commit when only an ignored file changed" || bad "checkpoint ($kind): a commit for an ignored file: $COMMITS, staged: $STAGED"
+done
 
 echo "hardening-loop: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

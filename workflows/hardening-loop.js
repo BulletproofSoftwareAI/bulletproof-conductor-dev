@@ -123,6 +123,9 @@ if (HOST_PATH === null || HOST_PATH === '/') {
   throw new Error(`hardening-loop: hostPath does not normalise to a repo root (got ${JSON.stringify(args.hostPath)})`);
 }
 const SCANNER_ROOT = String(PROJECT_PATH).replace(/\/+$/, '');
+if (!SCANNER_ROOT.startsWith('/') || [null, '/'].includes(normalizePosix(SCANNER_ROOT))) {
+  throw new Error(`hardening-loop: projectPath must be the absolute path of the repository as the scanner sees it (got ${JSON.stringify(args.projectPath)})`);
+}
 
 // Map a scanner-reported `file` to the absolute host path: swap the
 // /host-code/<repo> scanner prefix for HOST_PATH, root a relative path at
@@ -188,12 +191,13 @@ const SCAN_SCHEMA = {
     // The object that scripts/findings-in-repository.py printed.
     findings: {
       type: ['object', 'null'],
-      required: ['policy', 'total', 'leftOut', 'notShown', 'fix', 'outside'],
+      required: ['policy', 'total', 'leftOut', 'notShown', 'withoutId', 'fix', 'outside'],
       properties: {
         policy: { type: 'string' },
         total: { type: 'integer' },
         leftOut: { type: 'object', properties: { severity: { type: 'integer' }, scanner: { type: 'integer' } } },
         notShown: { type: 'integer' },
+        withoutId: { type: 'integer' },
         fix: { type: 'array', items: { type: 'object', required: ['hostFile', 'severity'] } },
         outside: { type: 'array', items: { type: 'object' } },
       },
@@ -271,7 +275,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   const got = scan && scan.findings;
   const count = (v) => Number.isInteger(v) && v >= 0;
   const readable =
-    got && Array.isArray(got.fix) && Array.isArray(got.outside) && got.leftOut && [got.total, got.notShown, got.leftOut.severity, got.leftOut.scanner].every(count);
+    got && Array.isArray(got.fix) && Array.isArray(got.outside) && got.leftOut && [got.total, got.notShown, got.withoutId, got.leftOut.severity, got.leftOut.scanner].every(count);
   if (!scan || scan.status !== 'completed' || !scan.scanId || !count(scan.score) || scan.score > 1000 || !readable) {
     const status = scan && typeof scan.status === 'string' && /^[a-z_]{1,40}$/.test(scan.status) ? scan.status : 'unknown';
     stopWithoutResult(iter, status === 'completed' ? 'the scan has no id, no valid score or no readable findings' : `scan status: ${status}`);
@@ -298,8 +302,9 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
     `iteration ${iter}: score=${scan.score} open=${got.total} actionable=${left} (${[...ACTIONABLE].join('/')}); left out: ` +
       `${got.leftOut.severity} of other severities, ${got.leftOut.scanner} from ${[...EXCLUDED_SCANNERS].join('/') || 'no scanner'}; ${got.notShown} not shown`,
   );
-  // Every open finding has to be accounted for: none lost on the way, none beyond the 5000 that one request returns.
-  const accounted = got.fix.length + got.outside.length + got.leftOut.severity + got.leftOut.scanner + got.notShown;
+  // Every open finding has to be accounted for: none lost on the way, here included, none twice, none beyond the 5000 that one
+  // request returns.
+  const accounted = actionable.length - got.withoutId + got.leftOut.severity + got.leftOut.scanner + got.notShown;
   const gap =
     got.policy !== POLICY
       ? 'the findings were listed with other options than this workflow asked for'
@@ -389,18 +394,22 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   if (dropped > 0) log(`WARNING: ${dropped}/${fixThunks.length} fix agents failed this iteration (will be re-detected next scan)`);
 
   // Intra-phase git ratchet (conduct.md Hardening Loop step 6) — done by an agent (script has no shell).
-  // Stage ONLY the files repaired this iteration — never `git add -A`/`git add .`, so unrelated work never enters the commit.
+  // Stage and commit ONLY the files repaired this iteration — never `git add -A`/`git add .`, and never what is already staged,
+  // so unrelated work never enters the commit. A file that git ignores is left out and named: it would stop the others.
   // Same containment filter as the fix dispatch, and `git -C HOST_PATH` so nothing is staged in the workflow's cwd.
   const repaired = entries.map(([file]) => file).filter(isInsideRoot);
-  const gitC = `git -C ${shq(HOST_PATH)}`;
+  const inRepo = `git -C ${shq(HOST_PATH)}`;
+  const gitC = `${inRepo} --literal-pathspecs`;
   await agent(
     `The repository root is ${HOST_PATH}. Stage ONLY the repaired files and commit there, with the command below — ` +
       `do NOT use "git add -A" or "git add .", and do NOT run git in any other directory. ` +
       `If a path is unknown to git or there is nothing to commit, report that and do nothing else.\n\n` +
       `${RATCHET_DATA_ONLY}\n\n` +
       fence(
-        repaired.map((f) => `${gitC} add -- ${shq(f)}`).join(' && ') +
-          ` && ${gitC} commit -m "chore: hardening iteration ${iter} — fix ${actionable.length} actionable findings"`,
+        `set --; for f in ${repaired.map(shq).join(' ')}; do if ${inRepo} check-ignore -q -- "$f"; ` +
+          `then printf 'not committed, ignored by git: %s\\n' "$f"; else set -- "$@" "$f"; fi; done; ` +
+          `[ "$#" -eq 0 ] || { ${gitC} add -- "$@" && ` +
+          `${gitC} commit -m "chore: hardening iteration ${iter} — fix ${actionable.length} actionable findings" -- "$@"; }`,
       ),
     { label: `ratchet:iter${iter}`, phase: 'Fix', agentType: 'conductor-dev:conductor-builder' },
   );

@@ -51,7 +51,20 @@ PLAIN_URL='^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z
 [[ "$URL" =~ $PLAIN_URL ]] \
     || die "CODEHARDENER_URL must start with http:// or https:// and have only a host, port and path (no user name, password, query or fragment)"
 
-[ -z "$KEY" ] || [[ "$URL" != *"$KEY"* ]] || die "CODEHARDENER_URL contains the value of CODEHARDENER_API_KEY"
+# The key may be in it percent-encoded, more than once too: each %XX is decoded until nothing changes.
+if [ -n "$KEY" ]; then
+    PLAIN="$URL"
+    while :; do
+        [[ "$PLAIN" != *"$KEY"* ]] || die "CODEHARDENER_URL contains the value of CODEHARDENER_API_KEY"
+        BEFORE="$PLAIN" PLAIN="" REST="$BEFORE"
+        while [[ "$REST" =~ ^([^%]*)%([0-9A-Fa-f][0-9A-Fa-f])(.*)$ ]]; do
+            printf -v CHAR '%b' "\\x${BASH_REMATCH[2]}"
+            PLAIN+="${BASH_REMATCH[1]}$CHAR" REST="${BASH_REMATCH[3]}"
+        done
+        PLAIN+="$REST"
+        [ "$PLAIN" != "$BEFORE" ] || break
+    done
+fi
 
 if [ "$*" = "url" ]; then
     printf '%s\n' "$URL"

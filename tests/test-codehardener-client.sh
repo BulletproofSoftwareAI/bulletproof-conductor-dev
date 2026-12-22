@@ -211,6 +211,15 @@ for secret in 'http://u:EXAMPLE-changeme@h:4000' 'https://EXAMPLE-changeme@h' 'h
 done
 OUT="$(CODEHARDENER_URL=http://h/EXAMPLE-changeme CODEHARDENER_API_KEY=EXAMPLE-changeme bash "$ROOT/scripts/codehardener-curl.sh" url 2>&1)"; RC=$?
 [ "$RC" = 2 ] && [ "${OUT#*changeme}" = "$OUT" ] && ok "url: refused when it contains the API key" || bad "url: API key in it: rc $RC"
+for form in 'EXAMPLE%2dchangeme' 'EXAMPLE%2Dchangeme' '%45XAMPLE-changeme' 'EXAMPLE%252Dchangeme' 'EXAMPLE%25252dchangeme'; do
+    for command in url health 'GET /api/v1/projects'; do
+        # shellcheck disable=SC2086
+        OUT="$(CODEHARDENER_URL="http://127.0.0.1:9/$form" CODEHARDENER_API_KEY=EXAMPLE-changeme bash "$ROOT/scripts/codehardener-curl.sh" $command 2>&1)"; RC=$?
+        [ "$RC" = 2 ] && [ "${OUT#*"$form"}" = "$OUT" ] && [ "${OUT#*contains the value}" != "$OUT" ] \
+            && ok "url: the key as $form is refused by '$command', not printed" || bad "url: the key as $form, '$command': rc $RC: $OUT"
+    done
+done
+[ "$(url 'http://h/100%25/a%zz' url)" = 'http://h/100%25/a%zz' ] && ok "url: other encoded paths are accepted" || bad "url: an encoded path is refused"
 ! grep -n 'echo "\$CODEHARDENER_URL"' "$ROOT/commands/conduct.md" && grep -q 'codehardener-curl.sh" url`' "$ROOT/commands/conduct.md" \
     && ok "url: conduct.md reads the URL through the check" || bad "url: conduct.md prints CODEHARDENER_URL itself"
 
@@ -218,7 +227,7 @@ OUT="$(CODEHARDENER_URL=http://h/EXAMPLE-changeme CODEHARDENER_API_KEY=EXAMPLE-c
 mkdir -p "$TMP/project"; cp "$ROOT/scripts/codehardener-project.sh" "$TMP/project/" 2>/dev/null
 cat > "$TMP/project/codehardener-curl.sh" <<'STUB'
 printf '%s\n' "$*" >> "$P_LOG"
-if [ "$1" = GET ]; then cat "$P_LIST"; else echo '{"data":{"id":"new"}}'; fi
+if [ "$1" = GET ]; then cat "$P_LIST"; else echo "{\"data\":{\"id\":${P_NEW:-\"new\"}}}"; fi
 exit "${P_RC:-0}"
 STUB
 export P_LIST="$TMP/project/list" P_LOG="$TMP/project/log"
@@ -236,14 +245,28 @@ grep -qF '{"name":"app","repositoryUrl":"file:///host-code/z/app","consent":"den
 project new 1 other /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":1}}" "the same repository under another name: a new one is created"
 project "" 0 app /host-code/x/app "{\"data\":[$A,$A],\"meta\":{\"total\":2}}" "two that match: it stops"
 project "" 0 app /host-code/z/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "none in a list that is not complete: it stops"
-project a 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "one match in a list that is not complete"
+project "" 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "one match in a list that is not complete: it stops"
+project "" 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":0}}" "a total below the number of projects: it stops"
+project "" 0 app /host-code/x/app "{\"data\":{\"k\":$A},\"meta\":{\"total\":1}}" "projects that are no list: it stops"
+project "" 0 app /host-code/x/app "{\"data\":[$A,7],\"meta\":{\"total\":2}}" "an entry that is no project: it stops"
+for id in null '""' 7; do
+    project "" 0 app /host-code/x/app "{\"data\":[{\"id\":$id,\"name\":\"app\",\"repositoryUrl\":\"/host-code/x/app\"}],\"meta\":{\"total\":1}}" "a match with the id $id: it stops"
+done
 project "" 0 app /host-code/x/app '{"error":"503"}' "an answer that is no list: it stops"
 project "" 0 app /host-code/x/app '{"data":[]}' "a list without its total: it stops"
 project "" 0 app host-code/x/app '{"data":[],"meta":{"total":0}}' "a relative path: it stops"
+for root in / // ///; do project "" 0 app "$root" '{"data":[],"meta":{"total":0}}' "$root is no repository: it stops"; done
+for id in '""' null 7; do P_NEW="$id" project "" 1 app /host-code/new '{"data":[],"meta":{"total":0}}' "a new project with the id $id: it stops"; done
 P_RC=22 project "" 0 app /host-code/x/app '{"data":[],"meta":{"total":0}}' "a failed request: it stops"
 project new 1 'a "b" $(touch PWNED)' '/host-code/my app' '{"data":[],"meta":{"total":0}}' "a name with quotes and a path with a space"
 grep -qF '"repositoryUrl":"file:///host-code/my%20app"' "$P_LOG" && [ ! -e PWNED ] && ok "project: the path is encoded as a URL" || bad "project: $(cat "$P_LOG")"
 project a 0 app '/host-code/my app' '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/my%20app"}],"meta":{"total":1}}' "an encoded URL is recognised"
+project a 0 app '/host-code/my app' '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/my app"}],"meta":{"total":1}}' "a URL that is not encoded is recognised"
+project a 0 app '/host-code/my%20app' '{"data":[{"id":"a","name":"app","repositoryUrl":"/host-code/my%20app"}],"meta":{"total":1}}' "a bare path is taken as it is"
+project new 1 app '/host-code/my%20app' '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/my%20app"}],"meta":{"total":1}}' "a folder named my%20app is not the folder 'my app'"
+project new 1 app '/host-code/my app' '{"data":[{"id":"a","name":"app","repositoryUrl":"/host-code/my%20app"}],"meta":{"total":1}}' "the folder 'my app' is not a bare path my%20app"
+project a 0 app "/host-code/caf$(printf '\303\251')(1)" '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/caf%c3%a9%281%29"}],"meta":{"total":1}}' "small letters in the encoding, and characters that need none"
+project a 0 app /host-code/x/app// "{\"data\":[$A],\"meta\":{\"total\":1}}" "several slashes at the end make no difference"
 [ "$(url 'http://h/team:alpha' url)" = 'http://h/team:alpha' ] && ok "url: a colon in the path is accepted" || bad "url: a colon in the path is refused"
 
 echo "codehardener-client: $PASS passed, $FAIL failed"

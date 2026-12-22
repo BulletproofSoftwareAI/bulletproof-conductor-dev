@@ -6,7 +6,7 @@
 // Usage: node run-hardening-workflow.mjs <workflow.js> <scenario-json-file>
 //   scenario = { args: {...}, scans: [ <object the stubbed scan agent returns in iteration 1>, ... ] }
 // The stubbed agent answers by label: scan:iterN (scenario.scans[N-1], or a clean
-// scan once the list is exhausted), fix:<file>, ratchet:iterN.
+// scan once the list is exhausted, with scenario.clean as its findings), fix:<file>, ratchet:iterN.
 // The scenario is read from a file so that hostile strings in it never pass
 // through a shell command line.
 import fs from 'node:fs';
@@ -27,7 +27,7 @@ const agent = async (prompt, opts) => {
   const scan = /^scan:iter(\d+)$/.exec(opts.label);
   if (scan) {
     const given = (scenario.scans || [])[Number(scan[1]) - 1];
-    return given === undefined ? { scanId: 'clean', status: 'completed', score: 1000, findings: [] } : given;
+    return given === undefined ? { scanId: 'clean', status: 'completed', score: 1000, qualityLevel: 'excellent', findings: scenario.clean } : given;
   }
   if (opts.label.startsWith('fix:')) return { file: opts.label.slice(4), fixes: [] };
   return 'stub';
