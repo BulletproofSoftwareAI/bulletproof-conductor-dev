@@ -56,7 +56,7 @@ Optional project settings, .conductor/rc-gate.json:
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
-SIGHUP), with an empty HOME and empty npm config. The project's dependencies
+SIGHUP, and on SIGQUIT), with an empty HOME and empty npm config. The project's dependencies
 are installed fresh into that checkout from its committed lockfile (npm ci,
 pnpm install --frozen-lockfile, yarn install --immutable, uv sync --locked,
 poetry install, pinned requirements), never taken from the operator's .venv/,
@@ -87,6 +87,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import contextlib
 import glob
 import hashlib
 import json
@@ -352,6 +353,7 @@ CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "depende
 # semgrep's errors for lines that it could not parse, and the percentage that may stay unread when a rule could refuse.
 SEMGREP_PARSE_ERRORS = {"PartialParsing", "Syntax error", "Other syntax error"}
 SEMGREP_MAX_UNREAD = 10
+TAG_LIST_MAX = 50  # files that the tag message lists for one scanner; gate-result.json has them all
 SEMGREP_NOT_FOR_IT = {"wrong_language", "irrelevant_rule"}  # its reasons for a skipped file that no rule is for
 # What gitleaks scans: every commit of every branch and tag, and of a merge what it adds to its first parent.
 GITLEAKS_LOG_OPTS = ("--full-history", "--all", "--diff-merges=first-parent")
@@ -446,7 +448,9 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
     The output is also written to `log` when given. The gate's own credentials (GATE_SECRETS) are passed
     only when `secrets` is true, so the project's tests, build and scanners never see them. A `project`
     process (tests, coverage, build, scanners) gets only PROJECT_ENV from the environment, with HOME and
-    npm's config replaced by PROJECT_HOME, plus `env`."""
+    npm's config replaced by PROJECT_HOME, plus `env`. It gets a session of its own, without a terminal, and a
+    time limit or a signal that main() catches ends its process group: its own children would run on otherwise. A
+    child in a session of its own is not reached, and nothing is when the gate itself gets SIGKILL."""
     if project:
         full_env = {k: v for k, v in os.environ.items() if k in PROJECT_ENV or k.startswith("LC_")}
         full_env.update(PROJECT_HOME)
@@ -456,11 +460,19 @@ def run(argv: list[str], cwd: Path, log: Path | None = None, env: dict[str, str]
     full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
     full_env.update(GIT_SAFE)
     try:
-        proc = subprocess.run(argv, cwd=str(cwd), env=full_env, input=stdin,
-                              stdin=None if stdin is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        group = project and os.name != "nt"
+        with subprocess.Popen(argv, cwd=str(cwd), env=full_env, start_new_session=group,
+                              stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                out = proc.communicate(stdin, timeout=timeout)[0].decode("utf-8", "replace")
+            except BaseException:
+                if group:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill()
+                raise
         rc: int | None = proc.returncode
-        out = proc.stdout.decode("utf-8", "replace")
     except subprocess.TimeoutExpired as exc:
         rc, out = None, (exc.stdout or b"").decode("utf-8", "replace") + f"\n[rc-gate] timed out after {timeout}s\n"
     except OSError as exc:
@@ -2122,8 +2134,11 @@ class Gate:
             argv = [exe, "detect", "--source", ".", *flags, log_opts]
             rc, out = run(argv, cwd, log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
+        notes = {"rule_timeout_seconds": rule_timeout} if tool == "semgrep" else {}
         if rc != 0:
-            return {"ran": False, "reason": f"failed (exit {rc}); log {rel(self.root, log)}"}
+            late = rc is None and out.endswith(f"timed out after {timeout}s\n")
+            why = f"did not finish within {timeout} seconds; raise CONDUCTOR_RC_SCAN_TIMEOUT" if late else f"failed (exit {rc})"
+            return {"ran": False, **notes, "reason": f"{why}; log {rel(self.root, log)}"}
         summary = sarif_summary(sarif)
         if summary is None:
             return {"ran": False, "reason": f"wrote no readable SARIF report; log {rel(self.root, log)}"}
@@ -2132,23 +2147,29 @@ class Gate:
         if side.is_file():
             self.byproducts.append(side)
         # Each of these scanners exits 0 after giving up on a file, so its output has to prove a complete scan.
-        why, notes = None, {}
+        why = None
         try:
             report, tracked = read_json(sarif), sorted(self.materialised)
             if not report["runs"] or not all(isinstance(r["results"], list) for r in report["runs"]):
                 why = "its report holds no run with results"
             elif tool == "semgrep":
-                why, notes = semgrep_unproven(report, read_json(side), self.work, tracked,
+                why, partly = semgrep_unproven(report, read_json(side), self.work, tracked,
                                               lambda: self._semgrep_may_refuse(exe, config, report, env), rule_timeout)
-                notes["rule_timeout_seconds"] = rule_timeout
+                notes.update(partly)
             elif tool == "trivy":
                 why, notes = trivy_unproven(out, tracked, self.work)
+                if why:
+                    version = re.search(r"^Version: (\S{1,40})", run([exe, "version"], own, timeout=60, project=True)[1], re.M)
+                    why += f" (trivy {version[1] if version else 'of an unknown version'})"
             else:
                 why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
                     why += "; in a partial clone, run git fetch --refetch --no-filter first"
                 if why:
-                    why += f" (gitleaks {run([exe, 'version'], self.work, timeout=60, project=True)[1].strip()[:40]})"
+                    why += f" (gitleaks {run([exe, 'version'], own, timeout=60, project=True)[1].strip()[:40]})"
+        except OSError as exc:
+            name = str(exc.filename or "no name given").replace(f"{self.work}{os.sep}", "")
+            why = f"a file could not be read ({exc.strerror}: {name}); did a test change it?"
         except (AttributeError, LookupError, TypeError, ValueError, SyntaxError, RecursionError) as exc:
             why = f"its output does not have the expected form ({type(exc).__name__})"
         if why:
@@ -2276,8 +2297,8 @@ class Gate:
     def _commits(self, *which: str) -> set[str]:
         return set((git_out(self.root, "-c", "core.commitGraph=false", "rev-list", *which) or "").split())
 
-    def flagged_text(self, uri: str, start: int, end: int, commit: str | None) -> str | None:
-        """Lines start..end (1-based, at most 50) of the file at uri in the tagged commit, or in `commit` when the
+    def flagged_text(self, uri: str, start: int, end: int, commit: str | None, most: int = 50) -> str | None:
+        """Lines start..end (1-based, at most `most`) of the file at uri in the tagged commit, or in `commit` when the
         scanner names one (gitleaks' commitSha), read from the git objects; None when there is no such file or
         line. Trailing whitespace is dropped from each line and the text is stripped."""
         rev = commit if commit and re.fullmatch(r"[0-9a-f]{7,64}", commit) else self.commit
@@ -2302,7 +2323,7 @@ class Gate:
         lines = self._blobs[key]
         if lines is None or start > len(lines):
             return None
-        return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + 49)]).strip()
+        return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
 
     def check_docs(self) -> None:
         readme = next((self.work / n for n in README_NAMES
@@ -2578,7 +2599,8 @@ class Gate:
 
     def create_tag(self, message: str) -> bool:
         assert self.tag is not None and self.commit is not None
-        rc, out = git(self.root, "tag", "-a", self.tag, "-m", message, self.commit)
+        # On stdin: one argument may hold 128 KB on Linux.
+        rc, out = run([GIT, "tag", "-a", self.tag, "-F", "-", self.commit], self.root, timeout=300, stdin=message.encode("utf-8", "replace"))
         if rc != 0:
             self.miss("tag", f"git tag failed (exit {rc}): {out.strip()[-300:]}")
             return False
@@ -3193,8 +3215,8 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
                    unknown_is_critical: bool = True) -> list[dict[str, Any]]:
     """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL and whether its
     severity was unknown (see CRITICAL_SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
-    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit)` returns the flagged source lines
-    for the key's content hash; without it, or when it has none, the result's snippet, else its message, is
+    tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit[, most])` returns the flagged source
+    lines, for the key's content hash and for "text", the hash of all of them; without it, or when it has none, the result's snippet, else its message, is
     hashed."""
     data = read_json(path) if path.is_file() else None
     out: list[dict[str, Any]] = []
@@ -3230,6 +3252,7 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
                 snippet = region.get("snippet") if isinstance(region.get("snippet"), dict) else {}
                 msg = res.get("message") if isinstance(res.get("message"), dict) else {}
                 text = str(snippet.get("text") or msg.get("text") or "").strip()
+            whole = content(uri, start, end, commit, sys.maxsize) if content is not None else None
             key += "#" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
             props = [res.get("properties"), rule.get("properties")]
             critical = _critical(props)
@@ -3238,7 +3261,8 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
             if stated:
                 known, critical = True, critical or stated == "CRITICAL"
             unknown = not known and unknown_is_critical
-            out.append({"key": key, "critical": critical or unknown, "unknown": unknown})
+            out.append({"key": key, "critical": critical or unknown, "unknown": unknown,
+                        "text": hashlib.sha256(whole.encode("utf-8", "surrogateescape")).hexdigest() if whole is not None else None})
     return out
 
 
@@ -3437,7 +3461,7 @@ def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may
         kind, places = (kind[0], kind[1] if len(kind) > 1 else None) if isinstance(kind, list) and kind else (kind, None)
         if kind == "Timeout":
             return (f"rule {e.get('rule_id') or '(not named)'} did not finish within {rule_timeout} seconds in {path or 'no named file'}; "
-                    "split the file, or raise CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT"), {}
+                    "split the file, or raise CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT (and CONDUCTOR_RC_SCAN_TIMEOUT, the limit of the whole scan)"), {}
         if kind not in SEMGREP_PARSE_ERRORS or not isinstance(path, str) or not path:
             return f"error {str(kind)[:60]!r} in {path or 'no named file'}", {}
         try:
@@ -3529,9 +3553,10 @@ def commits_with_text(history: Path, env: dict[str, str], timeout: int) -> int |
 
 def without_merge_copies(hits: list[dict[str, Any]], merged: dict[str, set[str]]) -> list[dict[str, Any]]:
     """The findings of a secrets scan without the copies in merge commits: those that a commit in merged[merge] has too
-    (the same rule, file and flagged text), one copy for each. Everything else of a merge stays."""
-    def what(f: dict[str, Any]) -> tuple[str, str, str]:
-        head, _, text = f["key"].rpartition("#")
+    (the same rule, file and flagged text), one copy for each. Everything else of a merge stays, and so does a finding
+    whose text could not be read from git."""
+    def what(f: dict[str, Any]) -> tuple[str, str, Any]:
+        head, text = f["key"].rpartition("#")[0], f["text"]
         place, _, commit = head.rpartition("@")
         return commit, re.sub(r":\d+(:\d+)?$", "", place), text
     by_commit: dict[str, list[Any]] = {}
@@ -3540,7 +3565,7 @@ def without_merge_copies(hits: list[dict[str, Any]], merged: dict[str, set[str]]
     keep, used = [], {m: [r for c in commits & by_commit.keys() for r in by_commit[c]] for m, commits in merged.items()}
     for f in hits:
         commit, *rest = what(f)
-        if tuple(rest) in used.get(commit, []):
+        if f["text"] is not None and tuple(rest) in used.get(commit, []):
             used[commit].remove(tuple(rest))
         else:
             keep.append(f)
@@ -3688,8 +3713,9 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
                       if n in CH_CATEGORY[cat]]
         res = (scans.get("local") or {}).get(src, {})
         # File names come from the repository: a control character in one must not add a line to the message.
-        lines += [f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()]
-        lines += [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]
+        for told in ([f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()],
+                     [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]):
+            lines += told[:TAG_LIST_MAX] + ([f"  and {len(told) - TAG_LIST_MAX} more, see gate-result.json"] if len(told) > TAG_LIST_MAX else [])
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
@@ -3763,9 +3789,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
         return 2
     gate = Gate(root, args.version)
-    # SIGTERM, SIGINT and SIGHUP end the run through the finally below, so the fresh checkout and its worktree
+    # SIGTERM, SIGINT, SIGHUP and SIGQUIT end the run through the finally below, so the fresh checkout and its worktree
     # registration are removed (a running child is killed by subprocess first); nothing is tagged.
-    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None]
+    caught = [s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None), getattr(signal, "SIGQUIT", None)) if s is not None]
     for s in caught:
         signal.signal(s, _interrupted)
     try:
