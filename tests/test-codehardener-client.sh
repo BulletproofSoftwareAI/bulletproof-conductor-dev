@@ -163,12 +163,12 @@ case "$ERR" in *X-Evil*) bad "newline key: the key text was echoed" ;; *) ok "ne
 if command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     jq -n '{ args: { projectName: "p", projectPath: "/host-code/repo", hostPath: "/srv/repo",
                      nonce: "0123456789abcdef0123456789abcdef", pluginRoot: "/opt/plugins/conductor-dev",
-                     codehardenerUrl: "http://ch.example.com:4000" },
+                     codehardenerUser: "dev" },
              scans: [] }' > "$TMP/wf.json"
     WOUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/wf.json")"
     SCAN="$(printf '%s' "$WOUT" | jq -r '[.calls[] | select(.label == "scan:iter1") | .prompt][0] // ""')"
     case "$SCAN" in
-        *"CODEHARDENER_URL='http://ch.example.com:4000' bash '/opt/plugins/conductor-dev/scripts/codehardener-curl.sh' GET <path>"*)
+        *"CODEHARDENER_USER='dev' bash '/opt/plugins/conductor-dev/scripts/codehardener-curl.sh' GET <path>"*)
             ok "workflow: the scan prompt sends every request through the helper" ;;
         *) bad "workflow: scan prompt does not use the helper: $SCAN" ;;
     esac
@@ -181,8 +181,9 @@ if command -v node >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     WOUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/wf2.json")"
     SCAN="$(printf '%s' "$WOUT" | jq -r '[.calls[] | select(.label == "scan:iter1") | .prompt][0] // ""')"
     case "$SCAN" in
-        *"Code Hardener API at http://localhost:4000."*'bash "$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"'*)
-            ok "workflow: defaults to http://localhost:4000 and \$CLAUDE_PLUGIN_ROOT" ;;
+        *http://*) bad "workflow: a URL is in the scan prompt" ;;
+        *'bash "$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh"'*)
+            ok "workflow: defaults to \$CLAUDE_PLUGIN_ROOT, and leaves the URL to the helper" ;;
         *) bad "workflow defaults: $SCAN" ;;
     esac
     jq -n '{ args: { projectName: "p", projectPath: "/host-code/repo", hostPath: "/srv/repo",
@@ -212,6 +213,38 @@ OUT="$(CODEHARDENER_URL=http://h/EXAMPLE-changeme CODEHARDENER_API_KEY=EXAMPLE-c
 [ "$RC" = 2 ] && [ "${OUT#*changeme}" = "$OUT" ] && ok "url: refused when it contains the API key" || bad "url: API key in it: rc $RC"
 ! grep -n 'echo "\$CODEHARDENER_URL"' "$ROOT/commands/conduct.md" && grep -q 'codehardener-curl.sh" url`' "$ROOT/commands/conduct.md" \
     && ok "url: conduct.md reads the URL through the check" || bad "url: conduct.md prints CODEHARDENER_URL itself"
+
+# ---------------------------------------------------------------- the project: name and repository have to agree
+mkdir -p "$TMP/project"; cp "$ROOT/scripts/codehardener-project.sh" "$TMP/project/" 2>/dev/null
+cat > "$TMP/project/codehardener-curl.sh" <<'STUB'
+printf '%s\n' "$*" >> "$P_LOG"
+if [ "$1" = GET ]; then cat "$P_LIST"; else echo '{"data":{"id":"new"}}'; fi
+exit "${P_RC:-0}"
+STUB
+export P_LIST="$TMP/project/list" P_LOG="$TMP/project/log"
+project() {  # project <expected id or ""> <expected creates> <name> <path> <list> <what>
+    printf '%s' "$5" > "$P_LIST"; : > "$P_LOG"
+    OUT="$(bash "$TMP/project/codehardener-project.sh" "$3" "$4" 2>/dev/null)"; RC=$?
+    [ "$OUT" = "$1" ] && { [ "$RC" = 0 ] || [ -z "$1" ]; } && { [ "$RC" != 0 ] || [ -n "$1" ]; } && [ "$(grep -c '^POST' "$P_LOG")" = "$2" ] \
+        && ok "project: $6" || bad "project: $6: rc $RC, id '$OUT', $(grep '^POST' "$P_LOG")"
+}
+A='{"id":"a","name":"app","repositoryUrl":"file:///host-code/x/app"}'; B='{"id":"b","name":"app","repositoryUrl":"file:///host-code/y/app"}'
+project a 0 app /host-code/x/app "{\"data\":[$B,$A],\"meta\":{\"total\":2}}" "the one with this repository, not the first with this name"
+project a 0 app /host-code/x/app/ "{\"data\":[$A],\"meta\":{\"total\":1}}" "a slash at the end makes no difference"
+project new 1 app /host-code/z/app "{\"data\":[$A,$B],\"meta\":{\"total\":2}}" "the same name for other repositories: a new one is created"
+grep -qF '{"name":"app","repositoryUrl":"file:///host-code/z/app","consent":"denied"}' "$P_LOG" && ok "project: created with consent denied" || bad "project: created with $(cat "$P_LOG")"
+project new 1 other /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":1}}" "the same repository under another name: a new one is created"
+project "" 0 app /host-code/x/app "{\"data\":[$A,$A],\"meta\":{\"total\":2}}" "two that match: it stops"
+project "" 0 app /host-code/z/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "none in a list that is not complete: it stops"
+project a 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "one match in a list that is not complete"
+project "" 0 app /host-code/x/app '{"error":"503"}' "an answer that is no list: it stops"
+project "" 0 app /host-code/x/app '{"data":[]}' "a list without its total: it stops"
+project "" 0 app host-code/x/app '{"data":[],"meta":{"total":0}}' "a relative path: it stops"
+P_RC=22 project "" 0 app /host-code/x/app '{"data":[],"meta":{"total":0}}' "a failed request: it stops"
+project new 1 'a "b" $(touch PWNED)' '/host-code/my app' '{"data":[],"meta":{"total":0}}' "a name with quotes and a path with a space"
+grep -qF '"repositoryUrl":"file:///host-code/my%20app"' "$P_LOG" && [ ! -e PWNED ] && ok "project: the path is encoded as a URL" || bad "project: $(cat "$P_LOG")"
+project a 0 app '/host-code/my app' '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/my%20app"}],"meta":{"total":1}}' "an encoded URL is recognised"
+[ "$(url 'http://h/team:alpha' url)" = 'http://h/team:alpha' ] && ok "url: a colon in the path is accepted" || bad "url: a colon in the path is refused"
 
 echo "codehardener-client: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

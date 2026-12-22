@@ -649,7 +649,12 @@ against file names from the scanned repository, not against something that chang
 time: the agents run with your own user rights. `CODEHARDENER_URL` may have only a scheme, host, port and
 path; any other value is refused and not printed. In `/conduct workflow hardening`, the scan's status, score
 and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
-script checks their form, but cannot prove that they were copied correctly.
+script checks their form and that every open finding is accounted for, but cannot prove that they were copied
+correctly.
+
+A scan counts only when Code Hardener gives it a quality level other than `unknown`. The loops do not check the
+result of each scanner: a scan in which one scanner did nothing, or Code Hardener could not list the files, can
+still have a normal level.
 
 #### The API key the hardening gate needs
 
@@ -660,7 +665,7 @@ can reach every one of them; a key without the listed permission gets `403`.
 
 | Route | Used for | Permission |
 |-------|----------|------------|
-| `GET /api/v1/projects` | find the project by name | `projects:read` |
+| `GET /api/v1/projects` | find the project by name and repository | `projects:read` |
 | `POST /api/v1/projects` | create it when missing | `projects:write` |
 | `POST /api/v1/scans` | start a scan | `scans:write` |
 | `GET /api/v1/scans/:id` | poll the scan | `scans:read` |

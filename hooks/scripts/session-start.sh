@@ -84,7 +84,7 @@ _preflight_services() {
         max_time=5
         # The helper refuses a URL that may hold a secret; such a URL is neither requested nor repeated.
         if ! url="$(bash "$SCRIPT_DIR/../../scripts/codehardener-curl.sh" url 2>/dev/null)"; then
-            msg="PREFLIGHT: CODEHARDENER_URL is refused: it must have only http(s)://, a host, port and path (no user name, password, query or fragment). The hardening gate will BLOCK this workflow until it is corrected."
+            msg="PREFLIGHT: CODEHARDENER_URL is refused: it must have only http(s)://, a host, port and path (no user name, password, query or fragment), and not contain the API key. The hardening gate will BLOCK this workflow until it is corrected."
             jq -cn --arg m "$msg" '{systemMessage: $m}' 2>/dev/null || return 0
             return 1
         fi

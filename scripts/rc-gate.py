@@ -1941,7 +1941,7 @@ class Gate:
             return {"used": False, "reason": f"the request helper {helper.name} is missing from the plugin"}
         rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60, secrets=True)
         if rc == 2:
-            return {"used": False, "reason": "CODEHARDENER_URL is refused: it must have only http(s)://, a host, port and path"}
+            return {"used": False, "reason": "CODEHARDENER_URL is refused: it must have only http(s)://, a host, port and path, and not contain the API key"}
         if rc != 0:
             return {"used": False, "reason": f"unreachable at {scrub_url(url)}"}
         hardening = (self.state or {}).get("hardening") if self.state else None

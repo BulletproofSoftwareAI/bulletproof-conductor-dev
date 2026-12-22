@@ -47,7 +47,7 @@ redact() {
     fi
 }
 
-PLAIN_URL='^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%+/-]*)?$'
+PLAIN_URL='^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%+:/-]*)?$'
 [[ "$URL" =~ $PLAIN_URL ]] \
     || die "CODEHARDENER_URL must start with http:// or https:// and have only a host, port and path (no user name, password, query or fragment)"
 

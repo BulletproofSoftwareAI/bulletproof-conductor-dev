@@ -74,7 +74,7 @@ jobs:
             # -e SC1091: sourced files can't be resolved at lint time (paths are runtime-relative).
             shellcheck -x -S error -e SC1091 "$script" || FAIL=1
             echo "::endgroup::"
-          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f \( -name 'verify-agent-tools.sh' -o -name 'codehardener-curl.sh' -o -name 'run-mode.sh' \))
+          done < <(find hooks/scripts -type f -name '*.sh'; find scripts -maxdepth 1 -type f \( -name 'verify-agent-tools.sh' -o -name 'codehardener-curl.sh' -o -name 'codehardener-project.sh' -o -name 'run-mode.sh' \))
           [ "$FAIL" -eq 0 ] || { echo "::error::shellcheck errors"; exit 1; }
 
   schema:
