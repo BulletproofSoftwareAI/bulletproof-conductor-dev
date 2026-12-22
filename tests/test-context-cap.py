@@ -33,13 +33,19 @@ check(agents and not missing, "every agent sets autoCompactWindow: 150000", miss
 
 has("agents/conductor.md", "with a FRESH context (150k-token window)", "Every agent, you included, stays under about 150,000 tokens, and nobody polls",
     "one dispatch per TODO spec.", "a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads",
-    "Maximum 50% of context window (~75K tokens)", "no level stops the run", "then dispatch lean: the current spec, and the paths of everything the task or review needs.", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
+    "Maximum 50% of context window (~75K tokens)", "no level stops the run", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
+# "a later status" is read from the order that conductor.md defines.
+order = re.findall(r"`(\w+)`", re.search(r"(?m)^- Status values: (.*)$", read("agents/conductor.md")).group(1))
+at = order.index("spec_created")
+check(order[:at] == ["extracted"] and order[at + 1:] == ["implementing", "implemented", "tested", "complete"],
+      "later than spec_created: implementing, implemented, tested, complete; not extracted, and blocked is no step of the order", order)
 has("agents/conductor-architect.md", "(~75K tokens max)")
-has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", '"spec_created", or your dispatch continues it from a handoff file or review findings, unless it is marked blocked', "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
+has("agents/conductor-builder.md", "When your dispatch names specs, take only those, once all their dependencies are implemented.", 'BRD-tracker shows requirement as "spec_created" or a later status', "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
     "If the chunk does not fit, stop at a green commit", "never `sleep` and look")
 has("commands/conduct.md", "### Context cap notice (`new` and `resume`)", "run `claude --autocompact 150k`, then", "carry on without waiting",
     "### 2.10 Waiting for Agents (No Polling)", "**Cap: about 150,000 tokens for every agent")
-check(read("agents/conductor.md").count("and the paths of everything the task or review needs") == 2 and "Pass ONLY the specific" not in read("agents/conductor.md"), "at every context level a dispatch keeps the inputs of its task or review")
+inputs = [l for l in read("agents/conductor.md").splitlines() if re.match(r"  - \*\*L2 |- Pass the specific spec file", l)]
+check(len(inputs) == 2 and all("the paths of everything the task or review needs" in l for l in inputs) and "(a handoff file, findings)" in inputs[1] and "Pass ONLY the specific" not in read("agents/conductor.md"), "at every context level a dispatch keeps the inputs of its task or review")
 check("**do NOT dispatch.**" not in read("agents/conductor.md") and "instruct the user to continue in a fresh session" not in read("agents/conductor.md"),
       "a compaction that the cap brings on does not end the run")
 has("docs/UNATTENDED.md", 'claude --autocompact 150k -p "/conductor-dev:conduct new ..."')
