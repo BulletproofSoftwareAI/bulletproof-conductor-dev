@@ -1301,18 +1301,10 @@ Active log rotates at 100MB to `.conductor/change-log-archive/change-log-<ISO860
 
 ## COST TRACKING (DENIAL OF WALLET PROTECTION)
 
-Track cumulative token usage in `cost_tracking` throughout the orchestration session.
+conductor-kernel's `scripts/token-budget.py` counts the tokens, warns at 80% and pauses the run at the user's cap (canonical block §2.1). You count nothing and write no figures into `cost_tracking`.
 
-After each agent dispatch returns:
-1. Add agent's input/output tokens to `total_tokens_input`/`total_tokens_output`
-2. Update `estimated_cost_usd` using current token pricing
-3. If `budget_limit_usd` is set and `estimated_cost_usd` exceeds it:
-   - Set `budget_exceeded: true`
-   - HALT all further agent dispatches
-   - Emit `cost_threshold` event to audit bus
-   - Escalate to user: "Budget limit of $X exceeded. Current estimated cost: $Y. Approve continuation?"
-
-Token usage is also recorded per-agent in the NHI instance `token_usage` field for granular attribution.
+- **The cap refuses a call** (`TOKEN CAP REACHED`): save the state as it stands and end the turn with the text the hook gives. In an unattended run also set `run_mode.stopped` to `{ask_point: "budget-exceeded", reason, at}`. Ask the user for a higher cap (`resume --token-cap <n>`); never go on without one.
+- **Final report:** show the output of the `report` command named in the `TOKEN-BUDGET` text. If you no longer have that text, find the script as `scripts/token-budget.py` beside `review-budget.py` (REVIEW BUDGET). No output: "Tokens: unknown".
 
 ---
 

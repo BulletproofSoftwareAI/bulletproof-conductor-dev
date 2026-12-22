@@ -140,12 +140,12 @@
     {
       "id": "budget-exceeded",
       "file": "agents/conductor.md",
-      "anchor": "Approve continuation?",
-      "asks": "Approval to keep spending after budget_limit_usd is exceeded.",
+      "anchor": "Ask the user for a higher cap",
+      "asks": "A higher token cap after the run reached its cap.",
       "unattended": "hard_stop",
       "risk": "spend",
-      "reason": "UNATTENDED-BUDGET: the run exceeded budget_limit_usd.",
-      "behaviour": "Never approve continuation. Halt dispatches, commit the state and stop."
+      "reason": "UNATTENDED-BUDGET: the run reached its token cap and is paused.",
+      "behaviour": "Never raise the cap. Save the state, say that the run is paused and how to resume it, and stop."
     },
     {
       "id": "brd-or-description",
@@ -280,6 +280,14 @@
       "risk": "operator_only_command",
       "reason": "UNATTENDED-OPERATOR-COMMAND: promoting a skill needs the operator's APPROVE at a terminal.",
       "behaviour": "Never promoted unattended; stop with the reason."
+    },
+    {
+      "id": "token-cap-question",
+      "file": "commands/conduct.md",
+      "anchor": "`ASK-TOKEN-CAP: yes`",
+      "asks": "Whether to go on with the default token cap, a lower cap or a smaller tier.",
+      "unattended": "default",
+      "behaviour": "Ask nobody (the script prints ASK-TOKEN-CAP: no): the default cap holds, and the run's first output says so."
     },
     {
       "id": "spec-alignment-ambiguous",

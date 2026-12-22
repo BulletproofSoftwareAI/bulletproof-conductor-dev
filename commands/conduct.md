@@ -25,6 +25,9 @@ The `allowed-tools` frontmatter pre-approves only what every `/conduct` run need
 ### Run mode flags (any subcommand)
 Remove the tokens `--unattended` and `--interactive` from `$ARGUMENTS` before routing, and remember which one was given. `new` and `resume` decide the run mode first (`agents/conductor.md`, RUN MODE: `scripts/run-mode.sh`, recorded in `conductor-state.json.run_mode`). In unattended mode nothing below waits on a person: every step that asks or confirms follows its entry in `data/unattended-ask-points.json` (`docs/UNATTENDED.md`). Interactive mode behaves exactly as written.
 
+### Token cap (`new` and `resume`)
+Remove `--token-cap <n>` (such as `60M`, `800k` or `none`) from `$ARGUMENTS` before routing; the user types it at the end of the command. conductor-kernel's token-budget hook has already read it from the prompt, or stopped the prompt when it is not a number. Show the `TOKEN-BUDGET` text it put in your context before anything else (canonical block §2.1). Without that text the hook did not run: say "Tokens: unknown, no cap" and go on.
+
 ### Context cap notice (`new` and `resume`)
 A plugin cannot cap this session's context, so a long run gets expensive. Print this first, in both run modes, then carry on without waiting for an answer:
 
@@ -59,7 +62,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
    a. Run tier classification using the 5-signal weighted matrix (canonical block §1), then apply the dev-domain **Adoption Default** (`agents/conductor.md`): if the request adopts or updates existing software instead of building it, the tier is MINOR unless the operator raises it
    b. Create `conductor-state.json` with initial state (see canonical block §4), with its own `initiated_at` (the hook tells runs apart by it), in phase 1 at every tier (with no phase on record, the hook asks a write in a later phase for the gates of STANDARD), including `run_mode` from the run-mode step
    c. Record the workflow initiator (NC-13): set `verification_status.workflow_initiator` to the plain string `conductor-dev:conduct`. This is written **only here, at init** — it is the provenance the kernel's `post-state-write.sh` cross-checks against `domain`. A state that declares a known non-dev domain (which sheds the dev-domain gates) while a dev initiator authored it is audited as `domain_initiator_mismatch`. Self-declared applicability with no cross-check is an honour system, not an access-control decision. Absence is **not** an error and is never reported — no state file written before this existed carries the field, and retrofitting is out of scope.
-   d. Display tier classification results
+   d. Display tier classification results, then the token estimate for this tier and, when it says so, the one question about the cap (canonical block §2.1)
    e. Begin the tier-appropriate workflow (canonical block §7)
 
 ### If `$ARGUMENTS` is "resume":
@@ -83,7 +86,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
    - Remediation loops and critic rejections
    - Agents invoked
    - Gemini validation stats (total/pass/fail/partial/error, re-dispatches triggered, avg completion %)
-   - Token budget: total cost, breakdown by model tier (opus/sonnet/haiku), breakdown by phase
+   - Tokens per phase and the cap: the output of `token-budget.py report` (canonical block §2.1), or "unknown"; when it says paused, the resume command
    - Spec alignment check result (if run)
    - Builder readback verdict (if run)
 
@@ -269,10 +272,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-22T00:00:00Z
   Kernel version: 0.3.0
-  sync_hash:     c8781de45c4f7418e8825208008417222a03fa7358ebbc16793b0db6d18720c1
+  sync_hash:     2f9e5dc95b3fac816906df6c4a58e31980713c852dc179f89dad60c0e015b25b
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="c8781de45c4f7418e8825208008417222a03fa7358ebbc16793b0db6d18720c1" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="2f9e5dc95b3fac816906df6c4a58e31980713c852dc179f89dad60c0e015b25b" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -307,7 +310,7 @@ Score the request using 5 signals. The signal vocabulary is domain-supplied via 
 
 SOC and other domains supply their own 5-signal vocabularies and weights via `tier-matrix.yaml`; both pass through `kernel.workflow.tier_classify` (API.md §4) with the same primitive contract.
 
-The `kernel.workflow.tier_classify` contract (API.md §4) records the full result (`score`, `tier`, `rationale`, signals, weights) in a `workflow.tier_classified` audit event and rejects weights that do not sum to 1.0 (±0.001 tolerance) with `KER-TC-002`. No shipped code does either; the orchestrator checks the weights itself.
+The `kernel.workflow.tier_classify` contract (API.md §4) records the full result (`score`, `tier`, `rationale`, signals, weights) in a `workflow.tier_classified` audit event and rejects weights that do not sum to 1.0 (±0.001 tolerance) with `KER-TC-002`. The audit emitter sends the event when `tier` in the state is set or changes (opt-in, like every audit event; the weights are not in the state, so not in the event). No shipped code checks the weights; the orchestrator does.
 
 ---
 
@@ -325,49 +328,16 @@ The dispatch contract is written as `kernel.dispatch_agent(qualified_name, promp
 
 The contract also specifies a runtime collision check: the resolved agent's source plugin must match the prefix in `qualified_name`, else `KER-DA-006 namespace_collision` (RC for F-01). It is not implemented.
 
-### 2.1 Token Budget Tracking (MANDATORY — Every Agent Dispatch)
+### 2.1 Token Estimate, Count and Cap
 
-After every agent dispatch returns, record token usage in the workflow-state file under `token_budget`:
+The kernel's `scripts/token-budget.py` counts the tokens of the run from Claude Code's transcripts, subagents included (`docs/TOKEN-BUDGET.md`). Never estimate, add up or convert tokens to money yourself, and write no token figures into the state file. When the script gives no number, the number is "unknown" and the run goes on.
 
-```json
-{
-  "token_budget": {
-    "total_input_tokens": 0,
-    "total_output_tokens": 0,
-    "total_cost_usd": 0.00,
-    "dispatches": [
-      {
-        "agent": "<plugin>:<agent>",
-        "model": "opus|sonnet|haiku",
-        "phase": "Phase 1",
-        "input_tokens": 12500,
-        "output_tokens": 8200,
-        "cost_usd": 0.80,
-        "timestamp": "ISO-8601"
-      }
-    ],
-    "by_phase": { "Phase 1": { "input": 0, "output": 0, "cost": 0.00, "dispatches": 0 } },
-    "by_model": { "opus": { "input": 0, "output": 0, "cost": 0.00, "dispatches": 0 } }
-  }
-}
-```
+1. **Before the run,** its hook adds a `TOKEN-BUDGET` text to your context. Show it first.
+2. **Once the tier is known,** run `token-budget.py estimate --tier <TIER>` and show the output. If its last line is `ASK-TOKEN-CAP: yes`, ask one question before Phase 1 with AskUserQuestion, header `Token cap`: go on with the default cap; a lower cap, with the number in the label (`Lower cap: 60M`); a smaller tier, only when the scoring in §1 allows it. Ask it once per run.
+3. **At 80% of the cap** the hook says so once. Tell the user. It changes nothing about the work.
+4. **At the cap** the hook refuses your calls and says what to do: save the state as it stands, end the turn, tell the user the run is **paused**. A paused run is not failed and not done: no gate changes, and no security, privacy or quality check is skipped, shortened or marked passed to save tokens. Only the user raises the cap, by typing `resume --token-cap <n>`; never write the script's record yourself.
 
-**Cost rates** (per 1M tokens) — operator-adjustable in deployment config:
-
-| Model  | Input    | Output   |
-|--------|----------|----------|
-| opus   | USD 15.00 | USD 75.00 |
-| sonnet | USD 3.00  | USD 15.00 |
-| haiku  | USD 0.80  | USD 4.00  |
-
-**Recording flow:**
-1. Before dispatch, note the agent name and its model tier (from agent frontmatter).
-2. After agent returns, estimate tokens from output length (chars / 4 ≈ tokens) or use actual counts if available.
-3. Compute cost: `(input_tokens / 1M × input_rate) + (output_tokens / 1M × output_rate)`.
-4. Append to `dispatches[]`, increment `by_phase` and `by_model` accumulators.
-5. Update `total_*` fields.
-
-**Denial-of-wallet protection (RC-7 / F-09) — specified, not enforced.** Per `lib/budget-defaults.yaml`, every dispatch is to be bounded by a per-trace budget (`max_input_tokens`, `max_output_tokens`, `max_cost_usd`, `max_dispatches_per_minute_per_trace`), and exceeding it is to emit `dispatch.budget_exceeded` and return `KER-DA-005`. No shipped code reads those defaults or enforces them; record usage as above. Stream mode MUST supply a stream-level budget at `kernel.stream.init` time; `lib/stream/stream-init.sh` refuses a stream without one (`KER-SI-006`).
+**Denial-of-wallet protection (RC-7 / F-09) — specified, not enforced.** Per `lib/budget-defaults.yaml`, every dispatch is to be bounded by a per-trace budget (`max_input_tokens`, `max_output_tokens`, `max_cost_usd`, `max_dispatches_per_minute_per_trace`), and exceeding it is to emit `dispatch.budget_exceeded` and return `KER-DA-005`. No shipped code reads those defaults or enforces them; the cap above is what bounds a run. Stream mode MUST supply a stream-level budget at `kernel.stream.init` time; `lib/stream/stream-init.sh` refuses a stream without one (`KER-SI-006`).
 
 ### 2.2 Spec Alignment Check (MANDATORY — After Architect, Before Builder)
 
@@ -631,7 +601,7 @@ On workflow completion (terminal phase reached), follow the `kernel.workflow.com
 1. `conductor-kernel:outcome-collector` — computes the 10 outcome metrics (completion rate, TTR, first-pass rate, rework frequency, quality trend, recovery rate, context efficiency, cost per successful outcome, capacity hours released, escalation rate).
 2. `conductor-kernel:retrospective` — captures KU/KI lessons learned, mines the trajectory for reusable patterns, writes `docs/ku-ki-<project>.yaml`.
 
-Both dispatches are synchronous. (The contract has them emit `agent.dispatch` audit events; no shipped code does.) The aggregate output is the `outcome_report` of the `kernel.workflow.complete` contract.
+Both dispatches are synchronous. (The contract has them emit `agent.dispatch` audit events; no shipped code does.) The aggregate output is the `outcome_report` of the `kernel.workflow.complete` contract. It includes the output of `token-budget.py report` (§2.1), unchanged: the tokens per phase.
 
 ---
 
@@ -1099,6 +1069,7 @@ python3 "$CLAUDE_PLUGIN_ROOT/scripts/rc-gate.py" --project . --format json   # e
 | `scan_sast`, `scan_secrets`, `scan_dependencies` | a scan of that category ran and its report is attached. Code Hardener's recorded scan (`CODEHARDENER_URL` set, `hardening.lastScanId` in state) counts for the categories its scanners covered, but only when it is completed and records the commit being tagged (`commitSha`, which the hardening loop sends; the Candidate scan above records a scan of `HEAD`). **One exception:** a scan of an earlier commit still counts when every commit since then, merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must be a regular file). Without this, an exception for a Code Hardener finding could never be used, because committing it moves `HEAD` and a new scan gives every finding a new id. `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count. Local `semgrep`, `gitleaks` and `trivy` cover the rest. A scanner that is not installed, fails, or whose output does not prove a complete scan is a gap, named with the reason; it is never a pass |
 | `secret_findings`, `critical_findings` | no secrets finding (any result of the secrets scan: local `gitleaks`, or a Code Hardener finding from a secrets scanner) and no open CRITICAL or HIGH finding. CRITICAL is a SARIF result whose `security-severity` (the higher one of result and rule) is 9.0 or more, whose `severity` property or a tag says CRITICAL, or whose semgrep rule severity is CRITICAL (read from semgrep's `--json-output`, because its SARIF drops it). HIGH is the same with a `security-severity` of 7.0 or more or the word HIGH, or ERROR, semgrep's older word for it. The SARIF `level` alone never decides, and a SAST or dependency result whose severity nothing states counts as CRITICAL. Also a Code Hardener finding of severity critical or high, or with no severity or one that is not a severity word. Every page of the scan's findings is read, whatever their status: `ignored`, `false_positive`, `deferred` and `fixed` are Code Hardener dispositions kept outside the tracked config, so they waive nothing. Pages that cannot be read, a finding without an id, or pages that do not add up to the stated total refuse under `critical_findings`. Pages hold 5000 findings (the API's maximum); its order is not stable, so above 5000 findings rows can move between pages and the gate refuses until a re-run reads them consistently. And a CRITICAL finding of any review round in the state file (`review_budget.gates[...].findings`) that no later round listed under "resolved", also before the rounds are used up; an unresolved HIGH one is only a note with its id. And a `review_budget.open_items` entry of severity CRITICAL (stripped and case-folded; any value other than CRITICAL/HIGH/MEDIUM/LOW/INFO counts as CRITICAL), unless its gate's findings history (`review_budget.gates["<phase>:<gate>"].findings`) has entries with its id and severity and all are `resolved`, which is how the review budget records a later round listing the id under "resolved". Committed scanner suppressions are not honoured: local `gitleaks` runs with the gate's config (its default rules read from the gitleaks binary, without the default global allowlist that skips `*.gitleaks.toml`, lock files and `node_modules/`, and without the exceptions of single rules that go by a file's path alone; if the binary's default config cannot be read, gitleaks is a gap), `--ignore-gitleaks-allow` and no `.gitleaks.toml` or `.gitleaksignore` (it scans the history through `GIT_DIR` from an empty directory, because it reads both files from the directory it scans whatever its flags say); `semgrep` with `--disable-nosem`, `--x-ignore-semgrepignore-files` (an internal flag: if a semgrep release drops it, the scan fails and is a gap, never a pass) and `--max-target-bytes=0` (files over 1 MB are scanned); `trivy` with an empty `--config` and `--ignorefile`. The suppressions found in the commit (`.gitleaks.toml`, `.gitleaksignore`, `gitleaks:allow`, `.semgrepignore`, `nosemgrep`/`nosem`, `.trivyignore`, `.trivyignore.yaml`, `trivy.yaml`) are listed in a note and `checks.suppressions`. Code Hardener's scanners may honour them, so its scan counts for a category only when each suppression of that category is excepted; otherwise the local scanner runs for it. Each finding is refused by its key: `sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]#<content>` (the commit is gitleaks' `commitSha`; `<content>` is the first 16 hex digits of the sha256 of the flagged lines, `startLine`..`endLine` with trailing whitespace dropped and the text stripped, read from the git objects of the tagged commit or of `<commit>`, else of the result's snippet, else of its message, so an exception stops matching when different code or a different secret is flagged at the same place; the hash covers only the flagged lines, at most 50, so a change outside them keeps the exception, and an edit above the finding moves its line and stops the exception matching, failing closed), `codehardener:<id>`, `open_item:<phase>:<gate>:<id>` (the short `open_item:<id>` only while one finding has that id), and a suppression by `suppression:<path>` or `suppression:<path>:<line>`. Fingerprint values are never keys: scanners fill them with shared values such as an author or "requires login". The only way past one is an `exceptions` entry in the committed `.conductor/rc-gate.json`, `{"finding": "<exact key>", "reason": "<why>"}`: no wildcard and no blank reason (either is a `config` refusal), never from an environment variable or the state file. An exception whose key matches more than one finding is a `config` refusal and waives none of them, unless none of them is a secret and the key is listed once for each. For each HIGH finding the refusal has the finished entry (`checks.exceptions.to_copy`, printed in the text output) with an empty reason: fix the finding first, and only the operator fills in a reason. Applied exceptions are recorded in `gate-result.json` (`checks.exceptions`) and the tag message; one that matches nothing is reported as a note and applies to nothing |
 | `review_budget` | The run's state file (`conductor-state.json` or `workflow-state.json`) is a readable JSON object. When both name a run, the gate refuses until the finished run's file is moved out of the project and that is committed. Its `review_budget`, when present, is an object whose `open_items` and `cap_hits` are lists, and every open item has an id and a severity. Each item's status is one the review budget writes (`open` or `blocks_run`; missing counts as `open`), and `gates` is an object of gates with a list of findings. The budget did not stop the run (`stopped`), and no open item has status `blocks_run`, whatever its severity. A missing review budget is no problem, and neither is a missing state file in a project that never had a Conductor run. When the project shows one (any commit that touches `conductor-state.json`, `.conductor/design.json`, the kernel's records in `.conductor/runs/` or `.conductor-cache/`, `.conductor-phase-not-saved` or `.conductor-audit-outbox.json` beside the state file, or `docs/OPEN-ITEMS.md` as the review budget writes it) and no state file names a run, the gate refuses and says where to get it back. Only that can be excepted, for a run dropped on purpose, with the key the refusal names: `{"finding": "run_state:missing@<id>", "reason": "..."}`. The key ends with that run; another commit that touches the state file ends it, and a clone without the run's ignored records can name another key. When git cannot show the whole history (a shallow clone, a git error) or a record cannot be read, the gate cannot find out whether there was a run and refuses; no exception covers that. A `workflow-state.json` that an earlier commit had is not looked for, because other tools use that name, and in a clone the gate only sees what git holds: commit the state file, or run the gate where the run took place |
+| `token_cap` | the run is not paused at its token cap (`.conductor-cache/token-use.json`, conductor-kernel `scripts/token-budget.py`); a paused run is unfinished, and only the user resumes it |
 | `readme`, `api_docs` | a README with real content; API docs (an OpenAPI document or `docs/API.md`) when the project is an API (`api` in `.conductor/rc-gate.json` decides; otherwise `project_characteristics.has_api: true` or an API framework dependency; the state file can add the requirement but not waive it) |
 | `design` | When the kernel recorded what its design gate judged (`.conductor/runs/design-summary.json`), those files are unchanged since, and the commit's code is the code it judged, by the kernel's own fingerprint (documentation counts as code there, the state file does not). The kernel is the one `CONDUCTOR_KERNEL_ROOT` names, else the installed one; without it the gate refuses. That record must be there when the kernel's `design-status.json` says that the design gate judges this run, or when the commit holds `.conductor/design.json` and the gate judges runs of this tier and domain; otherwise its absence is only noted. |
 | `compliance_report` | `bpc report` (bulletproof-compliance) ran and wrote its report. Without `bpc` on `PATH` (or `BPC_BIN`) this is a gap |

@@ -2141,6 +2141,7 @@
               "gemini_validation",
               "gemini_validation_fail",
               "cost_threshold",
+              "workflow.tier_classified",
               "recovery_attempt",
               "recovery_success",
               "recovery_exhausted",

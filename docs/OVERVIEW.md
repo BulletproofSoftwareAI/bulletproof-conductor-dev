@@ -14,7 +14,7 @@ Agentic development workflows tend to fail in predictable ways: an agent claims 
 - **Independent verification** — agent self-reporting is not trusted; the kernel's `gemini-validator` runs after every dispatch.
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate.
 - **Audit trail by construction** — NHI (non-human identity) tracking, handoff history, gate decisions and Gemini verdicts are recorded in state and optionally sent to an external SIEM. (Prohibited-behavior detection is not implemented; its audit event is reserved.)
-- **Cost tracking** — spend and a `budget_exceeded` flag are recorded and reported as a `cost_threshold` audit event. The budget ceiling is an orchestrator instruction: no hook halts the workflow.
+- **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap (`--token-cap 60M`) at which the run saves its state and pauses. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`.
 
 ## How the pieces fit
 
