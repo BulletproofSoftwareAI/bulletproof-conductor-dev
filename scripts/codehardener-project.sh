@@ -30,14 +30,14 @@ ID="$(printf '%s' "$LIST" | jq -er --arg n "$1" --arg p "$DIR" --arg u "$URL" '
     if (.data | type) != "array" or .meta.total != (.data | length) or any(.data[]; type != "object") then "STOP" else
       [.data[] | select(.name == $n and ((.repositoryUrl // "") | tostring
         | if startswith("file://") then (.[7:] | bare | one_form) == ($u[7:] | one_form) else bare == $p end)) | .id]
-      | if length == 0 then "CREATE" elif length == 1 and (.[0] | type) == "string" and .[0] != "" then .[0] else "STOP" end
+      | if length == 0 then "CREATE" elif length == 1 and (.[0] | type) == "string" and (.[0] | test("\\A[A-Za-z0-9_-]+\\z")) then .[0] else "STOP" end
     end')"
 if [ "$ID" = STOP ]; then
-    echo "codehardener-project: cannot tell which Code Hardener project is this repository's: several have this name and repository, or the list of projects is not complete (one answer holds 100) or not readable. Keep one project with this name and the repository URL $URL, and at most 100 projects, in Code Hardener." >&2
+    echo "codehardener-project: cannot tell which Code Hardener project is this repository's: several have this name and repository, or its id has other characters than letters, digits, - and _, or the list of projects is not complete (one answer holds 100) or not readable. Keep one project with this name and the repository URL $URL, and at most 100 projects, in Code Hardener." >&2
     exit 1
 fi
 if [ "$ID" = CREATE ]; then
     BODY="$(jq -cn --arg n "$1" --arg u "$URL" '{name: $n, repositoryUrl: $u, consent: "denied"}')"
-    ID="$(bash "$CH" POST /api/v1/projects "$BODY" | jq -er '.data.id | select(type == "string" and . != "")')"
+    ID="$(bash "$CH" POST /api/v1/projects "$BODY" | jq -er '.data.id | select(type == "string" and test("\\A[A-Za-z0-9_-]+\\z"))')"
 fi
 printf '%s\n' "$ID"

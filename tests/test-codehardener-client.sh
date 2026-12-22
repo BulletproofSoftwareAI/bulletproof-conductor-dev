@@ -75,7 +75,7 @@ run() {
     shift
     mkdir -p "$log"; : > "$log/argv"; : > "$log/config"
     env -u CODEHARDENER_URL -u CODEHARDENER_API_KEY -u CODEHARDENER_USER \
-        PATH="$TMP/bin:$PATH" STUB_LOG="$log" STUB_KEY="$FAKE_KEY" "${envs[@]}" \
+        PATH="$TMP/bin:$PATH" STUB_LOG="$log" STUB_KEY="$FAKE_KEY" ${envs[@]+"${envs[@]}"} \
         bash "$HELPER" "$@" > "$log/out" 2> "$log/err"
     RC=$?
     OUT="$(cat "$log/out")"; ERR="$(cat "$log/err")"
@@ -219,6 +219,13 @@ for form in 'EXAMPLE%2dchangeme' 'EXAMPLE%2Dchangeme' '%45XAMPLE-changeme' 'EXAM
             && ok "url: the key as $form is refused by '$command', not printed" || bad "url: the key as $form, '$command': rc $RC: $OUT"
     done
 done
+# An invalid UTF-8 byte must not end the decoding, whatever the locale.
+UTF8="$(locale -a | grep -iE '^(en_US|C)\.utf-?8$' | head -1)"
+[ -n "$UTF8" ] && ok "url: a UTF-8 locale to test with: $UTF8" || bad "url: no UTF-8 locale on this machine"
+for form in '%FF/EXAMPLE%252Dchangeme' 'EXAMPLE%252Dchangeme/%FF' '%C3/EXAMPLE%2dchangeme'; do
+    OUT="$(LC_ALL="$UTF8" CODEHARDENER_URL="http://127.0.0.1:9/$form" CODEHARDENER_API_KEY=EXAMPLE-changeme bash "$ROOT/scripts/codehardener-curl.sh" url 2>&1)"; RC=$?
+    [ "$RC" = 2 ] && [ "${OUT#*"$form"}" = "$OUT" ] && ok "url: the key as $form is refused in $UTF8" || bad "url: the key as $form in $UTF8: rc $RC: $OUT"
+done
 [ "$(url 'http://h/100%25/a%zz' url)" = 'http://h/100%25/a%zz' ] && ok "url: other encoded paths are accepted" || bad "url: an encoded path is refused"
 ! grep -n 'echo "\$CODEHARDENER_URL"' "$ROOT/commands/conduct.md" && grep -q 'codehardener-curl.sh" url`' "$ROOT/commands/conduct.md" \
     && ok "url: conduct.md reads the URL through the check" || bad "url: conduct.md prints CODEHARDENER_URL itself"
@@ -249,14 +256,14 @@ project "" 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":101}}" "on
 project "" 0 app /host-code/x/app "{\"data\":[$A],\"meta\":{\"total\":0}}" "a total below the number of projects: it stops"
 project "" 0 app /host-code/x/app "{\"data\":{\"k\":$A},\"meta\":{\"total\":1}}" "projects that are no list: it stops"
 project "" 0 app /host-code/x/app "{\"data\":[$A,7],\"meta\":{\"total\":2}}" "an entry that is no project: it stops"
-for id in null '""' 7; do
+for id in null '""' 7 '"x\"; $(id) '"'"';id"' '"a b"' '"a\n"' '"a/../b"'; do
     project "" 0 app /host-code/x/app "{\"data\":[{\"id\":$id,\"name\":\"app\",\"repositoryUrl\":\"/host-code/x/app\"}],\"meta\":{\"total\":1}}" "a match with the id $id: it stops"
 done
 project "" 0 app /host-code/x/app '{"error":"503"}' "an answer that is no list: it stops"
 project "" 0 app /host-code/x/app '{"data":[]}' "a list without its total: it stops"
 project "" 0 app host-code/x/app '{"data":[],"meta":{"total":0}}' "a relative path: it stops"
 for root in / // ///; do project "" 0 app "$root" '{"data":[],"meta":{"total":0}}' "$root is no repository: it stops"; done
-for id in '""' null 7; do P_NEW="$id" project "" 1 app /host-code/new '{"data":[],"meta":{"total":0}}' "a new project with the id $id: it stops"; done
+for id in '""' null 7 '"x'"'"';id"' '"a\n"' '"a/b"'; do P_NEW="$id" project "" 1 app /host-code/new '{"data":[],"meta":{"total":0}}' "a new project with the id $id: it stops"; done
 P_RC=22 project "" 0 app /host-code/x/app '{"data":[],"meta":{"total":0}}' "a failed request: it stops"
 project new 1 'a "b" $(touch PWNED)' '/host-code/my app' '{"data":[],"meta":{"total":0}}' "a name with quotes and a path with a space"
 grep -qF '"repositoryUrl":"file:///host-code/my%20app"' "$P_LOG" && [ ! -e PWNED ] && ok "project: the path is encoded as a URL" || bad "project: $(cat "$P_LOG")"
@@ -268,6 +275,15 @@ project new 1 app '/host-code/my app' '{"data":[{"id":"a","name":"app","reposito
 project a 0 app "/host-code/caf$(printf '\303\251')(1)" '{"data":[{"id":"a","name":"app","repositoryUrl":"file:///host-code/caf%c3%a9%281%29"}],"meta":{"total":1}}' "small letters in the encoding, and characters that need none"
 project a 0 app /host-code/x/app// "{\"data\":[$A],\"meta\":{\"total\":1}}" "several slashes at the end make no difference"
 [ "$(url 'http://h/team:alpha' url)" = 'http://h/team:alpha' ] && ok "url: a colon in the path is accepted" || bad "url: a colon in the path is refused"
+
+project 0b9d_-Z 0 app /host-code/x/app '{"data":[{"id":"0b9d_-Z","name":"app","repositoryUrl":"/host-code/x/app"}],"meta":{"total":1}}' "letters, digits, - and _ are an id"
+# The interactive loop takes a scan id under the same rule.
+SCAN_LINE="$(awk '/^SCAN_ID=/{f=1} f{print} f&&/\|\| exit 1$/{exit} /^```$/{f=0}' "$ROOT/commands/conduct.md")"
+for id in '"s-1_A"|0' "\"x';id\"|1" '"a\n"|1' 'null|1' '""|1'; do
+    printf 'echo %q\n' "{\"data\":{\"id\":${id%|*}}}" > "$TMP/scan-helper"
+    OUT="$(CH="$TMP/scan-helper" PROJECT_ID=p COMMIT=c bash -c "$SCAN_LINE"'; printf %s "$SCAN_ID"' 2>/dev/null)"; RC=$?
+    [ "$RC" = "${id#*|}" ] && { [ "$RC" != 0 ] || [ "$OUT" = s-1_A ]; } && ok "interactive loop: the scan id ${id%|*} gives exit $RC" || bad "interactive loop: the scan id ${id%|*}: rc $RC, '$OUT'"
+done
 
 echo "codehardener-client: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

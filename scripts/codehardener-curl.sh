@@ -29,6 +29,7 @@
 #                         production); a one-line warning says so on stderr.
 
 set -euo pipefail
+LC_ALL=C # compare bytes: in a UTF-8 locale a pattern stops at a byte that is no valid text
 
 URL="${CODEHARDENER_URL:-http://localhost:4000}"
 URL="${URL%/}"

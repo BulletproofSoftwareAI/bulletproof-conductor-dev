@@ -176,14 +176,14 @@ mkdir -p "$TMP/bin" "$TMP/run"
 cat > "$TMP/bin/git" <<'STUB'
 #!/usr/bin/env bash
 { printf 'CALL\n'; printf 'ARG %s\n' "$@"; } >> "$GIT_LOG"
-[ "$3" != check-ignore ]
+case "$*" in *" status "*) printf '?? x\0' ;; esac
 STUB
 chmod +x "$TMP/bin/git"
 : > "$TMP/git.log"
 if [ -z "$CMD" ]; then
     bad "quoting: could not extract the ratchet command from the prompt"
 else
-    (cd "$TMP/run" && PATH="$TMP/bin:$PATH" GIT_LOG="$TMP/git.log" HOME="/expanded-home" bash -c "$CMD") >/dev/null 2>&1
+    (cd "$TMP/run" && PATH="$TMP/bin:$PATH" GIT_LOG="$TMP/git.log" HOME="/expanded-home" CLAUDE_PLUGIN_ROOT="$ROOT" bash -c "$CMD") >/dev/null 2>&1
     [ -z "$(ls -A "$TMP/run")" ] \
         && ok "quoting: running the ratchet command executes nothing from a file name" \
         || bad "quoting: a file name was executed by the shell; created: $(ls -A "$TMP/run" | tr '\n' ' ')"
@@ -199,9 +199,9 @@ else
     grep -qxF -- "ARG $HOST/$P_DASH" "$TMP/git.log" \
         && ok "quoting: a path reported with a leading dash reaches git as an absolute path" \
         || bad "quoting: git did not receive $HOST/$P_DASH"
-    [ "$(grep -cx 'ARG --' "$TMP/git.log")" = 8 ] && [ "$(grep -cxF -- "ARG $HOST/$P_DASH" "$TMP/git.log")" = 3 ] \
-        && ok "quoting: every path follows a -- separator (6 checks, add, commit)" \
-        || bad "quoting: expected 8 calls with --, saw $(grep -cx 'ARG --' "$TMP/git.log")"
+    awk '/^CALL$/{sep=0} /^ARG --$/{sep=1} /^ARG \/srv\/code\/target repo\//&&!sep{bad=1} END{exit bad}' "$TMP/git.log" && [ "$(grep -cx 'ARG commit' "$TMP/git.log")" = 1 ] \
+        && ok "quoting: every path follows a -- separator, and there is one commit" \
+        || bad "quoting: a path before --, or $(grep -cx 'ARG commit' "$TMP/git.log") commits"
 fi
 
 # A file name with a newline or another control character cannot be shown to an
@@ -230,7 +230,7 @@ raw '[{"scanId":"s","status":"completed","score":899,"qualityLevel":"good","find
 jqok "$OUT" '.result.converged == true and .result.finalScore == 899 and .result.noResult == null and (.calls | length == 1)' \
     && ok "result: a completed scan without findings converges" || bad "completed scan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
 for change in '.status="failed"' '.status="cancelled"' '.status="running"' '.status="not_started"' '.status="Completed"' '.status=null' 'del(.status)' \
-              '.score=null' '.score=1001' '.score="1000"' '.findings=null' '.findings="none"' '.scanId=null' 'null' '.qualityLevel="unknown"' '.qualityLevel=null' 'del(.qualityLevel)' '.qualityLevel="Good"' '.score=0 | .qualityLevel="unknown"'; do
+              '.score=null' '.score=1001' '.score="1000"' '.findings=null' '.findings="none"' '.scanId=null' '.scanId="x\u0027;id"' '.scanId="a\n"' 'null' '.qualityLevel="unknown"' '.qualityLevel=null' 'del(.qualityLevel)' '.qualityLevel="Good"' '.score=0 | .qualityLevel="unknown"'; do
     raw "$(jq -nc '[{scanId: "s", status: "completed", score: 1000, qualityLevel: "excellent", findings: []} | '"$change"']')"
     jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.actionableRemaining == null and (.result.noResult.reason | length > 0) and (.calls | length == 1)' \
         && ok "no result: a scan with $change is not a pass" || bad "no result: $change: $(printf '%s' "$OUT" | jq -c '{error, result}')"
@@ -254,7 +254,7 @@ grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`
 # The documented command of step 4 runs as it is written, with a stand-in for the request helper.
 REPO="$TMP/target repo"
 mkdir -p "$REPO/src" "$TMP/sibling" "$TMP/target repo-evil" "$TMP/plugin/scripts"
-touch "$REPO/src/a.py" "$TMP/sibling/b.py"
+touch "$REPO/src/a.py" "$TMP/sibling/b.py"; mkdir "$REPO/folder"; mkfifo "$REPO/pipe"
 ln -s "$TMP/sibling" "$REPO/link"
 ln -s src "$REPO/inner"
 mkdir -p "$REPO/.git"
@@ -264,14 +264,14 @@ jq -n --arg r "$REPO" '{data: (["src/a.py", "/host-code/repo/src/a.py", ($r + "/
     "../sibling/b.py", "link/b.py", "/etc/hosts", "/host-code/repo-evil/a.py", ($r + "-evil/a.py"), "/host-code/repo/../x.py", ".", "", null, "src/a\nb.py",
     ".git/hooks/pre-commit", ".GIT/config", "sub/.git", "src/../.git/config", "gitdir/config", ".github/x.yml", "src/.gitignore",
     "/scan-target/src/a.py", "/scan-target/../b.py", "/scan-target/.git/config", "/scan-target-other/a.py", "scan-target/a.py",
-    "/host-code/repo//src/a.py"]
+    "/host-code/repo//src/a.py", "folder", "src/", "pipe", "SECURITY.md"]
     | to_entries | map({id: .key, filePath: .value}))} | .meta.total = 40' > "$TMP/findings.json"
 printf 'cat "%s"\n' "$TMP/findings.json" > "$TMP/helper.sh"
 STEP4="$(awk '/^4\. \*\*Fetch open findings/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
 STEP4="${STEP4//HOST_PATH/$REPO}"
 STEP4="${STEP4//PROJECT_PATH//host-code/repo}"
 SEEN="$(cd "$TMP/run" && CH="$TMP/helper.sh" SCAN_ID=s CLAUDE_PLUGIN_ROOT="$TMP/plugin" bash -c "$STEP4" 2>&1)"
-printf '%s' "$SEEN" | jq -e '(.total == 40) and ([.fix[].id] == [0,1,2,3,4,20,21,22,26,27]) and ([.outside[].id] == [range(5; 20), 23, 24, 25]) and ([.fix[0:4][].hostFile | endswith("/target repo/src/a.py")] | all)' >/dev/null 2>&1 \
+printf '%s' "$SEEN" | jq -e '(.total == 40) and ([.fix[].id] == [0,1,2,3,4,20,21,22,26,27,31]) and ([.outside[].id] == [range(5; 20), 23, 24, 25, 28, 29, 30]) and ([.fix[0:4][].hostFile | endswith("/target repo/src/a.py")] | all)' >/dev/null 2>&1 \
     && [ -z "$(ls -A "$TMP/run")" ] \
     && ok "interactive loop: only findings inside the repository, symlinks resolved, are for a fix agent" \
     || bad "interactive loop: files outside the repository: $(printf '%s' "$SEEN" | jq -c '{fix: [.fix[].id], outside: [.outside[].id]}' 2>/dev/null || echo "$SEEN" | head -3)"
@@ -406,51 +406,98 @@ jq --argjson c "$(jq -nc "[] | $SCRIPT_ANSWER")" --argjson f "$(jq -nc "[$F1] | 
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop2.json")"
 is "a fix and then a clean scan converge" '.result.converged and .result.iterations == 2 and .result.finalScore == 1000 and .result.lastScanId == "clean" and ([.calls[].label] | map(select(startswith("fix:"))) | length == 1)'
 
-# The checkpoint of the interactive loop, as written, in two real repositories.
+# The checkpoint: both loops run scripts/hardening-checkpoint.py with the command as it is written.
 STEP6="$(awk '/^6\. \*\*Git checkpoint/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
-G=(-c user.name=t -c user.email=t@example.com -c commit.gpgsign=false)
-for r in "$TMP/checkpoint target" "$TMP/elsewhere"; do
-    mkdir -p "$r" && git init -q "$r" && printf 'a\n' | tee "$r/a.py" "$r/b.py" "$r/[ab].py" >/dev/null
-    git -C "$r" add . && git -C "$r" "${G[@]}" commit -qm base
-    printf 'x\n' | tee "$r/a.py" "$r/b.py" "$r/[ab].py" "$r/new.txt" >/dev/null
-    git -C "$r" add b.py
-done
-printf '%s\n' "$TMP/checkpoint target/[ab].py" > "$TMP/list"
-STEP6="${STEP6//HOST_PATH/$TMP/checkpoint target}"; STEP6="${STEP6//FILE_LIST/$TMP/list}"
-(cd "$TMP/elsewhere" && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false bash -c "$STEP6") >/dev/null 2>&1
-[ "$(git -C "$TMP/checkpoint target" show --name-only --format= HEAD)" = '[ab].py' ] && [ "$(git -C "$TMP/elsewhere" rev-list --count HEAD)" = 1 ] \
-    && ok "interactive loop: the checkpoint commits only the fixed file, in the target repository" \
-    || bad "interactive loop: checkpoint: $(git -C "$TMP/checkpoint target" show --name-only --format= HEAD | tr '\n' ' ')/ elsewhere $(git -C "$TMP/elsewhere" rev-list --count HEAD)"
-
-# Both checkpoints in a real repository: a file that somebody else has staged, one that git ignores, one that did not change.
-as_t() { env GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false "$@"; }
-checkpoint() {  # checkpoint <interactive|workflow> <files that were to be fixed>: runs its command in a fresh repository
-    kind="$1"; shift; C="$TMP/cp $kind $#"; mkdir -p "$C"; git init -q "$C"; printf 'ignored.*\n' > "$C/.gitignore"
-    printf 'a\n' | tee "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/same.py" "$C/ignored.tracked" >/dev/null
-    as_t git -C "$C" add -f -- .gitignore b.py ':(literal)[ab].py' "it's \"q\".py" same.py ignored.tracked; as_t git -C "$C" commit -qm base
-    printf 'x\n' | tee "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/ignored.txt" "$C/ignored.tracked" >/dev/null
-    git -C "$C" add b.py
+as_t() { env GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=protocol.file.allow GIT_CONFIG_VALUE_1=always "$@"; }
+mkdir -p "$TMP/elsewhere" "$TMP/sub"; for r in elsewhere sub; do git init -q "$TMP/$r"; echo a > "$TMP/$r/s.py"; git -C "$TMP/$r" add s.py; as_t git -C "$TMP/$r" commit -qm base; done
+N=0
+fresh() {  # a repository with changed files of every kind; b.py is staged by somebody else
+    N=$((N + 1)); C="$TMP/cp $N"; git init -q "$C"; printf 'ignored.*\nigdir/\n\\[xy\\].py\n' > "$C/.gitignore"
+    printf 'a\n' | tee "$C/a.py" "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/same.py" "$C/ignored.tracked" "$C/x.py" "$C/gone.py" >/dev/null
+    as_t git -C "$C" submodule --quiet add "$TMP/sub" module
+    as_t git -C "$C" --literal-pathspecs add -f -- .gitignore a.py b.py '[ab].py' "it's \"q\".py" same.py ignored.tracked x.py gone.py; as_t git -C "$C" commit -qm base
+    mkdir "$C/igdir" "$C/folder" "$C/nested"; git init -q "$C/nested"
+    printf 'x\n' | tee "$C/a.py" "$C/b.py" "$C/[ab].py" "$C/it's \"q\".py" "$C/ignored.txt" "$C/ignored.tracked" "$C/[xy].py" "$C/igdir/f.py" "$C/new.py" \
+        "$C/folder/in.py" "$C/module/s.py" "$C/nested/n.py" >/dev/null
+    find "$C/gone.py" -delete; git -C "$C" add b.py
+}
+checkpoint() {  # checkpoint <interactive|workflow> <file>...: a file after "open:" had no fix. Runs the command as written.
+    kind="$1"; shift
     if [ "$kind" = interactive ]; then
-        for f in "$@"; do printf '%s\n' "$C/$f"; done > "$TMP/list"; CMD="${STEP6_TEXT//HOST_PATH/$C}"; CMD="${CMD//FILE_LIST/$TMP/list}"
+        for f in "$@"; do case "$f" in open:*) echo "open $C/${f#open:}" ;; '') echo ;; *) echo "fixed $C/$f" ;; esac; done > "$TMP/list"
+        CMD="${STEP6//HOST_PATH/$C}"; CMD="${CMD//FILE_LIST/$TMP/list}"
     else
-        HOST="$C" raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":$(for f in "$@"; do finding "$f" t d; done | jq -s -c .)}]"
+        jq -n --arg host "$C" --arg nonce "$NONCE" --argjson f "$(for f in "$@"; do [ -z "$f" ] || finding "${f#open:}" t d; done | jq -s -c "$SCRIPT_ANSWER")" \
+            --argjson none "$(for f in "$@"; do case "$f" in (open:*) jq -n --arg f "$C/${f#open:}" '$f' ;; esac; done | jq -s -c .)" \
+            '{args: {projectName: "p", projectPath: "/host-code/repo", hostPath: $host, nonce: $nonce, maxFixAgents: 50}, agentFails: $none,
+              scans: [{scanId: "s1", status: "completed", score: 700, qualityLevel: "moderate", findings: $f}]}' > "$TMP/cp.json"
+        OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/cp.json")"
         CMD="$(printf '%s' "$OUT" | jq -r --arg open "$OPEN" --arg close "$CLOSE" '[.calls[] | select(.label | startswith("ratchet:")) | .prompt][0] // "" | split($open + "\n")[1] // "" | split("\n" + $close)[0]')"
     fi
-    SAID="$(cd "$TMP/elsewhere" && as_t bash -c "$CMD" 2>&1)"
+    SAID="$(cd "$TMP/elsewhere" && as_t CLAUDE_PLUGIN_ROOT="$ROOT" bash -c "$CMD" 2>"$TMP/cp.err")"; RC=$?
     COMMITS="$(git -C "$C" rev-list --count HEAD)"; IN="$(git -C "$C" -c core.quotePath=false show --name-only --format= HEAD | sort | tr '\n' ' ')"; STAGED="$(git -C "$C" diff --cached --name-only | tr '\n' ' ')"
 }
-STEP6_TEXT="$(awk '/^6\. \*\*Git checkpoint/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"
+said() {  # said <what> <rc> <commits> <jq test of the printed object>
+    [ "$RC" = "$2" ] && [ "$COMMITS" = "$3" ] && printf '%s' "$SAID" | jq -e "$4" >/dev/null 2>&1 \
+        && ok "checkpoint ($kind): $1" || bad "checkpoint ($kind): $1: rc $RC, $COMMITS commits, in it: $IN, staged: $STAGED, said: $SAID $(head -c 300 "$TMP/cp.err")"
+}
 for kind in interactive workflow; do
-    checkpoint "$kind" '[ab].py' "it's \"q\".py" ignored.txt ignored.tracked same.py
-    [ "$COMMITS" = 2 ] && [ "$IN" = "\"it's \\\"q\\\".py\" [ab].py ignored.tracked " ] \
-        && ok "checkpoint ($kind): the fixed files are committed, an ignored one does not stop them" || bad "checkpoint ($kind): $COMMITS commits, in it: $IN; $SAID"
+    fresh; checkpoint "$kind" '[ab].py' "it's \"q\".py" '' ignored.txt '[xy].py' igdir/f.py ignored.tracked same.py new.py gone.py
+    said "the fixed files are committed; ignored ones are named and stop nothing" 0 2 '.status == "committed" and .files == 9 and .failed == [] and (.ignored | map(split("/")[-1]) | sort) == ["[xy].py", "f.py", "ignored.txt"]'
+    [ "$IN" = "\"it's \\\"q\\\".py\" [ab].py gone.py ignored.tracked new.py " ] && ok "checkpoint ($kind): in the commit are the fixed files and no other" || bad "checkpoint ($kind): in the commit: $IN"
     [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): what somebody else has staged stays staged, and is not committed" || bad "checkpoint ($kind): staged: $STAGED, committed: $IN"
-    printf '%s' "$SAID" | grep -q 'ignored by git.*ignored\.txt' && ok "checkpoint ($kind): the ignored file is named" || bad "checkpoint ($kind): the ignored file is not named: $SAID"
-    checkpoint "$kind" same.py
-    [ "$COMMITS" = 1 ] && [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): no commit when no fixed file changed" || bad "checkpoint ($kind): a commit without a fix: $COMMITS, staged: $STAGED"
-    checkpoint "$kind" ignored.txt same.py  # two files, so a folder of its own
-    [ "$COMMITS" = 1 ] && [ "$STAGED" = "b.py " ] && ok "checkpoint ($kind): no commit when only an ignored file changed" || bad "checkpoint ($kind): a commit for an ignored file: $COMMITS, staged: $STAGED"
+    fresh; checkpoint "$kind" same.py never-there.py
+    said "no commit when no fixed file changed" 0 1 '.status == "nothing_to_commit" and .files == 2 and .failed == []'
+    fresh; checkpoint "$kind" ignored.txt
+    said "no commit when only an ignored file changed, and that is no error" 0 1 '.status == "nothing_to_commit" and (.ignored | length == 1)'
+    for bad in module/s.py nested/n.py folder; do
+        fresh; checkpoint "$kind" "$bad" a.py
+        said "$bad cannot be committed: it is named, the others are committed, and it is a failure" 1 2 '.status == "failed" and (.failed | length == 1) and (.failed[0].file | endswith("/'"$bad"'")) and (.failed[0].reason | length > 0)'
+        [ "$IN" = "a.py " ] && ok "checkpoint ($kind): with $bad, only the other file is committed" || bad "checkpoint ($kind): with $bad, in the commit: $IN"
+    done
+    fresh; printf '#!/bin/sh\necho "hook says no" >&2\nexit 1\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py new.py
+    said "a commit that a hook refuses is a failure, with git's words" 1 1 '.status == "failed" and (.failed | length == 2) and (.failed[0].reason | contains("hook says no"))'
+    fresh; git -C "$C" config core.autocrlf input; git -C "$C" config core.safecrlf true; printf 'x\r\n' > "$C/crlf.py"; checkpoint "$kind" crlf.py a.py
+    said "a file that git add refuses is named, and the other is committed" 1 2 '(.failed | length == 1) and (.failed[0].file | endswith("/crlf.py")) and (.failed[0].reason | contains("CRLF"))'
+    fresh; git -C "$C" config core.autocrlf input; printf 'a\r\n' > "$C/same.py"; checkpoint "$kind" same.py
+    said "a file with other line endings only is nothing to commit" 0 1 '.status == "nothing_to_commit" and .failed == []'
+    fresh; checkpoint "$kind" a.py open:x.py
+    said "a file without a fix that did not change is no problem" 0 2 '.status == "committed" and .files == 2 and .failed == []'
+    fresh; checkpoint "$kind" x.py open:a.py
+    said "a changed file without a reported fix is not committed, and is a failure" 1 1 '.status == "failed" and (.failed | map(.file | split("/")[-1])) == ["a.py"]'
 done
+fresh; kind=script
+for list in "changed $C/a.py" "$C/a.py" "fixed a.py" "fixed $TMP/elsewhere/s.py" "fixed $C/../elsewhere/s.py" "fixed $C"; do
+    SAID="$(printf '%s\n' "$list" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m 2>/dev/null)"; RC=$?
+    [ "$RC" = 2 ] && [ -z "$SAID" ] && ok "checkpoint (script): the line '${list//$TMP/}' is refused" || bad "checkpoint (script): '$list': rc $RC $SAID"
+done
+mkdir "$TMP/no-repo"; echo x > "$TMP/no-repo/a.py"
+SAID="$(echo "fixed $TMP/no-repo/a.py" | GIT_CEILING_DIRECTORIES="$TMP" python3 "$ROOT/scripts/hardening-checkpoint.py" "$TMP/no-repo" m 2>/dev/null)"; RC=$?
+[ "$RC" = 1 ] && printf '%s' "$SAID" | jq -e '.status == "failed"' >/dev/null && ok "checkpoint (script): no git repository is a failure" || bad "checkpoint (script): no repository: rc $RC $SAID"
+
+# The workflow does not scan again when the fixes are not in a commit.
+after() {  # after <checkpoint agent's answer as JSON> : a fix, this answer, then a clean scan
+    jq --argjson c "$(jq -nc "[] | $SCRIPT_ANSWER")" --argjson f "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" --argjson cp "$1" \
+        '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good", findings: $f}] | .clean = $c | .checkpoint = $cp' "$TMP/loop.json" > "$TMP/loop2.json"
+    OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop2.json")"
+}
+for answer in null '"done"' '{}' '{"printed":null}' '{"printed":{"status":"failed","files":2,"ignored":[],"failed":[{"file":"/r/a.py","reason":"hook says no"}]}}' \
+              '{"printed":{"status":"committed","files":1,"ignored":[],"failed":[]}}' '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[{"file":"/r/a.py","reason":"x"}]}}' \
+              '{"printed":{"status":"committed","files":2,"failed":[]}}' '{"printed":{"status":"ok","files":2,"ignored":[],"failed":[]}}'; do
+    after "$answer"
+    is "the checkpoint answer $answer is no pass, and there is no second scan" '.result.converged == false and .result.finalScore == null and .result.noResult.iteration == 1 and (.result.noResult.reason | contains("commit")) and ([.calls[].label] | map(select(startswith("scan:"))) == ["scan:iter1"])'
+done
+after '{"printed":{"status":"failed","files":2,"ignored":["/r/c.local"],"failed":[{"file":"/r/a.py","reason":"hook says no"}]}}'
+is "what was not committed is in the result" '.result.notCommitted == [{iteration: 1, file: "/r/a.py", reason: "hook says no"}, {iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
+after '{"printed":{"status":"committed","files":2,"ignored":["/r/c.local"],"failed":[]}}'
+is "an ignored file is in the result, and the loop goes on" '.result.converged and .result.iterations == 2 and .result.notCommitted == [{iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
+after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
+is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
+jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"
+OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
+is "a file whose agent reports no fix is not named as fixed" "$RATCHET | all(.prompt | contains(\"'open $REPO/src/a.py'\") and contains(\"'fixed $REPO/src/z.py'\"))"
+grep -q '^6\. \*\*Git checkpoint.*exit code is not 0.*stop.*instead of scanning again' "$ROOT/commands/conduct.md" && grep -q '`hardening`: the workflow returns `{[^}]*notCommitted' "$ROOT/commands/conduct.md" \
+    && ok "interactive loop: a failed checkpoint stops it, and the workflow's notCommitted is for the operator" || bad "interactive loop: nothing says what a failed checkpoint means"
 
 echo "hardening-loop: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

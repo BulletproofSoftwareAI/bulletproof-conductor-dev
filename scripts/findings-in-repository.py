@@ -4,7 +4,7 @@
 Reads Code Hardener's answer to GET /api/v1/scans/<id>/findings on stdin and prints one JSON object:
   total     the number of open findings that Code Hardener states
   fix       findings whose file is below the repository once symlinks are resolved, with `hostFile`, its path there
-  outside   all others, also those without a file or in a .git directory (hooks there run as commands): they are
+  outside   all others, also those without a file, with a folder, or in a .git directory (hooks there run as commands): they are
             for the operator, and nobody edits their files
   leftOut   how many the options left out: {"severity": N, "scanner": N}. An unknown severity is never left out.
   withoutId how many of all these have no id, or one that an earlier row had: they do not count as findings
@@ -45,6 +45,8 @@ def host_file(name, root, scanner_root):
     path = os.path.realpath(os.path.join(root, name))
     inside = path[len(real) + 1:]
     if not path.startswith(real + "/") or no_plain_text(inside) or ".git" in f"{name}/{inside}".lower().split("/"):
+        return None
+    if os.path.exists(path) and not os.path.isfile(path):
         return None
     return f"{root}/{inside}"
 
