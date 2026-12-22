@@ -567,6 +567,8 @@ for name, one, two, says, never in (
          ["passed, test changed, review not recorded: tests/test_app.py::test_SEC_1", "no passing run of: tests/test_app.py::test_SEC_2", "a person", "make every test"], []),
         ("a changed command and skipped", {"command_changed_after_red": True, "result": "skipped"}, None,
          ["its test command changed after the first run: tests/test_app.py::test_SEC_1", "a run of it did not pass or does not count: tests/test_app.py::test_SEC_1", "make every test"], ["no passing run"]),
+        ("a changed command and two skipped", {"command_changed_after_red": True, "result": "skipped"}, {"result": "skipped"},
+         ["its test command changed after the first run: tests/test_app.py::test_SEC_1", "no passing run of: tests/test_app.py::test_SEC_2", "make every test"], []),
         ("a changed test with a second run that was killed", {"test_changed_after_red": True}, {"test": "test_SEC_1", "exit_code": 137},
          ["passed, test changed, review not recorded: tests/test_app.py::test_SEC_1", "a run of it did not pass or does not count: tests/test_app.py::test_SEC_1",
           "a person", "make every test"], ["no passing run"]),

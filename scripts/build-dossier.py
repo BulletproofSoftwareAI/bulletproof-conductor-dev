@@ -681,7 +681,7 @@ def standing(r: dict[str, Any], commands: set[str], stopped: set[str]) -> tuple[
         ("no passing run of", idle - changed - commands, "make every test for it run and pass"),
         ("a run of it did not pass or does not count", idle & stopped & (changed | commands), "make every test for it run and pass")) if names]
     if parts:
-        return "; ".join(has for has, _ in parts), "; ".join(todo for _, todo in parts)
+        return "; ".join(has for has, _ in parts), "; ".join(dict.fromkeys(todo for _, todo in parts))
     return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
         ("a test of its name was skipped as well as passed", "make every test for it run and pass")
 
