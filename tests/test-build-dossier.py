@@ -1,0 +1,988 @@
+#!/usr/bin/env python3
+"""tests/test-build-dossier.py: scripts/build-dossier.py builds the proof dossier of a finished run from what the
+run recorded, and names every gap.
+
+Runs the real `bpc` (BPC_BIN, else PATH) and the real kernel recorder (CONDUCTOR_KERNEL_ROOT). Without either it
+skips; with DOSSIER_REQUIRE_TOOLS=1 a skip is a failure. Keys are throwaway, made in the test's own folder.
+"""
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "build-dossier.py"
+BPC = os.environ.get("BPC_BIN") or shutil.which("bpc") or ""
+KERNEL = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
+RECORDER = Path(KERNEL) / "scripts" / "record-run.py"
+if not (BPC and KERNEL and RECORDER.is_file()):
+    print("SKIP: set BPC_BIN and CONDUCTOR_KERNEL_ROOT to run tests/test-build-dossier.py")
+    sys.exit(1 if os.environ.get("DOSSIER_REQUIRE_TOOLS") == "1" else 0)
+
+TMP = Path(tempfile.mkdtemp(prefix="dossier-test."))
+results = []
+RC = ".conductor/rc/v1.0.0-rc.1"
+LOG_TEXT = "RAW-LOG-TEXT-7731"  # stands for whatever a test prints; it must never reach a dossier
+JUNIT = f"""<testsuites><testsuite name="pytest" timestamp="2026-12-22T01:00:00">
+<testcase classname="tests.test_app" name="test_FR_1_ok" time="0.1"><system-out>{LOG_TEXT}</system-out></testcase>
+<testcase classname="tests.test_app" name="test_FR_2_bad" time="0.1"><failure message="{LOG_TEXT}">{LOG_TEXT}</failure></testcase>
+</testsuite></testsuites>"""
+SARIF = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "x"}}, "results": []}]}
+
+
+def check(ok, name, detail=""):
+    results.append(bool(ok))
+    print(("ok   " if ok else "FAIL ") + name + (f"\n     {str(detail)[:900]}" if detail and not ok else ""))
+
+
+def sh(cwd, *argv, **kw):
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, **kw)
+
+
+def git(p, *args):
+    r = sh(p, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+           "-c", "tag.gpgsign=false", *args)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+
+
+def seal(p):
+    """What the gate does last: the manifest of the evidence as it is now, and the tag that names its hash."""
+    out = p / RC
+    commit = json.loads((out / "gate-result.json").read_text())["commit"]
+    files = [{"path": f.relative_to(p).as_posix(), "sha256": sha(f), "bytes": f.stat().st_size}
+             for f in [*sorted(out.rglob("*")), *sorted((p / ".conductor/runs").glob("*.json"))]
+             if f.is_file() and f.name not in ("gate-result.json", "rc-manifest.json")]
+    put(out / "rc-manifest.json", {"schema": "conductor-dev.rc-manifest/v1", "commit": commit, "files": files})
+    git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
+
+
+def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None):
+    """A finished run: a committed project, what before_gate(p) records (checks and rules run before the gate),
+    and the release gate's evidence as rc-gate.py leaves it."""
+    p = TMP / name
+    put(p / "app.py", "X = 1\n")
+    put(p / "tests/test_app.py", "def test_FR_1_ok():\n    assert True\n")
+    put(p / "BRD-tracker.json", tracker or {"requirements": [{"id": f"FR-{n}", "description": f"thing {n}"} for n in (1, 2, 3)]})
+    if checks:
+        put(p / ".conductor/checks.json", {"format": "bulletproof.checks.v1", "checks": checks})
+    git(TMP, "init", "-q", str(p))
+    git(p, "add", ".")
+    git(p, "commit", "-qm", "release")
+    commit = git(p, "rev-parse", "HEAD")
+    if before_gate:
+        before_gate(p)
+    state = {"project_name": name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD",
+             "governance": {"audit_session_id": "build-1"}}
+    if gate:
+        out = p / RC
+        for tool in ("semgrep", "gitleaks", "trivy"):
+            put(out / f"scans/{tool}.sarif", SARIF)
+        put(out / "tests-python.log", LOG_TEXT)
+        if junit:
+            put(out / "junit/pytest.xml", junit)
+        local = {t: {"ran": True, "report": f"{RC}/scans/{t}.sarif"} for t in ("semgrep", "gitleaks", "trivy")}
+        status = "tagged" if tagged else "refused"
+        result = {"schema": "conductor-dev.rc-gate-result/v1", "status": status, "project": str(p), "commit": commit,
+                  "candidate_tag": "v1.0.0-rc.1", "tag": "v1.0.0-rc.1" if tagged else None, "version": "1.0.0",
+                  "missing": [] if tagged else [{"item": "readme", "detail": LOG_TEXT}], "notes": [],
+                  "finished_at": "2026-12-22T01:00:00Z",
+                  "checks": {"tests": [{"suite": "python", "detail": "1 passed", "coverage_percent": 90.0}],
+                             "scans": {"covered": covered or {"sast": "semgrep", "secrets": "gitleaks",
+                                                              "dependencies": "trivy"},
+                                       "local": local}}}
+        put(out / "gate-result.json", result)
+        put(out / "conductor-state.json", state)
+        if tagged:
+            seal(p)
+        state["release_candidate"] = {"status": status, "commit": commit, "evidence_dir": RC,
+                                      "candidate_tag": "v1.0.0-rc.1", "missing": [m["item"] for m in result["missing"]]}
+    put(p / "conductor-state.json", state)
+    return p
+
+
+def build(p, *args, env=None):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("BPC_")}
+    e.update({"BPC_BIN": BPC, "CONDUCTOR_KERNEL_ROOT": KERNEL, **(env or {})})
+    r = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), "--format", "json", *args, env=e)
+    try:
+        doc = json.loads(r.stdout)
+    except ValueError:
+        doc = {"gaps": [], "bad": r.stdout + r.stderr}
+    return r.returncode, doc
+
+
+def gap(doc, item, *words):
+    return any(g["item"] == item and all(w in g["detail"] + " " + (g.get("fix") or "") for w in words) for g in doc["gaps"])
+
+
+def model(p, doc):
+    return json.loads((p / doc["dossier"] / "dossier.json").read_text())
+
+
+def everything(p, doc):
+    return "".join(f.read_text(errors="replace") for f in (p / doc["dossier"]).rglob("*") if f.is_file())
+
+
+(TMP / "keys").mkdir()
+KEY = TMP / "keys" / "k.pem"
+PUB = sh(TMP, BPC, "dossier", "keygen", str(KEY)).stdout.split("public key: ")[1].split()[0]
+SIGN = {"BPC_DOSSIER_KEY": str(KEY), "BPC_DOSSIER_PUBLIC_KEY": PUB}
+
+FULL = "<testsuite>" + "".join(f"<testcase classname='tests.test_app' name='test_FR_{n}_ok'/>" for n in (1, 2, 3)) + "</testsuite>"
+
+# 1. A finished run with JUnit: signed, verified, counted, every gap named.
+p = project("signed")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["status"] == "built" and doc["signed"] is True, "a run with gaps is built, signed, exit 1", doc)
+check(doc.get("headline") == "1 of 3 requirements proven", "the headline gives the count", doc.get("headline"))
+check(gap(doc, "requirement", "FR-2", "failing") and gap(doc, "requirement", "FR-3", "not proven"),
+      "a failing and an untested requirement are named", doc["gaps"])
+check(not gap(doc, "note", "names no commit"), "results from the gate are of the commit it names", doc["gaps"])
+check(LOG_TEXT not in everything(p, doc) and str(p) not in everything(p, doc),
+      "no log text and no local path reaches the dossier")
+check(sh(TMP, BPC, "dossier", "verify", str(p / doc["dossier"]), "--anchor", PUB).returncode == 0,
+      "bpc itself verifies the dossier with the pinned key")
+check(git(p, "status", "--porcelain", "--", ".conductor-dossier") == "", "the dossier leaves git status clean")
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(text.splitlines()[0] == "1 of 3 requirements proven", "the first line of the text output is the count", text)
+victim = TMP / "tampered"
+shutil.copytree(p / doc["dossier"], victim)
+md = victim / "dossier.md"
+before = md.read_text()
+md.write_text(before.replace("| Not proven |", "| Proven |", 1))
+check(md.read_text() != before and sh(TMP, BPC, "dossier", "verify", str(victim), "--anchor", PUB).returncode == 1, "a tampered dossier is refused")
+
+# 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
+p = project("unsigned")
+rc, doc = build(p)
+check(rc == 1 and doc["signed"] is False and doc["headline"].startswith("UNSIGNED: 1 of 3"), "no key: UNSIGNED first", doc)
+check(gap(doc, "signature", "bpc dossier keygen"), "no key: the one command that makes one is named", doc["gaps"])
+check(not list(p.rglob("*.pem")), "no key was made")
+rc, doc = build(p, env={"BPC_DOSSIER_KEY": str(TMP / "nokey.pem"), "BPC_DOSSIER_PUBLIC_KEY": PUB})
+check(rc == 2, "a configured key that is missing is an error, never a silent unsigned dossier", doc)
+rc, doc = build(p, env={"BPC_DOSSIER_KEY": str(KEY)})
+check(rc == 2 and "BPC_DOSSIER_PUBLIC_KEY" in doc.get("bad", ""), "a key without its public half is an error", doc)
+shutil.copy(KEY, p / "k.pem")
+rc, doc = build(p, env={**SIGN, "BPC_DOSSIER_KEY": str(p / "k.pem")})
+check(rc == 2 and "inside the project" in doc.get("bad", ""), "a key inside the project is refused", doc)
+other = sh(TMP, BPC, "dossier", "keygen", str(TMP / "keys/o.pem")).stdout.split("public key: ")[1].split()[0]
+p = project("wrongkey")
+rc, doc = build(p, env={**SIGN, "BPC_DOSSIER_PUBLIC_KEY": other})
+check(rc == 3 and gap(doc, "verification", "bad_signature") and not list((p / ".conductor-dossier").glob("*/dossier.json")),
+      "a dossier that does not verify is not left behind", doc)
+
+# 3. Nothing per test was recorded: no dossier, and what to run.
+p = project("nojunit", junit=None)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and doc["status"] == "not_built" and doc["dossier"] is None, "no recorded test results: no dossier", doc)
+check(gap(doc, "test_results", "design --green"), "it says which command produces them", doc["gaps"])
+rc, doc = build(p, env={**SIGN, "BPC_BIN": str(TMP / "nobpc")})
+check(rc == 3 and gap(doc, "bpc", "install") and gap(doc, "test_results"), "no bpc: says so, how to get it, and the other gaps", doc)
+old = TMP / "oldbpc"
+old.write_text("#!/bin/sh\necho 'usage: bpc dossier build --key KEY'\n")
+old.chmod(0o755)
+rc, doc = build(p, env={**SIGN, "BPC_BIN": str(old)})
+check(rc == 3 and gap(doc, "bpc", "too old"), "a bpc without these options is named as too old", doc)
+
+# 4. A release candidate that was tagged: the evidence must be what the tag's manifest lists.
+p = project("tagged")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["status"] == "built" and not gap(doc, "release"), "a tagged release is built", doc)
+put(p / RC / "junit/pytest.xml", JUNIT.replace("<failure", "<ignored").replace("</failure", "</ignored"))
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "junit/pytest.xml", "changed"), "changed test results stop the dossier", doc)
+put(p / RC / "rc-manifest.json", {"files": [{"path": f"{RC}/junit/pytest.xml", "sha256": sha(p / RC / "junit/pytest.xml")}]})
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "rc-manifest.json changed"), "a manifest the tag does not name stops the dossier", doc)
+good = sha(p / RC / "rc-manifest.json")
+git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"exception (secret): x: {good}\nmanifest: y sha256 {good}\nmanifest: x sha256 {'0' * 64}")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "rc-manifest.json changed"), "a hash quoted elsewhere in the tag binds nothing", doc)
+p = project("refused", tagged=False, junit=JUNIT.replace("</testsuite>", """<testcase classname="t" name="test_FR_3_later">
+<skipped/></testcase></testsuite>"""))
+(p / RC / "conductor-state.json").unlink()  # the gate copies it only when it tags
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and doc["status"] == "not_built" and gap(doc, "release", "refused", "readme", "Only a tag"),
+      "a refused release gets no dossier and is named with what it lacks", doc)
+check(doc["headline"].startswith("NOT A DOSSIER, nothing is signed") and "1 of 3" in doc["headline"], "it says so first", doc)
+rows = {q["id"]: q for q in doc.get("requirements", [])}
+check(list(rows) == ["FR-1", "FR-2", "FR-3"] and "passed" in rows["FR-1"]["has"] and "test_FR_2_bad" in rows["FR-2"]["has"]
+      and "no passing run of: t::test_FR_3_later" in rows["FR-3"]["has"] and all(q["next"] for q in rows.values()),
+      "each requirement: what it has and what to do next", doc)
+check(not (p / ".conductor-dossier").exists() and not gap(doc, "signature"), "nothing is written or signed for it", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(text.startswith("NOT A DOSSIER") and "  - FR-2: a test for it failed" in text and ". Next: " in text, "the same as text", text)
+p = project("added")
+put(p / RC / "junit/extra.xml", JUNIT)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "test_results", "extra.xml", "manifest") and len(model(p, doc)["runs"]) == 1,
+      "a result file the manifest does not list is left out by name", doc)
+p = project("moved")
+put(p / "app.py", "X = 2\n")
+git(p, "commit", "-qam", "later")
+git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", "x")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "tag"), "a tag that is not on the gate's commit stops the dossier", doc)
+
+p = project("movedtag", junit=FULL)
+message = git(p, "tag", "-l", "--format=%(contents)", "v1.0.0-rc.1")
+git(p, "commit", "-q", "--allow-empty", "-m", "later")
+git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", message)  # the manifest line is still right, the commit is not
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "is not on the commit the release gate tagged"), "a moved tag with its own message stops it", doc)
+
+# 5. Recorded checks count only for the released code; their log stays out.
+PRINTS = {"lint": {"argv": [sys.executable, "-c", f"print('{LOG_TEXT}')"]}, "type": {"argv": ["true"]}}
+p = project("checks", checks=PRINTS, before_gate=lambda p: sh(
+    p, sys.executable, str(RECORDER), "record", "--project", ".", "--check", "lint"))
+rc, doc = build(p, env=SIGN)
+got = [c["check"] for c in model(p, doc).get("checks", [])]
+check(got == ["lint"] and gap(doc, "check", "type", "record --project"), "a recorded check is in, one never run is a gap", doc)
+out_files = [f.name for f in (p / doc["dossier"]).rglob("*.out")]
+check(not out_files, "a check's output stays out of the dossier", out_files)
+rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": ""})
+check(gap(doc, "check", "lint", "CONDUCTOR_KERNEL_ROOT") and "checks" not in model(p, doc),
+      "without the kernel a check cannot be tied to the release, so it is left out by name", doc)
+put(p / ".conductor/runs/lint.out", "edited")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "output"), "a record whose output changed is left out by name", doc)
+
+
+def record_other_code(p):
+    put(p / "app.py", "X = 2\n")
+    sh(p, sys.executable, str(RECORDER), "record", "--project", ".")
+    put(p / "app.py", "X = 1\n")
+
+
+p = project("stale", checks=PRINTS, before_gate=record_other_code)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "not the released code") and "checks" not in model(p, doc), "a check of other code is a gap", doc)
+
+# 6. Design rules: requirement -> test -> red and green run, without JUnit.
+
+
+def fingerprint(p):
+    code = "import importlib.util as u,json,sys,pathlib;s=u.spec_from_file_location('r',sys.argv[1]);m=u.module_from_spec(s);" \
+           "s.loader.exec_module(m);print(json.dumps(m.code_fingerprint(pathlib.Path(sys.argv[2]))))"
+    return json.loads(sh(p, sys.executable, "-B", "-c", code, str(RECORDER), str(p)).stdout)
+
+
+def design(p, run, code, changed=False, **rules):
+    doc = {}
+    for rid, (req, result) in rules.items():
+        text = f"{LOG_TEXT} {rid} {run}"
+        name = f"design-{hashlib.sha256(text.encode()).hexdigest()[:16]}.out"
+        put(p / ".conductor/runs" / name, text)
+        doc[rid.replace("_", "-")] = {
+            "kind": "security", "rule": "refuse it", "requirements": [req], "findings": [], "file": "tests/test_app.py",
+            "test": f"test_{rid}", "test_sha256": "a" * 64, "result": result, "already_met": None,
+            "test_changed_after_red": False, "argv": ["pytest"], "exit_code": 0,
+            "started_at": f"2026-12-22T0{1 if run == 'red' else 2}:02:03.000004Z", "duration_s": 0.1, "output_file": name, "output_sha256": hashlib.sha256(text.encode()).hexdigest(), "code": code}
+    put(p / f".conductor/runs/design-{run}.json", {"format": "bulletproof.design-run.v1", "run": run, "recorder": "t",
+                                                   "code_changed_during_run": changed, "rules": doc})
+    if (p / RC / "rc-manifest.json").exists():
+        seal(p)
+
+
+fp = {}
+p = project("design", junit=None, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "red", {"commit": None, "fingerprint": "sha256:" + "0" * 64}, SEC_1=("FR-1", "failed"), SEC_2=("FR-2", "failed"))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+rc, doc = build(p, env=SIGN)
+check(doc.get("headline") == "1 of 3 requirements proven" and len(model(p, doc)["design"]) == 2,
+      "a green rule on the released code proves its requirement without JUnit", doc)
+check(gap(doc, "design_rule", "SEC-2", "no green run"), "a rule with a red run and no green run is a gap", doc["gaps"])
+check(LOG_TEXT not in everything(p, doc), "a rule's output stays out of the dossier")
+put(p / "conductor-state.json", {**json.loads((p / "conductor-state.json").read_text()), "note": 1})
+git(p, "add", "conductor-state.json")
+git(p, "commit", "-qm", "closeout")
+rc, doc = build(p, env=SIGN)
+check(doc.get("headline") == "1 of 3 requirements proven", "a closeout commit of the state file changes nothing", doc)
+design(p, "green", {**fp, "fingerprint": "sha256:" + "1" * 64}, SEC_1=("FR-1", "passed"))
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "design_rule", "not the released code"), "a green run of other code proves nothing", doc)
+
+# 7. The run never reached the release gate.
+p = project("nogate", gate=False)
+design(p, "green", fingerprint(p), SEC_1=("FR-1", "passed"))
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release", "no usable release gate result", "/conduct rc") and gap(doc, "scan", "sast")
+      and "1 of 3" in doc["headline"] and "no test checks it" in doc["requirements"][1]["has"],
+      "no gate result: no dossier, but the list, and what to run", doc)
+
+# 8. Other gaps by name.
+p = project("tracker")
+put(p / "BRD-tracker.json", {"requirements": [{"id": "FR-1", "description": "thing 1"}]})
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "requirements", "FR-2", "FR-3") and len(model(p, doc)["requirements"]) == 3,
+      "a requirement dropped after the release commit is named and still in the dossier", doc)
+p = project("noscan")
+(p / RC / "scans/trivy.sarif").unlink()
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "scan", "dependencies"), "a scan whose report is gone is a gap", doc)
+p = project("othercommit", junit=f"""<testsuites>
+<testsuite><properties><property name="commit" value="{'0' * 40}"/><property name="env" value="{LOG_TEXT}"/></properties>
+<testcase classname="t" name="test_FR_1_ok"/></testsuite>
+<testsuite><testcase classname="t" name="test_FR_2_ok"/></testsuite>
+<testsuite><properties><property name="commit" value="{LOG_TEXT}"/></properties><testcase classname="t" name="test_FR_3_ok"/>
+</testsuite></testsuites>""")
+rc, doc = build(p, env=SIGN)
+check(doc.get("headline") == "1 of 3 requirements proven" and gap(doc, "note", "2 tests", "another commit")
+      and gap(doc, "requirement", "FR-1", "not proven"), "tests that name another commit do not count, their neighbours do", doc)
+check(LOG_TEXT not in everything(p, doc), "a JUnit property's text stays out of the dossier")
+p = project("artifact", junit=None)
+put(p / RC / "artifacts/report.xml", JUNIT)
+put(p / RC / "junit.xml", JUNIT)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "test_results", "no result per test"), "a JUnit file among the build's artifacts is never proof", doc)
+p = project("people")
+put(p / RC / "scans/gitleaks.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [{
+    "ruleId": "generic-api-key", "message": {"text": "found in a.py"}, "locations": [{"physicalLocation": {
+        "artifactLocation": {"uri": "a.py"}, "region": {"startLine": 3, "snippet": {"text": "REDACTED"}}}}],
+    "partialFingerprints": {"commitSha": "c" * 40, "author": "Ann Example", "email": "ann@example.invalid",
+                            "date": "2026-12-01", "commitMessage": "Ann's message"}}]}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+text = everything(p, doc)
+check("Ann" not in text and "ann@" not in text and "2026-12-01" not in text, "no commit author, address or message in the dossier")
+check("c" * 40 in text and "generic-api-key" in text and [s["findings"] for s in model(p, doc)["scans"]][1] == 1,
+      "the finding itself stays: rule, file, line, commit")
+p = project("doctype", junit='<!DOCTYPE x [<!ENTITY a "b">]><testsuites/>')
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "pytest.xml", "DOCTYPE"), "a result file with a DOCTYPE is not read", doc)
+sneaky = '<?xml version="1.0" encoding="cp037"?>'.encode() + JUNIT.replace(
+    "<testsuites>", "<!DOCTYPE x><testsuites>", 1).encode("cp037")
+(p / RC / "junit/pytest.xml").write_bytes(sneaky)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "UTF-8"), "a DOCTYPE hidden by another encoding is not read either", doc)
+p = project("link", junit=None)
+(p / RC / "junit").mkdir()
+put(TMP / "elsewhere.xml", JUNIT)
+(p / RC / "junit/pytest.xml").symlink_to(TMP / "elsewhere.xml")
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "symbolic link"), "a linked result file is not followed", doc)
+p = project("escape")
+state = json.loads((p / "conductor-state.json").read_text())
+state["release_candidate"]["evidence_dir"] = "../signed/" + RC
+put(p / "conductor-state.json", state)
+rc, doc = build(p, env=SIGN)
+check(not gap(doc, "release", "refused") and gap(doc, "release", "/conduct rc"), "an evidence folder outside the project is not read", doc)
+p = project("mismatch")
+state = json.loads((p / "conductor-state.json").read_text())
+state["release_candidate"]["commit"] = "0" * 40
+put(p / "conductor-state.json", state)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "another commit"), "state and gate naming different commits stops the dossier", doc)
+
+# 9. What is not bound to the release changes nothing.
+p = project("complete", junit=FULL)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and doc["gaps"] == [] and doc["headline"] == "3 of 3 requirements proven", "nothing missing: exit 0", doc)
+p = project("trackeredit", junit=FULL.replace("test_FR_3_ok", "test_other"))
+data = json.loads((p / "BRD-tracker.json").read_text())
+data["requirements"][2]["test_files"] = ["tests/test_app.py"]
+put(p / "BRD-tracker.json", data)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["headline"] == "2 of 3 requirements proven" and gap(doc, "requirements", "FR-3"),
+      "test files given to a requirement after the release prove nothing", doc)
+p = project("stateedit", junit=FULL)
+state = json.loads((p / "conductor-state.json").read_text())
+put(p / "conductor-state.json", {**state, "verification_status": {"security": "EDITED-LATER"}})
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and "EDITED-LATER" not in everything(p, doc), "the state file as it was at the release is used", doc)
+put(p / RC / "conductor-state.json", {**state, "note": "x"})
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "conductor-state.json changed"), "an edited copy of the state stops the dossier", doc)
+(p / RC / "conductor-state.json").unlink()
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "conductor-state.json is missing"), "a gate that kept no state: no dossier", doc)
+
+LINT = {"lint": {"argv": ["true"]}, "type": {"argv": ["true"]}}
+
+
+def recorder(p, *args):
+    return sh(p, sys.executable, "-B", str(RECORDER), *args)
+
+
+def record_all(p):
+    recorder(p, "record", "--project", ".")
+
+
+p = project("late", junit=FULL, checks=LINT)
+record_all(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "recorded_run", "lint.json", "manifest") and gap(doc, "check", "lint", "the release binds")
+      and "checks" not in model(p, doc), "a check recorded after the release is not bound to it", doc)
+FALSE = {"lint": {"argv": ["false"]}, "type": {"argv": ["true"]}}
+p = project("standin", junit=FULL, checks=FALSE, before_gate=lambda p: (
+    record_all(p), recorder(p, "exec", "--project", ".", "--name", "lint", "--", "true")))
+check(json.loads((p / ".conductor/runs/lint.json").read_text())["argv"] == ["true"], "control: the stand-in was recorded")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "another command") and [c["check"] for c in model(p, doc)["checks"]] == ["type"],
+      "another command recorded under a declared check's name does not count", doc)
+
+
+def copy_type(p):
+    record_all(p)
+    shutil.copy(p / ".conductor/runs/type.json", p / ".conductor/runs/lint.json")
+
+
+p = project("copied", junit=FULL, checks=LINT, before_gate=copy_type)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "another check, type"), "one check's record does not count for another", doc)
+p = project("refusedcheck", junit=FULL, checks=FALSE, before_gate=record_all)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint did not pass") and not gap(doc, "check", "type"), "a check that did not pass is named", doc)
+
+
+def edit_record(name, **fields):
+    def edit(p):
+        record_all(p)
+        path = p / f".conductor/runs/{name}.json"
+        put(path, {**json.loads(path.read_text()), **fields})
+    return edit
+
+
+p = project("morefields", junit=FULL, checks=LINT, before_gate=lambda p: (
+    edit_record("lint", stdout=LOG_TEXT)(p), fp.update(fingerprint(p))))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+path = p / ".conductor/runs/design-green.json"
+record = json.loads(path.read_text())
+record["rules"]["SEC-1"]["stdout"] = record["log"] = LOG_TEXT
+put(path, record)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(len(model(p, doc)["checks"]) == 2 and len(model(p, doc)["design"]) == 1, "control: both checks and the rules are in", doc)
+check(LOG_TEXT not in everything(p, doc), "a field somebody added to a record stays out of the dossier")
+p = project("hook", junit=FULL, checks=LINT, before_gate=edit_record("lint", kind="hook", hook_decision=None))
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "hook"), "a hook's record is named, not used", doc)
+
+# The design gate's summary: what an operator dropped is named, never counted as met.
+p = project("summary", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+green = p / ".conductor/runs/design-green.json"
+SUMMARY = {"format": "bulletproof.design-summary.v1", "workflow": "2026-12-22T00:00:00Z", "judged_at": "2026-12-22T03:00:00Z", "code": fp, "rules": 1,
+           "to_review": [], "dropped_by_operator": [], "log": LOG_TEXT, "files": [
+               {"path": ".conductor/runs/design-green.json", "sha256": sha(green), "bytes": 1},
+               {"path": "BRD-tracker.json", "sha256": sha(p / "BRD-tracker.json"), "bytes": 1}]}
+IGNORED = {"path": ".conductor/design.json", "sha256": "1" * 64, "bytes": 1}
+path = p / ".conductor/runs/design-summary.json"
+put(path, SUMMARY)
+put(p / ".conductor/runs/design-status.json", {"format": "bulletproof.design-status.v1", "workflows": {
+    "conductor-state.json": {"workflow": "2026-12-22T00:00:00Z", "status": "applies"}}})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and "design-summary.json" in everything(p, doc) and LOG_TEXT not in everything(p, doc),
+      "a summary that matches is attached, with its known fields, and is no gap", doc)
+put(path, {**SUMMARY, "code": {"fingerprint": "sha256:" + "0" * 64}, "files": [*({**f, "sha256": "0" * 64} for f in SUMMARY["files"]), IGNORED],
+           "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop it?", "words": "yes",
+                                    "at": "2026-12-22T03:00:00Z"}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "dropped by the operator", "F-1", "HIGH") and gap(doc, "design_rule", "not judged on the released code")
+      and gap(doc, "design_rule", "design-green.json is not") and gap(doc, "design_rule", "BRD-tracker.json is not"),
+      "a dropped finding, other code and other files are named", doc)
+check(gap(doc, "design_rule", ".conductor/design.json is not bound"), "a design file the commit does not hold is named", doc)
+put(path, {**SUMMARY, "workflow": "an-earlier-one"})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "another workflow") and "an-earlier-one" not in everything(p, doc),
+      "a summary an earlier workflow left behind is not used", doc)
+
+# What the operator dropped stands in the document itself, above the matrix, with the question, the words and the time.
+p = project("dropped", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+own = {**SUMMARY, "code": fp, "files": [{"path": f".conductor/runs/design-green.json", "sha256": sha(p / ".conductor/runs" / "design-green.json"), "bytes": 1}],
+       "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "Drop F-1?", "words": "yes, drop it",
+                                "at": "2026-12-22T03:00:00Z"}]}
+put(p / ".conductor/runs" / "design-summary.json", own)
+seal(p)
+rc, doc = build(p, env=SIGN)
+top = (p / doc["dossier"] / "dossier.md").read_text().split("## The matrix")[0] if doc.get("dossier") else ""
+check(all(w in top for w in ("Findings the operator dropped: 1", "3:security_impl:F-1", "HIGH", "Drop F-1?", "yes, drop it", "2026-12-22T03:00:00Z")),
+      "dossier.md shows a dropped finding above the matrix", (doc, top))
+check(gap(doc, "design_rule", "dropped by the operator", "F-1", "yes, drop it", "2026-12-22T03:00:00Z"), "the printed list gives the words too", doc)
+put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": []})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and "names no finding that the operator dropped" in everything(p, doc), "a record without a drop says so", doc)
+put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": [{"severity": "HIGH"}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc != 0 and not doc.get("dossier"), "a drop without its finding gives no dossier", doc)
+
+# A test that changed after its first failing run: passed, but counted apart, since no record shows a review of it.
+p = project("changedtest", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())
+edit["rules"]["SEC-1"]["test_changed_after_red"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["headline"] == "2 of 3 requirements proven, 1 passed with a changed test (review not recorded)",
+      "the headline counts a changed test apart", doc)
+check(gap(doc, "requirement", "FR-1", "passed, test changed, review not recorded", "test_SEC_1") and not gap(doc, "requirement", "no passing run")
+      and any("a person" in g.get("fix", "") for g in doc["gaps"] if g["item"] == "requirement"), "its requirement gives that reason and the way out", doc)
+edit["rules"]["SEC-1"]["test_change_reviewed"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["headline"].startswith("2 of 3 requirements proven, 1 passed"), "a field nobody defined does not make it reviewed", doc)
+p = project("changedrefused", junit=FULL, tagged=False, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())
+edit["rules"]["SEC-1"]["test_changed_after_red"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+rc, doc = build(p, env=SIGN)
+row = next((q for q in doc.get("requirements", []) if q["id"] == "FR-1"), {"has": "", "next": ""})
+check(rc == 3 and "The tests of 2 of 3 requirements passed, 1 passed with a changed test (review not recorded), but no release" in doc["headline"]
+      and "review not recorded" in row["has"] and "a person" in row["next"], "the list of a refused release counts a changed test apart too", doc)
+
+# 10. Every other gap has a test that notices when it is gone.
+p = project("rules", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "failed"), SEC_2=("FR-2", "crashed"))
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "SEC-1", "did not pass", "failed") and gap(doc, "design_rule", "SEC-2", "crashed"),
+      "a rule whose test did not pass is named", doc)
+path = p / ".conductor/runs/design-green.json"
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+record = json.loads(path.read_text())
+record["rules"]["SEC-1"]["test_changed_after_red"] = record["code_changed_during_run"] = True
+put(path, record)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "SEC-1", "changed after the red run") and gap(doc, "design_rule", "changed the code while it ran"),
+      "a changed test and a run that changed the code are named", doc)
+p = project("codehardener", junit=FULL, covered={"sast": "codehardener scan 42", "secrets": "gitleaks", "dependencies": "trivy"})
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "scan", "sast", "Code Hardener") and not gap(doc, "scan", "no scan"), "a Code Hardener scan is named as such", doc)
+p = project("unclean", junit=FULL)
+put(p / RC / "scans/trivy.sarif", {**SARIF, "runs": [{**SARIF["runs"][0], "invocations": [{"executionSuccessful": False}]}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "scan", "trivy.sarif", "ran cleanly"), "a scan that did not run cleanly is named", doc)
+p = project("unnamed", junit=FULL.replace("</testsuite>", "<testcase classname='t' name='test_misc'><failure/></testcase></testsuite>"))
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "test_results", "1 tests failed"), "a failing test that no requirement names is a gap", doc)
+
+# 11. JUnit in other forms.
+p = project("notrun", junit=FULL.replace("test_FR_1_ok'", "test_FR_1_ok' status='notrun' result='suppressed'")
+            .replace("test_FR_2_ok'", f"test_FR_2_ok' status='{LOG_TEXT}'"))
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "requirement", "FR-1", "not proven"), "a test marked as not run proves nothing", doc)
+check(LOG_TEXT not in everything(p, doc), "a status that is a text stays out")
+p = project("namespace", junit=FULL.replace("<testsuite>", "<testsuite xmlns='urn:x'>")
+            .replace("'test_FR_1_ok'/>", "'test_FR_1_ok'><failure/></testcase>"))
+rc, doc = build(p, env=SIGN)
+check(doc["headline"] == "2 of 3 requirements proven" and gap(doc, "requirement", "FR-1", "failing"), "a namespace hides no failure", doc)
+p = project("deep", junit="<testsuite>" * 30000 + "<testcase name='test_FR_1_ok'/>" + "</testsuite>" * 30000)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "nests"), "suites nested too deeply are named, no crash", doc)
+p = project("notjunit", junit="<coverage/>")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "not a JUnit file"), "another file in the results folder is named", doc)
+
+# 12. It writes only new files of its own, and a crash is never taken for a result.
+p = project("links", junit=FULL)
+victim = TMP / "victim.txt"
+victim.write_text("mine")
+(p / ".conductor-dossier").mkdir()
+(p / ".conductor-dossier/.gitignore").symlink_to(victim)
+(p / ".conductor-dossier/v1.0.0-rc.1-1.gaps.json").symlink_to(victim)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and victim.read_text() == "mine" and doc["dossier"].endswith("-2") and [g["item"] for g in doc["gaps"]] == ["output"],
+      "a link in the output folder is never written through; git does not follow it either, which is the one gap", doc)
+p = project("ownignore", junit=FULL)
+put(p / ".conductor-dossier/.gitignore", "*.tmp\n")
+rc, doc = build(p, env=SIGN)
+check((p / ".conductor-dossier/.gitignore").read_text() == "*.tmp\n", "a .gitignore that is there stays as it is", doc)
+p = project("notafolder", junit=FULL)
+put(p / ".conductor-dossier", "x")
+rc, doc = build(p, env=SIGN)
+check(rc == 2 and "not a folder" in doc.get("bad", ""), "an output folder that is a file is an error with a reason", doc)
+p = project("oddsarif", junit=FULL)
+put(p / RC / "scans/gitleaks.sarif", {"runs": [{"results": 5}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check("Traceback" not in doc.get("bad", "") and rc in (1, 3), "a SARIF report of another shape is no crash", doc)
+sub = project("sub", junit=FULL) / "svc"
+put(sub / "conductor-state.json", {})
+shutil.copy(KEY, sub.parent / "k.pem")
+rc, doc = build(sub, env={**SIGN, "BPC_DOSSIER_KEY": str(sub.parent / "k.pem")})
+check(rc == 2 and "inside the project's repository" in doc.get("bad", ""), "a key beside a project in a subfolder is refused", doc)
+spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)
+script = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(script)
+script.BPC_TIMEOUT = 0.2
+check(script.call("sleep", "20")[0] == 124, "a bpc that hangs is stopped")
+script.execute = lambda *a: 1 / 0
+sys.argv = ["build-dossier.py", "--project", str(p)]
+check(script.main() == 3, "an unexpected error exits 3, never 1")
+
+# 13. Evidence the tag lists and that is gone, changed or unreadable has an unknown result: no dossier without it.
+TWO = "<testsuite><testcase classname='t' name='test_FR_1_second'><skipped/></testcase></testsuite>"
+p = project("gone", junit=FULL)
+put(p / RC / "junit/second.xml", TWO)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "requirement", "FR-1", "not proven", "test_FR_1_second"), "control: the second file keeps FR-1 unproven, by name", doc)
+(p / RC / "junit/second.xml").unlink()
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "junit/second.xml", "missing") and all(g.get("fix") for g in doc["gaps"]),
+      "a listed result file that is gone stops the dossier, with a next step", doc)
+for name in ("design-red", "design-green", "design-summary"):
+    p = project(f"gone-{name}", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+    design(p, "red", {"commit": None, "fingerprint": "sha256:" + "0" * 64}, SEC_1=("FR-1", "failed"))
+    design(p, "green", fp, SEC_1=("FR-1", "crashed"))
+    put(p / ".conductor/runs/design-summary.json", {**SUMMARY, "files": []})
+    seal(p)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 1 and gap(doc, "requirement", "FR-1"), f"control: {name} is there", doc)
+    if name == "design-green":
+        put(p / f".conductor/runs/{name}.json", "[]")
+        seal(p)
+        rc, doc = build(p, env=SIGN)
+        check(rc == 3 and gap(doc, "release_evidence", name, "no record"), "a design record of another shape stops the dossier", doc)
+    (p / f".conductor/runs/{name}.json").unlink()
+    rc, doc = build(p, env=SIGN)
+    check(rc == 3 and gap(doc, "release_evidence", name, "missing"), f"{name} is gone: no dossier", doc)
+p = project("gonecheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "extra", "--", "true"))
+(p / ".conductor/runs/extra.json").unlink()
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "check", "extra"), "a listed check record that is gone is a gap", doc)
+
+# The gate lists every .xml its test run leaves in junit/, without a look inside, so an intact one can be no JUnit file.
+for name, text, why in (("coverage", "<coverage/>", "not a JUnit file"), ("empty", "<testsuite tests='2'/>", "holds no test"),
+                        ("broken", "<testsuite><testcase name='test_FR_1_second'>", "not well-formed")):
+    p = project(f"intact-{name}", junit=FULL)
+    put(p / RC / f"junit/{name}.xml", text)
+    seal(p)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 3 and gap(doc, "release_evidence", f"junit/{name}.xml", why)
+          and any("only JUnit XML" in g.get("fix", "") and "restore" not in g["fix"] for g in doc["gaps"]),
+          f"a listed, intact file that is no usable result stops the dossier ({name})", doc)
+
+p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "design-lint", "--", "true"))
+(p / ".conductor/runs/design-lint.json").unlink()
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
+p = project("newkernel", junit=FULL)
+put(p / ".conductor/runs/design-later.json", {"format": "bulletproof.design-later.v1"})
+seal(p)
+rc, doc = build(p, env=SIGN)
+version = json.loads((Path(KERNEL) / ".claude-plugin/plugin.json").read_text())["version"]
+check(rc == 1 and gap(doc, "design_rule", "design-later.json", "does not know", f"conductor-kernel {version}", "newer")
+      and not any(g["item"] == "check" for g in doc["gaps"]), "an unknown file of the design gate names the kernel's version, no stop", doc)
+p = project("noid", junit=FULL, tracker={"requirements": [{"id": "FR-1"}, {"title": "x"}, {"id": "FR-2"}]})
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "requirements", "entry 2", "no id"), "a tracker entry without an id is a gap that says which", doc)
+
+p = project("nested", junit=FULL)
+put(p / RC / "junit/pkg/more.xml", TWO)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "test_results", "junit/pkg/more.xml", "manifest"), "a result file in a subfolder is a gap by name", doc)
+
+# 14. The rest of the second review round.
+data = {"requirements": [{"id": "FR-1"}], "integrations": [{"id": "INT-001", "is_placeholder": True}]}
+p = project("integrations", junit=FULL, tracker=data)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "integrations", "INT-001", "not covered"), "integrations are named as not covered", doc)
+ESC = "FR-2\x1b[2J36 of 36\nrequirements proven\u202e"
+p = project("terminal", junit=FULL, tracker={"requirements": [{"id": ESC}]})
+for tagged in (True, False):
+    if not tagged:
+        git(p, "tag", "-d", "v1.0.0-rc.1")
+        put(p / "conductor-state.json", {"project_name": "x", "initiated_at": "2026-12-22T00:00:00Z"})
+    text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+    check("[U+001B]" in text and "\x1b" not in text and "\u202e" not in text and "\nrequirements proven" not in text,
+          f"foreign text cannot steer the terminal (tagged: {tagged})", repr(text))
+p = project("snippets", junit=FULL)
+put(p / RC / "scans/semgrep.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "semgrep"}}, "results": [{
+    "ruleId": "r1", "message": {"text": "m"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": "a.py"}, "region": {
+        "startLine": 7, "snippet": {"text": LOG_TEXT}}, "contextRegion": {"snippet": {"text": LOG_TEXT}}}}],
+    "fixes": [{"description": {"text": LOG_TEXT}}], "codeFlows": [LOG_TEXT]}]}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(LOG_TEXT not in everything(p, doc) and '"startLine": 7' in everything(p, doc) and model(p, doc)["scans"][0]["findings"] == 1,
+      "a scan report keeps the finding and its place, not the source line", doc)
+rc, doc = build(p, env={**SIGN, "BPC_DOSSIER_KEY": "-----BEGIN " + "SECRETKEYTEXT" * 40})
+check(rc == 2 and "SECRETKEYTEXT" not in doc.get("bad", ""), "key text in place of a file name is never printed", doc)
+p = project("attributes", junit=FULL.replace("test_FR_1_ok'", "test_FR_1_ok' status='NotRun'").replace("test_FR_2_ok'", "test_FR_2_ok' status='failed'")
+            .replace("<testsuite>", f"<testsuite timestamp='{LOG_TEXT}'>"))
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "requirement", "FR-1", "not proven") and gap(doc, "requirement", "FR-2", "failing"), "a status counts in any case", doc)
+check(LOG_TEXT not in everything(p, doc), "a timestamp that is a text stays out")
+p = project("cdata", junit=FULL.replace("'test_FR_1_ok'/>", "'test_FR_1_ok'><system-out><![CDATA[<!DOCTYPE html>]]></system-out></testcase>"))
+rc, doc = build(p, env=SIGN)
+check(rc == 0, "HTML a test printed does not make its result file unusable", doc)
+p = project("wrongtool", junit=FULL, covered={"sast": "trivy", "secrets": "gitleaks", "dependencies": "trivy"})
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "scan", "sast") and len(model(p, doc)["scans"]) == 2, "one tool's report does not stand for another kind of scan", doc)
+p = project("oldrules", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+path = p / ".conductor/runs/design-green.json"
+record = json.loads(path.read_text())
+record["rules"]["SEC-1"]["workflow"] = "an-earlier-one"
+put(path, record)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "SEC-1", "another workflow") and "design" not in model(p, doc), "rules of an earlier workflow prove nothing", doc)
+p = project("notags", junit=FULL)
+git(p, "tag", "-d", "v1.0.0-rc.1")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "is not in this repository", "git fetch --tags"), "a missing tag is named as missing", doc)
+p = project("notracker", gate=False)
+git(p, "rm", "-q", "BRD-tracker.json")
+git(p, "commit", "-qm", "x")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and doc["headline"].startswith("NOT A DOSSIER") and gap(doc, "release_evidence", "holds no BRD-tracker.json"), "no tracker, no release", doc)
+p = project("badtracker", junit=FULL, tracker="{")
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "BRD-tracker.json", "cannot be read"), "a broken tracker is named, no crash", doc)
+p = project("nobpc", junit=FULL, tagged=False)
+rc, doc = build(p, env={**SIGN, "BPC_BIN": str(TMP / "none")})
+check("0 of" not in doc["headline"] and "bpc" in doc["requirements"][0]["has"] and gap(doc, "bpc", "install"), "without bpc the list says so", doc)
+p = project("subfolder", junit=FULL)
+sub = p / "svc"
+put(sub / "BRD-tracker.json", {"requirements": [{"id": "FR-1"}]})
+put(sub / "conductor-state.json", {"initiated_at": "2026-12-22T00:00:00Z", "release_candidate": {"status": "refused", "missing": ["git"]}})
+git(p, "add", "svc/BRD-tracker.json")
+git(p, "commit", "-qm", "svc")
+rc, doc = build(sub, env=SIGN)
+check(gap(doc, "release", "top folder of its repository") and not any(g["item"] == "release" and "/conduct rc" in g.get("fix", "") for g in doc["gaps"]),
+      "a project in a subfolder is not sent in a circle", doc)
+p = project("shown", junit=FULL)
+put(p / ".conductor-dossier/.gitignore", "*.tmp\n")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "output", "not ignored by git"), "an output folder git does not ignore is named", doc)
+
+# 15. THE RULE: damage to evidence never makes a dossier say more than the undamaged one. For every result file the manifest
+# lists and every damage: no dossier, or no requirement proven that was not, and a gap that names the file.
+# FR-2 is left unproven by second.xml only, FR-3 by design-red only, FR-4 by design-green only.
+PASSES = "<testsuite tests='4'>" + "".join(f"<testcase classname='t' name='test_FR_{n}_a'/>" for n in (1, 2, 3, 4)) + "</testsuite>"
+RUNS = ".conductor/runs"
+DROPPED = {"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop?", "words": "yes", "at": "2026-12-22T03:00:00Z"}
+
+
+def edit_json(path, change):
+    data = json.loads(path.read_text())
+    change(data)
+    put(path, data)
+
+
+def rule_of(data):  # the rule that did not pass, of a design record
+    return next((k, v) for k, v in data["rules"].items() if k != "SEC-5")
+
+
+def whole(data, new):
+    data.clear()
+    data.update(new)
+
+
+def no_output(p, f):
+    (f.parent / json.loads(f.read_text())["rules"]["SEC-5"]["output_file"]).unlink()
+
+
+def every_workflow(data):
+    for r in data["rules"].values():
+        r["workflow"] = "an-earlier-one"
+
+
+ANY = {"gone": lambda p, f: f.unlink(), "empty": lambda p, f: put(f, ""), "a list": lambda p, f: put(f, "[]"), "{}": lambda p, f: put(f, "{}"),
+       "cut off": lambda p, f: put(f, f.read_text()[:-40]), "not text": lambda p, f: f.write_bytes(b"\xff\xfe\x00"),
+       "a folder": lambda p, f: (f.unlink(), f.mkdir()), "a link": lambda p, f: (f.rename(f.with_suffix(".real")), f.symlink_to(f.with_suffix(".real")))}
+XML = {"another root": lambda p, f: put(f, "<test-run><test-case name='test_FR_2_b' result='Skipped'/></test-run>"),
+       "no test": lambda p, f: put(f, "<testsuites tests='0'><testsuite tests='0'/></testsuites>"),
+       "no test, no count": lambda p, f: put(f, "<testsuite/>"),
+       "another word": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' status='not run'/></testsuite>"),
+       "a word nobody knows": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' result='inconclusive'/></testsuite>"),
+       "a sentence as status": lambda p, f: put(f, "<testsuite><testcase classname='t' name='test_FR_2_b' status='was not run, see #7'/></testsuite>")}
+WORDS = ("another word", "a word nobody knows", "a sentence as status")
+RULES = {"rules as a list": lambda d: d.update(rules=list(d["rules"].values())), "no rules": lambda d: d.update(rules={}),
+         "rules missing": lambda d: d.pop("rules"), "a rule as a text": lambda d: d["rules"].update({rule_of(d)[0]: "passed"}),
+         "result missing": lambda d: rule_of(d)[1].pop("result"), "result a number": lambda d: rule_of(d)[1].update(result=1),
+         "the other run": lambda d: d.update(run="red" if d["run"] == "green" else "green"),
+         "another format": lambda d: d.update(format="x"), "another workflow": every_workflow}
+SHAPE = {"check": {"another format": lambda d: d.update(format="x"), "verdict missing": lambda d: d.pop("verdict"),
+                   "another check": lambda d: d.update(check="other"), "a verdict of another type": lambda d: d.update(verdict=["passed"])},
+         "summary": {"another workflow": lambda d: d.update(workflow="an-earlier-one"), "dropped missing": lambda d: d.pop("dropped_by_operator"),
+                     "dropped as a text": lambda d: d.update(dropped_by_operator="none"), "files missing": lambda d: d.pop("files")}}
+SHAPE["later"] = {"another format": lambda d: d.update(format="x")}
+SHAPE["status"] = {**SHAPE["later"], "no workflows": lambda d: d.pop("workflows"), "a workflow as a text": lambda d: d.update(workflows={"a": "applies"}),
+                   "older": lambda d: d["workflows"]["s#1"].update(status="older"), "no status": lambda d: d["workflows"]["s#1"].pop("status")}
+FILES = {f"{RUNS}/design-status.json": SHAPE["status"], f"{RUNS}/design-plans.json": SHAPE["later"], f"{RUNS}/design-answers.json": SHAPE["later"],
+         f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
+         f"{RUNS}/design-summary.json": SHAPE["summary"], f"{RUNS}/extra.json": SHAPE["check"]}
+
+
+def before(p):
+    fp.update(fingerprint(p))
+    recorder(p, "exec", "--project", ".", "--name", "extra", "--", "true")
+
+
+def proven(p, doc):
+    return {r["id"] for r in model(p, doc)["requirements"] if r["verdict"] == "proven"} if doc.get("dossier") else None
+
+
+def cell(base, allowed, file, name, damage, sealed=True, kernel=KERNEL):
+    p = TMP / "cell"
+    shutil.rmtree(p, ignore_errors=True)
+    shutil.copytree(base, p, symlinks=True)
+    damage(p, p / file)
+    if sealed:  # as if the damage had been there when the gate listed the file
+        seal(p)
+    rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": kernel})
+    now, stem = proven(p, doc), Path(file).name.removesuffix(".json")
+    named = any(stem in g["detail"] for g in doc["gaps"])
+    if name in WORDS:  # the file is used, and its test did not pass: the gap names that test
+        named = gap(doc, "requirement", "FR-2", "test_FR_2_b")
+    unlisted = sealed and name == "gone"  # then the release never had it, and nothing can say that it is gone
+    ok = "bad" not in doc and (rc == 3 and now is None or rc == 1 and now is not None and now <= allowed) and named
+    if not unlisted:
+        check(ok, f"damage never says more: {stem}, {name}{'' if sealed else ', after the tag'}", (rc, sorted(now or []), doc.get("gaps")))
+
+
+p = project("table", junit=PASSES, tracker={"requirements": [{"id": f"FR-{n}"} for n in (1, 2, 3, 4, 5)]}, before_gate=before)
+put(p / RC / "junit/second.xml", "<testsuite tests='1'><testcase classname='t' name='test_FR_2_b'><skipped/></testcase></testsuite>")
+design(p, "red", {"commit": None, "fingerprint": "sha256:" + "0" * 64}, SEC_3=("FR-3", "failed"))
+design(p, "green", fp, SEC_4=("FR-4", "failed"), SEC_5=("FR-5", "passed"))
+put(p / f"{RUNS}/design-status.json", {"format": "bulletproof.design-status.v1", "workflows": {
+    "s#1": {"workflow": "2026-12-22T00:00:00Z", "status": "applies"}, "s#0": {"workflow": "an-earlier-one", "status": "older"}}})
+for name in ("plans", "answers"):
+    put(p / f"{RUNS}/design-{name}.json", {"format": f"bulletproof.design-{name}.v1"})
+judged = [{"path": f"{RUNS}/design-{name}.json", "sha256": sha(p / f"{RUNS}/design-{name}.json"), "bytes": 1} for name in ("plans", "answers")]
+put(p / f"{RUNS}/design-summary.json", {**SUMMARY, "files": judged, "dropped_by_operator": [DROPPED]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+control = proven(p, doc)
+check(rc == 1 and control == {"FR-1", "FR-5"} and gap(doc, "design_rule", "SEC-3", "no green run") and gap(doc, "design_rule", "F-1"),
+      "the table's control: each file leaves its own requirement unproven, a rule with only a red run too", (control, doc))
+check(not any(w in g["detail"] for g in doc["gaps"] for w in ("design-status", "design-plans", "design-answers", "tampered")),
+      "the table's control: the design gate's other files are in order", doc)
+shutil.rmtree(p / doc["dossier"])
+for file, shapes in FILES.items():
+    for name, damage in ANY.items():
+        cell(p, control, file, name, damage, sealed=False)
+        if name not in ("gone", "a folder", "a link"):
+            cell(p, control, file, name, damage)
+    for name, change in shapes.items():
+        cell(p, control, file, name, change if file.endswith(".xml") else lambda p, f, change=change: edit_json(f, change))
+green = f"{RUNS}/design-green.json"
+cell(p, control, green, "an output gone", no_output)
+cell(p, control, green, "no kernel", lambda p, f: None, kernel="")
+# the same green run, all passed as far as `result` says, but something else speaks against it
+for name, change in {"a test that changed": {"test_changed_after_red": True}, "a command that changed": {"command_changed_after_red": True},
+                     "a bad exit": {"exit_code": 137}, "an exit code of another type": {"exit_code": "0"}}.items():
+    q = TMP / "variant"
+    shutil.rmtree(q, ignore_errors=True)
+    shutil.copytree(p, q)
+    edit_json(q / green, lambda d: d["rules"]["SEC-4"].update({"result": "passed", **change}))
+    seal(q)
+    rc, doc = build(q, env=SIGN)
+    check(proven(q, doc) is not None and "FR-4" not in proven(q, doc), f"the table's control: {name} leaves FR-4 unproven", doc)
+    if doc.get("dossier"):
+        shutil.rmtree(q / doc["dossier"])
+    cell(q, control, green, f"{name}, an output gone", no_output)
+    cell(q, control, green, f"{name}, another workflow", lambda p, f: edit_json(f, every_workflow))
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(workflow="an-earlier-one"))
+edit_json(q / green, lambda d: d["rules"].pop("SEC-4"))
+no_output(q, q / green)
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(rc == 1 and gap(doc, "design_rule", "F-1", "another workflow"), "a dropped finding is named, whatever workflow it is of", doc)
+check(rc == 1 and gap(doc, "design_rule", "design-green.json", "SEC-5") and "FR-5" not in (proven(q, doc) or ()),
+      "a green run whose rules all passed is left out by name", doc)
+
+# What stands nowhere else: an answer after the last judgement, a judgement that is missing, a record written by hand.
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(files=judged[:1]))
+put(q / f"{RUNS}/design-red.json.tampered-1766390000", "{}")
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "design-answers.json", "after the last judgement") and not gap(doc, "design_rule", "design-plans.json"),
+      "an answer after the last judgement is named", doc)
+check(gap(doc, "design_rule", "design-red.json.tampered-1766390000", "by hand"), "a record a tool wrote is named", doc)
+(q / f"{RUNS}/design-summary.json").unlink()
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "design-status.json", "no judgement"), "design tests that applied and were never judged are named", doc)
+
+# Two honest runs. A red run that refused every rule, where the design tests do not apply: a gap, and only there. And a
+# judgement of this run counts for more than a missing entry in design-status.json.
+for state, summary, stops in (("seen", None, False), ("applies", None, True), ("older", None, True), (None, None, False),
+                              ("seen", "2026-12-22T00:00:00Z", True), ("seen", "an-earlier-one", False)):
+    q = TMP / "variant"
+    shutil.rmtree(q)
+    shutil.copytree(p, q)
+    if summary:
+        edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(workflow=summary))
+    for name in ("green", "plans", "answers", *(() if summary else ("summary",))):
+        (q / f"{RUNS}/design-{name}.json").unlink()
+    edit_json(q / f"{RUNS}/design-red.json", lambda d: d.update(rules={}))
+    if state:
+        edit_json(q / f"{RUNS}/design-status.json", lambda d: d["workflows"]["s#1"].update(status=state))
+    else:
+        (q / f"{RUNS}/design-status.json").unlink()
+    seal(q)
+    rc, doc = build(q, env=SIGN)
+    check(rc == (3 if stops else 1) and gap(doc, "release_evidence" if stops else "design_rule", "design-red.json"),
+          f"a red run without a rule, design tests {state or 'never set up'}, judged: {summary}", doc)
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-status.json", lambda d: d["workflows"].pop("s#1"))
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(not gap(doc, "design_rule", "not applied"), "a judgement of this run counts for more than a missing entry", doc)
+(q / f"{RUNS}/design-summary.json").unlink()
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "not applied", "no entry"), "no entry and no judgement is a gap", doc)
+
+# The net under all of it: a listed result file that no step used or named stops the dossier.
+spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)
+script = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(script)
+script.Run.collect_checks = lambda self: None
+os.environ.update({"BPC_BIN": BPC, **SIGN})
+(TMP / "work").mkdir()
+doc = script.execute(p, TMP / "work")
+check(doc["status"] == "not_built" and gap(doc, "release_evidence", "extra.json", "neither used nor"), "a file no step looked at stops it", doc)
+
+# Without a release there is no stop, but the list does not call a requirement of an open rule fine.
+p = project("openlist", junit=FULL, tagged=False, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", {**fp, "fingerprint": "sha256:" + "9" * 64}, SEC_1=("FR-1", "failed"))
+rc, doc = build(p, env=SIGN)
+listed = {r["id"]: r for r in doc.get("requirements", [])}
+check(rc == 3 and "SEC-1" in listed.get("FR-1", {}).get("has", "") and "passed" in listed.get("FR-2", {}).get("has", ""),
+      "a refused release keeps its list, and an open rule shows in it", doc)
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"{sum(results)} passed, {len(results) - sum(results)} failed")
+sys.exit(0 if all(results) else 1)
