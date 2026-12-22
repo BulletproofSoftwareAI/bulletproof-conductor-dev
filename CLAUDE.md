@@ -13,7 +13,7 @@ conductor-dev 1.4.0 REQUIRES `conductor-kernel` 0.2.16 or a later 0.2.x, declare
 ```
 commands/conduct.md        Slash command — wraps kernel dispatcher-core via BEGIN_CANONICAL block
 agents/conductor*.md       19 dev-domain agent definitions (18 specialists + conductor.md orchestrator)
-hooks/hooks.json           Hook manifest (SessionStart + UserPromptSubmit + PreToolUse AskUserQuestion guard + PostToolUse)
+hooks/hooks.json           Hook manifest (SessionStart + UserPromptSubmit + PreToolUse AskUserQuestion and dispatch guards + SubagentStop + PostToolUse)
 hooks/scripts/             Bash scripts for hook execution
 schemas/                   conductor-state.schema.json (legacy v2.0 — kernel v3.0 schema lives in conductor-kernel/schemas/)
 agent-cards/               JSON identity manifests for gateway-exposed dev agents
@@ -58,6 +58,7 @@ Skills moved to `conductor-kernel` (14 skills: context-management, retry-policy,
 - **SessionStart**: recomputes the Live Notes capacity header, writes a status summary to `conductor-last-status.txt` when a `conductor-state.json` is active (it does not print the status), and runs the Code Hardener preflight for STANDARD/MAJOR workflows, whose notice is its only output
 - **UserPromptSubmit**: `scripts/prd-intake.py hook` checks the PRD of `/conduct new --prd <path>` against `schemas/prd-v1.sections.json` and blocks the prompt (exit 2) when a required section is missing or empty or the path is refused (a missing or empty Section 3.6 only warns, in both run modes); other prompts pass through
 - **PreToolUse** (AskUserQuestion): `ask-guard.sh` refuses the question in an unattended run and points at the ask-point table (`docs/UNATTENDED.md`)
+- **PreToolUse** (Agent/Task) and **SubagentStop** (conductor-builder): `scripts/scope-guard.py hook` refuses `conductor-performance` when no requirement states a performance target (the short `scripts/concurrency-check.py` runs instead), refuses a code-writing builder dispatch without `SPECS:` (at most 2) and `HANDOFF:` lines, and keeps a builder from finishing before its handoff file exists. The no-polling and context-cap hook is the kernel's `efficiency-guard.sh`
 - **PostToolUse** (Write/Edit): `post-state-write.sh` validates the state file against the schema (warning only), enforces phase gates and the git ratchet (a block exits 2 with the reason on stderr; the write has already landed), and runs the audit emitter
 - **PostToolUse** (Write/Edit/NotebookEdit): `change-tracker.sh` appends to `.conductor/change-log.jsonl` in the project, with or without an active workflow
 
@@ -68,7 +69,7 @@ Skills moved to `conductor-kernel` (14 skills: context-management, retry-policy,
 - **Independent verification** — agent self-reporting is not trusted; conductor verifies via `conductor-kernel:critic` and `:gemini-validator`
 - **Strict sequencing** — no phase/step skipped or reordered
 - **Max 2 retries** — then escalate to user
-- **Context budget** — 60% rule, max 3 specs per planning session, fresh context per TODO spec
+- **Context budget** — about 150K tokens per agent (`autoCompactWindow: 150000` in every agent), 60% rule below it, max 3 specs per planning session, fresh context per TODO spec
 - **Git ratcheting** — commit after every logical change for rollback
 
 ## Working on This Codebase

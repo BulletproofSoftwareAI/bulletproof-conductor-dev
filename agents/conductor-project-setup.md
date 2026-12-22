@@ -3,6 +3,7 @@ name: conductor-project-setup
 description: >
   Project initialization agent that establishes the Effective Harness environment with directory setup, git initialization, BRD-tracker creation, and progress tracking artifacts. Creates the foundation for conductor-orchestrated workflows.
 model: haiku
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash", "AskUserQuestion"]
 ---
 

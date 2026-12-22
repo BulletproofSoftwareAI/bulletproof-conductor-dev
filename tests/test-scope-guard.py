@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""test-scope-guard.py: performance sized to the requirements (MC-6), small builder chunks (MC-2).
+
+Runs scripts/scope-guard.py and scripts/concurrency-check.py, the hooks as hooks/hooks.json
+declares them, and checks the prompts that use them. On the released 1.4.0 neither script nor
+hook exists, so the suite fails there.
+
+DEV_ROOT=<dir> runs the suite against another checkout (the negative control).
+Usage: python3 tests/test-scope-guard.py      Exit 0 = all pass.
+"""
+
+import glob
+import http.server
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.abspath(os.environ.get("DEV_ROOT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+PASS = FAIL = 0
+
+
+def check(cond, msg, detail=""):
+    global PASS, FAIL
+    PASS, FAIL = PASS + bool(cond), FAIL + (not cond)
+    print(f"{'ok  ' if cond else 'FAIL'} {msg}" + (f"\n     {str(detail)[:400]}" if detail and not cond else ""))
+
+
+def script(name, *args, **kw):
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", name), *args], text=True, capture_output=True,
+                          timeout=120, **kw)
+
+
+def load(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {}
+
+
+tmp = tempfile.TemporaryDirectory()
+WORK = tmp.name
+
+
+def write(name, content):
+    path = os.path.join(WORK, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+def mode(text, category="functional", key="description"):
+    path = write("t/BRD-tracker.json", {"requirements": [{"id": "REQ-001", key: text, "category": category}]})
+    return load(script("scope-guard.py", "decide", "--tracker", path).stdout).get("mode")
+
+
+# 1. What is a performance target ----------------------------------------------------------------
+FULL = ["The API answers 95% of requests in under 200 ms.", "p99 latency stays below 1 second", "Sustain 1,000 RPS",
+        "Support 500 concurrent users", "At least 50 requests per second", "Largest Contentful Paint: LCP under 2.5 s",
+        "200 users at the same time can check out", "Search results appear within 2 seconds",
+        "Memory usage stays under 512 MB", "The import handles 10,000 rows per minute", "Run a load test before release",
+        "Scale to 1 million records", "Response time of the list page is acceptable", "SLA: 99.9%"]
+SHORT = ["`GET /healthz` returns 200, answering within 2 seconds, once the app is ready to serve requests.",
+         "Running it starts the app in the foreground, ready within 30 seconds.",
+         "After 5 failed logins within 15 minutes the account is locked and unlocks 900 seconds later.",
+         "A password shorter than 10 characters returns 400.", "Sessions expire within 3600 seconds.",
+         "There is no performance target for this release.", "Users can export their expenses as CSV."]
+for text in FULL:
+    check(mode(text) == "full", f"full: {text}")
+for text in SHORT:
+    check(mode(text) == "concurrency-check", f"short test: {text}")
+check(mode("Pages feel fast", "performance") == "full", "full: category performance, even without a number")
+check(mode("Ready within 30 seconds", "performance") == "concurrency-check", "short test: start-up time filed under performance")
+check(mode("p95 under 1 s", key="text") == "full", "a tracker that uses `text` instead of `description` is read too")
+write("p/PRD.md", "# App\n\n- Users can log in.\n- The search must return\n  within 300 ms.\n")
+tracker = write("p/BRD-tracker.json", {"brd_source": "PRD.md", "requirements": [{"id": "R1", "description": "Users can log in."}]})
+out = load(script("scope-guard.py", "decide", "--tracker", tracker).stdout)
+check(out.get("mode") == "full" and out["targets"][0]["id"].startswith("PRD.md:"),
+      "a target the extraction missed is found in the PRD", out)
+write("outside.md", "p99 under 5 ms")
+tracker = write("q/BRD-tracker.json", {"brd_source": "../outside.md", "requirements": [{"id": "R1", "description": "Log in."}]})
+check(load(script("scope-guard.py", "decide", "--tracker", tracker).stdout).get("read") == ["tracker"], "brd_source outside the project is not read")
+done = script("scope-guard.py", "decide", "--tracker", os.path.join(WORK, "none.json"))
+check(done.returncode == 2 and "full performance phase" in done.stderr, "nothing to read: exit 2, run the full phase", done.stderr)
+
+# 2. The hooks -----------------------------------------------------------------------------------
+with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as fh:
+    HOOKS = json.load(fh)["hooks"]
+
+
+def hook(event):
+    target = event["tool_name"] if event["hook_event_name"] == "PreToolUse" else event["agent_type"]
+    for group in HOOKS.get(event["hook_event_name"], []):
+        if not re.search(f"^(?:{group.get('matcher', '.*')})$", target):
+            continue
+        for item in group["hooks"]:
+            if "scope-guard" in item["command"]:
+                done = subprocess.run(["bash", "-c", item["command"]], input=json.dumps(event), text=True, capture_output=True,
+                                      env={**os.environ, "CLAUDE_PLUGIN_ROOT": ROOT}, timeout=30)
+                return load(done.stdout) if done.stdout.strip() else {"rc": done.returncode, "err": done.stderr}
+    return {"missing": True}
+
+
+def dispatch(agent, prompt, cwd):
+    result = hook({"hook_event_name": "PreToolUse", "tool_name": "Agent", "cwd": cwd,
+                   "tool_input": {"subagent_type": f"conductor-dev:{agent}", "prompt": prompt}})
+    return result.get("hookSpecificOutput", result)
+
+
+ALLOWED = {"rc": 0, "err": ""}
+P = os.path.join(WORK, "proj")
+write("proj/conductor-state.json", {"workflow_status": "in_progress"})
+write("proj/BRD-tracker.json", {"requirements": [{"id": "R1", "description": "Users can log in."}]})
+result = dispatch("conductor-performance", "Load test it", P)
+check(result.get("permissionDecision") == "deny" and "Do not skip the check" in result["permissionDecisionReason"]
+      and "concurrency-check.py" in result["permissionDecisionReason"], "no target: the full phase is denied and the short test demanded", result)
+write("proj/conductor-state.json", {"performance_scope": {"mode": "full", "source": "requirements"}})
+check(dispatch("conductor-performance", "x", P).get("permissionDecision") == "deny", "the state cannot claim a target the requirements lack")
+write("proj/conductor-state.json", {"performance_scope": {"mode": "full", "source": "operator", "reason": "load test it"}})
+check(dispatch("conductor-performance", "x", P) == ALLOWED, "the operator can ask for the full phase")
+write("proj/conductor-state.json", {"workflow_status": "in_progress"})
+write("proj/BRD-tracker.json", {"requirements": [{"id": "R1", "description": "p95 under 200 ms"}]})
+check(dispatch("conductor-performance", "x", P) == ALLOWED, "a stated target: the full phase runs as before")
+write("bare/x.txt", "x")
+check(dispatch("conductor-performance", "x", os.path.join(WORK, "bare")) == ALLOWED, "no tracker: the full phase is not blocked")
+
+HEAD = "RUN_MODE: unattended.\nMODE: implement-only\n"
+CASES = [
+    (HEAD + "SPECS: TODO/05-crud.md, TODO/06-list.md\nHANDOFF: docs/handoffs/05-06.md\nBuild it.", True, "two specs and a handoff"),
+    (HEAD + "**SPECS:** TODO/05-crud.md\n**HANDOFF:** docs/handoffs/05.md", True, "bold field names"),
+    (HEAD + "SPECS: none (findings: docs/reviews/ciso.md)\nHANDOFF: docs/handoffs/fix-1.md", True, "a fix without a spec"),
+    ("MODE: plan-only\nPlan TODO/01..09-*.md", True, "plan-only may read every spec"),
+    (HEAD + "Implement TODO/05-a.md, 06-b.md, 07-c.md, 08-d.md, 09-e.md", False, "the five-spec chunk of the measured run"),
+    (HEAD + "SPECS: TODO/05-a.md, TODO/06-b.md, TODO/07-c.md\nHANDOFF: docs/handoffs/x.md", False, "three specs"),
+    (HEAD + "SPECS: TODO/05..09-*.md\nHANDOFF: docs/handoffs/x.md", False, "a range of specs"),
+    (HEAD + "SPECS: TODO/05-a.md", False, "no handoff file"),
+    (HEAD + "SPECS: TODO/05-a.md\nHANDOFF: ../../x.md", False, "a handoff outside the project"),
+]
+for prompt, ok, name in CASES:
+    result = dispatch("conductor-builder", prompt, P)
+    check(result == ALLOWED if ok else result.get("permissionDecision") == "deny", f"builder {'allowed' if ok else 'denied'}: {name}", result)
+check(dispatch("conductor-builder", "fix the typo", os.path.join(WORK, "bare")) == ALLOWED, "outside a workflow a builder needs no chunk lines")
+check(dispatch("conductor-architect", "x", P) == ALLOWED, "other agents are untouched")
+
+log = write("agent.jsonl", json.dumps({"type": "user", "message": {"content": CASES[0][0]}}) + "\n")
+stop = {"hook_event_name": "SubagentStop", "agent_type": "conductor-dev:conductor-builder", "agent_transcript_path": log, "cwd": P,
+        "stop_hook_active": False}
+result = hook(stop)
+check(result.get("decision") == "block" and "docs/handoffs/05-06.md" in result["reason"], "a builder cannot finish without its handoff", result)
+check(hook({**stop, "stop_hook_active": True}) == ALLOWED, "it is asked once, never in a loop")
+write("proj/docs/handoffs/05-06.md", "done")
+check(hook(stop) == ALLOWED, "with the handoff file it finishes")
+check(hook({**stop, "agent_type": "conductor-dev:conductor-qa"}).get("decision") is None, "other agents finish as before")
+
+# 3. The concurrency check -----------------------------------------------------------------------
+class App(http.server.BaseHTTPRequestHandler):
+    """Writes fail or starve only when many clients write at once, like a lock timeout."""
+    protocol_version = "HTTP/1.1"
+    fault, writing, lock, starved = "none", 0, threading.Lock(), False
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b"{}"):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/login":
+            return self.reply(200, b'{"token": "t1"}')
+        if self.headers.get("Authorization") != "Bearer t1":
+            return self.reply(401)
+        with App.lock:
+            App.writing += 1
+            busy = App.writing
+            starve = App.fault == "starve" and busy > 5 and not App.starved
+            App.starved = App.starved or starve
+        time.sleep(3.3 if starve else 0.002)
+        with App.lock:
+            App.writing -= 1
+        self.reply(500 if App.fault == "locked" and busy > 5 else 201)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 256
+    daemon_threads = True
+
+
+server = Server(("127.0.0.1", 0), App)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+URL = f"http://127.0.0.1:{server.server_address[1]}"
+AUTH = {"Authorization": "Bearer {token}"}
+SCENARIO = {"setup": [{"method": "POST", "path": "/login", "json": {"u": "{client}"}, "expect": [200], "save": {"token": "token"}}],
+            "steps": [{"method": "POST", "path": "/items", "headers": AUTH, "json": {"n": "{n}"}, "expect": [201]},
+                      {"method": "GET", "path": "/items", "headers": AUTH, "expect": [200]}]}
+scenario = write("scenario.json", SCENARIO)
+
+
+def concurrency(path=scenario, url=URL, *extra):
+    return script("concurrency-check.py", "--base-url", url, "--scenario", path, "--clients", "20", "--seconds", "1", *extra)
+
+
+done = concurrency()
+out = load(done.stdout)
+check(done.returncode == 0 and out.get("verdict") == "PASS" and [p["part"] for p in out["parts"]] ==
+      ["burst POST /items", "burst GET /items", "mixed"], "a sound service passes; each step gets a burst, then all mixed", done.stderr or out)
+App.fault = "locked"
+done = concurrency(scenario, URL, "--out", os.path.join(WORK, "result.json"))
+out = load(done.stdout)
+check(done.returncode == 1 and any("POST /items: HTTP 500" in k for k in out.get("failures_by_kind", {})), "errors that need many writers are found", out)
+check(os.path.isfile(os.path.join(WORK, "result.json")), "the evidence file is written")
+App.fault = "starve"
+done = concurrency()
+check(done.returncode == 1 and any("stalled" in k for k in load(done.stdout).get("failures_by_kind", {})), "a starved request is found before it becomes an error", done.stdout)
+App.fault = "none"
+for name, bad, url in (("setup fails", {**SCENARIO, "setup": [{"method": "POST", "path": "/items"}]}, URL), ("no steps", {"steps": []}, URL),
+                       ("nothing listens", SCENARIO, "http://127.0.0.1:1"), ("not loopback", SCENARIO, "http://example.com")):
+    done = concurrency(write("bad.json", bad), url)
+    check(done.returncode == 2 and "NOT RUN" in done.stderr, f"{name}: exit 2, never a pass", done.stderr or done.stdout)
+server.shutdown()
+
+# 4. Prompts, agents, schema ---------------------------------------------------------------------
+def text(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as fh:
+        return fh.read()
+
+
+conductor = " ".join(text("agents", "conductor.md").split())
+for phrase in ("scripts/scope-guard.py decide", "scripts/concurrency-check.py --base-url", "Exit 2 means the check did not run",
+               "it is never a pass", "do not call the software load-tested", "`HANDOFF: docs/handoffs/05.md`"):
+    check(phrase in conductor, f"conductor prompt: {phrase}")
+check("A hook does not let you finish without it" in text("agents", "conductor-builder.md"), "builder prompt: handoff file")
+command = text("commands", "conduct.md")
+check("### 2.10 Waiting for Agents (No Polling)" in command, "the synced canonical block carries the no-polling rule")
+agents = glob.glob(os.path.join(ROOT, "agents", "*.md"))
+capped = [a for a in agents if re.search(r"(?m)^autoCompactWindow: 1[0-5]0000$", text("agents", os.path.basename(a)).split("\n---", 1)[0])]
+check(len(agents) >= 19 and len(capped) == len(agents), "every agent caps its context", f"{len(capped)}/{len(agents)}")
+models = dict(re.findall(r"(?m)^name: (\S+)$(?:.|\n)*?^model: (\S+)$", "\n".join(text("agents", os.path.basename(a)) for a in agents)))
+check(models.get("conductor-architect") == models.get("conductor-builder") == "opus[1m]", "architect and builder keep their model", models)
+scope = load(text("schemas", "conductor-state.schema.json"))["properties"].get("performance_scope", {})
+check(scope.get("properties", {}).get("source", {}).get("enum") == ["requirements", "operator"], "the state schema has performance_scope")
+
+tmp.cleanup()
+print(f"\n{PASS} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)

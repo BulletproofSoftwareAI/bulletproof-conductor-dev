@@ -3,6 +3,7 @@ name: conductor-qa
 description: >
   Elite QA Engineer and final gatekeeper for project quality. Performs BRD gap analysis, comprehensive testing orchestration with 25+ integrated tools, third-party AI code review coordination, and mandatory sign-off verification. No project ships without QA approval.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash"]
 ---
 

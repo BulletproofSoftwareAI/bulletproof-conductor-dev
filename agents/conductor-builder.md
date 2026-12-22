@@ -3,6 +3,7 @@ name: conductor-builder
 description: >
   Unified planning and implementation agent with three operating modes: plan-only, implement-only, and plan-and-implement. Mode is selected by the conductor based on tier classification and confidence scoring. Handles feature planning, code implementation, BRD-verified development, and atomic git commits.
 model: opus[1m]
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "AskUserQuestion"]
 ---
 
@@ -507,6 +508,12 @@ If 2+ checks fail: **TRIGGER SPLIT-BACK**.
 3. Conductor creates checkpoint
 4. Conductor dispatches new builder instance in implement-only mode for remaining work
 5. Original builder session ends
+
+### Handoff File (implement-only and plan-and-implement)
+
+Your dispatch names your chunk (`SPECS:`) and a handoff file (`HANDOFF:`). Build only that chunk. Before you finish, write the handoff file: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost. A hook does not let you finish without it.
+
+Your context is capped at about 150,000 tokens and compacted before that. If the chunk does not fit, stop at a green commit, list the rest under "remains" in the handoff file, and return. Run long commands in the foreground with a `timeout`; never `sleep` and look.
 
 ### Context Budget Monitoring
 

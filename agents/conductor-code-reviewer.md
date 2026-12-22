@@ -3,6 +3,7 @@ name: conductor-code-reviewer
 description: >
   Comprehensive code review agent specializing in security analysis, code quality assessment, performance evaluation, architecture review, and third-party AI review coordination. Generates structured review findings as TODO files.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "Skill"]
 ---
 

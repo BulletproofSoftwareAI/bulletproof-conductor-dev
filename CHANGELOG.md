@@ -2,6 +2,21 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Needs the conductor-kernel release that adds `hooks/scripts/efficiency-guard.sh` (no polling, context cap).
+
+### Added
+
+- **Performance work sized to the requirements (MC-6).** `scripts/scope-guard.py decide` reads the requirements. With a stated performance target the full `conductor-performance` phase runs as before. Without one, the conductor runs `scripts/concurrency-check.py`: 50 clients hit each endpoint alone and then all mixed, and any 5xx, connection error, unexpected status or starved request fails it. A hook refuses the full phase without a target. The check itself is never dropped; `performance_scope` in the state records it.
+- **Small builder chunks with handoff files (MC-2).** A code-writing `conductor-builder` dispatch names at most two specs (`SPECS:`) and a handoff file (`HANDOFF:`), enforced by a hook; the builder cannot finish before the file exists.
+
+### Changed
+
+- All 19 agents set `autoCompactWindow: 150000` (MC-2); models are unchanged.
+- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10 no polling, §5 context cap).
+- **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`).
+
 ## 1.4.0 — 2026-12-21
 
 Requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).

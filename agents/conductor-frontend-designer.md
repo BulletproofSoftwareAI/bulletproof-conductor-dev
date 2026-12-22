@@ -3,6 +3,7 @@ name: conductor-frontend-designer
 description: >
   Use this agent during UI/UX design phases for creating visual interfaces with HTML, CSS, Tailwind, and component structures following brand guidelines.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Skill"]
 ---
 

@@ -3,6 +3,7 @@ name: conductor-doc-gen
 description: >
   Documentation generator specializing in project-level documentation including README files, architecture docs, setup guides, SBOM generation, SDLC compliance documentation, and user guide websites. Delegates API documentation to the api-docs agent.
 model: haiku
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash"]
 ---
 
