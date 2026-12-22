@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import random
+import shlex
 import shutil
 import signal
 import string
@@ -332,7 +333,7 @@ def gitleaks_cases(base):
     clone.git("fetch", "-q", "--depth", "1", "file://" + str(repo.root), "main")
     refused(clone, "gitleaks", "a shallow clone", say(commits=9), " fetch --unshallow")
     repo.git("config", "remote.origin.promisor", "true")
-    refused(repo, "gitleaks", "an error in a partial clone", say(more="9:00PM ERR [git] fatal: unable to read 78\n"), " fetch --refetch --no-filter")
+    refused(repo, "gitleaks", "an error in a partial clone", say(more="9:00PM ERR [git] fatal: unable to read 78\n"), f"run first\n    git -C {shlex.quote(str(repo.root))} fetch --refetch --no-filter\n")
     repo.git("config", "--unset", "remote.origin.promisor")
     real, slow, old = shutil.which("git"), Path(tempfile.mkdtemp(dir=base)) / "git", Path(tempfile.mkdtemp(dir=base)) / "git"
     old.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = version ] && echo "git version 2.30.9" && exit 0; done\nexec {real} "$@"\n')

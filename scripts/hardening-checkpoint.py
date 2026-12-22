@@ -317,9 +317,9 @@ class Store:
         self.files = self.look(state, write=True)
         for path, (kind, _, _) in self.files.items():
             if kind == "other":
-                raise Refused(f"{path} has uncommitted changes and is no ordinary file, so it cannot be stored before the commit hooks run")
+                raise Refused(f"{printable(path)} has uncommitted changes and is no ordinary file, so it cannot be stored before the commit hooks run")
             if when(path) != times[path] or kind == "gone" and "?" in state[path][0]:
-                raise Refused(f"{path} changed while it was being stored before the commit hooks run")
+                raise Refused(f"{printable(path)} changed while it was being stored before the commit hooks run")
         entries = entries_of(self.top, state)
         if "conflict" in entries.values():
             raise Refused("git's index has a merge conflict: finish it first")
@@ -370,7 +370,7 @@ class Store:
         if kind == "link":  # the shell drops line breaks at the end of a target; the object has them
             return "To get it back:" + own_line(f'ln -s -- "$({read})" {target}')
         return "To get it back:" + own_line(f"(umask 077; set -C; {read} > {target})") + (  # set -C: overwrites nothing
-            "\nand then, for its permissions:" + own_line(f"chmod {mode:o} {target}") if mode != 0o600 else "")
+            "\nand then, if that worked, for its permissions:" + own_line(f"chmod {mode:o} {target}") if mode != 0o600 else "")
 
     def differs(self, exempt, new=None):
         """{file: what the operator has to know} of every stored file that is not as it was. new: {file: "mode oid" or None} of a
@@ -393,9 +393,19 @@ class Store:
         return found
 
 
+def printable(text):
+    """A file name in a sentence: a line break in it must not start a line of its own, where a command is expected."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def own_line(command):
     """A command for the operator, on a line that holds nothing else: what is pasted along can change what it does."""
     return f"\n    {command}"
+
+
+def still_there(top, was):
+    """How to get at the version of a file that the operator had staged. was: its entry in the index then."""
+    return ", but git still has it:" + own_line(f"git -C {shlex.quote(top)} cat-file blob {was.split()[1]}") if was and was != "conflict" else " (its removal)" if not was else ""
 
 
 def made_by(top, store, new):
@@ -418,7 +428,11 @@ def finish(top, store, lines, new):
     if late and "indexed" not in {line[2] for line in lines}:
         answer = git(top, "update-index", "-z", "--index-info", stdin=index_lines(top, late, len(new)))
         good = answer.returncode == 0
-        text += (" git's index now has it, too, for " if good else f" git's index shows it as undone and could not be updated ({words(answer)}), so the next commit would undo it, for ") + shlex.join(late) + ("" if good else ". The next start tries again until you have used --seen; after that, stage these files again before you commit")
+        text += (" git's index now has it, too, for " if good else f" git's index shows it as undone and could not be updated ({words(answer)}), so the next commit would undo it, for ") + printable(shlex.join(late)) + ("" if good else ". The next start tries again until you have used --seen; after that, stage these files again before you commit")
+    before = committed(top, new + "^") if git(top, "rev-parse", "-q", "--verify", new + "^").returncode == 0 else {}
+    for path, entry in made.items():
+        if store.staged[path] not in (before.get(path), entry):
+            text += f"\nBefore this checkpoint you had staged another version of {printable(path)}; the repaired one takes its place{still_there(top, store.staged[path])}"
     return text, made, good
 
 
@@ -442,11 +456,11 @@ def stopped(top, folder, root, log, exempt, only=None):
                     log.add("indexed", saved, new)
             elif new and "indexed" not in {line[2] for line in lines}:
                 files = shlex.join(os.path.relpath(path, top) for path in made_by(top, store, new))  # no command: what is right depends on what that worktree looks like then
-                text.append(f"It was making the commit {new}" + f", which repairs {files}" * bool(files) + ". If that worktree comes back and its git log has this commit, check there "
+                text.append(f"It was making the commit {new}" + f", which repairs {printable(files)}" * bool(files) + ". If that worktree comes back and its git log has this commit, check there "
                             "before the next one that what is staged does not undo it.")
             text.append("A commit hook of it can still be running and change files later." if store.hooks else "There was no commit hook.")
             shown = store.differs(exempt, made) if own else {}
-            text.append("Not as stored:" if shown else "At the moment nothing differs from what is stored. Stored are:" if own else "Stored are:")
+            text.append("Not as stored:" if shown else "At the moment nothing differs from what is stored. Stored are:" if own else "Stored are, with their paths as they would be in this worktree:")
             gone = store.missing({oid for _, _, oid in store.files.values()} - {""})
             shown = shown or {path: store.back(path, gone) for path, (_, _, oid) in store.files.items() if oid}
             room = NAMED
@@ -455,7 +469,7 @@ def stopped(top, folder, root, log, exempt, only=None):
                 if room < 0 and number and not only:
                     text.append(f"  and {len(shown) - number} more:" + own_line(f"git -C {shlex.quote(top)} cat-file commit {saved}"))
                     break
-                text.append(f"  {path}: {line}")
+                text.append(f"  {printable(path)}: {line}")
         if not only:
             text.append("No checkpoint starts here before the operator has looked. This is for the operator, never for an agent: when no hook of it is running any more and you have what you need, run"
                         + own_line(f"python3 {shlex.quote(os.path.abspath(__file__))} {shlex.quote(root)} --seen {saved}") + "\nIt shows this once more and removes nothing.")
@@ -620,7 +634,7 @@ class Commit:
         for path, entry in wanted.items():
             was = staged.get(path)
             other = was not in (head.get(path), entry)
-            still = (", but git still has it:" + own_line(f"git -C {shlex.quote(self.top)} cat-file blob {was.split()[1]}") if was and was != "conflict" else " (its removal)" if not was else "") if other else ""
+            still = still_there(self.top, was) if other else ""
             if answer.returncode != 0:
                 out[path] = f"it is committed, but git's index could not be updated and shows it as undone ({words(answer)}): stage this file again before the next commit, which would undo the repair otherwise" + (
                     f". You had staged another version of it, which is then no longer staged{still}" if other else "")
@@ -719,7 +733,7 @@ def shorter(whole, folder):
         rest = "this file has the whole result"
     except OSError as why:
         rest = f"the whole result could not be written here ({why.strerror})"
-    first = lambda entry: "To get it back: " not in entry.get("note", "") and "It was: " not in entry.get("note", "")
+    first = lambda entry: "To get it back:" not in entry.get("note", "") and "It was:" not in entry.get("note", "")
     short = {**whole, "failed": [], "notes": [], "mixed": [], "ignored": []}
     for kind in ("failed", "notes", "mixed", "ignored"):  # what was the operator's comes first
         entries = sorted(whole[kind], key=first) if kind == "notes" else whole[kind]
@@ -837,7 +851,7 @@ def main():
     mixed, notes, done, saved = [], [], False, None
     if fixes:
         mixed = [path for path in fixes if path in before]
-        shown = sorted("".join(c if c.isprintable() else "?" for c in os.path.relpath(path, top)) for path in mixed)
+        shown = sorted(printable(os.path.relpath(path, top)) for path in mixed)
         lines = ["", "These files also contain your own changes from before:", *("- " + (n if len(n) < 90 else "..." + n[-86:]) for n in shown)] if mixed else []
         out, notes, done, saved = commit_fixes(top, folder, log, fixes, "\n".join([sys.argv[2], *lines]), exempt, before)
         for path, reason in out.items():

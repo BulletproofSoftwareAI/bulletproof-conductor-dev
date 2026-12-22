@@ -531,7 +531,7 @@ def git_line(root: Path, args: str) -> str:
 
 def tidy(text: str) -> str:
     """`text` without the punctuation that a sentence leaves around a command's own line."""
-    return re.sub(r"(\n    [^\n]+\n)[;,.) ]+", r"\1", text).rstrip()
+    return re.sub(r"(\n    [^\n]+\n)(?:[;,.)]+(?=\s|$))? *", r"\1", text).rstrip()
 
 
 def git_out(root: Path, *args: str) -> str | None:
@@ -612,7 +612,8 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
 
 
 def shown(paths: list[str]) -> str:
-    return ", ".join(paths[:10]) + (f" (+{len(paths) - 10} more)" if len(paths) > 10 else "")
+    # A line break in a name must not start a line of its own, where a command is expected.
+    return ", ".join(printable(p) for p in paths[:10]) + (f" (+{len(paths) - 10} more)" if len(paths) > 10 else "")
 
 
 class Gate:
@@ -711,7 +712,7 @@ class Gate:
         hidden = [e[2:] for e in flags.split("\0") if len(e) > 2 and (e[0].islower() or e[0] == "S")]
         if hidden:
             self.miss("clean_tree", f"index entries flagged skip-worktree or assume-unchanged hide local edits from "
-                                    f"git status: {shown(hidden)}; clear the flags and commit or drop the edits:"
+                                    f"git status: {shown(hidden)}; commit or drop the edits after clearing the flags:"
                                     + git_line(self.root, "update-index --no-skip-worktree --no-assume-unchanged <file>"))
         if not self.check_local_git():
             return False
@@ -1652,7 +1653,7 @@ class Gate:
             if unlocked:
                 return [f"yarn installed {len(unlocked)} package version(s) that yarn.lock does not pin: "
                         f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
-                        "does not check workspaces' package.json against the lock); commit yarn.lock after" + own_line("yarn install")]
+                        "does not check workspaces' package.json against the lock); commit yarn.lock after this in the project's folder:" + own_line("yarn install")]
             moved = self._yarn_resolved_drift(modules)
             if moved:
                 return [moved]
@@ -1986,7 +1987,7 @@ class Gate:
             return None
         return (f"yarn installed {len(moved)} dependency source(s) that yarn.lock does not name: "
                 f"{', '.join(moved[:5])}{' ...' if len(moved) > 5 else ''} (Yarn 1's --frozen-lockfile does not check "
-                "workspaces' package.json against the lock); commit yarn.lock after" + own_line("yarn install"))
+                "workspaces' package.json against the lock); commit yarn.lock after this in the project's folder:" + own_line("yarn install"))
 
     def _run_configured(self) -> dict[str, Any]:
         assert self.out is not None
@@ -2322,6 +2323,7 @@ class Gate:
             self.byproducts.append(side)
         # Each of these scanners exits 0 after giving up on a file, so its output has to prove a complete scan.
         why = None
+        advice = ""  # not part of `why`, of which only printable characters are shown
         try:
             report, tracked = read_json(sarif), sorted(self.materialised)
             if not report["runs"] or not all(isinstance(r["results"], list) for r in report["runs"]):
@@ -2338,7 +2340,7 @@ class Gate:
             else:
                 why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout, opts))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
-                    why += "; in a partial clone, run first" + git_line(self.root, "fetch --refetch --no-filter")
+                    advice = ". In a partial clone, run first" + git_line(self.root, "fetch --refetch --no-filter")
                 if why:
                     why += f" (gitleaks {run([exe, 'version'], own, timeout=60, project=True)[1].strip()[:40]})"
         except OSError as exc:
@@ -2347,7 +2349,7 @@ class Gate:
         except (AttributeError, LookupError, TypeError, ValueError, SyntaxError, RecursionError) as exc:
             why = f"its output does not have the expected form ({type(exc).__name__})"
         if why:
-            return {"ran": False, **notes, "reason": f"its output does not prove a complete scan: {printable(why)}; log {rel(self.root, log)}"}
+            return {"ran": False, **notes, "reason": f"its output does not prove a complete scan: {printable(why)}; log {rel(self.root, log)}{advice}"}
         return {"ran": True, "category": cat, "report": rel(self.root, sarif), "log": rel(self.root, log),
                 "json": rel(self.root, side) if side.is_file() else None,
                 **notes, "findings": summary}

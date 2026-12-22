@@ -5,6 +5,7 @@ Started by tests/test-hardening-loop.sh. Every case makes its own repository; al
 CONDUCTOR_TEST_REAL_HOOK_TOOLS=1 the real pre-commit and lint-staged run as well, when they are installed.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -178,7 +179,7 @@ class Repo:
 
     def back(self, name, text):
         """Whether the commands in `text`, each pasted alone, give this file back as it was. They overwrite nothing."""
-        command = re.search(r"To get it back:\n    (.*)(?:\nand then, for its permissions:\n    (.*))?", text)
+        command = re.search(r"To get it back:\n    (.*)(?:\nand then, if that worked, for its permissions:\n    (.*))?", text)
         if not command:
             return False
         was, here = self.before[name], self.work()
@@ -212,7 +213,7 @@ class Repo:
         """The next start is refused: it names the checkpoint, and each of these files with a command that gives it back. It gives
         no command that deletes, and says how the operator goes on."""
         said, saved = answer.stderr, next((line[3] for line in reversed(self.lines()) if line[2] == "started"), "none")
-        told = {name: said.partition(f"\n  {self.path(name)}: ")[2] for name in names}
+        told = {name: said.partition(f"\n  {self.path(name)}: ")[2] for name in names}  # a name that is printed as it is
         return answer.returncode == 2 and saved in said and ("can still be running" in said) == hooks and f"--seen {saved}" in said and "never for an agent" in said \
             and not re.search(self.DELETES, said) and all(self.back(name, text) for name, text in told.items())
 
@@ -606,6 +607,25 @@ def stopped_anywhere():
             answer = r.note()
             rec("stopped after its commit, and what was stored is gone: it says so, names the commit and what to check", answer.returncode == 2 and "is gone: git has cleaned it up" in answer.stderr
                 and f"It was about to make the commit {new}" in answer.stderr and "what is staged does not undo it" in answer.stderr and new in r.git("log", "--format=%H"), answer)
+
+    r = Repo()
+    write(r.path("a.py"), "another staged version\n")
+    r.git("add", "a.py")
+    r.note()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    first, second = r.note(), r.note()
+    rec("stopped after its commit, with another staged version of the repaired file: each refusal names that version, and the command gives it",
+        all("you had staged another version of" in x.stderr and r.prints(x.stderr.partition("still has it:\n    ")[2].split("\n")[0], "another staged version\n") for x in (first, second)), (first, second))
+
+    r = Repo()
+    write(r.path("x\n    echo made up"), "mine\n")
+    r.note()
+    r.hook("pre-commit", "kill -9 $PPID; sleep 1")
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after fsync 2"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    said = r.note().stderr
+    rec("a line break in a file's name starts no line of its own", "x?    echo made up: To get it back:" in said and "\n    echo" not in said, said)
 
     # So many files that the refusal does not name them all.
     r = Repo()
@@ -1011,6 +1031,17 @@ def nothing_is_lost():
     r.run("a.py")
     os.unlink(r.path(".git/index.lock"))
     r.git("add", "a.py")
+    long = Repo()
+    long.hook("pre-commit", "i=0; while [ $i -lt 150 ]; do echo x > \"made by a hook $i.py\"; i=$((i+1)); done; echo hook >> edited.py")
+    long.run("a.py")
+    rec("a long result is cut, and what was the operator's is still in it", any("more under notes" in note for note in long.notes.values()) and long.back("edited.py", long.notes.get("edited.py", "")), sorted(long.notes)[:5])
+    spec = importlib.util.spec_from_file_location("the_script", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    whole = {"failed": [], "mixed": [], "ignored": [], "notes": [{"file": f"made {i}", "note": "x" * 80} for i in range(400)]
+             + [{"file": "mine", "note": "To get it back:\n    made up"}, {"file": "mine, staged", "note": "It was:\n    made up"}]}
+    rec("a long result, and the operator's files come last in it: they are printed, others are left out",
+        {"mine", "mine, staged"} <= {n["file"] for n in module.shorter(whole, TMP)["notes"]} and len(module.shorter(whole, TMP)["notes"]) < 400)
     other = Repo()
     write(other.path("a.py"), "another staged version\n")
     other.git("add", "a.py")

@@ -1148,6 +1148,11 @@ def main() -> int:
         (p / ".conductor-cache").mkdir()
         (p / ".conductor-cache" / "round-findings.json.py").write_text("")
         expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
+        p = make_project(env, "linebreak")
+        (p / "x\n    echo made up").write_text("")
+        rc, res = gate(env, p)
+        said = "\n".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("a line break in a file's name starts no line of its own", rc == 1 and "x?    echo made up" in said and "\n    echo" not in said, said)
 
         # The command of agents/conductor.md that records a round, with a stand-in for the kernel's script that ends with `code`.
         text = (ROOT / "agents" / "conductor.md").read_text(encoding="utf-8")
