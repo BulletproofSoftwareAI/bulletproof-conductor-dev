@@ -6,6 +6,12 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
 
+### Added
+
+- `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
+  with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
+  `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`.
+
 ### Changed
 
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
