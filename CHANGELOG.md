@@ -12,6 +12,18 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
 
+## 1.4.1 — 2026-12-22
+
+Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
+
+### Fixed
+
+- **The release candidate gate counts a scan only when its output proves that it is complete.** This holds for `semgrep`, `gitleaks`, `trivy` and Code Hardener's scanners; files that were only partly read and dependency files that were not checked are listed in the report and the tag message. README "Release Candidate Gate (on by default)" has the rules and the known limits. Newly refused: a shallow or partial clone, git before 2.31, a dependency file that is not in its format (JSON, XML, and TOML with Python 3.11 or later), a secret that only a merge commit adds, and a `semgrep` rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file.
+
+### Changed
+
+- **Version 1.4.0 -> 1.4.1** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
 ## 1.4.0 — 2026-12-21
 
 Requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).

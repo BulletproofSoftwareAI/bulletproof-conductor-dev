@@ -306,6 +306,48 @@ jobs:
       # checks the state patch against the schema. Pinned releases, all older than 14 days.
       - name: Install pytest, coverage and jsonschema
         run: pip install --quiet pytest==8.3.5 coverage==7.6.12 jsonschema==4.23.0
+      # The three scanners themselves, for the cases that run them: pinned releases, checked against their SHA-256.
+      # semgrep starts pysemgrep from PATH, so both are linked; the rest of its environment stays off PATH.
+      - name: Install semgrep 1.187.0, gitleaks 8.30.1 and trivy 0.77.0
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              gitleaks=linux_x64;   gsum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              trivy=Linux-64bit;    tsum=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
+            aarch64|arm64)
+              gitleaks=linux_arm64; gsum=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+              trivy=Linux-ARM64;    tsum=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
+            *) echo "::error::no pinned scanner builds for $(uname -m)"; exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_${gitleaks}.tar.gz"
+          curl -sSfL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_${trivy}.tar.gz"
+          printf '%s  %s\n' "$gsum" gitleaks.tar.gz "$tsum" trivy.tar.gz | sha256sum -c -
+          mkdir -p scanners
+          tar -xzf gitleaks.tar.gz -C scanners gitleaks
+          tar -xzf trivy.tar.gz -C scanners trivy
+          python3 -m venv semgrep
+          semgrep/bin/pip install --quiet --require-hashes --only-binary=:all: -r "$GITHUB_WORKSPACE/tests/semgrep-requirements.txt"
+          ln -s ../semgrep/bin/semgrep ../semgrep/bin/pysemgrep scanners/
+          echo "$RUNNER_TEMP/scanners" >> "$GITHUB_PATH"
+      # trivy's database changes daily: one download a day, shared through the cache. No case depends on what is in it.
+      - name: Day of the trivy database
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.day.outputs.day }}
+          restore-keys: trivy-db-
+      - name: Load the trivy database
+        run: |
+          for _ in 1 2 3; do trivy fs --download-db-only --cache-dir ~/.cache/trivy && exit 0; sleep 20; done
+          echo "::error::the trivy database could not be loaded, so the trivy cases cannot run"; exit 1
+      - name: A local scan counts only when its output proves it is complete, with the real scanners
+        env:
+          CONDUCTOR_TEST_REAL_SCANNERS: '1'
+        run: python3 tests/test-scan-proof.py
       - name: Fixture projects are tagged when complete and refused, by item, when not
         run: python3 tests/test-rc-gate.py
 
