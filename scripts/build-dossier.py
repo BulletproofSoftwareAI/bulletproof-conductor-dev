@@ -127,6 +127,19 @@ def reduced_junit(raw: bytes) -> bytes | None:
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def without_people(raw: bytes) -> bytes:
+    """A gitleaks SARIF report as the proof needs it (rule, file, line, commit), without the commit's author, mail
+    address, date and message: a dossier is handed to other people."""
+    report = parsed(raw)
+    for run in report.get("runs") or []:
+        for result in as_dict(run).get("results") or []:
+            marks = as_dict(as_dict(result).get("partialFingerprints"))
+            as_dict(result)["partialFingerprints"] = {k: v for k, v in marks.items() if k == "commitSha"}
+    if not report:
+        raise Unreadable("is not a JSON object")
+    return (json.dumps(report, indent=1) + "\n").encode()
+
+
 class Run:
     def __init__(self, root: Path, work: Path):
         self.root, self.work = root, work
@@ -238,7 +251,8 @@ class Run:
                 self.gap("scan", f"{kind}: no scan of the release was recorded", "/conduct rc")
             else:
                 try:
-                    self.add("--scan", f"{tool}.sarif", self.evidence(self.release / "scans" / f"{tool}.sarif"))
+                    raw = self.evidence(self.release / "scans" / f"{tool}.sarif")
+                    self.add("--scan", f"{tool}.sarif", without_people(raw) if tool == "gitleaks" else raw)
                 except Unreadable as exc:
                     self.gap("scan", f"{kind}: {tool}'s report {exc}", "/conduct rc")
 
@@ -365,8 +379,8 @@ def build(run: Run, keys: tuple[str, str] | None) -> Path | None:
         run.gap("bpc", "bpc is not installed (not on PATH, or BPC_BIN is not an executable file), so no dossier can be "
                        "built", GET_BPC)
         return None
-    if "--check-record" not in call(bpc, "dossier", "build", "--help")[1]:
-        run.gap("bpc", "this bpc is too old for the build dossier (`bpc dossier build` has no --check-record)", GET_BPC)
+    if "--fingerprint" not in call(bpc, "dossier", "build", "--help")[1]:
+        run.gap("bpc", "this bpc is too old for the build dossier (`bpc dossier build` has no --fingerprint)", GET_BPC)
         return None
     if not run.proof:
         return None
@@ -378,12 +392,13 @@ def build(run: Run, keys: tuple[str, str] | None) -> Path | None:
     with tempfile.TemporaryDirectory(prefix=".draft-", dir=out_root) as tmp:
         draft = Path(tmp) / "dossier"
         rc, out = call(bpc, "dossier", "build", "--path", str(run.root), "--out", str(draft), "--commit", run.commit,
+                       *(["--fingerprint", run.fingerprint] if run.fingerprint else []),
                        *(["--key", keys[0]] if keys else ["--unsigned"]), *run.args)
         if rc != 0:
             run.gap("bpc", f"bpc dossier build refused: {' '.join(out.split())[:600]}")
             return None
         rc, out = call(bpc, "dossier", "verify", str(draft), *([f"--anchor={keys[1]}"] if keys else ["--unsigned"]))
-        if rc != 0:
+        if rc != (0 if keys else 3):  # 3: consistent, but unsigned
             run.gap("verification", f"the dossier did not verify and was not kept: {' '.join(out.split())[:600]}")
             return None
         n = 1

@@ -151,8 +151,9 @@ check(text.splitlines()[0] == "1 of 3 requirements proven", "the first line of t
 victim = TMP / "tampered"
 shutil.copytree(p / doc["dossier"], victim)
 md = victim / "dossier.md"
-md.write_text(md.read_text().replace("No passing test |", "Proven |", 1))
-check(sh(TMP, BPC, "dossier", "verify", str(victim), "--anchor", PUB).returncode == 1, "a tampered dossier is refused")
+before = md.read_text()
+md.write_text(before.replace("| Not proven |", "| Proven |", 1))
+check(md.read_text() != before and sh(TMP, BPC, "dossier", "verify", str(victim), "--anchor", PUB).returncode == 1, "a tampered dossier is refused")
 
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
 p = project("unsigned")
@@ -304,6 +305,17 @@ p = project("byhand", junit=None)
 put(TMP / "hand.xml", JUNIT)
 rc, doc = build(p, "--run", str(TMP / "hand.xml"), env=SIGN)
 check(doc["status"] == "built" and gap(doc, "test_results", "hand.xml", "by hand"), "a file given by hand is used and named as such", doc)
+p = project("people")
+put(p / RC / "scans/gitleaks.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [{
+    "ruleId": "generic-api-key", "message": {"text": "found in a.py"}, "locations": [{"physicalLocation": {
+        "artifactLocation": {"uri": "a.py"}, "region": {"startLine": 3, "snippet": {"text": "REDACTED"}}}}],
+    "partialFingerprints": {"commitSha": "c" * 40, "author": "Ann Example", "email": "ann@example.invalid",
+                            "date": "2026-12-01", "commitMessage": "Ann's message"}}]}]})
+rc, doc = build(p, env=SIGN)
+text = everything(p, doc)
+check("Ann" not in text and "ann@" not in text and "2026-12-01" not in text, "no commit author, address or message in the dossier")
+check("c" * 40 in text and "generic-api-key" in text and [s["findings"] for s in model(p, doc)["scans"]][1] == 1,
+      "the finding itself stays: rule, file, line, commit")
 p = project("doctype", junit='<!DOCTYPE x [<!ENTITY a "b">]><testsuites/>')
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "test_results", "pytest.xml"), "a result file with a DOCTYPE is not read", doc)

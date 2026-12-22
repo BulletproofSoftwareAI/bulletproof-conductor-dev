@@ -17,7 +17,7 @@ listed as missing.
 
 | Need | How | Without it |
 |---|---|---|
-| `bpc` with `bpc dossier build --check-record` | the bulletproof-compliance plugin, or `BPC_BIN` | no dossier; it says how to get it |
+| `bpc` with `bpc dossier build --fingerprint` | the bulletproof-compliance plugin, or `BPC_BIN` | no dossier; it says how to get it |
 | A result per test | any JUnit XML file in the release gate's evidence folder, or a green design run (`record-run.py design --green`), or `--run FILE` | no dossier |
 | A signing key | `bpc dossier keygen FILE` outside the project, then `BPC_DOSSIER_KEY=FILE` and `BPC_DOSSIER_PUBLIC_KEY=<the public key it prints>` | a dossier marked UNSIGNED; the script never makes a key |
 | `CONDUCTOR_KERNEL_ROOT` | the installed conductor-kernel | recorded checks and design rules are left out, each by name |
@@ -29,7 +29,9 @@ listed as missing.
   matched when the runner writes the file's path as the JUnit `classname`, as vitest does;
 - or a design rule names both the requirement and the test.
 
-A requirement is proven when at least one such test passed, none failed, and every listed file had a test that ran.
+A requirement is proven when every such test passed on the released commit, and every listed file had a test that
+ran. That a test names a requirement is the builder's claim: the dossier does not show that the test really checks what
+the requirement asks.
 
 ## What ties it to the release
 
@@ -45,8 +47,9 @@ happened as recorded: whoever holds the key vouches for that.
 
 Log text. A JUnit file is reduced to test names and outcomes, and a check or rule is cited by its record, which
 gives the SHA-256 of its output. Code Hardener's reports are not copied, because they can quote code and secrets.
-Scan reports are copied as the gate wrote them (gitleaks runs with `--redact`; semgrep's report can quote source
-lines), so look at them before you share the folder.
+gitleaks' report (run with `--redact`) keeps the rule, file, line and commit of a finding, not the commit's author,
+mail address, date or message. The other scan reports are copied as the gate wrote them, and semgrep's can quote
+source lines, so look at it before you share the folder.
 
 ## Where it goes
 
