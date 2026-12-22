@@ -27,7 +27,7 @@ Subcommands
         without an `--unattended` / `--interactive` word anywhere in the arguments (removed
         before matching, as commands/conduct.md does): a passing PRD (including one whose only
         gap is Section 3.6, in either mode) adds its check result to the context; a failing or
-        refused one blocks the prompt (exit 2) so no model turn and no Phase 0 runs. Every other prompt passes through. The run mode comes from
+        refused one blocks the prompt (a JSON block decision, exit 0) so no model turn and no Phase 0 runs. Every other prompt passes through. The run mode comes from
         scripts/run-mode.sh, given the flag word when one was typed (both typed: interactive);
         if it cannot run, the mode is interactive.
   sections [--json]
@@ -600,38 +600,45 @@ def parse_prd_prompt(prompt: str):
     return next(g for g in tm.groups() if g is not None)
 
 
-def hook_main() -> int:
-    try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw or "{}")
-    except ValueError:
-        if "--prd" in raw.lower():  # cannot tell whether this is a --prd intake: refuse, never pass unchecked
-            sys.stderr.write("PRD-USAGE the hook input could not be read; run the command again\n")
-            return 2
-        return 0
-    prompt = payload.get("prompt") if isinstance(payload, dict) else None
-    if not isinstance(prompt, str):
-        return 0
+def _hook_check(payload, prompt: str):
+    """Return (context, refusal) for a prompt; both are empty when it is not a --prd intake."""
     prompt, flag = split_mode_flag(prompt)
     path_arg = parse_prd_prompt(prompt)
     if path_arg is None:
-        return 0
+        return "", ""
     if not path_arg:
-        sys.stderr.write("PRD-USAGE --prd must come right after `new` and name a path: "
-                         "use /conductor-dev:conduct new --prd <path> [description]\n")
-        return 2
+        return "", ("PRD-USAGE --prd must come right after `new` and name a path: "
+                    "use /conductor-dev:conduct new --prd <path> [description]")
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
+    code, res = run_check(path_arg, cwd, load_sections(), detect_mode(flag))
+    text = format_text(res)
+    if code != EXIT_PASS:
+        return "", text
+    return text + "\nprd_intake=" + json.dumps(_state_block(res), sort_keys=True), ""
+
+
+def hook_main() -> int:
+    """Refuse with a JSON block decision and exit 0. Exit 2 is no refusal: a headless Claude Code
+    (seen in 2.1.355) reports it as a hook error and goes on with the prompt."""
+    context = refusal = ""
+    prompt = None
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     try:
-        doc = load_sections()
-        code, res = run_check(path_arg, cwd, doc, detect_mode(flag))
+        payload = json.loads(raw or "{}")
+        prompt = payload.get("prompt") if isinstance(payload, dict) else None
+        if isinstance(prompt, str):
+            context, refusal = _hook_check(payload, prompt)
+            context.encode(sys.stdout.encoding or "utf-8")  # an unprintable result is an error too
     except Exception as exc:  # a --prd intake never proceeds on a check that did not run
-        sys.stderr.write(f"PRD-INTERNAL-ERROR the PRD check could not run: {exc}\n")
-        return 2
-    if code == EXIT_PASS:
-        sys.stdout.write(format_text(res) + "\nprd_intake=" + json.dumps(_state_block(res), sort_keys=True) + "\n")
-        return 0
-    sys.stderr.write(format_text(res) + "\n")
-    return 2
+        if prompt is None and "--prd" in raw.lower():  # cannot tell whether this is a --prd intake: refuse, never pass unchecked
+            refusal = "PRD-USAGE the hook input could not be read; run the command again"
+        elif prompt and _CONDUCT_CMD.match(prompt):
+            refusal = f"PRD-INTERNAL-ERROR the PRD check could not run: {exc}"
+    if refusal:
+        print(json.dumps({"decision": "block", "reason": refusal}))
+    elif context:
+        print(context)
+    return 0
 
 
 def _state_block(res):

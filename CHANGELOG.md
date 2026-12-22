@@ -86,6 +86,7 @@ Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a
 
 ### Fixed
 
+- **A refused PRD now stops a headless run too.** `scripts/prd-intake.py hook` refused with exit 2, and in a headless session (`claude -p`, Claude Code 2.1.355) the prompt went on without the refusal in the model's context; only the conductor's own check was left. It now prints a JSON block decision with the same `PRD-*` lines and exits 0, and no model turn runs. An error in the hook blocks a `/conduct` prompt with `PRD-INTERNAL-ERROR` and leaves every other prompt alone; before, an error in reading the prompt, and input that is not UTF-8, passed unchecked.
 - **A hook whose script is gone says so.** When a plugin update removes the running version in the middle of a session, its hook lines still run. Every line in `hooks/hooks.json` now looks for its script first. If it is gone, the help hooks (`session-start.sh`, `ask-guard.sh`, `change-tracker.sh`) do nothing, and the gates (`prd-intake.py`, `post-state-write.sh`) say `NOT CHECKED` with the script's name and ask for a restart of Claude Code; before, a headless session said nothing. **Limit:** they cannot block without their script, so that gate is not enforced until the restart. `tests/test-hook-missing-script.py` (new CI step) runs every line with its script missing.
 
 ## 1.4.0 — 2026-12-21

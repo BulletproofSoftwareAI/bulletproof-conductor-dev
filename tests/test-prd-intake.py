@@ -13,7 +13,7 @@ THE FIX UNDER TEST.
      symlinks that leave the project, missing, empty, binary, PDF/Word and FIFO inputs are refused
      without reading them.
   3. A UserPromptSubmit hook runs the same check on `/conductor-dev:conduct new --prd <path>` and
-     blocks the prompt (exit 2) on failure; other prompts pass through untouched. A missing or
+     blocks the prompt (a JSON block decision, exit 0) on failure; other prompts pass through untouched. A missing or
      empty Section 3.6 is a warning in both run modes, never a failure: unattended lists it to
      derive, interactive lists it to ask the operator.
   4. The section list matches the kernel template (when a kernel checkout is available), the
@@ -88,9 +88,17 @@ def run(args, cwd, stdin=None, timeout=20, env=None):
     return p.returncode, p.stdout, p.stderr
 
 
+def verdict(code, out, err):
+    """The hook's answer: ("blocked", "", reason) for a JSON block decision, else what the process gave.
+    Exit 2 is not a block here: a headless Claude Code (seen in 2.1.355) goes on with the prompt."""
+    if code == 0 and err == "" and out.startswith('{"decision": "block"'):
+        return "blocked", "", json.loads(out)["reason"]
+    return code, out, err
+
+
 def hook(prompt, cwd, run_cwd=None, env=None):
     payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": str(cwd)})
-    return run(["hook"], run_cwd or cwd, stdin=payload, env=env)
+    return verdict(*run(["hook"], run_cwd or cwd, stdin=payload, env=env))
 
 
 sections_doc = json.loads(SECTIONS.read_text())
@@ -248,8 +256,14 @@ try:
     # ------------------------------------------------------------ crafted inputs stay fast
     # The hook has a 15-second budget. Each of these took 7-50 s (or never finished) with the
     # first, backtracking parser; each must now finish well inside the budget.
-    import time
+    # Processor time, not clock time: a busy machine must not fail this.
+    import resource
     budget = 5.0
+
+    def cpu():
+        use = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return use.ru_utime + use.ru_stime
+
     near_cap = "## Document Control\n" + "### 1.2 Foo <!-- x -->\n" * (pi.MAX_LINES - 10)
     slow_inputs = {
         f"{pi.MAX_LINES - 9} lines, nearly all numbered headings with comments": near_cap,
@@ -268,12 +282,12 @@ try:
     for name, text in slow_inputs.items():
         f = proj / "slow.md"
         f.write_text(text)
-        t0 = time.monotonic()
+        t0 = cpu()
         code, out, err = hook("/conductor-dev:conduct new --prd slow.md", proj)
-        took = time.monotonic() - t0
+        took = cpu() - t0
         # PRD-CHECK FAIL proves the input was parsed, not refused early by a size limit.
-        rec(f"crafted input parsed in under {budget:.0f} s and blocked: {name}",
-            took < budget and code == 2 and "PRD-CHECK FAIL" in err, f"took {took:.1f} s rc={code} {err[-160:]}")
+        rec(f"crafted input parsed in under {budget:.0f} s of processor time and blocked: {name}",
+            took < budget and code == "blocked" and "PRD-CHECK FAIL" in err, f"took {took:.1f} s rc={code} {err[-160:]}")
 
     # ------------------------------------------------------------ refused inputs
     def refused(name, args, want_code, cwd=proj, absent=None):
@@ -362,18 +376,18 @@ try:
         block.get("path") == "PRD.md" and len(block.get("sha256", "")) == 64 and block.get("template_id") == "prd/v1"
         and block.get("result") == "pass", repr(block))
     code, out, err = hook("/conductor-dev:conduct new --prd partial.md Build the notes API", proj)
-    rec("hook: an incomplete PRD blocks the prompt (exit 2) and names each missing section other than 3.6",
-        code == 2 and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
+    rec("hook: an incomplete PRD blocks the prompt and names each missing section other than 3.6",
+        code == "blocked" and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
         and "PRD-INTENT-MISSING 3.6.2" in err and out == "", f"rc={code} {err[:300]}")
     code, out, err = hook("/conduct new --prd ../outside/PRD.md", proj)
-    rec("hook: traversal through the short /conduct name is blocked", code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err)
+    rec("hook: traversal through the short /conduct name is blocked", code == "blocked" and "PRD-OUTSIDE-PROJECT" in err and S not in err)
     code, out, err = hook("/conductor-dev:conduct new --prd nope.md", proj)
-    rec("hook: a missing file blocks the prompt", code == 2 and "PRD-NOT-FOUND" in err)
+    rec("hook: a missing file blocks the prompt", code == "blocked" and "PRD-NOT-FOUND" in err)
     for prompt in ("/conduct new --prd\nnope.md", "/conduct new\n--prd nope.md", "/conductor-dev:conduct\tnew \n --prd=nope.md"):
         code, out, err = hook(prompt, proj)
-        rec(f"hook: a line break inside the command does not slip past: {prompt!r}", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err}")
+        rec(f"hook: a line break inside the command does not slip past: {prompt!r}", code == "blocked" and "PRD-NOT-FOUND" in err, f"{code} {err}")
     code, out, err = hook("/conductor-dev:conduct new --prd", proj)
-    rec("hook: --prd with no path blocks with PRD-USAGE", code == 2 and "PRD-USAGE" in err, err)
+    rec("hook: --prd with no path blocks with PRD-USAGE", code == "blocked" and "PRD-USAGE" in err, err)
     shutil.copy(proj / "PRD.md", proj / "my prd.md")
     code, out, err = hook('/conductor-dev:conduct new --prd "my prd.md" go', proj)
     rec("hook: a quoted path with a space is read whole", code == 0 and "PRD-CHECK PASS my prd.md" in out, f"{code} {err}")
@@ -384,21 +398,37 @@ try:
     for prompt in ("/conductor-dev:conduct new Build it --prd PRD.md", "/conductor-dev:conduct new Build a tool with a --prd flag"):
         code, out, err = hook(prompt, proj)
         rec(f"hook: --prd anywhere but right after new is refused (PRD-USAGE), never started unchecked: {prompt!r}",
-            code == 2 and "PRD-USAGE" in err, f"{code} {err}")
+            code == "blocked" and "PRD-USAGE" in err, f"{code} {err}")
     code, out, err = hook("/conduct new --prdx PRD.md", proj)
-    rec("hook: --prdx is refused (PRD-USAGE), not passed through", code == 2 and "PRD-USAGE" in err, f"{code} {err}")
+    rec("hook: --prdx is refused (PRD-USAGE), not passed through", code == "blocked" and "PRD-USAGE" in err, f"{code} {err}")
     code, out, err = hook("/conduct new --prd nope.md " + "x" * 1_100_000, proj)
-    rec("hook: a --prd prompt over 1 MiB is still checked", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err[:200]}")
+    rec("hook: a --prd prompt over 1 MiB is still checked", code == "blocked" and "PRD-NOT-FOUND" in err, f"{code} {err[:200]}")
     p2 = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input='{"prompt": "/conduct new --prd x.md', capture_output=True, text=True)
-    rec("hook: unreadable hook input that mentions --prd is refused, not passed", p2.returncode == 2 and "PRD-USAGE" in p2.stderr)
+    rec("hook: unreadable hook input that mentions --prd is refused, not passed", verdict(p2.returncode, p2.stdout, p2.stderr)[0] == "blocked" and "PRD-USAGE" in p2.stdout)
     code, out, err = hook("/conduct NEW --PRD nope.md", proj)
-    rec("hook: upper-case NEW --PRD is still checked", code == 2 and "PRD-NOT-FOUND" in err, f"{code} {err}")
+    rec("hook: upper-case NEW --PRD is still checked", code == "blocked" and "PRD-NOT-FOUND" in err, f"{code} {err}")
     for prompt in ("/conductor-dev:conduct new Build a notes API",
                    "/conductor-dev:conduct resume", "please read --prd nope.md", "/other:conduct new --prd nope.md", ""):
         code, out, err = hook(prompt, proj)
         rec(f"hook: passes through untouched: {prompt!r}", code == 0 and out == "" and err == "", f"{code} {out}{err}")
     p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input="not json", capture_output=True, text=True)
     rec("hook: unreadable hook input passes through (the command re-runs the check)", p.returncode == 0 and not p.stdout)
+    # a crash anywhere in the hook blocks a /conduct prompt and leaves every other prompt alone
+    crash = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('p', sys.argv[1]); p = importlib.util.module_from_spec(spec); "
+             "spec.loader.exec_module(p); setattr(p, sys.argv[2], lambda *a: 1 / 0); sys.exit(p.hook_main())")
+    for broken in ("split_mode_flag", "parse_prd_prompt", "load_sections", "run_check", "format_text"):
+        for prompt in ("/conductor-dev:conduct new --prd PRD.md", "/conduct --unattended new --prd PRD.md", "Explain what --prd does"):
+            p = subprocess.run([sys.executable, "-c", crash, str(SCRIPT), broken], cwd=str(proj), capture_output=True, text=True, env=clean_env(),
+                               input=json.dumps({"prompt": prompt, "cwd": str(proj)}))
+            code, out, err = verdict(p.returncode, p.stdout, p.stderr)
+            if prompt.startswith("/"):
+                rec(f"hook: a crash in {broken} blocks and says why: {prompt!r}", code == "blocked" and "PRD-INTERNAL-ERROR" in err and "division" in err, f"{code} {err[-200:]}")
+            else:
+                rec(f"hook: a crash in {broken} leaves another prompt alone", (code, out, err) == (0, "", ""), f"{code} {err[-200:]}")
+    for data, blocks in ((b'{"prompt": "/conduct new --prd \xff.md"}', True), (b'{"prompt": "\xff"}', False)):
+        p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input=data, capture_output=True, env=clean_env())
+        code, out, err = verdict(p.returncode, p.stdout.decode(), p.stderr.decode())
+        rec(f"hook: input that is not UTF-8, block={blocks}", (code == "blocked" and "PRD-" in err) if blocks else (code, out, err) == (0, "", ""), f"{code} {err[-200:]}")
 
     # ------------------------------------------------------------ Section 3.6 warns: derived or asked
     # PR #23 refused a PRD without Section 3.6 in every mode; PR #25 let unattended runs derive it
@@ -513,17 +543,17 @@ try:
         code == 0 and "PRD-CHECK PASS no-intent.md" in out and "prd_intake=" in out, f"rc={code} {out}{err[:300]}")
     code, out, err = hook("/conduct --interactive new --prd partial.md", proj)
     rec("hook: interactive, Section 3.6 plus other sections missing -> still blocked, naming only the non-3.6 sections",
-        code == 2 and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
+        code == "blocked" and err.count("PRD-MISSING-SECTION ") == 3 and "PRD-MISSING-SECTION 3.6" not in err
         and "PRD-INTENT-MISSING 3.6.2" in err and "3 of 66 required sections missing or empty" in err and out == "",
         f"rc={code} {err[:400]}")
     code, out, err = hook("/conductor-dev:conduct --unattended new --prd nope.md", proj)
-    rec("hook: the mode flag before new does not let a --prd prompt skip the check", code == 2 and "PRD-NOT-FOUND" in err,
+    rec("hook: the mode flag before new does not let a --prd prompt skip the check", code == "blocked" and "PRD-NOT-FOUND" in err,
         f"rc={code} {out}{err}")
     code, out, err = hook("/conduct --unattended new --prd ../outside/PRD.md", proj)
     rec("hook: an unattended --prd prompt is still refused outside the project",
-        code == 2 and "PRD-OUTSIDE-PROJECT" in err and S not in err, f"rc={code} {err}")
+        code == "blocked" and "PRD-OUTSIDE-PROJECT" in err and S not in err, f"rc={code} {err}")
     code, out, err = hook("/conduct --unattended new Build it --prd PRD.md", proj)
-    rec("hook: an unattended prompt with --prd later is still PRD-USAGE", code == 2 and "PRD-USAGE" in err, f"rc={code} {err}")
+    rec("hook: an unattended prompt with --prd later is still PRD-USAGE", code == "blocked" and "PRD-USAGE" in err, f"rc={code} {err}")
     code, out, err = hook("/conduct --unattended new Build a notes API", proj)
     rec("hook: an unattended plain new still passes through untouched", code == 0 and out == "" and err == "", f"{code} {out}{err}")
     saved = pi.RUN_MODE
