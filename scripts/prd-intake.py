@@ -626,9 +626,11 @@ def hook_main() -> int:
     try:
         payload = json.loads(raw or "{}")
         prompt = payload.get("prompt") if isinstance(payload, dict) else None
-        if isinstance(prompt, str):
-            context, refusal = _hook_check(payload, prompt)
-            context.encode(sys.stdout.encoding or "utf-8")  # an unprintable result is an error too
+        if not isinstance(prompt, str):
+            prompt = None
+            raise ValueError("the hook input holds no prompt")
+        context, refusal = _hook_check(payload, prompt)
+        context.encode(sys.stdout.encoding or "utf-8")  # an unprintable result is an error too
     except Exception as exc:  # a --prd intake never proceeds on a check that did not run
         if prompt is None and "--prd" in raw.lower():  # cannot tell whether this is a --prd intake: refuse, never pass unchecked
             refusal = "PRD-USAGE the hook input could not be read; run the command again"

@@ -413,6 +413,10 @@ try:
         rec(f"hook: passes through untouched: {prompt!r}", code == 0 and out == "" and err == "", f"{code} {out}{err}")
     p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input="not json", capture_output=True, text=True)
     rec("hook: unreadable hook input passes through (the command re-runs the check)", p.returncode == 0 and not p.stdout)
+    for data, blocks in (('["/conduct new --prd x.md"]', True), ('{"prompt": ["/conduct new --prd x.md"]}', True), ('{"text": "/conduct new --prd x.md"}', True), ("[]", False), ("{}", False)):
+        p = subprocess.run([sys.executable, str(SCRIPT), "hook"], cwd=str(proj), input=data, capture_output=True, text=True, env=clean_env())
+        code, out, err = verdict(p.returncode, p.stdout, p.stderr)
+        rec(f"hook: input without a prompt, block={blocks}: {data}", (code == "blocked" and "PRD-USAGE" in err) if blocks else (code, out, err) == (0, "", ""), f"{code} {err[-200:]}")
     # a crash anywhere in the hook blocks a /conduct prompt and leaves every other prompt alone
     crash = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('p', sys.argv[1]); p = importlib.util.module_from_spec(spec); "
              "spec.loader.exec_module(p); setattr(p, sys.argv[2], lambda *a: 1 / 0); sys.exit(p.hook_main())")
