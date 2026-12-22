@@ -508,6 +508,46 @@ rc, doc = build(p, env=SIGN)
 check(gap(doc, "design_rule", "another workflow") and "an-earlier-one" not in everything(p, doc),
       "a summary an earlier workflow left behind is not used", doc)
 
+# What the operator dropped stands in the document itself, above the matrix, with the question, the words and the time.
+p = project("dropped", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+own = {**SUMMARY, "code": fp, "files": [{"path": f".conductor/runs/design-green.json", "sha256": sha(p / ".conductor/runs" / "design-green.json"), "bytes": 1}],
+       "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "Drop F-1?", "words": "yes, drop it",
+                                "at": "2026-12-22T03:00:00Z"}]}
+put(p / ".conductor/runs" / "design-summary.json", own)
+seal(p)
+rc, doc = build(p, env=SIGN)
+top = (p / doc["dossier"] / "dossier.md").read_text().split("## The matrix")[0] if doc.get("dossier") else ""
+check(all(w in top for w in ("Findings the operator dropped: 1", "3:security_impl:F-1", "HIGH", "Drop F-1?", "yes, drop it", "2026-12-22T03:00:00Z")),
+      "dossier.md shows a dropped finding above the matrix", (doc, top))
+check(gap(doc, "design_rule", "dropped by the operator", "F-1", "yes, drop it", "2026-12-22T03:00:00Z"), "the printed list gives the words too", doc)
+put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": []})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and "names no finding that the operator dropped" in everything(p, doc), "a record without a drop says so", doc)
+put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": [{"severity": "HIGH"}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc != 0 and not doc.get("dossier"), "a drop without its finding gives no dossier", doc)
+
+# A test that changed after its first failing run: passed, but counted apart, since no record shows a review of it.
+p = project("changedtest", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())
+edit["rules"]["SEC-1"]["test_changed_after_red"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["headline"] == "2 of 3 requirements proven, 1 passed with a changed test (review not recorded)",
+      "the headline counts a changed test apart", doc)
+check(gap(doc, "requirement", "FR-1", "passed, test changed, review not recorded", "test_SEC_1") and not gap(doc, "requirement", "no passing run")
+      and any("a person" in g.get("fix", "") for g in doc["gaps"] if g["item"] == "requirement"), "its requirement gives that reason and the way out", doc)
+edit["rules"]["SEC-1"]["test_change_reviewed"] = True
+put(p / ".conductor/runs" / "design-green.json", edit)
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and doc["headline"].startswith("2 of 3 requirements proven, 1 passed"), "a field nobody defined does not make it reviewed", doc)
+
 # 10. Every other gap has a test that notices when it is gone.
 p = project("rules", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
 design(p, "green", fp, SEC_1=("FR-1", "failed"), SEC_2=("FR-2", "crashed"))

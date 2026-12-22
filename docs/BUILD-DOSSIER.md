@@ -81,7 +81,15 @@ A recorded check or design rule must also have run on the released code, by its 
 the command that the released `.conductor/checks.json` declares. Files that an
 earlier release attempt left in `.conductor/rc/` count as code there: commit or remove them before you record. Rules
 of an earlier workflow prove nothing. When the kernel wrote `design-summary.json`, every finding an operator
-dropped is named and never counts as met. Also named: design tests that were not applied to the run, an answer or plan
+dropped is named and never counts as met: in the output, and in `dossier.md` above the matrix with the question, the
+operator's words and the time.
+
+When the test of a design rule changed after its first failing run, its requirement is not proven, even though the test
+passed on the released code: no record shows yet that a review looked at the change. The dossier says "Passed, test changed,
+review not recorded", and the first line of the output counts it apart. The kernel compares the whole test file, so a test
+added to a file that a design rule names has this effect on every rule of that file. Put a new test into a new file.
+
+Also named: design tests that were not applied to the run, an answer or plan
 that came after the last judgement, and a record the kernel set aside because something wrote it by hand.
 
 The dossier is of the release, not of the project as it is now: line 2 of the output names the commit.
@@ -92,8 +100,8 @@ happened as recorded: whoever holds the key vouches for that.
 ## What stays out, and what goes in
 
 Log text stays out. A JUnit file is reduced to test names and outcomes, and a check or rule to its known fields, with
-the SHA-256 of its output. `BRD-tracker.json`, `conductor-state.json` and the commands of recorded checks go in as
-they are, so look at them before you share the folder. Code Hardener's reports are not copied, because they can quote code and secrets.
+the SHA-256 of its output. `BRD-tracker.json`, `conductor-state.json`, the commands of recorded checks and an
+operator's words about a dropped finding go in as they are, so look at them before you share the folder. Code Hardener's reports are not copied, because they can quote code and secrets.
 gitleaks' report (run with `--redact`) keeps the rule, file, line and commit of a finding, not the commit's author,
 mail address, date or message. All scan reports go in without the source lines they
 quote; the message of a finding can still name a piece of the code.

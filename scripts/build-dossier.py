@@ -491,7 +491,7 @@ class Run:
         ours = summary.get("workflow") in self.workflows
         for d in map(as_dict, summary["dropped_by_operator"]):
             self.gap("design_rule", f"dropped by the operator: {str(d.get('finding'))[:80]} ({str(d.get('severity'))[:20]}), "
-                                    f"{str(d.get('at'))[:30]}{'' if ours else ', in another workflow'}")
+                                    f"{str(d.get('at'))[:30]}: \"{str(d.get('words'))[:200]}\"{'' if ours else ', in another workflow'}")
         if not ours:
             self.gap("design_rule", "design-summary.json is of another workflow; left out")
             return None
@@ -541,7 +541,7 @@ class Run:
             if record.get("result") != "passed":
                 self.gap("design_rule", f"{rule}: its test did not pass ({str(record.get('result'))[:20]})", again)
             if record.get("test_changed_after_red"):
-                self.gap("design_rule", f"{rule}: its test changed after the red run; a person must look at it")
+                self.gap("design_rule", f"{rule}: its test changed after the red run, and no review of that is recorded; a person must look at it")
         if rules:
             if parsed(green).get("code_changed_during_run") is not False:
                 self.gap("design_rule", "the green run changed the code while it ran, so it proves nothing", again)
@@ -658,12 +658,21 @@ def standing(r: dict[str, Any]) -> tuple[str, str]:
     idle = sorted({t["test"] for t in tests} - passed) + r["unseen_test_files"] + r["unsettled_rule_tests"]
     if r["verdict"] == "proven":
         return "its tests passed", "nothing for this requirement; the release itself is what is missing"
+    if r["verdict"] == "unreviewed":
+        changed = sorted({t["test"] for t in tests if t["outcome"] == "passed_but_test_changed"})
+        return f"passed, test changed, review not recorded: {', '.join(changed[:3])}", \
+            "a person looks at what changed in that test since its first failing run; no record can show that yet"
     if bad:
         return f"a test for it failed: {', '.join(bad[:3])}", "make it pass"
     if idle:
         return f"no passing run of: {', '.join(idle[:3])}", "make every test for it run and pass"
     return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
         ("a test of its name was skipped as well as passed", "make every test for it run and pass")
+
+
+def changed_tests(rows: list[dict[str, Any]]) -> str:
+    n = sum(r["verdict"] == "unreviewed" for r in rows)
+    return f", {n} passed with a changed test (review not recorded)" if n else ""
 
 
 def without_release(run: Run, project: Path) -> tuple[str, list[dict[str, str]]]:
@@ -676,7 +685,7 @@ def without_release(run: Run, project: Path) -> tuple[str, list[dict[str, str]]]
         count = sum(r["verdict"] == "proven" for r in rows)
         doubt = run.open_rules
         count -= sum(r["verdict"] == "proven" and r["id"] in doubt for r in rows)
-        return f"{head} The tests of {count} of {len(rows)} requirements passed, but no release binds them.", [
+        return f"{head} The tests of {count} of {len(rows)} requirements passed{changed_tests(rows)}, but no release binds them.", [
             dict(zip(("id", "has", "next"), (r["id"], *(standing(r) if r["id"] not in doubt else
                  (f"its design rule {doubt[r['id']]} did not plainly pass, and that run does not count", GREEN))))) for r in rows]
     has, todo = ("no result per test was recorded", "see test_results below") if bpc and not run.proof else \
@@ -780,7 +789,8 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
             run.gap("note", note)
         s = model["summary"]
         result.update(status="built", signed=keys is not None, dossier=folder.relative_to(root).as_posix(),
-                      headline=("" if keys else "UNSIGNED: ") + f"{s['proven']} of {s['requirements']} requirements proven")
+                      headline=("" if keys else "UNSIGNED: ") + f"{s['proven']} of {s['requirements']} requirements proven"
+                      + changed_tests(model["requirements"]))
         write_new(folder.with_name(folder.name + ".gaps.json"), json.dumps(result, indent=2) + "\n")
     return result
 
