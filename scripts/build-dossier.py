@@ -190,6 +190,14 @@ def without_text(raw: bytes) -> bytes:
     return (json.dumps(clean(report), indent=1) + "\n").encode()
 
 
+def kernel_version() -> str:
+    try:
+        manifest = Path(os.environ.get("CONDUCTOR_KERNEL_ROOT") or "-", ".claude-plugin", "plugin.json").read_bytes()
+    except (OSError, ValueError):
+        manifest = None
+    return f"conductor-kernel {str(parsed(manifest).get('version') or 'of an unknown version')[:20]}"
+
+
 class Run:
     def __init__(self, root: Path, work: Path):
         self.root, self.work = root, work
@@ -388,6 +396,11 @@ class Run:
                 if name in declared and (record.get("declared") is not True or record.get("argv") != declared[name]) else \
                 self.untied(record)
             self.settled.add(f"{RUNS}/{name}.json")  # a check proves no requirement, so a gap is enough
+            if name.startswith("design-") and record and record.get("check") != name:
+                self.gap("design_rule", f"{name}.json is a file of the design gate that this script does not know, so nothing in "
+                                        f"it counts here. {kernel_version()} may be newer than this conductor-dev",
+                         "update conductor-dev, then build the dossier again")
+                continue
             if why:
                 self.gap("check", f"{name} {why}", f"{RECORD} record --project . --check {name}, then /conduct rc")
             else:

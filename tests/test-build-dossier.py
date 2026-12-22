@@ -628,6 +628,13 @@ p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec",
 (p / ".conductor/runs/design-lint.json").unlink()
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
+p = project("newkernel", junit=FULL)
+put(p / ".conductor/runs/design-later.json", {"format": "bulletproof.design-later.v1"})
+seal(p)
+rc, doc = build(p, env=SIGN)
+version = json.loads((Path(KERNEL) / ".claude-plugin/plugin.json").read_text())["version"]
+check(rc == 1 and gap(doc, "design_rule", "design-later.json", "does not know", f"conductor-kernel {version}", "newer")
+      and not any(g["item"] == "check" for g in doc["gaps"]), "an unknown file of the design gate names the kernel's version, no stop", doc)
 p = project("noid", junit=FULL, tracker={"requirements": [{"id": "FR-1"}, {"title": "x"}, {"id": "FR-2"}]})
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and gap(doc, "requirements", "entry 2", "no id"), "a tracker entry without an id is a gap that says which", doc)
