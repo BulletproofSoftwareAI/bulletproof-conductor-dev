@@ -65,7 +65,6 @@ RULE_KEPT = ("kind", "rule", "requirements", "legal_refs", "findings", "file", "
              "duration_s", "output_file", "output_sha256", "code", "workflow")
 SUMMARY_KEPT = ("format", "workflow", "judged_at", "code", "rules", "to_review", "dropped_by_operator", "files")
 WORKFLOW_KEYS = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")  # as the recorder has it
-DESIGN_FILES = {"design-red", "design-green", "design-summary", "design-plans", "design-answers"}
 BPC_TIMEOUT = 900
 GET_BPC = ("install the bulletproof-compliance plugin, which provides bpc, or: pip install 'bulletproof-compliance @ "
            "git+https://github.com/BulletproofSoftwareAI/bulletproof-compliance'; or set BPC_BIN to it")
@@ -332,7 +331,8 @@ class Run:
     def collect_checks(self) -> None:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
-        found = {p.stem for p in (self.root / RUNS).glob("*.json")} - {"gate-status"} - DESIGN_FILES
+        found = {p.stem for p in (self.root / RUNS).glob("*.json")} - {"gate-status"}
+        found = {n for n in found if not n.startswith("design-")}  # the design gate's own files
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
             record = parsed(raw)

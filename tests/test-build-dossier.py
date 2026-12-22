@@ -480,6 +480,7 @@ SUMMARY = {"format": "bulletproof.design-summary.v1", "workflow": "2026-12-22T00
 IGNORED = {"path": ".conductor/design.json", "sha256": "1" * 64, "bytes": 1}
 path = p / ".conductor/runs/design-summary.json"
 put(path, SUMMARY)
+put(p / ".conductor/runs/design-status.json", {"any": "other file of the design gate"})
 seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc == 0 and "design-summary.json" in everything(p, doc) and LOG_TEXT not in everything(p, doc),
