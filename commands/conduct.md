@@ -267,8 +267,8 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   Duplicated here verbatim per API.md §9 design decision.
   DO NOT EDIT this block in isolation — edit the canonical source first,
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
-  Last sync:     2026-12-21T00:00:00Z
-  Kernel version: 0.2.16
+  Last sync:     2026-12-22T00:00:00Z
+  Kernel version: 0.2.17
   sync_hash:     3e29bb0268887ba3137d4d32ce329d4205588912ca4889bfc6d2d4ca52659de3
 -->
 

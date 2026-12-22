@@ -4,7 +4,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
-Needs the conductor-kernel release that adds `scripts/efficiency-guard.py` (foreground agents when headless).
+Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
 
 ### Changed
 
