@@ -35,41 +35,37 @@ check(agents and not missing, "every agent sets autoCompactWindow: 150000", miss
 
 has("agents/conductor.md", "with a FRESH context (150k-token window)", "Every agent, you included, stays under about 150,000 tokens, and nobody polls",
     "one dispatch per TODO spec.", "a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads",
-    "Maximum 50% of context window (~75K tokens)", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
+    "Maximum 50% of context window (~75K tokens)", "no level stops the run", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
 has("agents/conductor-architect.md", "(~75K tokens max)")
-has("agents/conductor-builder.md", "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
+has("agents/conductor-builder.md", "When your dispatch names specs, take only those", "not replaced by another one", "Build only the specs your dispatch names. When it names a handoff file, write that file before you finish",
     "If the chunk does not fit, stop at a green commit", "never `sleep` and look")
 has("commands/conduct.md", "### Context cap notice (`new` and `resume`)", "run `claude --autocompact 150k`, then", "carry on without waiting",
-    "### 2.10 Waiting for Agents (No Polling)", "**Cap: about 150,000 tokens for every agent")
+    "### 2.10 Waiting for Agents (No Polling)", "(`completed`, `failed` or `cancelled`)", "Stop after 15 looks (900 s).", 'is reported as "no scan result", never as a score', "**Cap: about 150,000 tokens for every agent")
+check("**do NOT dispatch.**" not in read("agents/conductor.md") and "instruct the user to continue in a fresh session" not in read("agents/conductor.md"),
+      "a compaction that the cap brings on does not end the run")
+has("workflows/hardening-loop.js", "once a minute")
 has("docs/UNATTENDED.md", 'claude --autocompact 150k -p "/conductor-dev:conduct new ..."')
 has("CLAUDE.md", "about 150K tokens per agent (`autoCompactWindow: 150000` in every agent)")
-has("CHANGELOG.md", "All 19 agents set `autoCompactWindow: 150000`", "a Code Hardener scan is waited for in one command")
+has("CHANGELOG.md", "All 19 agents set `autoCompactWindow: 150000`", "a Code Hardener scan is looked at once a minute", "a low context level no longer ends the run")
 has(".github/workflows/validate.yml", "python3 tests/test-context-cap.py")
 
 command = read("commands/conduct.md")
+check("kill -0" not in command and "take the result from its exit code, never from its output" in command, "the result of a long command is its exit code")
+check("with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60" in command, "the documented wait for a service has a limit")
+start = re.search(r"\nCOMMIT=\$\(git rev-parse HEAD\)\n(SCAN_ID=.*?)\n```", command, re.S)
+look = re.search(r"```bash\n(sleep 60; .*?)\n```", command, re.S)
 with tempfile.TemporaryDirectory() as tmp:
-    wait = re.search(r"`(while kill -0 .*?)`", command)
-    for line, expected in (("exit 0", 0), ("exit 1", 1), ("still working", 1)):
-        log = os.path.join(tmp, "log")
-        with open(log, "w", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-        code = wait and subprocess.run(["bash", "-c", wait.group(1).replace("<pid>", "999999").replace("<log>", log)], capture_output=True).returncode
-        check(code == expected, f"the documented wait for a long command returns {expected} after {line!r}")
-    check("curl -sf --max-time 5 --retry 60" in command, "the documented wait for a service cannot hang on a silent one")
-
-    # The scan wait: the API stand-in says "running" twice, then its last status.
-    scan = re.search(r"```bash\n(END=\$\(\(SECONDS.*?)```", command, re.S)
     api = os.path.join(tmp, "ch.sh")
     with open(api, "w", encoding="utf-8") as fh:
-        fh.write('n=$(cat "$COUNT" 2>/dev/null || echo 0); echo $((n + 1)) > "$COUNT"\n'
-                 's=running; [ "$n" -ge 2 ] && s=$LAST\n'
-                 'echo "{\\"data\\": {\\"status\\": \\"$s\\", \\"score\\": 87, \\"findingsCount\\": 3}}"\n')
-    for last, scored in (("completed", True), ("failed", False), ("cancelled", False)):
-        count = os.path.join(tmp, "count-" + last)
-        env = {**os.environ, "CH": api, "SCAN_ID": "s1", "COUNT": count, "LAST": last}
-        done = scan and subprocess.run(["bash", "-c", "sleep() { :; }\n" + scan.group(1)], env=env, text=True, capture_output=True, timeout=60)
-        out = done.stdout if done else ""
-        check(f"scan status: {last}" in out and ("87" in out) == scored, f"one call waits for the scan; a score is read only when it completed: {last}", out)
+        fh.write('[ "$1" = POST ] && echo \'{"data": {"id": "scan-7"}}\' || echo "{\\"data\\": {\\"status\\": \\"$STATUS\\", \\"score\\": 87, \\"findingsCount\\": 3}}"\n')
+    def bash(block, **env):
+        return subprocess.run(["bash", "-c", "sleep() { :; }\n" + (block.group(1) if block else "")], env={**os.environ, "CH": api, **env}, text=True, capture_output=True, timeout=60).stdout
+    out = bash(start, PROJECT_ID="p", COMMIT="c")
+    check("SCAN_ID=scan-7" in out, "starting a scan prints the id that the next call needs", out)
+    for status in ("completed", "running", "failed", "cancelled"):
+        out = bash(look, SCAN_ID="scan-7", STATUS=status)
+        check(status in out and ("87" in out) == (status == "completed") and ("no scan result" in out) == (status != "completed"),
+              f"one call waits, then looks; only a completed scan shows a score: {status}", out)
 
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")
 sys.exit(0 if all(results) else 1)

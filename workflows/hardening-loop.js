@@ -226,7 +226,8 @@ const scanPrompt = (iter) =>
   `2. Read the repo's current commit (git rev-parse HEAD, run in "${HOST_PATH}") and POST /api/v1/scans ` +
   `{"projectId":"<id>","profile":"comprehensive","commitSha":"<that commit>"} to start a scan. The commit ` +
   `ties the scan to the code it scanned; the release-candidate gate counts a scan only for the commit it tags.\n` +
-  `3. Poll GET /api/v1/scans/<scanId> until status is terminal. A comprehensive scan runs ~59 tools ` +
+  `3. Poll GET /api/v1/scans/<scanId> until status is terminal (completed, failed or cancelled), and look at most ` +
+  `once a minute ("sleep 60" and the GET in one Bash call). A comprehensive scan runs ~59 tools ` +
   `and takes roughly 2 minutes; allow up to 900s before giving up.\n` +
   `4. GET /api/v1/scans/<scanId>/findings?status=open&limit=5000 to list open findings. ` +
   `Note the default page size is small — pass limit explicitly or you will silently under-report.\n` +

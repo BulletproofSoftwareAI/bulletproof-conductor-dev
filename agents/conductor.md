@@ -346,15 +346,15 @@ Defaults and their measurements: conductor-kernel `lib/budget-defaults.yaml`, se
 - **INPUT CHECK**: Required inputs exist and are non-empty
 - **SCOPE CHECK**: Task matches agent capability (consult `conductor-agent-capabilities` skill)
 - **SAFETY CHECK**: No secrets in task payload, no destructive operations without confirmation
-- **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. This is a hard gate, not a suggestion:
+- **CONTEXT GATE**: Evaluate the current context-guard level (the statusline tier and any `CONTEXT GUARD` system message already received) BEFORE dispatching. What must be on disk first depends on the level; no level stops the run:
   - **L0–L1**: dispatch normally.
   - **L2 (≤15% to compaction)**: checkpoint-first — write a phase checkpoint and `conductor-state.json`, then dispatch lean (single spec + acceptance criteria only).
-  - **L3–L4 (≤7% / ≤3%)**: **do NOT dispatch.** A new subagent returns its full output into THIS thread and triggers compaction. Generate a full handoff, commit state, and instruct the user to continue in a fresh session. At L4 the context-guard PreToolUse hook will hard-block the `Task` call anyway — do not attempt to dispatch and rely on the block.
+  - **L3–L4 (≤7% / ≤3%)**: save first, then carry on. Write the handoff and `conductor-state.json` to disk and commit them, then dispatch lean as at L2. Compaction is expected here and is not a stop: afterwards re-read the state file and the handoff, and go on with the next open step. This holds in both run modes. Never end the run, skip a step or pass a gate because of the level: a gate that is open before the compaction is open after it, and still has to pass before the phase changes.
   - See `conductor-context-management` skill for the authoritative action matrix.
 
 ### At Every Phase Boundary (before starting the next phase)
 - Generate the phase checkpoint (see `conductor-context-management` skill) and persist `conductor-state.json` + `BRD-tracker.json`.
-- Re-run the **CONTEXT GATE** above. Do NOT begin a new phase at L3–L4 — hand off to a fresh session. Epic-sized work is expected to span multiple sessions; a clean phase-boundary handoff is the design, not a failure.
+- Re-run the **CONTEXT GATE** above. At L3–L4, begin the new phase only after the checkpoint is on disk, then go on through the compaction.
 
 ### After Receiving ANY Agent Output
 - **OUTPUT CHECK**: Expected deliverables present and non-empty

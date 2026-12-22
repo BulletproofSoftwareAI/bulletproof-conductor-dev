@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-21T00:00:00Z
   Kernel version: 0.2.16
-  sync_hash:     aea2df306e7373e810334cee8ff5ee3abd5624f9c54b4a737bf120487370f520
+  sync_hash:     3e29bb0268887ba3137d4d32ce329d4205588912ca4889bfc6d2d4ca52659de3
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="aea2df306e7373e810334cee8ff5ee3abd5624f9c54b4a737bf120487370f520" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="3e29bb0268887ba3137d4d32ce329d4205588912ca4889bfc6d2d4ca52659de3" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -588,8 +588,8 @@ A turn that only sleeps and looks re-sends the whole conversation and does no wo
 
 - **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
-- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background as `(<command>; echo "exit $?") > <log> 2>&1 &` and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>; tail -1 <log> | grep -qx "exit 0"`. The call succeeds only when the command did; without an `exit` line it did not finish.
-- Wait for a starting service in ONE command: `curl -sf --max-time 5 --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
+- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. Split a command that needs more than 10 minutes into parts. If that is impossible, start it in the background, stay until it has finished, and take the result from its exit code, never from its output.
+- Wait for a starting service in ONE command, with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
 
 ---
 
@@ -837,16 +837,12 @@ fi
 COMMIT=$(git rev-parse HEAD)
 SCAN_ID=$(bash "$CH" POST /api/v1/scans \
   "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
+echo "SCAN_ID=$SCAN_ID"   # every later call is a new shell: set it there
 ```
 
-2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes), in one call that waits up to 450 s, not in one call per look. Use a Bash `timeout` of 600000 and set `CH` and `SCAN_ID` in the same call. If the scan still runs at the end, send the call once more. Go on to step 3 only when the status is `completed`; with any other status there is no scan result, so report that and do not read a score:
+2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes). This is the one exception to §2.10, because the scan runs in another service: look at most once a minute, with the wait and the look in one call. Stop after 15 looks (900 s). A scan that failed, was cancelled or did not complete in that time is reported as "no scan result", never as a score:
 ```bash
-END=$((SECONDS + 450)); while [ $SECONDS -lt $END ]; do
-  STATUS=$(bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq -r '.data.status')
-  case "$STATUS" in completed|failed|cancelled) break ;; *) sleep 10 ;; esac
-done
-echo "scan status: ${STATUS:-no answer}"
-[ "$STATUS" = completed ] && bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.score, .data.findingsCount'
+sleep 60; bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq 'if .data.status == "completed" then "completed", .data.score, .data.findingsCount else (.data.status // "no answer"), "no scan result" end'
 ```
 
 3. **Check score**: If score = 1000 and total open findings = 0 → exit loop, proceed to adversarial review.
@@ -1101,7 +1097,7 @@ A STANDARD or MAJOR build ends at a tagged release candidate: a local annotated 
 
 1. Commit everything the run still owes (the compliance overview, `docs/OPEN-ITEMS.md`, the last fixes, the state file): the git ratchet. `HEAD` is now the candidate. From here until the gate has run, commit nothing: a commit moves `HEAD` off the scanned commit and the gate refuses the scan.
 2. Probe Code Hardener (`bash "$CLAUDE_PLUGIN_ROOT/scripts/codehardener-curl.sh" health`). If it does not answer, skip to step 5; the gate reports it unreachable and the local scanners cover the categories.
-3. Start the scan exactly as the Hardening Loop's **Trigger scan** step does, with `COMMIT=$(git rev-parse HEAD)` as its `commitSha`, against the project the hardening loop scanned (reuse it; create one only when none exists). Then **wait**: poll `GET /api/v1/scans/$SCAN_ID` as its **Poll until complete** step does until the status is terminal (`completed` or `failed`), at most 900 s (the bound `workflows/hardening-loop.js` uses). This scan feeds the gate only; its findings are not sent to fix agents here (a CRITICAL among them refuses the gate under `critical_findings`, and its remediation follows the refusal rules below).
+3. Start the scan exactly as the Hardening Loop's **Trigger scan** step does, with `COMMIT=$(git rev-parse HEAD)` as its `commitSha`, against the project the hardening loop scanned (reuse it; create one only when none exists). Then **wait**: poll `GET /api/v1/scans/$SCAN_ID` as its **Poll until complete** step does until the status is terminal (`completed`, `failed` or `cancelled`), at most 900 s (the bound `workflows/hardening-loop.js` uses). This scan feeds the gate only; its findings are not sent to fix agents here (a CRITICAL among them refuses the gate under `critical_findings`, and its remediation follows the refusal rules below).
 4. Record the scan's id as `hardening.lastScanId` in `conductor-state.json` with Write/Edit, and append it to `hardening.scanHistory`. Do not commit this write: the gate accepts an uncommitted state file (`clean_tree`), so recording the id leaves `HEAD` on the scanned commit.
 5. Check that `git rev-parse HEAD` still prints `$COMMIT` (when step 3 ran), then run the gate. If `HEAD` moved, go back to step 1.
 
