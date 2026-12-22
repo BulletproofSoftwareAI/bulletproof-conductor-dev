@@ -2362,7 +2362,8 @@ class Gate:
     def no_design_record(self, run_ids: list[str], again: str) -> None:
         """This run has no record of what the design gate judged. Refused when it must have one: the tagged commit holds
         .conductor/design.json, and the kernel's design gate judges runs of this tier and domain. A run that was already
-        past the design when the kernel got that gate ("older") has none. Otherwise only noted."""
+        past the design when the kernel got that gate ("older") has none; one it says it judged ("applies") must have it.
+        Otherwise only noted."""
         state = self.state or {}
         governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
         tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
@@ -2370,10 +2371,12 @@ class Gate:
         status = self.root / ".conductor" / "runs" / "design-status.json"
         seen = read_json(status) if inside(self.root, status) and status.is_file() else None
         flows = seen.get("workflows") if isinstance(seen, dict) else None
-        older = any(isinstance(w, dict) and w.get("workflow") in run_ids and w.get("status") == "older"
-                    for w in (flows.values() if isinstance(flows, dict) else ()))
-        if (git_out(self.root, "cat-file", "-e", f"{self.commit}:.conductor/design.json") is not None
-                and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS and not older):
+        said = {w.get("status") for w in (flows.values() if isinstance(flows, dict) else ())
+                if isinstance(w, dict) and w.get("workflow") in run_ids}
+        if "applies" in said:  # a run that was judged once stays judged, whatever its tier or its design say now
+            self.miss("design", f"the design gate judged this run, but its record is gone; {again}")
+        elif (git_out(self.root, "cat-file", "-e", f"{self.commit}:.conductor/design.json") is not None
+                and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS and "older" not in said):
             self.miss("design", f"no record of what the design gate judged in this run, although the commit holds "
                                 f".conductor/design.json; {again}")
         else:
@@ -2413,10 +2416,11 @@ class Gate:
         it judged must be the ones here now, and the code it judged must be the commit's."""
         path = self.root / ".conductor" / "runs" / "design-summary.json"
         again = "run `record-run.py gate --gate pre_release`, which judges the design again and renews the summary"
+        here = "; the records are not in git, so a release is made in the folder of the run, with its state file"
         keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
         run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
         if not os.path.lexists(path):
-            self.no_design_record(run_ids, again)
+            self.no_design_record(run_ids, again + here)
             return
         data = read_json(path) if inside(self.root, path) and path.is_file() else None
         if not isinstance(data, dict) or not isinstance(data.get("files"), list):
@@ -2424,7 +2428,7 @@ class Gate:
             return
         if data.get("workflow") not in run_ids:
             self.notes.append(f"{rel(self.root, path)} is of an earlier workflow; not used")
-            self.no_design_record(run_ids, again)
+            self.no_design_record(run_ids, again + here)
             return
         changed = []
         for f in data["files"]:
@@ -2442,9 +2446,15 @@ class Gate:
         elif released is None:
             self.miss("design", why)
         elif released != judged:
+            modes = ("; core.fileMode is off here, so if this stays, the commit has another executable bit than the file: "
+                     "`git update-index --chmod=+x <file>` (or -x) and commit"
+                     if (git_out(self.root, "config", "--type=bool", "core.fileMode") or "").strip() == "false" else "")
             self.miss("design", f"the code changed after the design gate judged it (at commit "
                                 f"{one_line(str(code.get('commit')))[:12]}); on this commit run `record-run.py design "
-                                f"--green`, `record-run.py record` and `record-run.py gate --gate pre_release` again")
+                                f"--green`, `record-run.py record` and `record-run.py gate --gate pre_release` again, "
+                                f"with the conductor-kernel at {kernel_script('record-run.py').resolve().parents[1]}{modes}")
+        review = data.get("to_review")
+        self.notes += [f"design, to be reviewed: {one_line(r)}" for r in (review if isinstance(review, list) else [])]
         dropped = data.get("dropped_by_operator")
         self.checks["design"] = {"dropped_by_operator": [
             {k: one_line(d.get(k)) for k in ("finding", "words", "at")}
@@ -3868,6 +3878,7 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
         lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
     if (gate.checks.get("design") or {}).get("record") is False:
         lines.append("design: no record")
+    lines += [n for n in gate.notes if n.startswith("design, to be reviewed: ")]
     for d in (gate.checks.get("design") or {}).get("dropped_by_operator") or []:
         lines.append(f"dropped by the operator: {d['finding']} \"{d['words']}\" {d['at']}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")

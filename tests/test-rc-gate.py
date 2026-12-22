@@ -1069,11 +1069,27 @@ def main() -> int:
         commit(p, app="def shorten(url):\n    return url\n", test="def test_shorten():\n    pass\n")
         expect_refused(env, "a rule's code removed and its test emptied after the design was judged", p, "design",
                        "the code changed after the design gate judged it")
+        p = make_project(env, "toreview")
+        summary(p, to_review=["test changed after the failing run, to be reviewed: AC-1\nmanifest: x"])
+        rc, res = gate(env, p)
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+        want = "design, to be reviewed: test changed after the failing run, to be reviewed: AC-1 manifest: x"
+        rec("what the design gate names for review is in the notes and one line of the tag message",
+            rc == 0 and want in res.get("notes", []) and want in msg.splitlines(), f"rc={rc} notes={res.get('notes')} msg={msg!r}")
+        p = make_project(env, "modebit")
+        (p / "run.sh").write_text("#!/bin/sh\n")
+        (p / "run.sh").chmod(0o755)
+        git(env, p, "config", "core.fileMode", "false")
+        git(env, p, "add", "-A")
+        git(env, p, "commit", "-qm", "a script without its executable bit")
+        summary(p, code={**judged_code(p), "fingerprint": "sha256:" + "0" * 64})
+        expect_refused(env, "core.fileMode is off, so the kernel may see another executable bit than the commit has", p,
+                       "design", "git update-index --chmod")
         p = make_project(env, "readmelater")
         summary(p)
         commit(p, readme=README + "\nOne more line.\n")
         expect_refused(env, "a file the kernel counts as code changed after the design was judged", p, "design",
-                       "record-run.py design --green")
+                       f"with the conductor-kernel at {(plugins / '0.10.0').resolve()}")
         p = make_project(env, "statelater")
         summary(p)
         commit(p, state=(p / "conductor-state.json").read_text() + "\n", log="{}\n")
@@ -1116,7 +1132,7 @@ def main() -> int:
         # design gate judges, else noted in the result and in the tag message.
         design = {".conductor/design.json": '{"rules": []}\n'}
         p = make_project(env, "designdeleted", extra=design)
-        expect_refused(env, "a run with a design and no summary of it", p, "design", "gate --gate pre_release")
+        expect_refused(env, "a run with a design and no summary of it", p, "design", "in the folder of the run")
         p = make_project(env, "designstale", extra=design)
         summary(p, workflow="an-earlier-run")
         expect_refused(env, "a run with a design and only an earlier run's summary", p, "design", "gate --gate pre_release")
@@ -1140,8 +1156,10 @@ def main() -> int:
             rec(f"no design record where none is due is noted, not refused ({name})",
                 rc == 0 and any(n.startswith("design: no record") for n in res["notes"]) and "\ndesign: no record\n" in msg,
                 f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} msg={msg!r}")
-        for name, status in (("designother", {**ours, "workflow": "another"}), ("designapplies", {**ours, "status": "applies"})):
-            p = make_project(env, name, extra=design)
+        applies = {**ours, "status": "applies"}
+        for name, status, over in (("designother", {**ours, "workflow": "another"}, {}), ("designapplies", applies, {}),
+                                   ("designtaken", applies, {}), ("designlowered", applies, {"tier": "MINOR"})):
+            p = make_project(env, name, extra=design if name != "designtaken" else {}, state=over)
             (p / ".conductor/runs").mkdir(parents=True)
             (p / ".conductor/runs/.gitignore").write_text("*\n")
             (p / ".conductor/runs/design-status.json").write_text(json.dumps({"workflows": {"x#1": status}}))
