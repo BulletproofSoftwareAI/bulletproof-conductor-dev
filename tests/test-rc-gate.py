@@ -2348,14 +2348,12 @@ def main() -> int:
         expect_refused(env, "nor an open finding", p, "review_budget", "open item Y (HIGH) blocks the run")
         p = make_project(env, "tokenpaused")
         (p / ".conductor-cache").mkdir(exist_ok=True)
-        names = ("token-use.json", "token-use.json.lock", "token-use.ab12_xyz.tmp", "TOKEN-CAP-PAUSED.txt")
-        for name in names:
-            (p / ".conductor-cache" / name).write_text(json.dumps({"paused": {"phase": "3"}}))
+        note = p / ".conductor-cache" / "TOKEN-CAP-PAUSED.txt"
+        note.write_text("PAUSED at the token cap, not finished and not failed.")
         expect_refused(env, "a run paused at its token cap (not finished)", p, "token_cap", "paused at its token cap")
-        for name in names:
-            (p / ".conductor-cache" / name).write_text(json.dumps({"paused": None}))
+        note.unlink()
         rc, res = gate(env, p)
-        rec("the token record of a run that is not paused is no reason to refuse", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})

@@ -165,7 +165,7 @@ GATE_OUTPUT = re.compile(
 # (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
-    r"|token-use\.(?:json|json\.lock|[a-z0-9_]{8}\.tmp)|TOKEN-CAP-PAUSED\.txt"
+    r"|TOKEN-CAP-PAUSED\.txt"
     r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
     r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
@@ -2485,8 +2485,7 @@ class Gate:
             self.miss("critical_findings", f"Code Hardener scan {ch.get('scan_id')}: its open findings could not all "
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
                                            "a secret, CRITICAL or HIGH")
-        record = read_json(self.root / ".conductor-cache" / "token-use.json")  # written by conductor-kernel
-        if isinstance(record, dict) and record.get("paused"):
+        if os.path.lexists(self.root / ".conductor-cache" / "TOKEN-CAP-PAUSED.txt"):  # conductor-kernel's token cap
             self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
                                    "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)

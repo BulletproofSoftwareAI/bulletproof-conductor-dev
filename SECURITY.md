@@ -49,7 +49,7 @@ Out of scope:
 - Vulnerabilities in Claude Code itself (report to Anthropic)
 - Vulnerabilities in third-party tools the plugin invokes (`agy`, `git`, `jq`, gitleaks, etc.)
 - Social engineering of plugin users
-- DoS via resource exhaustion of LLM provider (`cost_tracking` records spend for review; it does not enforce a cap)
+- DoS via resource exhaustion of LLM provider (conductor-kernel's token cap saves tokens; it is not a security control)
 
 ## Trust Model
 
