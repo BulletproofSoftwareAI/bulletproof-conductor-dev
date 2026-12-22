@@ -188,6 +188,8 @@ const SCAN_SCHEMA = {
     status: { type: 'string' },
     score: { type: ['integer', 'null'] },
     qualityLevel: { type: ['string', 'null'] },
+    // What the command of step 4 wrote to standard error when it failed.
+    error: { type: ['string', 'null'] },
     // The object that scripts/findings-in-repository.py printed.
     findings: {
       type: ['object', 'null'],
@@ -230,6 +232,7 @@ const CHECKPOINT_SCHEMA = {
   type: 'object',
   required: ['printed'],
   properties: {
+    error: { type: ['string', 'null'] },
     printed: {
       type: ['object', 'null'],
       required: ['status', 'files', 'ignored', 'failed', 'mixed', 'notes'],
@@ -269,7 +272,7 @@ const scanPrompt = (iter) =>
   `Return ONLY: scanId (string, or null when no scan was started), status (string: the scan's status exactly as the last GET /api/v1/scans/<scanId> gave it, ` +
   `also when it is not "completed" or the 900s are over; "not_started" when no scan was started), score (integer 0-1000, ` +
   `or null when the scan has none; never make one up), qualityLevel (string, exactly as in the same answer; null when it has none), and findings (the JSON object that the command of ` +
-  `step 4 printed, complete and unchanged; null when it failed or was not run). This is hardening iteration ${iter}.`
+  `step 4 printed, complete and unchanged; null when it failed or was not run), and error (when that command failed: what it wrote to standard error, unchanged; else null). This is hardening iteration ${iter}.`
 
 const history = [];
 const droppedOutOfRoot = [];
@@ -280,6 +283,8 @@ const checkpointNotes = [];
 let lastScanId = null;
 let noResult = null;
 let attempts = 0;
+// Text of a command for the operator: file names in it come from the repository, so no control characters, and an end.
+const said = (text) => (typeof text === 'string' && text.trim() ? `. The command said: ${text.replace(/[^\P{C}\n]/gu, '?').trim().slice(0, 4000)}` : '');
 const stopWithoutResult = (iteration, reason) => {
   noResult = { iteration, reason };
   log(`iteration ${iteration}: NO RESULT (${reason}); escalating to conductor`);
@@ -301,7 +306,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
     got && Array.isArray(got.fix) && Array.isArray(got.outside) && got.leftOut && [got.total, got.notShown, got.withoutId, got.leftOut.severity, got.leftOut.scanner].every(count);
   if (!scan || scan.status !== 'completed' || !/^[A-Za-z0-9_-]+$/.test(String(scan.scanId || '')) || !count(scan.score) || scan.score > 1000 || !readable) {
     const status = scan && typeof scan.status === 'string' && /^[a-z_]{1,40}$/.test(scan.status) ? scan.status : 'unknown';
-    stopWithoutResult(iter, status === 'completed' ? 'the scan has no valid id, no valid score or no readable findings' : `scan status: ${status}`);
+    stopWithoutResult(iter, status === 'completed' ? `the scan has no valid id, no valid score or no readable findings${said(scan.error)}` : `scan status: ${status}`);
     break;
   }
   if (!QUALITY_LEVELS.includes(scan.qualityLevel)) {
@@ -425,7 +430,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   const checkpoint = await agent(
     `The repository root is ${HOST_PATH}. Commit ONLY the repaired files there, with the command below — ` +
       `do NOT use "git add -A" or "git add .", and do NOT run git yourself. ` +
-      `Return ONLY: printed (the JSON object that the command printed, complete and unchanged, also when its exit code is not 0; null when it printed none).\n\n` +
+      `Return ONLY: printed (the JSON object that the command printed, complete and unchanged, also when its exit code is not 0; null when it printed none), error (when it printed none: what it wrote to standard error, unchanged; else null).\n\n` +
       `${RATCHET_DATA_ONLY}\n\n` +
       fence(
         `printf '%s\\n' ${files.map(([kind, file]) => shq(`${kind} ${file}`)).join(' ')} | python3 ${script('hardening-checkpoint.py')} ` +
@@ -447,7 +452,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   if (leftOut.length > 0) log(`WARNING: ${leftOut.length} files are not in the commit — see notCommitted`);
   // A scan reads the files, but it is tied to the commit: without the fixes in it, the next scan would prove nothing.
   if (!done || !['committed', 'nothing_to_commit'].includes(done.status) || done.files !== files.length || !Array.isArray(done.ignored) || !Array.isArray(done.failed) || done.failed.length > 0) {
-    stopWithoutResult(iter, 'the fixes of this iteration are not all in a commit, so a new scan would prove nothing. Commit or undo them before the next run, which would take them for earlier changes');
+    stopWithoutResult(iter, 'not every repaired file is as in a commit, so its findings do not count as fixed and a new scan would prove nothing. See notCommitted and checkpointNotes. Commit or undo these files before the next run, which would take them for earlier changes' + said(checkpoint && checkpoint.error));
     break;
   }
 }

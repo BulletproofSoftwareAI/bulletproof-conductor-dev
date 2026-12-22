@@ -515,7 +515,7 @@ for kind in interactive workflow; do
         said "a fix that git does not show ($flag) is a failure" 1 2 '(.failed | length == 1) and (.failed[0].reason | contains("git does not show"))'
     done
     fresh; printf '#!/bin/sh\necho hook >> a.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
-    said "a commit hook that changes the file afterwards is a failure" 1 2 '.failed[0].reason | contains("did not add")'
+    said "a commit hook that changes the file afterwards is a failure" 1 2 '.failed[0].reason | contains("does not count as fixed")'
     fresh; printf '#!/bin/sh\necho hook >> a.py\ngit add a.py\n' > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; checkpoint "$kind" a.py
     said "a commit hook that formats and adds the file is fine" 0 2 '.status == "committed" and .failed == []'
     [ -z "$(git -C "$C" status --porcelain -- a.py)" ] && [ "$(git -C "$C" show HEAD:a.py | tail -1)" = hook ] && ok "checkpoint ($kind): after such a hook the file is clean" || bad "checkpoint ($kind): after such a hook: $(git -C "$C" status --porcelain -- a.py)"
@@ -638,6 +638,11 @@ after '{"printed":{"status":"committed","files":2,"ignored":["/r/c.local"],"fail
 is "an ignored file is in the result, and the loop goes on" '.result.converged and .result.iterations == 2 and .result.notCommitted == [{iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
 after '{"printed": {"status": "committed", "files": 2, "ignored": [], "failed": [], "mixed": ["/r/a.py"], "notes": [{"file": "/r/doc.md", "note": "by a hook"}]}}'
 is "a committed file that had the operator's changes is in the result, and the loop goes on" '.result.converged and .result.notCommitted == [] and .result.alsoOperatorChanges == [{iteration: 1, file: "/r/a.py", note: "also contains your own changes from before"}] and .result.checkpointNotes == [{iteration: 1, file: "/r/doc.md", note: "by a hook"}]'
+after '{"printed":null,"error":"an earlier checkpoint was stopped\n  /r/a.py: As it was: /r/copy\u001b[31m"}'
+is "what the checkpoint says when it refuses reaches the operator, without control characters" '.result.noResult.reason | contains("As it was: /r/copy?[31m") and contains("do not count as fixed")'
+jq '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good", findings: null, error: "an earlier checkpoint was stopped: /r/copy"}]' "$TMP/loop2.json" > "$TMP/loop3.json"
+OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
+is "what --before says when it refuses reaches the operator, too" '.result.converged == false and (.calls | length == 1) and (.result.noResult.reason | contains("no readable findings. The command said: an earlier checkpoint was stopped: /r/copy"))'
 after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
 is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
 jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"
