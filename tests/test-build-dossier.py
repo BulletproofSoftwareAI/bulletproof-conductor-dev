@@ -613,6 +613,11 @@ p = project("gonecheck", junit=FULL, before_gate=lambda p: recorder(p, "exec", "
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and gap(doc, "check", "extra"), "a listed check record that is gone is a gap", doc)
 
+p = project("nested", junit=FULL)
+put(p / RC / "junit/pkg/more.xml", TWO)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "test_results", "junit/pkg/more.xml", "manifest"), "a result file in a subfolder is a gap by name", doc)
+
 # 14. The rest of the second review round.
 data = {"requirements": [{"id": "FR-1"}], "integrations": [{"id": "INT-001", "is_placeholder": True}]}
 p = project("integrations", junit=FULL, tracker=data)

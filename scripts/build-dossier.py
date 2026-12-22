@@ -281,9 +281,9 @@ class Run:
         return raw
 
     def on_disk_or_listed(self, folder: Path, end: str) -> list[Path]:
-        """The files of a folder, with those the manifest lists there and that are gone."""
-        listed = {self.root / rel for rel in self.listed if rel.endswith(end) and (self.root / rel).parent == folder}
-        return sorted(listed | set(folder.glob("*" + end)))
+        """The files under a folder, with those the manifest lists there and that are gone."""
+        listed = {self.root / rel for rel in self.listed if rel.endswith(end) and folder in (self.root / rel).parents}
+        return sorted(listed | set(folder.rglob("*" + end)))
 
     def needed(self, path: Path, use: Any) -> Any:
         """use(the file's bytes). A listed file that cannot be used stops the dossier: what it showed is not known, and
@@ -368,7 +368,8 @@ class Run:
     def collect_checks(self) -> None:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
-        found = {p.stem for p in self.on_disk_or_listed(self.root / RUNS, ".json")} - {"gate-status"}
+        runs = self.root / RUNS
+        found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
         found = {n for n in found if not n.startswith("design-")}  # the design gate's own files
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
