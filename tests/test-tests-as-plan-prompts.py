@@ -149,7 +149,7 @@ DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has t
         "`record-run.py design --green`, `record` and `gate --gate pre_release`; give the critic the whole output",
     ],
     ("conductor.md", "Phase 7: Final Validation, Compliance, and Closeout"): [
-        "run the three commands of Phase 4 step 5b again on the final commit",
+        "First commit everything still owed, then run the three commands of Phase 4 step 5b again on the final commit",
         "never delete `.conductor/runs/`",
         "then add every `dropped` finding again",
         "delete `review-budget.lock`, `round-findings.json` and `escalation-*.txt` in `.conductor-cache/`",
@@ -182,10 +182,14 @@ with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
 check(NEW_FILE in conduct and WHY in conduct and "in a new test file" in conduct,
       "conduct.md: a finding's test goes into a new file, with the reason, also for the fix agents")
 
-check("at most two rounds, after each fix re-running the three commands of Phase 4 step 5b (`agents/conductor.md`), "
-      "the candidate scan and then the gate" in conduct and "`design` → " in conduct
+check("at most two rounds, after each fix running the three commands of Phase 4 step 5b (`agents/conductor.md`), "
+      "then re-running the candidate scan and then the gate" in conduct and "`design` → " in conduct
       and "`*.tampered-*`" in conduct,
       "conduct.md: a fix after a refused release gate is judged by the design gate again, and set-aside records may go")
+DESIGN_FIRST = "`record-run.py design --green`, `record` and `gate --gate pre_release`"
+check(f"When `.conductor/design.json` exists, first commit what is owed and run {DESIGN_FIRST}" in conduct
+      and f"When `.conductor/design.json` exists, run {DESIGN_FIRST} on it now" in conduct,
+      "conduct.md: the design gate judges the candidate commit before it is scanned and tagged, also in `/conduct rc`")
 rows = [re.split(r"\s*\|\s*", l)[1:5] for l in texts["conductor-builder.md"].splitlines()
         if re.match(r"\| (TRIVIAL|MINOR) \|", l)]
 check(rows == [["TRIVIAL", "plan-and-implement", "plan-and-implement", "plan-only"],
