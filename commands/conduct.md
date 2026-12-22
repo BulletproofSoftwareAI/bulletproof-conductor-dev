@@ -589,7 +589,7 @@ A turn that only sleeps and looks re-sends the whole conversation and does no wo
 - **Headless (`claude -p`):** dispatch every agent in the foreground (`run_in_background: false`), independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
 - **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands.
-- Wait for a starting service in ONE command: `for i in $(seq 1 60); do curl -sf <url> && break; sleep 1; done`.
+- Wait for a starting service in ONE command: `curl -sf --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
 
 ---
 
@@ -839,12 +839,13 @@ SCAN_ID=$(bash "$CH" POST /api/v1/scans \
   "{\"projectId\": \"$PROJECT_ID\", \"profile\": \"comprehensive\", \"commitSha\": \"$COMMIT\"}" | jq -r '.data.id')
 ```
 
-2. **Wait until complete, in one call** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes). Use a Bash `timeout` of 600000 and set `CH` and `SCAN_ID` in the same call. If the scan still runs at the end, send the call once more:
+2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes), in one call that waits up to 450 s, not in one call per look. Use a Bash `timeout` of 600000 and set `CH` and `SCAN_ID` in the same call. If the scan still runs at the end, send the call once more. Go on to step 3 only when the status is `completed`; with any other status there is no scan result, so report that and do not read a score:
 ```bash
 for i in $(seq 1 45); do
   STATUS=$(bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq -r '.data.status')
-  case "$STATUS" in pending|queued|running|in_progress) sleep 10 ;; *) break ;; esac
+  case "$STATUS" in completed|failed|cancelled) break ;; *) sleep 10 ;; esac
 done
+echo "scan status: ${STATUS:-no answer}"
 bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.status, .data.score, .data.findingsCount'
 ```
 

@@ -35,7 +35,7 @@ class App(http.server.BaseHTTPRequestHandler):
         with App.lock:
             App.active += 1
             crowd = App.active
-        status = 200 if self.path == "/login" or self.headers.get("Authorization") == "Bearer t1" else 401
+        status = 429 if self.path == "/limited" else 200 if self.path == "/login" or self.headers.get("Authorization") == "Bearer t1" else 401
         if status == 200 and self.path == "/items":
             if App.fault == "errors" and crowd > 5:
                 status = 500
@@ -97,6 +97,20 @@ for name, scenario, url in (("setup fails", {"setup": [WRITE], "steps": [WRITE]}
         check(code == 2 and '"NOT_RUN"' in fh.read(), f"not run, never a pass, and the old result is replaced: {name}", text)
 
 
+code, text = run({"steps": [{**LOGIN, "path": "/limited", "expect": [200, 429], "save": {}}]})
+check(code == 2 and "no request got a reply below 400" in text, "a step that only meets the rate limit is not a pass", text)
+code, text = run({"setup": [LOGIN], "steps": [WRITE, {**LOGIN, "headers": {"X": "a\nb"}}]}, fault="errors")
+check(code == 1 and "HTTP 500" in text and "ValueError" in text, "a later problem does not hide a failure that was found", text)
+code, text = run({"steps": [{**LOGIN, "save": {"x": "absent"}}]})
+check(code == 1 and "reply without the value to save" in text, "a broken reply is a failure of the service", text)
+good_out, OUT = OUT, os.path.join(tmp.name, "absent", "out.json")
+code, text = run(GOOD)
+OUT = good_out
+check(code == 2 and "Traceback" not in text, "a result that cannot be written is not a finding and not a pass", text)
+code, text = run({"steps": [{**LOGIN, "headers": {"Authorization": "Bearer made-up\nvalue"}}]})
+check(code == 2 and "ValueError" in text and "made-up" not in text, "an error does not print a header", text)
+
+
 def prose(path):
     with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
         return " ".join(fh.read().split())
@@ -104,7 +118,7 @@ def prose(path):
 
 conductor = prose("agents/conductor.md")
 for words in ("One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target",
-              "or when you are not sure", "One of the two always runs", "Exit 2 means it did not run, which is not a pass",
+              "or when you are not sure", "One of the two always runs", "Exit 2 means it did not run, which is not a pass", "launch `conductor-performance` instead",
               "one dispatch per TODO spec, two at most",
               "`skipped` when it did not run for any reason", "the answer is `not run`: add the entry with `outcome` `skipped`"):
     check(words in conductor, f"conductor.md: {words}")
@@ -113,7 +127,7 @@ command = prose("commands/conduct.md")
 check("### Context cap notice (`new` and `resume`)" in command and "run `claude --autocompact 150k`, then" in command and
       "carry on without waiting" in command, "conduct.md tells the operator at the start how to get a context cap")
 agents = glob.glob(os.path.join(ROOT, "agents", "*.md"))
-missing = [os.path.basename(p) for p in agents if not re.search(r"(?m)\A---\n(?:.*\n)*?autoCompactWindow: 150000\n(?:.*\n)*?---\n", open(p, encoding="utf-8").read())]
+missing = [os.path.basename(p) for p in agents if not re.search(r"(?m)\A---\n(?:(?!---\n).*\n)*?autoCompactWindow: 150000\n", open(p, encoding="utf-8").read())]
 check(agents and not missing, "every agent sets autoCompactWindow: 150000", missing)
 
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")

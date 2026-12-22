@@ -74,7 +74,7 @@ Every `/conduct new` and `/conduct resume` decides the run mode before any other
 
 Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in an unattended workflow.
 
-**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, `run_mode.stopped` when set, and the `Concurrency check:` line (Phase 7, step 3), also when the run ends early. This sign-off comes after the work; it is the only human step the run expects.
+**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, `run_mode.stopped` when set, and the `Concurrency check:` line with its `completed_tasks` entry (Phase 7, step 3), also when the run ends early. This sign-off comes after the work; it is the only human step the run expects.
 
 ---
 
@@ -527,7 +527,7 @@ All agents MUST adhere to the 'Effective Harness' protocol:
 
 ## FRESH CONTEXT ISOLATION (GSD PATTERN)
 
-**CRITICAL: Each TODO spec MUST be executed with a FRESH 200k-token context.**
+**CRITICAL: Each TODO spec MUST be executed with a FRESH context (150k-token window).**
 
 When invoking builder for a TODO spec, spawn as an **isolated subagent** with fresh context:
 - Pass ONLY the specific spec file content
@@ -738,11 +738,11 @@ Before ending ANY conductor session:
 15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
-**Performance, sized to the requirements (step 13a).** One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target (a number for load, latency, throughput, concurrency, page speed or size), when the operator asks for it, or when you are not sure. Otherwise run one short concurrency check yourself. One of the two always runs, except for software that serves no concurrent callers (a library, a single-user command): then record that reason.
+**Performance, sized to the requirements (step 13a).** One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target (a number for load, latency, throughput, concurrency, page speed or size), when the operator asks for it, or when you are not sure. Otherwise run one short concurrency check yourself. One of the two always runs. Only the short check has an exception, software that serves no concurrent callers (a library, a single-user command): then record that reason.
 
 1. Write `docs/performance/concurrency-scenario.json` (format: the header of `scripts/concurrency-check.py`) with every endpoint that writes or authenticates, and the reads on the same data.
-2. Start the release candidate with empty test data and run, in the foreground with a `timeout` of 600000: `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json`. It takes 20 seconds per endpoint.
-3. Exit 1 is a HIGH finding for the builder; run the same check again after the fix. Exit 2 means it did not run, which is not a pass. A 429 from a limit that the requirements ask for is no finding: add it to `expect` and raise the limit through test configuration, never in the product.
+2. Start the release candidate with empty test data and run, in the foreground with a `timeout` of 600000: `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json`. It takes 20 seconds per endpoint: with more than 20 endpoints, use several scenario files and result files, one call each. The check has passed only when every one passed.
+3. Exit 1 is a HIGH finding for the builder; run the same check again after the fix. Exit 2 means it did not run, which is not a pass: correct the scenario and run it once more. If the script cannot test this software (HTTPS only, form login), launch `conductor-performance` instead. A 429 from a limit that the requirements ask for is no finding: add it to `expect` and raise the limit through test configuration, never in the product.
 4. Record it in `completed_tasks`: `name` "concurrency check", `outcome` `success`, `failed`, or `skipped` when it did not run for any reason, `deliverables` the result file. The check is short: do not call the software load-tested.
 
 A security finding about load (rate limits, DoS) still goes to `conductor-performance`.
@@ -847,7 +847,7 @@ conductor-state.json # Orchestration state tracker
 ```
 
 ## TODO File Format Requirements
-- **Size limit**: Maximum 50% of context window (~100K tokens)
+- **Size limit**: Maximum 50% of context window (~75K tokens)
 - **Format**: Markdown (.md) with optional XML task blocks
 - **BRD Reference**: MUST include `BRD-REQ: REQ-XXX` header
 

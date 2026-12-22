@@ -9,11 +9,12 @@ Scenario (JSON): {"setup": [step, ...], "steps": [step, ...]}
           "expect": [200], "save": {"token": "token"}}
   "setup" runs once per client (register, log in). Then all clients repeat each step on its own for
   --seconds. {client}, {n} and {run} in any string become the client number, a counter and an id of
-  this run; "save" copies a key of the JSON reply into a variable for later steps.
+  this run; "save" copies a key of the JSON reply into a variable for later steps. A step that never
+  gets a reply below 400 (only rate limits, for example) was not tested, so it cannot pass.
 
 A step fails on: a status outside "expect" (default 200-299), any 5xx, a dropped connection, a
 timeout, or starvation: 1% of the requests take over 0.1 s and over 50 times the median, which is how
-writers that block each other look before they become errors. Exit 0: pass. Exit 1: fail. Exit 2: the
+writers that block each other look before they become errors. A service that is evenly slow for everyone passes: read the times. Exit 0: pass. Exit 1: fail. Exit 2: the
 check did not run, which is not a pass. It is not a load test, and it can miss a rare fault. The
 starvation limits were tuned on one fault in one application.
 """
@@ -40,7 +41,7 @@ def fill(value, variables):
 
 class Client:
     def __init__(self, url, timeout, number, run):
-        self.url, self.timeout, self.conn, self.used = url, timeout, None, 0
+        self.url, self.timeout, self.conn, self.used, self.served = url, timeout, None, 0, 0
         self.variables = {"client": number, "run": run, "n": 0}
 
     def send(self, step):
@@ -64,8 +65,12 @@ class Client:
         took = time.monotonic() - started
         if status >= 500 or status not in step.get("expect", range(200, 300)):
             return f"HTTP {status}", took
+        self.served += status < 400
         if step.get("save"):
-            self.variables.update({name: json.loads(payload)[key] for name, key in step["save"].items()})
+            try:
+                self.variables.update({name: json.loads(payload)[key] for name, key in step["save"].items()})
+            except (ValueError, KeyError, TypeError):
+                return "reply without the value to save", took
         return None, took
 
     def close(self):
@@ -81,8 +86,10 @@ def together(work, clients):
     def guarded(client):
         try:
             work(client)
-        except Exception as exc:
-            raised.append(f"{type(exc).__name__}: {exc}")
+        except RuntimeError as exc:
+            raised.append(str(exc))
+        except Exception as exc:  # its text can hold a header or a token
+            raised.append(type(exc).__name__)
     threads = [threading.Thread(target=guarded, args=(c,)) for c in clients]
     for t in threads:
         t.start()
@@ -97,19 +104,19 @@ def burst(clients, step, seconds):
 
     def work(client):
         client.close()
+        client.served = 0
         while time.monotonic() < end:
             wrong, took = client.send(step)
             times.append(took)
             if wrong:
                 failures[wrong] += 1
     raised = together(work, clients)
-    if raised or not times:
-        raise RuntimeError(raised[0] if raised else "no request was sent")
-    times.sort()
+    problem = raised[0] if raised else None if any(c.served for c in clients) else "no request got a reply below 400"
+    times = sorted(times) or [0]
     median, p99 = times[len(times) // 2], times[int(len(times) * 0.99)]
     if p99 > max(0.1, 50 * median):
         failures["starved"] += len(times) // 100
-    return {"step": f"{step.get('method', 'GET')} {step['path']}", "requests": len(times), "failures": dict(failures),
+    return {"step": f"{step.get('method', 'GET')} {step['path']}", "requests": len(times), "below_400": sum(c.served for c in clients), "failures": dict(failures), "problem": problem,
             "ms": {"p50": round(median * 1000, 1), "p99": round(p99 * 1000, 1), "max": round(times[-1] * 1000, 1)}}
 
 
@@ -133,7 +140,8 @@ def run(args):
     steps = [burst(clients, step, args.seconds) for step in scenario["steps"]]
     if not steps:
         raise ValueError("the scenario has no steps")
-    return {"verdict": "FAIL" if any(s["failures"] for s in steps) else "PASS", "clients": args.clients,
+    verdict = "FAIL" if any(s["failures"] for s in steps) else "NOT_RUN" if any(s["problem"] for s in steps) else "PASS"
+    return {"verdict": verdict, "clients": args.clients,
             "seconds": args.seconds, "steps": steps}
 
 
@@ -153,8 +161,12 @@ def main():
     text = json.dumps(result, indent=2)
     print(text)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(text + "\n")
+        try:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except OSError as exc:
+            print(f"no result file: {exc}", file=sys.stderr)
+            return 2
     return {"PASS": 0, "FAIL": 1, "NOT_RUN": 2}[result["verdict"]]
 
 
