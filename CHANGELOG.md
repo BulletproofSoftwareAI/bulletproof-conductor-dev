@@ -18,10 +18,20 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
 
 - **The release candidate gate no longer passes a run whose state file is gone.** Without `conductor-state.json` its review
   budget check found no open finding, so an open one did not stop the tag. Now the gate reads `workflow-state.json` when the
-  first is missing, as the kernel does, and refuses when neither names a run but the project shows one. The refusal says
-  where to get the file back. A run dropped on purpose (`/conduct reset`) needs the exception the refusal names
-  (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it, and it does not cover a later run. A
-  project that never had a run is judged as before, with a note.
+  first is missing, as the kernel does. When neither names a run, these projects are refused from now on:
+  - a project in whose history any commit touches `conductor-state.json`, even one that never held a real run, or that has
+    other records of a Conductor run (`.conductor/design.json`, the kernel's records, the review budget's `docs/OPEN-ITEMS.md`);
+  - a project where the gate cannot find out whether there was a run: a shallow clone (run `git fetch --unshallow`), a damaged
+    repository, a git command that fails, warns or takes over two minutes, or a record or its folder that cannot be read.
+
+  There are two ways out. Put the state file of the run back, or, for a run dropped on purpose (`/conduct reset`), commit the
+  exception that the refusal names (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it. The
+  exception has to be renewed whenever another commit touches `conductor-state.json` or the records change, and it does not help
+  where the gate cannot find out. A project whose state file names a run is not asked for its history, and one that never had a
+  run is judged as before, with a note. **Not found:** a run that left only a `workflow-state.json`, removed since. The gate does
+  not look for that file in earlier commits, because other tools use the name; the note says so. Nor is a run found in a clone or
+  another worktree when neither its state file nor its records were ever committed: release in the folder of the run.
+- **The release candidate gate refuses when the only `git` on `PATH` is inside the project**, instead of running that one.
 
 ### Known limits
 

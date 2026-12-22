@@ -280,10 +280,16 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item);
 - the run's state file (`conductor-state.json`, else `workflow-state.json`), when the project shows a
-  Conductor run: a state file in an earlier commit, `.conductor/design.json`, the kernel's records or
-  the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which findings are open, so the
-  gate says where to get it back. A run dropped on purpose needs the exception the refusal names,
-  with a reason. A clone in which none of these is committed shows no run and is only noted.
+  Conductor run: any commit in its history that touches `conductor-state.json`, `.conductor/design.json`,
+  the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
+  findings are open, so the gate says where to get it back. A run dropped on purpose needs the
+  exception the refusal names, with a reason; another commit that touches the file ends the exception.
+  Without a state file that names a run the gate also refuses when it cannot tell whether there was
+  one: git cannot show the whole history, as in a shallow clone (`git fetch --unshallow`), or a record
+  cannot be read. It does not look for a `workflow-state.json` that an earlier commit had, because
+  other tools use that name: a run that left only that file is not found when it is gone. A clone or
+  another worktree in which neither the state file nor a record was ever committed shows no run and is
+  only noted, so release in the folder of the run.
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
