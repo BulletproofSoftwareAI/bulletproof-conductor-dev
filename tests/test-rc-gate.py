@@ -3305,6 +3305,12 @@ def main() -> int:
     rec("commands/conduct.md: documents the gate and routes `/conduct rc` to the script",
         "## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)" in conduct
         and '### If `$ARGUMENTS` starts with "rc":' in conduct and conduct.count("scripts/rc-gate.py") >= 3, "")
+    # A commit of a state file counts as a run, so one that names none (step 4 of the candidate scan makes it) stays out.
+    steps = {"after /conduct rc": "3. If the run's state file exists", "step 1 of the candidate scan": "1. Commit everything the run still owes",
+             "after a refusal": "1. Write `state_patch.release_candidate` (status `refused`", "after a tag": "**On success:** write `state_patch.release_candidate`"}
+    for name, begin in steps.items():
+        line = next((x for x in conduct.split("\n") if x.startswith(begin)), "")
+        rec(f"commands/conduct.md: {name}, a state file that names no run is never committed", "a state file that names no run is never committed" in line, line[:300])
     rec("commands/conduct.md: a refusal never becomes a question or a pass",
         "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
 
