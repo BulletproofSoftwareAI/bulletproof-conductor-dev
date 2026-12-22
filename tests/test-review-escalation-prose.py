@@ -118,6 +118,9 @@ else:
         env["CONDUCTOR_AUDIT_SUBSTRATE_CONFIG"] = os.path.join(d, "no-audit-config.json")
         def run(block, **fill):
             cmd = block
+            if block == round_cmd:  # written anew for each round: the command deletes it once the round is recorded
+                with open(ff, "w") as f:
+                    json.dump(found, f)
             for k, v in fill.items():
                 cmd = cmd.replace(k, v)
             return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=d, timeout=60)
@@ -127,9 +130,8 @@ else:
         os.makedirs(cache, exist_ok=True)
         ff = os.path.join(cache, "round-findings.json")
         low_title = "It's `touch PWNED-5` and $(touch PWNED-6)'; touch PWNED-7; '"
-        with open(ff, "w") as f:
-            json.dump([{"id": "HIGH-1", "severity": "HIGH", "category": "design", "title": "x"},
-                       {"id": "LOW-1", "severity": "LOW", "category": "docs", "title": low_title}], f)
+        found = [{"id": "HIGH-1", "severity": "HIGH", "category": "design", "title": "x"},
+                 {"id": "LOW-1", "severity": "LOW", "category": "docs", "title": low_title}]
         round_fill = {"<current_phase.number>": "2",
                       "<gate id: post_architect, post_ciso, post_implementation, ...>": "post_architect",
                       "<qualified reviewer agent>": "conductor-kernel:critic"}
