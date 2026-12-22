@@ -142,6 +142,8 @@ Conductor emits audit events to an external SIEM (Wazuh, Splunk, syslog, file, H
 | `recovery_success` | notice | recovery event with `outcome: success` |
 | `recovery_exhausted` | error | recovery event with `outcome: escalated` |
 | `compliance_overview_generated` | notice | reserved — emitted by future compliance agent integration |
+| `review_cap_hit` | warning | new `review_budget.cap_hits[]` entry; also sent when `gate_decision` is listed |
+| `review_cap_stop` | error | the same with `action: stop` |
 | `workflow_complete` | notice | `current_phase.number == 7 && current_step.status == "completed"` |
 
 The state-write hook also sends these out-of-band events (not from the state diff):
@@ -151,6 +153,7 @@ The state-write hook also sends these out-of-band events (not from the state dif
 | `gate_cold_start` | warning | no usable phase cache, so this write was not gated | listed, or `phase_transition` is listed |
 | `tier_reclassified` | info | tier or domain changed without a phase move | listed, or `phase_transition` is listed |
 | `phase_rollback` | info | phase moved backward (exit gates not enforced) | listed, or `phase_transition` is listed |
+| `optional_phase_skipped` | info | a transition passed over an optional phase that was never entered | listed, or `phase_transition` is listed |
 | `gate_shed` | info | a non-dev domain dropped dev-only gates on a transition | always, when the sink is enabled |
 | `domain_initiator_mismatch` | info | a dev-initiated workflow declared a non-dev domain | always, when the sink is enabled |
 | `phase_unparseable` | info | `current_phase` has no usable number, so nothing was gated | always, when the sink is enabled |

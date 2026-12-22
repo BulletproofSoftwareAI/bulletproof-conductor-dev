@@ -2151,7 +2151,10 @@
               "domain_initiator_mismatch",
               "phase_unparseable",
               "tier_reclassified",
-              "phase_rollback"
+              "phase_rollback",
+              "optional_phase_skipped",
+              "review_cap_hit",
+              "review_cap_stop"
             ]
           }
         },
