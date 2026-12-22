@@ -8,14 +8,17 @@ Scenario (JSON): {"setup": [step, ...], "steps": [step, ...]}
   step = {"method": "POST", "path": "/api/login", "json": {...}, "headers": {...}, "save": {"token": "token"}}
   "setup" runs once per client (register, log in). Then all clients repeat each step on its own for
   --seconds. {client}, {n} and {run} in any string become the client number, a counter and an id of
-  this run; "save" copies a key of the JSON reply into a variable for later steps. Use made-up
-  accounts, never a real credential, and no endpoint that streams without end.
+  this run; "save" copies a value of the JSON reply into a variable for later steps ("data.token" for a
+  nested one); each client keeps its cookies. A list of steps in
+  place of one step is repeated as a unit: [create, delete]. Use made-up accounts, never a real
+  credential.
 
-PASS (exit 0) only when every request of every client succeeded (status 200-399) and none starved.
+PASS (exit 0) only when every request of every client succeeded (status 200-299, a redirect is no success) and none starved.
 NOT_RUN (exit 2) only when the scenario is unusable or the service never answered.
 Anything else is FAIL (exit 1), a 409 or 429 too: the scenario must not collide with itself or meet a
-rate limit. Starved: 1% of the requests take over 0.1 s and over 50 times the median, which is how
-writers that block each other look before they become errors.
+rate limit. Starved: a request that takes over 0.1 s and over 50 times the median is a blocked one; 1% of all
+requests are blocked, or one client spends half of the time on blocked ones. That is how writers that
+block each other look before they become errors.
 
 It is not a load test, it can miss a rare fault, and a service that is evenly slow for everyone
 passes: read the times. The starvation limits were tuned on one fault in one application.
@@ -24,6 +27,7 @@ passes: read the times. The starvation limits were tuned on one fault in one app
 import argparse
 import collections
 import http.client
+import http.cookies
 import json
 import re
 import sys
@@ -32,8 +36,12 @@ import time
 import urllib.parse
 import uuid
 
+METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 HINTS = {
-    "HTTP 401": "check the login in the scenario: setup must save the token that this step sends",
+    "HTTP 302": "often a redirect to the login page: check the login in the scenario",
+    "HTTP 401": "check the login in the scenario: setup must log in, and this step must send the token it saved",
+    "HTTP 404": "if the request works only once (delete), put it in a list with the request that creates its data",
+    "reply without the value to save": "check the name in save against the reply",
     "HTTP 409": "the requests collide: put {client}, {n} and {run} into the values so that each request has its own data",
     "HTTP 429": "a rate limit: raise it in the test configuration (never in the product) and run again",
 }
@@ -49,7 +57,7 @@ def fill(value, variables):
 
 class Client:
     def __init__(self, url, timeout, number):
-        self.url, self.timeout, self.conn, self.used, self.answered = url, timeout, None, 0, False
+        self.url, self.timeout, self.conn, self.used, self.answered, self.cookies = url, timeout, None, 0, False, {}
         self.variables = {"client": number, "run": uuid.uuid4().hex[:8], "n": 0}
 
     def send(self, step):
@@ -63,20 +71,46 @@ class Client:
                 self.conn = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=self.timeout)
             self.used += 1
             self.conn.request(step.get("method", "GET"), self.url.path.rstrip("/") + step["path"], body,
-                              {"Content-Type": "application/json", **step.get("headers", {})})
+                              {"Content-Type": "application/json",
+                               **({"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())} if self.cookies else {}),
+                               **step.get("headers", {})})
             reply = self.conn.getresponse()
             self.answered = True
-            payload = reply.read()
-            if not 200 <= reply.status < 400:
+            for name, morsel in http.cookies.SimpleCookie("; ".join(
+                    c.split(";")[0] for c in reply.headers.get_all("Set-Cookie", []))).items():
+                self.cookies[name] = morsel.coded_value
+            try:
+                payload = self.read(reply)
+            except (OSError, http.client.HTTPException) as exc:
+                self.close()
+                cut = type(exc).__name__
+            else:
+                cut = None
+            if not 200 <= reply.status < 300:
                 return f"HTTP {reply.status}"
-            for name, key in step.get("save", {}).items():
-                self.variables[name] = json.loads(payload)[key]
-        except (KeyError, TypeError, json.JSONDecodeError):
-            return "reply without the value to save"
+            if cut:
+                return cut
         except Exception as exc:
             self.close()
             return type(exc).__name__
+        try:
+            for name, key in step.get("save", {}).items():
+                value = json.loads(payload)
+                for part in key.split("."):
+                    value = value[int(part) if isinstance(value, list) else part]
+                self.variables[name] = value
+        except (LookupError, TypeError, ValueError):
+            return "reply without the value to save"
         return None
+
+    def read(self, reply):
+        """The whole body, within --timeout in all; http.client limits only each single wait."""
+        payload, end = b"", time.monotonic() + self.timeout
+        while part := reply.read1(65536):
+            payload += part
+            if time.monotonic() > end:
+                raise TimeoutError
+        return payload
 
     def close(self):
         if self.conn:
@@ -92,31 +126,40 @@ def together(work, clients):
         t.join()
 
 
+def label(name, step):
+    return f"{name} ({', '.join(s.get('method', 'GET') for s in (step if isinstance(step, list) else [step]))})"
+
+
 def report(name, step, failures, **more):
-    hints = {f: HINTS.get(f, "if this request is wrong, correct it in the scenario") for f in failures if f.startswith("HTTP 4")}
-    return {"step": f"{name} ({step.get('method', 'GET')})", "failures": dict(failures), **({"how_to_fix": hints} if hints else {}), **more}
+    hints = {f: HINTS.get(f, "if this request is wrong, correct it in the scenario") for f in failures if f in HINTS or f.startswith(("HTTP 3", "HTTP 4"))}
+    return {"step": label(name, step), "failures": dict(failures), **({"how_to_fix": hints} if hints else {}), **more}
 
 
 def burst(name, clients, step, seconds):
-    failures, times = collections.Counter(), []
+    failures, times, per_client = collections.Counter(), [], []
     end = time.monotonic() + seconds
 
     def work(client):
         client.close()
-        succeeded = False
+        succeeded, own = False, []
         while time.monotonic() < end:
-            started = time.monotonic()
-            wrong = client.send(step)
-            times.append(time.monotonic() - started)
-            succeeded = succeeded or not wrong
-            if wrong:
-                failures[wrong] += 1
+            for one in step if isinstance(step, list) else [step]:
+                started = time.monotonic()
+                wrong = client.send(one)
+                own.append(time.monotonic() - started)
+                succeeded = succeeded or not wrong
+                if wrong:
+                    failures[wrong] += 1
+                    break
+        times.extend(own)
+        per_client.append(own)
         if not succeeded:
             failures["client without any success"] += 1
     together(work, clients)
     ordered = sorted(times) or [0]
     median, p99 = ordered[len(ordered) // 2], ordered[int(len(ordered) * 0.99)]
-    if p99 > max(0.1, 50 * median):
+    blocked = max(0.1, 50 * median)
+    if p99 > blocked or any(sum(t for t in own if t > blocked) > seconds / 2 for own in per_client):
         failures["starved"] += max(1, len(times) // 100)
     return report(name, step, failures, requests=len(times),
                   ms={"p50": round(median * 1000, 1), "p99": round(p99 * 1000, 1), "max": round(ordered[-1] * 1000, 1)})
@@ -134,8 +177,10 @@ def usable(args):
     setup, steps = scenario.get("setup", []), scenario.get("steps")
     if not steps:
         raise ValueError("the scenario has no steps")
-    for step in setup + steps:
-        if not str(step.get("path", "")).startswith("/") or not all(isinstance(step.get(k, {}), dict) for k in ("headers", "save")) or set(step) - {"method", "path", "json", "headers", "save"}:
+    for step in setup + [s for step in steps for s in (step if isinstance(step, list) else [step])]:
+        if not str(step.get("path", "")).startswith("/") or not all(isinstance(step.get(k, {}), dict) for k in ("headers", "save")) \
+                or not all(isinstance(v, str) for k in ("headers", "save") for v in step.get(k, {}).values()) or set(step) - {"method", "path", "json", "headers", "save"} \
+                or step.get("method", "GET") not in sorted(METHODS):
             raise ValueError("a step needs a path that starts with / and may have method, json, headers and save, nothing else")
     return url, setup, steps
 
@@ -151,7 +196,8 @@ def run(url, setup, steps, args):
                 failures[wrong] += 1
                 return
     for i in range(0, len(clients), 4):  # not the test itself, so not all at once
-        together(set_up, clients[i:i + 4])
+        if not any(failed):
+            together(set_up, clients[i:i + 4])
     results = [report(f"setup {i}", step, failures) for i, (step, failures) in enumerate(zip(setup, failed), 1) if failures]
     if not results:
         results = [burst(f"step {i}", clients, step, args.seconds) for i, step in enumerate(steps, 1)]

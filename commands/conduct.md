@@ -67,7 +67,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
 3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
 4. Display current position (phase, step, assigned agent) and the run mode
-5. Verify no steps were skipped
+5. Verify no steps were skipped (the "concurrency check" entry with the reason "not reached" is a placeholder, not a skipped step)
 6. Continue from the current step
 
 ### If `$ARGUMENTS` is "status":
@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-21T00:00:00Z
   Kernel version: 0.2.16
-  sync_hash:     b075abea64eb7c85d6fd9cd408291434ba4109dcd54b9000e5199f2b0adc92c9
+  sync_hash:     aea2df306e7373e810334cee8ff5ee3abd5624f9c54b4a737bf120487370f520
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="b075abea64eb7c85d6fd9cd408291434ba4109dcd54b9000e5199f2b0adc92c9" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="aea2df306e7373e810334cee8ff5ee3abd5624f9c54b4a737bf120487370f520" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -588,8 +588,8 @@ A turn that only sleeps and looks re-sends the whole conversation and does no wo
 
 - **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
-- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background as `(<command>; echo "exit $?") > <log> 2>&1 &` and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>`. The last line is its exit status; without that line it did not finish.
-- Wait for a starting service in ONE command: `curl -sf --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
+- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background as `(<command>; echo "exit $?") > <log> 2>&1 &` and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>; tail -1 <log> | grep -qx "exit 0"`. The call succeeds only when the command did; without an `exit` line it did not finish.
+- Wait for a starting service in ONE command: `curl -sf --max-time 5 --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
 
 ---
 
