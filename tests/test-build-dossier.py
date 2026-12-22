@@ -772,7 +772,6 @@ SHAPE = {"check": {"another format": lambda d: d.update(format="x"), "verdict mi
                      "dropped as a text": lambda d: d.update(dropped_by_operator="none"), "files missing": lambda d: d.pop("files")}}
 SHAPE["later"] = {"another format": lambda d: d.update(format="x")}
 SHAPE["status"] = {**SHAPE["later"], "no workflows": lambda d: d.pop("workflows"), "a workflow as a text": lambda d: d.update(workflows={"a": "applies"}),
-                   "another workflow": lambda d: d["workflows"]["s#1"].update(workflow="an-earlier-one"),
                    "older": lambda d: d["workflows"]["s#1"].update(status="older"), "no status": lambda d: d["workflows"]["s#1"].pop("status")}
 FILES = {f"{RUNS}/design-status.json": SHAPE["status"], f"{RUNS}/design-plans.json": SHAPE["later"], f"{RUNS}/design-answers.json": SHAPE["later"],
          f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
@@ -875,6 +874,38 @@ check(gap(doc, "design_rule", "design-red.json.tampered-1766390000", "by hand"),
 seal(q)
 rc, doc = build(q, env=SIGN)
 check(gap(doc, "design_rule", "design-status.json", "no judgement"), "design tests that applied and were never judged are named", doc)
+
+# Two honest runs. A red run that refused every rule, where the design tests do not apply: a gap, and only there. And a
+# judgement of this run counts for more than a missing entry in design-status.json.
+for state, summary, stops in (("seen", None, False), ("applies", None, True), ("older", None, True), (None, None, False),
+                              ("seen", "2026-12-22T00:00:00Z", True), ("seen", "an-earlier-one", False)):
+    q = TMP / "variant"
+    shutil.rmtree(q)
+    shutil.copytree(p, q)
+    if summary:
+        edit_json(q / f"{RUNS}/design-summary.json", lambda d: d.update(workflow=summary))
+    for name in ("green", "plans", "answers", *(() if summary else ("summary",))):
+        (q / f"{RUNS}/design-{name}.json").unlink()
+    edit_json(q / f"{RUNS}/design-red.json", lambda d: d.update(rules={}))
+    if state:
+        edit_json(q / f"{RUNS}/design-status.json", lambda d: d["workflows"]["s#1"].update(status=state))
+    else:
+        (q / f"{RUNS}/design-status.json").unlink()
+    seal(q)
+    rc, doc = build(q, env=SIGN)
+    check(rc == (3 if stops else 1) and gap(doc, "release_evidence" if stops else "design_rule", "design-red.json"),
+          f"a red run without a rule, design tests {state or 'never set up'}, judged: {summary}", doc)
+q = TMP / "variant"
+shutil.rmtree(q)
+shutil.copytree(p, q)
+edit_json(q / f"{RUNS}/design-status.json", lambda d: d["workflows"].pop("s#1"))
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(not gap(doc, "design_rule", "not applied"), "a judgement of this run counts for more than a missing entry", doc)
+(q / f"{RUNS}/design-summary.json").unlink()
+seal(q)
+rc, doc = build(q, env=SIGN)
+check(gap(doc, "design_rule", "not applied", "no entry"), "no entry and no judgement is a gap", doc)
 
 # The net under all of it: a listed result file that no step used or named stops the dossier.
 spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)

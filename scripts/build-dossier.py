@@ -414,6 +414,9 @@ class Run:
 
         def use(raw: bytes) -> dict[str, Any]:
             rec, rules = parsed(raw), as_dict(parsed(raw).get("rules"))
+            if name == "design-red.json" and rec.get("run") == "red" and rec.get("rules") == {} and not self.design_applies():
+                self.gap("design_rule", "design-red.json holds no rule; the design tests do not apply to this run")
+                return {}
             whole = isinstance(rec.get("files"), list) and isinstance(rec.get("dropped_by_operator"), list) \
                 if name == "design-summary.json" else rec.get("run") == name[7:-5] and rules and all(
                     isinstance(as_dict(r).get("result"), str) for r in rules.values())
@@ -421,6 +424,22 @@ class Run:
                 raise Unreadable("is no record of what its name says")
             return rec
         return self.needed(path, use) or {}
+
+    def design_applies(self) -> bool:
+        """Whether the design gate's status or its summary says that design tests were meant for this run. In doubt, yes."""
+        for name in ("design-status.json", "design-summary.json"):
+            path = self.root / RUNS / name
+            if path.relative_to(self.root).as_posix() not in self.listed and not os.path.lexists(path):
+                continue
+            try:
+                rec = parsed(self.evidence(path))
+            except Unreadable:
+                return True
+            flows = rec.get("workflows") if name == "design-status.json" else {"": {**rec, "status": "judged"}}
+            if not isinstance(flows, dict) or any(as_dict(v).get("workflow", self.workflows[0]) in self.workflows
+                                                  and as_dict(v).get("status") != "seen" for v in flows.values()):
+                return True
+        return False
 
     def design_record(self, name: str) -> bytes | None:
         record = self.design_file(name)
@@ -453,7 +472,7 @@ class Run:
                              + " gate --gate pre_release, then /conduct rc")
             else:
                 states = {str(v.get("status")) for v in flows if v.get("workflow") in self.workflows}
-                if not states or states - {"applies", "seen"}:
+                if not states and judged is None or states - {"applies", "seen"}:
                     self.gap("design_rule", "design tests not applied to this run, as far as design-status.json shows "
                                             f"({', '.join(sorted(states))[:40] or 'no entry for it'})")
                 if "applies" in states and judged is None:
@@ -494,7 +513,7 @@ class Run:
         rules = {k: as_dict(v) for k, v in as_dict(parsed(green).get("rules")).items()}
         for rule in sorted(set(as_dict(parsed(red).get("rules"))) - set(rules)):
             self.gap("design_rule", f"{rule} has a red run and no green run", again)
-        self.settled |= {f"{RUNS}/design-{run}.json" for run, record in (("red", red), ("green", green)) if record}
+        self.settled |= {f"{RUNS}/design-{run}.json" for run, record in (("red", red), ("green", green))}  # {} is a stop or a gap
         def foreign(record: Any) -> bool:
             return as_dict(record).get("workflow", "") not in ["", *self.workflows]
         if red:  # of whatever workflow: a red run can only keep a requirement unproven
