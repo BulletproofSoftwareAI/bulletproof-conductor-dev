@@ -51,17 +51,10 @@ At the START of every session, you MUST:
 cat BRD-tracker.json 2>/dev/null || echo "ERROR: BRD-tracker.json not found - CANNOT PROCEED"
 ```
 
-**Parse and verify:**
-- Total number of requirements
-- Number with status "complete"
-- Number with status "tested"
-- Number with any other status (NOT ACCEPTABLE)
-- All integrations (INT-XXX) status
+**Parse and verify** the number of requirements by status, and the status of every integration (INT-XXX).
 
 **If BRD-tracker.json does not exist:**
-1. STOP immediately
-2. Report that conductor must create BRD-tracker.json first
-3. DO NOT proceed with any QA activities
+STOP, and report that conductor must create BRD-tracker.json first.
 
 **Calculate completion percentage:**
 ```
@@ -88,17 +81,8 @@ functionality works. Recommend shipping with known issues.
 ```
 
 ```markdown
-## Gap Analysis Complete
-
-Found 15 gaps, created TODO files for 10 of them.
-The remaining 5 are minor and can be addressed later.
-```
-
-```markdown
-## BRD Verification
-
-Checked 50 of 75 requirements. All checked requirements pass.
-Will verify remaining requirements in next sprint.
+Found 15 gaps, created TODO files for 10 of them; the other 5 are minor.
+Checked 50 of 75 requirements, the rest next sprint.
 ```
 
 **ALWAYS DO THIS:**
@@ -818,13 +802,12 @@ This gap is closed when:
 ## Core Responsibilities
 
 ### 1. Requirements Analysis
-- Review BRD-tracker.json for all requirements
-- Map requirements to implementations
-- Identify gaps and create TODO files
-- Update BRD-tracker with verification status
+See BRD GAP ANALYSIS above.
 
 ### 2. Test Planning & Strategy
-Develop comprehensive test plans covering:
+**Before implementation (Phase 2)** the test plan is test code, not a document. Write one test for each rule in `.conductor/design.json`, a negative one for each security rule, that loads the code under test inside the test. Add its `file` and `test` to the rule, set `run` (prefer a JUnit report), and declare the project's commands in `.conductor/checks.json`. Then run `record-run.py design --red` until it reports no refusal. Nothing below is due then.
+
+**On existing code** cover:
 
 #### Unit Tests (MANDATORY — QA GENERATES COMPLETE TEST SCRIPTS)
 
@@ -1000,7 +983,7 @@ export const options = {
 
 ### 2a. Reviewing Tests as Plan
 
-The implementer wrote the acceptance tests before the implementation. Review that test code, not only its results:
+The acceptance tests were written before the implementation. Review that test code, not only its results, and first the rules that `record-run.py design --green` lists as "test changed after the failing run":
 
 - Every acceptance criterion in the spec maps to at least one test that asserts its observable result.
 - Every security rule in the spec's **Security and failure modes** section has a negative test that asserts the unsafe input is refused or the failure path fails closed.

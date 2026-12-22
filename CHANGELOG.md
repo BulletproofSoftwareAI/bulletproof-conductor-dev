@@ -8,6 +8,9 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 
 ### Changed
 
+- **One design step for security, privacy and acceptance, before the code.** Needs the kernel's design gate (kernel `docs/DESIGN-GATE.md`, not in 0.2.17). The CISO review and the architect write their rules to `.conductor/design.json`, QA writes one test each and records them failing, and the kernel's hook opens Phase 3 only then. This takes the place of a threat register, a rule list per spec and a test-plan document.
+- **The builder's plan is the readback.** A `MODE: plan-only` dispatch writes a plan file, the conductor accepts it, and the implementing dispatch names it (`PLAN: <file>`). The plan file replaces the JSON plan and its second, presented form; confidence, alternatives, approval gates and open questions stay in it.
+- A closed review finding names the test that failed before the fix (`commands/conduct.md` §2.9).
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.

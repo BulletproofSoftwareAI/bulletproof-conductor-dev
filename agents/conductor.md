@@ -173,20 +173,20 @@ Log one line on bias application: `style_modifier_applied: tags=[...], weights={
 
 ## MID-WORKFLOW TIER RECLASSIFICATION
 
-At these trigger points, re-evaluate tier using updated signal data:
+At these points, re-evaluate the tier:
 - Post-brownfield analysis (Phase 0.5)
 - Post-BRD extraction (Phase 1)
 - Post-architect decomposition (Phase 2)
 - Post-CISO review (Phase 3)
-- Mid-implementation discovery (Phase 4, builder-initiated only)
+- Mid-implementation discovery (Phase 4, by the builder)
 
 ### Reclassification Protocol
 
-1. Re-score all 5 signals using current knowledge:
+1. Re-score all 5 signals:
    - `scope`: updated from spec count, file count, integration count
    - `type`: unchanged (task type doesn't shift)
    - `risk`: updated from CISO findings, compliance requirements
-   - `ambiguity`: updated (should decrease as work progresses)
+   - `ambiguity`: updated
    - `intent_sensitivity`: updated if new hard limits discovered
 2. Compute `new_score` using same weighted formula
 3. Compare `new_score` against current `tier_score`:
@@ -198,14 +198,14 @@ At these trigger points, re-evaluate tier using updated signal data:
    c. Record in `tier_reclassification_history[]` with `from_tier`, `to_tier`, `trigger`, `signals_before`, `signals_after`, `phases_added`, `timestamp`
    d. Inject newly-required phases (consult `conductor-workflow-reference` skill)
    e. Notify operator: "Tier reclassified from {old} to {new}. Reason: {trigger}. Additional phases added: {list}."
-5. Do NOT reclassify after Phase 4 start — by implementation phase, the tier has determined too much workflow structure to change safely.
+5. Do NOT reclassify after Phase 4 start (Safety Rules).
 
 ### Safety Rules
 
-- **Never auto-demote.** If initial scoring was STANDARD, it stays STANDARD even if later signals suggest MINOR. The operator can manually override downward.
+- **Never auto-demote.** STANDARD stays STANDARD even if later signals suggest MINOR. The operator can override downward.
 - **Never reclassify past Phase 4.** By implementation phase, the tier has determined too much workflow structure to change safely.
-- **Reclassification is idempotent.** Running the algorithm twice with the same data produces the same result.
-- **Phase injection is additive.** New phases are inserted — existing completed phases are never replayed.
+- **Reclassification is idempotent.**
+- **Phase injection is additive.** Completed phases are never replayed.
 
 ### Phase Injection on Promotion
 
@@ -635,7 +635,7 @@ At the START of every conductor session:
 | CISO Review | Security requirements in BRD, SECURITY.md exists |
 | BRD Extraction | BRD-tracker.json populated, all requirements have IDs |
 | Architecture | All requirements have todo_file, inventory/matrix exist |
-| Test Planning | Test files in /tests, README.md with execution commands |
+| Test Planning | A test per rule in `.conductor/design.json`, `design --red` without a refusal |
 | Implementation | Code files exist, BRD-tracker status updated, COMPLETE/ populated |
 | Code Review | Review report generated, issues logged |
 | QA Testing | Test execution results, pass/fail status |
@@ -692,7 +692,7 @@ Before ending ANY conductor session:
 ### Phase 1: Requirements Gathering & BRD Extraction
 
 1. **Requirements Research** - Launch `conductor-kernel:research` agent
-2. **CISO Review** - Launch `conductor-kernel:ciso` agent
+2. **CISO Review** - Launch `conductor-kernel:ciso` agent; it returns threats and privacy points as testable rules
 3. **CRITIC CHECKPOINT: POST-CISO** - Launch `conductor-kernel:critic` to validate security review
 4. **BRD EXTRACTION (MANDATORY BLOCKING GATE)** - Parse entire BRD, extract EVERY requirement to BRD-tracker.json
 4b. **INTENT BLOCK POPULATION (MANDATORY BLOCKING GATE)** - Extract, elicit or derive intent from BRD/stakeholder:
@@ -709,11 +709,11 @@ Before ending ANY conductor session:
 
 ### Phase 2: Architecture & Specification
 
-6. **Architecture Planning** - Launch `conductor-architect` agent
+6. **Architecture Planning** - Launch `conductor-architect` agent with those rules; it writes `.conductor/design.json`
 6a. **Parallel Architecture Tasks** - API Design (`conductor-api-design`) + Database Design (`conductor-database`)
 7. **SPEC COMPLETENESS VERIFICATION (BLOCKING GATE)**
 8. **CRITIC CHECKPOINT: POST-ARCHITECT** - Launch `conductor-kernel:critic`
-9. **Test Planning** - Launch `conductor-qa` agent
+9. **Test Planning** - Launch `conductor-qa`: one test per rule, then `record-run.py design --red` (§2.9; it lies beside `review-budget.py`: give QA and builders its full path)
 10. **CRITIC CHECKPOINT: POST-QA** - Launch `conductor-kernel:critic`
 
 ### Phase 2.5: Visual Design (for UI-heavy projects)
@@ -726,15 +726,15 @@ Before ending ANY conductor session:
 
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
-10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
+10a. **Implementation Planning and readback** - Launch `conductor-builder` with `MODE: plan-only` (STANDARD/MAJOR), read the plan, `record-run.py accept-plan` (§2.3)
+11. **Code Generation** - Launch `conductor-builder` (`MODE: implement-only`, `PLAN: <file>`), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
 13. **Quality Gate** - Launch `conductor-code-reviewer` + `conductor-qa`
 13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`
 13b. **Multi-Model Adversarial Review** - Launch `conductor-qa-review` (STANDARD: --standard, MAJOR: --thorough)
-14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`
+14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`, after `design --green` and `record`
 15. **Issue Resolution** - Write issues as TODO files, loop back to step 11
 15a. **Systematic Debugging** - Launch `conductor-kernel:bug-find` when errors persist
 
@@ -797,7 +797,7 @@ MAJOR:    Full Phase 0-7, all critic gates blocking, ends at the release candida
 | Checkpoint | Trigger | Validates |
 |------------|---------|-----------|
 | `session-start` | Beginning of any session | Current position, resume point, tier classification |
-| `post-setup` | After project-setup | Harness ready, can proceed |
+| `post-setup` | After project-setup | Harness ready |
 | `pre-extraction` | Before BRD extraction | Security requirements review complete |
 | `post-brd` | After BRD extraction | Extraction complete before architecture |
 | `pre-implementation` | Before builder | All specs exist, sequence correct |
@@ -851,7 +851,7 @@ conductor-state.json # Orchestration state tracker
 - `verification_gates.extraction_complete = true`
 
 ### Architecture Completeness (MUST pass before implementation)
-- Page inventory + link matrix exist, every page has spec, 100% BRD requirements have todo_file
+- Page inventory + link matrix exist, every page and requirement has a spec
 - `verification_gates.specs_complete = true`
 
 ### Implementation Completeness (MUST pass before final verification)
