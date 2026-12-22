@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.5.0 — 2026-12-22
 
 Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
 
@@ -12,6 +12,7 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
 - `agents/conductor-builder.md`, `agents/conductor.md`: a spec that an interrupted builder left at `implementing` can be taken again, and the conductor sets a `blocked` spec back to `spec_created` when the cause is gone. Before, no builder could take either, so the run could not end.
+- **Version 1.4.2 -> 1.5.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ### Known limits
 
