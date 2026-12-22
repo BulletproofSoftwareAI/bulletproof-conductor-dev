@@ -393,7 +393,7 @@ that apply to tracked files. It also refuses index entries flagged skip-worktree
 assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes. An ignored file of the working tree is refused only where it
 can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
 other than the files the gate writes and the kernel's records in `.conductor/runs/`, by name. It refuses
-when the files the kernel's design gate judged have changed since, or when a run it judges has no record of
+when the code or the design records the kernel's design gate judged have changed since, or when a run it judges has no record of
 that (`design`). Other ignored files (`.env`, `.venv/`, `node_modules/`,
 `__pycache__/`, `.pytest_cache/`, `.idea/`, `*.egg-info/`) cannot reach the checkout and are
 accepted. It checks the tree again after the tests and the build,

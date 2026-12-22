@@ -999,6 +999,22 @@ def main() -> int:
             and f"exception (secret): {leak_key}: fixture token" in msg, f"rc={rc} missing={res.get('missing')} "
             f"applied={applied} msg={msg!r}")
         # ---- what the proof dossier is bound to, and the design gate's summary ----
+        # A stand-in for the installed kernel: the gate takes only `_excluded` from it, the paths that are not code.
+        plugins = env.home / ".claude" / "plugins" / "cache" / "market" / "conductor-kernel"
+        for ver, body in (("0.10.0", "def _excluded(rel):\n    return rel in ('conductor-state.json', '.conductor/change-log.jsonl')\n"),
+                          ("0.9.0", "raise SystemExit('an older kernel must not be taken')\n")):
+            (plugins / ver / "scripts").mkdir(parents=True)
+            (plugins / ver / "scripts" / "record-run.py").write_text(body)
+
+        def judged_code(p: Path) -> dict:
+            import hashlib
+            tree = sorted((path, f"{meta.split()[0]} {meta.split()[2]}") for meta, path in (
+                e.split("\t", 1) for e in git(env, p, "ls-tree", "-r", "-z", "HEAD").split("\0") if e)
+                if path not in ("conductor-state.json", ".conductor/change-log.jsonl"))
+            text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in tree)
+            return {"commit": git(env, p, "rev-parse", "HEAD").strip(),
+                    "fingerprint": "sha256:" + hashlib.sha256(text.encode()).hexdigest()}
+
         def summary(p: Path, **over) -> None:
             import hashlib
             runs = p / ".conductor" / "runs"
@@ -1010,6 +1026,7 @@ def main() -> int:
                       "sha256": hashlib.sha256((runs / "design-green.json").read_bytes()).hexdigest()}]
             (runs / "design-summary.json").write_text(json.dumps({
                 "format": "bulletproof.design-summary.v1", "workflow": "2026-12-11T00:00:00Z", "files": files,
+                "code": judged_code(p),
                 "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop?",
                                          "words": "yes,\nmanifest: x sha256 0 \x1b[2K" + "y" * 300, "at": "2026-12-22T03:00:00Z"}],
                 **over}))
@@ -1038,6 +1055,59 @@ def main() -> int:
         summary(p)
         (p / ".conductor/runs/design-green.json").write_text('{"rules": {"later": 1}}')
         expect_refused(env, "a design record changed after it was judged", p, "design", "gate --gate pre_release")
+        # The tagged code is the code the design gate judged, by the kernel's own fingerprint.
+        def commit(p: Path, **files: str) -> None:
+            for name, body in files.items():
+                f = p / {"app": "app.py", "test": "tests/test_app.py", "readme": "README.md", "state": "conductor-state.json",
+                         "log": ".conductor/change-log.jsonl"}[name]
+                f.parent.mkdir(exist_ok=True)
+                f.write_text(body)
+                git(env, p, "add", "-f", str(f))
+            git(env, p, "commit", "-qm", "after the design gate")
+        p = make_project(env, "rulegone")
+        summary(p)
+        commit(p, app="def shorten(url):\n    return url\n", test="def test_shorten():\n    pass\n")
+        expect_refused(env, "a rule's code removed and its test emptied after the design was judged", p, "design",
+                       "the code changed after the design gate judged it")
+        p = make_project(env, "readmelater")
+        summary(p)
+        commit(p, readme=README + "\nOne more line.\n")
+        expect_refused(env, "a file the kernel counts as code changed after the design was judged", p, "design",
+                       "record-run.py design --green")
+        p = make_project(env, "statelater")
+        summary(p)
+        commit(p, state=(p / "conductor-state.json").read_text() + "\n", log="{}\n")
+        rc, res = gate(env, p)
+        rec("a commit of files the kernel does not count as code after the design was judged is tagged", rc == 0,
+            f"rc={rc} missing={res.get('missing')}")
+        for name, over, extra, needle in (
+                ("nokernel", {}, {"CONDUCTOR_KERNEL_ROOT": str(env.base / "none")}, "conductor-kernel"),
+                ("oldkernel", {}, {"CONDUCTOR_KERNEL_ROOT": str(plugins / "0.9.0")}, "cannot be used"),
+                ("nowhere", {}, {"CLAUDE_CONFIG_DIR": str(env.base / "none")}, "CONDUCTOR_KERNEL_ROOT"),
+                ("nocode", {"code": None}, {}, "does not name the code")):
+            p = make_project(env, f"judged{name}")
+            summary(p, **over)
+            expect_refused(env, f"a judged design whose code cannot be compared ({name})", p, "design", needle, extra)
+        real = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
+        if real:
+            p = make_project(env, "realkernel", extra={"docs/a b \u00e9.md": "x\n", "BRD-tracker.json": "{}\n"})
+            (p / "run.sh").write_text("#!/bin/sh\n")
+            (p / "run.sh").chmod(0o755)
+            (p / "link").symlink_to("app.py")
+            git(env, p, "add", "-A")
+            git(env, p, "commit", "-qm", "modes")
+            code = json.loads(subprocess.run(
+                [sys.executable, "-B", "-c", "import importlib.util as u, json, pathlib, sys\n"
+                 "s = u.spec_from_file_location('k', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)\n"
+                 "print(json.dumps(m.code_fingerprint(pathlib.Path(sys.argv[2]))))",
+                 str(Path(real) / "scripts" / "record-run.py"), str(p)], env=env.environ(), check=True,
+                stdout=subprocess.PIPE, text=True).stdout)
+            summary(p, code=code)
+            rc, res = gate(env, p, {"CONDUCTOR_KERNEL_ROOT": real})
+            rec("the gate's fingerprint of a commit is the one the real kernel records", rc == 0,
+                f"rc={rc} missing={res.get('missing')}")
+        else:
+            print("NOT RUN  the real kernel's fingerprint (set CONDUCTOR_KERNEL_ROOT)")
         p = make_project(env, "handwritten")
         summary(p)
         (p / ".conductor/runs/design-red.json.tampered-1766390000").write_text("{}")

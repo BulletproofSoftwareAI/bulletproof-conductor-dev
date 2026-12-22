@@ -90,6 +90,7 @@ import base64
 import contextlib
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -535,6 +536,19 @@ def rel(root: Path, path: Path) -> str:
 # What conductor-kernel's record-run.py keeps in .conductor/runs/ (its .gitignore hides the folder from git).
 NON_DEV_DOMAINS = ("soc", "clue", "clue-soc")  # conductor-kernel's gate-contract.json, known_non_dev_domains
 RECORDED_RUNS = re.compile(r"^\.conductor/runs/(?:\.gitignore|design\.lock|[a-z][a-z0-9_-]{0,31}\.(?:json|out)|design-[0-9a-f]{16}\.out)$")
+
+
+def kernel_script(name: str) -> Path | None:
+    """scripts/<name> of the kernel CONDUCTOR_KERNEL_ROOT names, else of the installed one: a local copy first, then the
+    newest version in the plugin cache (the order of the conductor's prompts)."""
+    if root := os.environ.get("CONDUCTOR_KERNEL_ROOT"):
+        return Path(root) / "scripts" / name
+    plugins = Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")) / "plugins"
+
+    def version(path: Path) -> list[int]:
+        return [int(n) for n in re.match(r"[0-9.]*", path.parents[1].name).group().split(".") if n]
+    cached = sorted(plugins.glob(f"cache/*/conductor-kernel/*/scripts/{name}"), key=version, reverse=True)
+    return next((p for p in (plugins / "local" / "conductor-kernel" / "scripts" / name, *cached) if p.is_file()), None)
 
 
 def exempt(path: str) -> bool:
@@ -2366,9 +2380,37 @@ class Gate:
             self.notes.append("design: no record of what a design gate judged in this run")
         self.checks["design"] = {"record": False}
 
+    def released_code(self) -> tuple[str | None, str]:
+        """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which
+        paths are not code is asked of the kernel itself, so that no second list can differ from its own."""
+        script = kernel_script("record-run.py")
+        if script is None or not script.is_file():
+            return None, ("no conductor-kernel found to compare the code with; set CONDUCTOR_KERNEL_ROOT to the installed "
+                          "conductor-kernel")
+        written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec = importlib.util.spec_from_file_location("conductor_kernel_record_run", script)
+            kernel = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(kernel)
+            rc, out = git_io(self.root, "ls-tree", "-r", "-z", str(self.commit), errors="surrogateescape")
+            if rc != 0:
+                return None, "git cannot list the files of the commit"
+            tree = {}
+            for meta, _, path in (item.partition("\t") for item in out.split("\0") if item):
+                mode, _, oid = meta.split(" ")
+                if not kernel._excluded(path):
+                    tree[path] = f"{mode} {oid}"
+        except (Exception, SystemExit) as exc:
+            return None, one_line(f"the conductor-kernel at {script.parents[1]} cannot be used to compare the code "
+                                  f"({type(exc).__name__}: {exc}); it must be the one that judged the design")
+        finally:
+            sys.dont_write_bytecode = written
+        text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in sorted(tree.items()))
+        return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), ""
+
     def check_design(self) -> None:
         """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
-        it judged must be the ones here now."""
+        it judged must be the ones here now, and the code it judged must be the commit's."""
         path = self.root / ".conductor" / "runs" / "design-summary.json"
         again = "run `record-run.py gate --gate pre_release`, which judges the design again and renews the summary"
         keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
@@ -2390,8 +2432,19 @@ class Gate:
             p = self.root / name
             if not (isinstance(f, dict) and inside(self.root, p) and p.is_file() and sha256_file(p) == f.get("sha256")):
                 changed.append(one_line(name))
+        code = data.get("code") if isinstance(data.get("code"), dict) else {}
+        judged = code.get("fingerprint")
+        released, why = self.released_code() if isinstance(judged, str) else (None, "")
         if changed:
             self.miss("design", f"not the files the design gate judged: {shown(changed)}; {again}")
+        elif not isinstance(judged, str):
+            self.miss("design", f"{rel(self.root, path)} does not name the code the design gate judged; {again}")
+        elif released is None:
+            self.miss("design", why)
+        elif released != judged:
+            self.miss("design", f"the code changed after the design gate judged it (at commit "
+                                f"{one_line(str(code.get('commit')))[:12]}); on this commit run `record-run.py design "
+                                f"--green`, `record-run.py record` and `record-run.py gate --gate pre_release` again")
         dropped = data.get("dropped_by_operator")
         self.checks["design"] = {"dropped_by_operator": [
             {k: one_line(d.get(k)) for k in ("finding", "words", "at")}
