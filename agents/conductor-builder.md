@@ -330,7 +330,7 @@ Before implementing, verify the spec is complete:
 
 #### Step 4: Select Next Feature (BRD-Verified)
 
-When your dispatch names specs, take only those. A named spec that does not meet the conditions below is reported to the conductor, not replaced by another one. Without a named spec, cross-reference feature_list.json with BRD-tracker.json and select the highest priority feature where:
+When your dispatch names specs, take only those. Without a named spec, cross-reference feature_list.json with BRD-tracker.json and select the highest priority feature where:
 - `"passes": false` in feature_list.json
 - Status is `"spec_created"` in BRD-tracker
 - All dependencies already implemented
