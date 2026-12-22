@@ -2392,6 +2392,14 @@ class Gate:
             return None
         return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
 
+    def run_record(self, name: str) -> tuple[bool, Any]:
+        """(is this JSON file of the run there, what it holds or None). One that cannot be reached counts as there, so the caller refuses."""
+        try:
+            data = look(self.root, name)
+            return data is not None, json.loads(data) if isinstance(data, bytes) and inside(self.root, self.root / name) else None
+        except (OSError, ValueError, RecursionError):
+            return True, None
+
     def no_design_record(self, run_ids: list[str], again: str) -> None:
         """This run has no record of what the design gate judged. Refused when it must have one: design-status.json says
         that the gate judges this run ("applies", which the kernel keeps whatever tier or domain a later write names), or
@@ -2402,13 +2410,12 @@ class Gate:
         governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
         tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
         domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
-        status = self.root / ".conductor" / "runs" / "design-status.json"
-        seen = read_json(status) if inside(self.root, status) and status.is_file() else None
+        there, seen = self.run_record(".conductor/runs/design-status.json")
         flows = seen.get("workflows") if isinstance(seen, dict) else None
         flows = [w for w in (flows.values() if isinstance(flows, dict) else ()) if isinstance(w, dict)]
         said = {w.get("status") for w in flows if w.get("workflow") in run_ids and isinstance(w.get("status"), str)}
         self.checks["design"] = {"record": False}
-        if os.path.lexists(status) and not (isinstance(seen, dict) and isinstance(seen.get("workflows"), dict)):
+        if there and not (isinstance(seen, dict) and isinstance(seen.get("workflows"), dict)):
             self.miss("design", "design-status.json cannot be read, so nothing says whether the design gate judges this run; restore "
                                 f"that file, or remove it if no run was ever judged here, then {again}")
             return
@@ -2417,7 +2424,7 @@ class Gate:
                                 f"run's workflow_id or initiated_at back into it, then {again}")
             return
         due = "applies" in said or "older" not in said and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS \
-            and git_out(self.root, "cat-file", "-e", f"{self.commit}:.conductor/design.json") is not None
+            and git_out(self.root, "ls-tree", str(self.commit), "--", ".conductor/design.json") != ""  # None, git failed: due
         if self.state is not None and due:
             self.miss("design", f"no record of what the design gate judged in this run, although it judges this run; {again}")
         else:
@@ -2459,17 +2466,17 @@ class Gate:
         here = "; the records are not in git, so a release is made in the folder of the run, with its state file"
         keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
         run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
-        if not os.path.lexists(path):
+        there, data = self.run_record(rel(self.root, path))
+        if not there:
             self.no_design_record(run_ids, again + here)
             return
-        data = read_json(path) if inside(self.root, path) and path.is_file() else None
         if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("files", "dropped_by_operator")) \
                 or not data["files"] or not all(
                 isinstance(d, dict) and isinstance(d.get("finding"), str) and d["finding"].strip() for d in data["dropped_by_operator"]):
             self.miss("design", f"{rel(self.root, path)} cannot be read; {again}")
             return
         if data.get("workflow") not in run_ids:
-            self.notes.append(f"{rel(self.root, path)} is of an earlier workflow; not used")
+            self.notes.append(f"{rel(self.root, path)} is of another workflow; not used")
             self.no_design_record(run_ids, again + here)
             return
         changed = []

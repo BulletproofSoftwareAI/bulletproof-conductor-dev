@@ -1228,6 +1228,25 @@ def main() -> int:
             status_of(p, applies)
             (p / ".conductor/runs/design-status.json").write_text(text)
             expect_refused(env, f"a damaged design-status.json does not lift the refusal ({name})", p, "design", "design-status.json cannot be read")
+        # A record that is there but cannot be reached is no missing record, and a git that fails does not say what the commit holds.
+        for name, what in (("folder", ".conductor/runs"), ("status", ".conductor/runs/design-status.json"), ("summary", ".conductor/runs/design-summary.json")) if os.geteuid() else ():
+            p = make_project(env, "designclosed" + name, state={"tier": "MINOR"}, extra={".gitignore": ".conductor/\n"})
+            status_of(p, {**ours, "status": "other"})
+            (p / ".conductor/runs/design-summary.json").write_text("{}")
+            (p / what).chmod(0)
+            expect_refused(env, f"a closed {what}", p, "design", "cannot be read")
+            (p / what).chmod(0o755)
+        for name, link in (("nothing", "nowhere"), ("itself", "design-status.json")):
+            p = make_project(env, "designlink" + name, state={"tier": "MINOR"}, extra={".gitignore": ".conductor/\n"})
+            (p / ".conductor/runs").mkdir(parents=True)
+            (p / ".conductor/runs/design-status.json").symlink_to(link)
+            expect_refused(env, f"design-status.json is a link to {name}", p, "design", "design-status.json cannot be read")
+        real, own = shutil.which("git", path=env.environ()["PATH"]), env.base / "designgit"
+        own.mkdir()
+        (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *" cat-file "*design.json*|*" ls-tree "*design.json*) exit 128;; esac\nexec "{real}" "$@"\n')
+        (own / "git").chmod(0o755)
+        expect_refused(env, "git cannot say whether the commit has a design", make_project(env, "designgitfails", extra=design), "design", "no record",
+                       {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
         # Without a state file nothing says which run this is: refused for that alone, and released with a reason.
         for name, entries in (("plain", []), ("older", [ours]), ("applies", [applies])):
             p = make_project(env, "designnostate" + name, extra=design)
@@ -1316,7 +1335,7 @@ def main() -> int:
         summary(p, workflow="2026-01-01T00:00:00Z", files=[{"path": "gone.json", "sha256": "0" * 64, "bytes": 1}])
         rc, res = gate(env, p)
         rec("a design summary an earlier workflow left behind refuses nothing and is noted",
-            rc == 0 and any("earlier workflow" in n for n in res.get("notes", [])), f"rc={rc} missing={res.get('missing')}")
+            rc == 0 and any("of another workflow" in n for n in res.get("notes", [])), f"rc={rc} missing={res.get('missing')}")
         vuln = json.dumps([{"ruleId": "CVE-2026-0001", "level": "error", "message": {"text": "rce"},
                             "properties": {"security-severity": "9.8"}, "locations": loc("pyproject.toml", 1)}])
         expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
