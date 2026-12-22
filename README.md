@@ -644,6 +644,13 @@ unreachable — MAJOR blocks, STANDARD blocks with an explicit override, MINOR
 records `hardening.status = "skipped_unavailable"` and continues. The full
 rules live in [`commands/conduct.md`](commands/conduct.md).
 
+Fix agents get only files inside the target repository and outside its `.git` directories. That check protects
+against file names from the scanned repository, not against something that changes the folder at the same
+time: the agents run with your own user rights. `CODEHARDENER_URL` may have only a scheme, host, port and
+path; any other value is refused and not printed. In `/conduct workflow hardening`, the scan's status, score
+and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
+script checks their form, but cannot prove that they were copied correctly.
+
 #### The API key the hardening gate needs
 
 Every Code Hardener request the conductor makes goes through

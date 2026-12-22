@@ -557,6 +557,10 @@ def main() -> int:
                 and all(v == "codehardener scan scan-42" for v in covered.values()),
                 f"rc={rc} missing={res.get('missing')} covered={covered}")
             env.fakes("gitleaks", "trivy", "bpc")
+            rc, res = gate(env, ch_project("chsecreturl"), {"CODEHARDENER_URL": "EXAMPLE-changeme"})
+            rec("a refused CODEHARDENER_URL is named as refused and never printed",
+                "CODEHARDENER_URL is refused" in json.dumps(res) and "EXAMPLE-changeme" not in json.dumps(res),
+                f"rc={rc} codehardener={res.get('checks', {}).get('scans', {}).get('codehardener', {}).get('used')}")
             p = ch_project("chrunning")
             FakeCodeHardener.status = "running"
             expect_refused(env, "Code Hardener scan not completed", p, "scan_sast", "not completed", ch_env)

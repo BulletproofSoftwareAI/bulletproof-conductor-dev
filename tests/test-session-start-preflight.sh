@@ -136,10 +136,10 @@ for secret in 'http://u:EXAMPLE-changeme@ch.example.com' 'http://ch.example.com/
     done
 done
 
-# 8. A URL containing a double quote cannot corrupt the hook's JSON output.
+# 8. A URL containing a double quote is refused too, with valid JSON.
 OUT="$(run_hook "$TMP/bin-down" 'CODEHARDENER_URL=http://x"y.example.com')"
 printf '%s' "$OUT" | jq -e '.systemMessage | contains("CODEHARDENER_URL is refused")' >/dev/null 2>&1 \
-    && ok "quote in CODEHARDENER_URL still yields valid JSON" || bad "quoted URL: got '$OUT'"
+    && ok "quote in CODEHARDENER_URL is refused with valid JSON" || bad "quoted URL: got '$OUT'"
 
 # 10. The status summary fails (here: current_phase is a string, so the jq that
 #     renders the summary errors) -> the preflight STILL runs. The hook reads the

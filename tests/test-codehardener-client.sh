@@ -195,9 +195,9 @@ fi
 
 # ---------------------------------------------------------------- the base URL is printed only when it cannot hold a secret
 url() { env -u CODEHARDENER_URL ${1+"CODEHARDENER_URL=$1"} bash "$ROOT/scripts/codehardener-curl.sh" "${@:2}" 2>&1; }
-[ "$(url)" != "" ] && [ "$(env -u CODEHARDENER_URL bash "$ROOT/scripts/codehardener-curl.sh" url)" = "http://localhost:4000" ] \
+[ "$(env -u CODEHARDENER_URL bash "$ROOT/scripts/codehardener-curl.sh" url)" = "http://localhost:4000" ] \
     && ok "url: the default" || bad "url: default"
-for good in http://ch_1.example.com:4000 https://ch.example.com/base/path 'http://[::1]:4000'; do
+for good in http://ch_1.example.com:4000 https://ch.example.com/base/path https://ch.example.com/team%20one/a+b 'http://[::1]:4000'; do
     [ "$(url "$good/" url)" = "$good" ] && ok "url: $good is printed" || bad "url: $good: $(url "$good/" url)"
 done
 for secret in 'http://u:EXAMPLE-changeme@h:4000' 'https://EXAMPLE-changeme@h' 'http://h/?access=EXAMPLE-changeme' 'http://h?EXAMPLE-changeme' \
@@ -208,6 +208,8 @@ for secret in 'http://u:EXAMPLE-changeme@h:4000' 'https://EXAMPLE-changeme@h' 'h
         [ "$RC" = 2 ] && [ "${OUT#*changeme}" = "$OUT" ] && ok "url: refused by '$command', not printed" || bad "url: '$command' rc $RC: $OUT"
     done
 done
+OUT="$(CODEHARDENER_URL=http://h/EXAMPLE-changeme CODEHARDENER_API_KEY=EXAMPLE-changeme bash "$ROOT/scripts/codehardener-curl.sh" url 2>&1)"; RC=$?
+[ "$RC" = 2 ] && [ "${OUT#*changeme}" = "$OUT" ] && ok "url: refused when it contains the API key" || bad "url: API key in it: rc $RC"
 ! grep -n 'echo "\$CODEHARDENER_URL"' "$ROOT/commands/conduct.md" && grep -q 'codehardener-curl.sh" url`' "$ROOT/commands/conduct.md" \
     && ok "url: conduct.md reads the URL through the check" || bad "url: conduct.md prints CODEHARDENER_URL itself"
 
