@@ -57,13 +57,13 @@ check(set(fresh + continued + never) == set(order) | {"blocked"}, "the builder n
 builder, conductor = read("agents/conductor-builder.md"), read("agents/conductor.md")
 check('- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file. With or without one, read the code, `git log`, `git status` and claude_progress.txt first, and go on from there: a handoff file may be older than the last work.' in builder.splitlines(), "an interrupted spec is resumed from the work, not only from an old handoff file")
 check([l for l in conductor.splitlines() if l.startswith("- Each re-dispatch of an interrupted spec")] == [
-    "- Each re-dispatch of an interrupted spec and each reset of a blocked one counts as a retry of that spec (max 2). Specs that wait for each other go to the architect. When only blocked specs and work that depends on them remain, do not loop back to step 11: write the final report with the causes and end the run."],
+    "- Each re-dispatch of an interrupted spec and each reset of a blocked one counts as a retry of that spec (max 2). After the second retry, set the spec to `blocked` with the cause. Specs that wait for each other go to the architect. When only specs that stay blocked (the cause cannot be removed, or no retry is left) and work that depends on them remain, do not loop back to step 11: write the final report with the causes and end the run."],
     "neither rule can go on for ever")
 check("First make sure that the earlier builder has returned or no longer runs." in conductor, "two builders never work on one spec")
 statuses = [r.split("|")[3].strip() for r in read("agents/conductor-qa.md").splitlines() if re.match(r"\| (REQ|INT)-\d+ \|", r) and "gap-" in r]
 check(statuses and set(statuses) <= set(order) | {"blocked"}, "the QA matrix has statuses that conductor.md defines", statuses)
 has("agents/conductor.md", "A spec that stays at `implementing` while no builder works on it (a crash, a timeout, a `resume`) is dispatched again by name, and the dispatch says that the earlier builder was interrupted.",
-    "`blocked` (set by a builder, with the cause)", "When the cause is gone, you set the status back to `spec_created` and dispatch the spec again", "A cause that you cannot remove is a failed step (\"If Step Fails\"): the spec stays blocked and the run is not complete.",
+    "`blocked` (set by a builder, or by you after the last retry, with the cause)", "When the cause is gone, you set the status back to `spec_created` and dispatch the spec again", "A cause that you cannot remove is a failed step (\"If Step Fails\"): the spec stays blocked and the run is not complete.",
     "A gap whose status is `extracted` goes to the architect first, for its spec.")
 check("| Missing dependencies | When another spec still has to build it: report that and leave the status as it is. Otherwise document it and mark as blocked in BRD-tracker |" in builder,
       "a dependency that is only not built yet does not block a spec")
