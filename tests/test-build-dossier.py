@@ -290,6 +290,16 @@ p = project("noscan")
 (p / RC / "scans/trivy.sarif").unlink()
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "scan", "dependencies"), "a scan whose report is gone is a gap", doc)
+p = project("othercommit", junit=f"""<testsuites>
+<testsuite><properties><property name="commit" value="{'0' * 40}"/><property name="env" value="{LOG_TEXT}"/></properties>
+<testcase classname="t" name="test_FR_1_ok"/></testsuite>
+<testsuite><testcase classname="t" name="test_FR_2_ok"/></testsuite>
+<testsuite><properties><property name="commit" value="{LOG_TEXT}"/></properties><testcase classname="t" name="test_FR_3_ok"/>
+</testsuite></testsuites>""")
+rc, doc = build(p, env=SIGN)
+check(doc.get("headline") == "1 of 3 requirements proven" and gap(doc, "note", "2 tests", "another commit")
+      and gap(doc, "requirement", "FR-1", "not proven"), "tests that name another commit do not count, their neighbours do", doc)
+check(LOG_TEXT not in everything(p, doc), "a JUnit property's text stays out of the dossier")
 p = project("byhand", junit=None)
 put(TMP / "hand.xml", JUNIT)
 rc, doc = build(p, "--run", str(TMP / "hand.xml"), env=SIGN)
