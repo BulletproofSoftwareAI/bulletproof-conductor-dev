@@ -650,7 +650,7 @@ class Gate:
             return ""
         return ("a checkpoint of the hardening loop was stopped, or is still at work, so uncommitted files may not be as they were: "
                 f"{shown(found)}. `python3 {shlex.quote(str(script))} {shlex.quote(str(self.root))} --before` says what "
-                "differs, how to get it back and how to go on")
+                "differs, how to get it back and how to go on; it also makes up for an interrupted index step")
 
     def check_local_git(self) -> bool:
         """Refuse replace refs and grafts (they swap the history git shows), and filter or textconv drivers in

@@ -17,7 +17,7 @@ Prints one JSON object:
            that are gone
   mixed    committed files that also contain uncommitted changes from before; the commit message names them, too
   notes    [{file, note}]: what else the operator should know, for example what changed while the commit hooks ran
-  saved    {hash, list}: the git object with all uncommitted files as they were before the commit hooks; null without a commit
+  saved    {hash, list}: the git object with what was stored before the commit; null when nothing was stored
 Exit 1 when `failed` is not empty (the other files are committed all the same): a new scan would then read fixes that
 the commit does not have. Exit 2 when the arguments, the list or the note of --before are missing or wrong, and after a
 checkpoint that was stopped.
@@ -26,8 +26,9 @@ The script builds the commit itself, in an index of its own, from HEAD and the "
 it, whatever is staged and whatever a commit hook adds. The hooks pre-commit, prepare-commit-msg and commit-msg run on
 that index as for `git commit`, and each can refuse; of what they add, only the fixed files are taken. post-commit runs
 afterwards.
-The script never writes to, moves or deletes a file in the working folder. Before the hooks run, it stores every
-uncommitted file with its exact bytes, and what is staged, as git objects that one commit object holds. No branch, tag or
+The script never writes to, moves or deletes a file in the working folder. When the project has commit hooks, every
+uncommitted file is stored first; without hooks only the files the loop repaired. They are stored with their exact bytes,
+with what is staged of them, as git objects that one commit object holds. No branch, tag or
 stash refers to it. The script never removes it: git's own cleanup does, at least two weeks later (gc.pruneExpire). When a
 file cannot be stored, no hook runs and nothing is committed. Afterwards the script compares, and says what differs and
 how to get the stored text back. Nobody can know whether a hook or a person changed a file.
@@ -210,15 +211,18 @@ class Log:
         for number, line in enumerate(found, 1):
             if not line or int(line[1]) != number:
                 raise ValueError(f"line {number} is damaged, or a line is missing before it")
-        if text and not text.endswith("\n"):
-            raise ValueError(f"line {len(found) + 1} is not complete")
+        if not text.endswith("\n") and (text or not locked):
+            raise ValueError(f"line {len(found) + 1} is not complete" if text else "it is empty")
         return [list(line.groups()) for line in found]
 
     def add(self, state, saved, new="-", worktree=None):
         """One more line, on disk when this returns. OSError or ValueError when that is not possible."""
         with open(self.path, "ab", buffering=0) as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)  # the checkpoints of other worktrees write here, too
-            line = f"{len(self.read(locked=True)) + 1} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} {state} {saved} {new} {worktree or self.own}\n".encode("ascii")
+            number = len(self.read(locked=True)) + 1
+            if number == 1 and state != "started":
+                raise ValueError("it has lost its lines")
+            line = f"{number} {time.strftime('%Y-%m-%dT%H:%M:%S%z')} {state} {saved} {new} {worktree or self.own}\n".encode("ascii")
             if fh.write(line) != len(line):
                 raise OSError(f"{self.path} could not be written")
             os.fsync(fh.fileno())
@@ -229,6 +233,15 @@ class Log:
             finally:
                 os.close(handle)
 
+    def is_gone(self, worktree):
+        """Whether a linked worktree is no longer there. git keeps its entry for months after its folder was deleted by hand."""
+        entry = os.path.join(self.worktrees, unquote(worktree))
+        try:
+            with open(os.path.join(entry, "gitdir"), encoding="utf-8", errors="surrogateescape") as fh:
+                return not os.path.exists(os.path.join(entry, fh.read().rstrip("\n")))
+        except FileNotFoundError:
+            return True
+
     def stopped(self):
         """{hash: (its lines, whether it is of this worktree)} of those without an end that stop this worktree: its own ones, and
         those of a worktree that is gone. To be asked by the one who holds the lock of this worktree."""
@@ -236,7 +249,7 @@ class Log:
         for line in self.read():
             found.setdefault(line[3], []).append(line)
         return {saved: (lines, lines[0][5] == self.own) for saved, lines in found.items() if not {"ended", "seen"} & {line[2] for line in lines}
-                and (lines[0][5] == self.own or lines[0][5] != "." and not os.path.isdir(os.path.join(self.worktrees, unquote(lines[0][5]))))}
+                and (lines[0][5] == self.own or lines[0][5] != "." and self.is_gone(lines[0][5]))}
 
 
 class Store:
@@ -262,7 +275,8 @@ class Store:
             if kind == "file":
                 plain.append(path)
             elif kind == "link":
-                found[path][2] = self.ask("hash-object", *["-w"] * write, "--stdin", stdin=os.readlink(path)).strip()
+                found[path][2] = (self.ask("hash-object", "-w", "--stdin", stdin=os.readlink(path)) if write else
+                                  git(self.top, "hash-object", "--stdin", stdin=os.readlink(path)).stdout).strip() or "unreadable"
         for start in range(0, len(plain), 100):
             some = plain[start:start + 100]
             answer = git(self.top, *self.durable, "hash-object", *["-w"] * write, "--no-filters", "--", *some)
@@ -338,12 +352,12 @@ class Store:
             return "What was stored of it is gone: git has cleaned it up"
         above, name = os.path.split(path)
         above = above if os.path.isdir(above) and above.isprintable() else self.top
-        name = name if name.isprintable() else oid[:12]
+        name = (name if name.isprintable() else oid[:12]) + ("" if above == os.path.dirname(path) else "." + hashlib.sha256(os.fsencode(path)).hexdigest()[:8])
         number, target = 1, os.path.join(above, name + ".before")
         while os.path.lexists(target):
             number, target = number + 1, os.path.join(above, f"{name}.before{number}")
         read, target = f"git -C {shlex.quote(self.top)} cat-file blob {oid}", shlex.quote(target)
-        if kind == "link":
+        if kind == "link":  # the shell drops line breaks at the end of a target; the object has them
             return f'To get it back: ln -s -- "$({read})" {target}'
         there = f" . To compare: {read} | diff - {shlex.quote(path)}" if path.isprintable() and os.path.isfile(path) else ""
         return f"To get it back: (umask 077; set -C; {read} > {target}) && chmod {mode:o} {target}{there}"  # set -C: overwrites nothing
@@ -371,20 +385,21 @@ class Store:
 
 def finish(top, store, lines, new):
     """The index step of a checkpoint that was stopped right after its commit `new`: without it, the fix looks undone.
-    Returns (what to tell, the entries of that commit)."""
+    Returns (what to tell, the entries of that commit, whether the index has them)."""
     parent = committed(top, new + "^") if git(top, "rev-parse", "-q", "--verify", new + "^").returncode == 0 else {}
     has = committed(top, new)
     made = {path: has.get(path) for path in store.staged if has.get(path) != parent.get(path)}
     if git(top, "merge-base", "--is-ancestor", new, "HEAD").returncode != 0:
-        return "", {}
-    text = f"It had made the commit {new}."
+        return "", {}, False
+    text, good = f"It had made the commit {new}.", True
     index, head = entries_of(top, made), committed(top, "HEAD")
     late = {path: entry for path, entry in made.items() if index.get(path) == store.staged[path] != entry == head.get(path)}
     # Only once: later it can be the operator who has staged that.
     if late and "indexed" not in {line[2] for line in lines}:
         answer = git(top, "update-index", "-z", "--index-info", stdin=index_lines(top, late, len(new)))
-        text += (" git's index now has it, too, for " if answer.returncode == 0 else f" git's index shows it as undone and could not be updated ({words(answer)}): run git reset -q HEAD -- for ") + shlex.join(late)
-    return text, made
+        good = answer.returncode == 0
+        text += (" git's index now has it, too, for " if good else f" git's index shows it as undone and could not be updated ({words(answer)}): run git reset -q HEAD -- for ") + shlex.join(late)
+    return text, made, good
 
 
 def stopped(top, folder, root, log, exempt, only=None):
@@ -397,15 +412,14 @@ def stopped(top, folder, root, log, exempt, only=None):
         text = [f"The checkpoint {saved} (started {lines[0][1]}" + ("" if own else f", in the worktree {unquote(lines[0][5])}, which is gone") + ") was stopped before it had ended."]
         if not store.load(saved):
             text.append("What it had stored of your uncommitted files is gone: git has cleaned it up (it keeps it for two weeks at least, if gc.pruneExpire is not shorter). "
-                        "So nothing can be compared or got back; look at your files yourself.")
+                        "So nothing can be compared or got back; look at your files yourself." + (f" It was about to make the commit {new}: when git log has that and git status shows its files as undone, run git reset -q HEAD -- for them." if new else ""))
         else:
             made = {}
             if own and new:
-                done, made = finish(top, store, lines, new)
-                if done:
-                    text.append(done)
-                    if "indexed" not in {line[2] for line in lines}:
-                        log.add("indexed", saved, new)
+                done, made, good = finish(top, store, lines, new)
+                text += [done] * bool(done)
+                if good and "indexed" not in {line[2] for line in lines}:
+                    log.add("indexed", saved, new)
             text.append("A commit hook of it can still be running and change files later." if store.hooks else "There was no commit hook.")
             shown = store.differs(exempt, made) if own else {}
             text.append("Not as stored:" if shown else "At the moment nothing differs from what is stored. Stored are:" if own else "Stored are:")
@@ -472,7 +486,14 @@ class Commit:
         return os.path.join(self.top, git(self.top, "rev-parse", "--git-path", f"hooks/{name}").stdout.rstrip("\n"))
 
     def has_hooks(self):
-        return any(os.path.isfile(self.hook_file(name)) for name in self.HOOKS) or git(self.top, "config", "--get-regexp", r"^hook\.").returncode == 0
+        """Whether a hook can run in a commit; also when nobody can tell."""
+        try:
+            os.listdir(os.path.dirname(self.hook_file("pre-commit")))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return True
+        return any(os.path.isfile(self.hook_file(name)) for name in self.HOOKS) or git(self.top, "config", "--get-regexp", r"^hook\.").returncode != 1  # 1: none
 
     def hook(self, name, *args, index):
         """Run a hook as `git commit` does: (exit code, what it said). 0 when there is none."""
@@ -652,7 +673,7 @@ def commit_fixes(top, folder, log, fixes, message, exempt, before):
             else:
                 work.notes.append({"file": path, "note": text})
         if found:
-            work.notes.append({"file": log.path, "note": f"All uncommitted files as they were before the commit hooks are in the git object {work.saved.hash}; {KEPT}. "
+            work.notes.append({"file": log.path, "note": f"{'All uncommitted' if hooks else 'The repaired'} files as they were before the commit are in the git object {work.saved.hash}; {KEPT}. "
                                                     "Files can still change when a hook has left a program running"})
     except Refused as why:
         out.update({path: f"{why} (nothing was committed)" for path in fixes})

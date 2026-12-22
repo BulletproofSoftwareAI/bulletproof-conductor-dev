@@ -508,7 +508,7 @@ def main() -> int:
         child.wait()
         hook.write_text("#!/bin/sh\nexit 0\n")
         (stopped / "app.py").write_text(committed)
-        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "was stopped")
+        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "makes up for an interrupted index step")
         log = stopped / ".git" / "conductor-hardening-list"
         whole = log.read_text()
         log.write_text(whole + "half a li")

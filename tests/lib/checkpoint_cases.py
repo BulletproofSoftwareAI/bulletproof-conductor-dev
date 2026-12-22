@@ -258,6 +258,27 @@ def what_a_hook_adds():
     r = Repo().run("a.py", "dir/b.py")
     rec("without hooks, the commit holds the repaired files and the operator's work is untouched", r.fine("a.py", "dir/b.py") and not r.notes and r.said["saved"] == {"hash": r.lines()[0][3], "list": r.path(r.LIST)}
         and r.states() == ["started", "commit", "indexed", "ended"], (r.why, r.lines()))
+    rec("without hooks, only the repaired files are stored", set(r.copies()) == {"a.py", "dir/b.py"}, sorted(r.copies()))
+    for what in ("a hook in core.hooksPath", "a hook from the settings", "a folder of hooks that cannot be listed", "settings that git cannot read"):
+        r = Repo()
+        env = {}
+        if "core.hooksPath" in what:
+            r.hook("commit-msg", "exit 0", r.path(".git/own"))
+            r.git("config", "core.hooksPath", r.path(".git/own"))
+        elif "from the settings" in what:
+            r.git("config", "hook.x.command", "true")
+            r.git("config", "hook.x.event", "pre-commit")
+        elif "listed" in what:
+            if os.getuid() == 0:
+                continue
+            os.mkdir(r.path(".git/own"), 0o311)
+            r.git("config", "core.hooksPath", r.path(".git/own"))
+        else:  # only for the question about hooks
+            folder = os.path.join(TMP, "no settings")
+            write(os.path.join(folder, "git"), f'#!/bin/bash\ncase "$*" in *get-regexp*) echo "fatal: bad config" >&2; exit 128;; esac\nexec "{shutil.which("git")}" "$@"\n', 0o755)
+            env = {"PATH": folder + os.pathsep + ENV["PATH"]}
+        r.run("a.py", env=env)
+        rec(f"{what}: every uncommitted file is stored", r.rc == 0 and set(r.copies()) >= {"a.py", "edited.py", "staged.py", "both.py", "new.py", "run.sh", "link"}, (sorted(r.copies()), r.said, r.err[-300:]))
     for what, text in (("git add -u", "git add -u"), ("git add -A", "git add -A"), ("git add of one of his files", "git add staged.py new.py"),
                        ("git rm --cached of a clean file", "git rm -q --cached clean.py")):
         r = Repo()
@@ -413,6 +434,18 @@ def stopped_anywhere():
     rec("without a hook, a checkpoint that was ended is named, too, with its commit", r.refused(answer, hooks=False) and r.head() in answer.stderr, answer)
 
     r = Repo()
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    write(r.path(".git/index.lock"), "")
+    first = r.note()
+    held = r.states()
+    os.unlink(r.path(".git/index.lock"))
+    second = r.note()
+    rec("killed between the commit and the index, and the index is locked at the next start: it says so, and the start after that makes up for it",
+        "could not be updated" in first.stderr and "indexed" not in held and "index now has it" in second.stderr and r.states()[-1] == "indexed"
+        and not r.git("status", "--porcelain", "--", "a.py"), (first.stderr, held, second.stderr, r.states(), r.git("status", "--porcelain")))
+
+    r = Repo()
     r.hook("pre-commit", "echo > .git/ran")
     r.run("a.py", env={"PYTHONPATH": folder, "TYPING": "1"})
     rec("an open file that changes while it is stored: no hook runs, nothing is committed", r.rc == 1 and r.head() == r.old and "changed while it was being stored" in r.reasons["a.py"]
@@ -424,7 +457,6 @@ def stopped_anywhere():
 
     r = Repo()
     r.hook("pre-commit", "echo > .git/ran")
-    write(r.path(r.LIST), "")
     r.run("a.py", env={"PYTHONPATH": folder, "NO_LIST": r.path(r.LIST)})
     rec("the list cannot be written: no hook runs, nothing is committed", r.nothing() and "cannot be written" in r.reasons["a.py"] and not os.path.exists(r.path(".git/ran")), r.why)
     r = Repo()
@@ -449,6 +481,9 @@ def stopped_anywhere():
         answers = [r.note(), r.see(old[0][3])]
         rec(f"the list has {what}: every start is refused with the reason, and the list stays as it is", all(x.returncode == 2 and "cannot be used" in x.stderr and "never for an agent" in x.stderr
             and "Traceback" not in x.stderr and not re.search(r.DELETES, x.stderr) for x in answers) and open(r.path(r.LIST), "rb").read() == os.fsencode(text), answers)
+    write(r.path(r.LIST), "")
+    answer = r.note()
+    rec("the list is there, but empty: refused with the reason", answer.returncode == 2 and "cannot be used" in answer.stderr and "Traceback" not in answer.stderr, answer)
     os.unlink(r.path(r.LIST))
     os.mkdir(r.path(r.LIST))
     answer = r.note()
@@ -489,6 +524,12 @@ def stopped_anywhere():
     main.git("worktree", "repair", r.dir)
     own, others = r.note(), main.note()
     rec("the repository is renamed: still only the worktree with the stopped checkpoint is refused", own.returncode == 2 and others.returncode == 0, (own, others))
+    aside = r.dir + " aside"
+    os.rename(r.dir, aside)
+    others = main.note()
+    rec("that worktree's folder is gone, and git has not noticed yet: every other one is refused", others.returncode == 2 and "which is gone" in others.stderr, others)
+    os.rename(aside, r.dir)
+    rec("the folder is back: only that worktree is refused", main.note().returncode == 0 and r.note().returncode == 2)
     main.git("worktree", "remove", "--force", r.dir)
     others = main.note()
     rec("that worktree is gone: every other one is refused, with the way back to its files", others.returncode == 2 and "which is gone" in others.stderr and "edited.py: To get it back" in others.stderr, others)
@@ -795,6 +836,18 @@ def nothing_is_lost():
     answer = r.note()
     rec("the list is damaged while the hooks run: nothing is committed, a result that can be read, and the next start is refused", r.nothing() and "cannot be written" in r.reasons["a.py"]
         and "Traceback" not in r.err and "cannot be written" in r.err and answer.returncode == 2 and "cannot be used" in answer.stderr, (r.why, answer))
+    r = Repo()
+    r.hook("pre-commit", f": > {r.LIST}")
+    r.run("a.py")
+    rec("the list is emptied while the hooks run: nothing is committed", r.nothing() and "cannot be written" in r.reasons["a.py"] and "Traceback" not in r.err, r.why)
+    r = Repo()
+    for name in ("one/x.py", "two/x.py"):
+        write(r.path(name), f"mine: {name}\n")
+    r.note()
+    r.hook("pre-commit", "mkdir .git/moved; mv one two .git/moved/; exit 1")
+    r.run("a.py")
+    targets = [re.search(r"> (\S.*?)\) && chmod", r.notes.get(name, ""))[1] for name in ("one/x.py", "two/x.py")]
+    rec("two files with the same name whose folders are gone: each gets its own new name", len(set(targets)) == 2 and all(r.back(name, r.notes[name]) for name in ("one/x.py", "two/x.py")), targets)
     r = Repo()
     write(r.path(".git/conductor-hardening.index.head.lock"), "")
     write(r.path(".git/conductor-hardening.index.head"), "x")

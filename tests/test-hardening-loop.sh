@@ -656,11 +656,12 @@ jq '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop3.json")"
 is "what --before says when it refuses reaches the operator, too" '.result.converged == false and (.calls | length == 1) and (.result.noResult.reason | contains("no readable findings. The command said: an earlier checkpoint was stopped: /r/copy"))'
 after '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[],"mixed":[],"notes":[],"saved":{"hash":"abcdef0123","list":"/r/.git/list"}}}'
-is "the hash of what was stored before the commit is in the final summary, and the loop goes on" '.result.converged and .result.savedFiles == [{iteration: 1, hash: "abcdef0123", list: "/r/.git/list"}] and (.logs | any(contains("abcdef0123")))'
+is "the hash of what was stored before the commit is in the final summary, and the loop goes on" '.result.converged and .result.savedFiles == [{iteration: 1, hash: "abcdef0123", list: "/r/.git/list"}] and (.logs | any(contains("abcdef0123") and contains("gc.pruneExpire") and contains("without hooks only the files the loop repaired")))'
 after '{"printed":{"status":"committed","files":2,"ignored":[],"failed":[],"mixed":[],"notes":[],"saved":{"hash":"x; y","list":"/r"}}}'
 is "what is no hash is not shown as one" '.result.savedFiles == []'
 # --seen is for the operator: every prompt that has the command says so.
 is "the scan and the commit prompt of the workflow forbid --seen" '[.calls[] | select(.prompt | contains("hardening-checkpoint.py"))] | length >= 2 and all(.[]; .prompt | contains("never run the command with --seen"))'
+[ "$(cat "$ROOT/commands/conduct.md" "$ROOT/CHANGELOG.md" "$ROOT/scripts/hardening-checkpoint.py" | tr '\n' ' ' | grep -o 'without hooks only the files the loop repaired' | wc -l | tr -d ' ')" -ge 3 ] && ok "prompt, changelog and script say what is stored without hooks" || bad "a text does not say what is stored without hooks"
 [ "$(grep -c 'NEVER run it with `--seen` yourself\|runs the command with `--seen` that it names, never you' "$ROOT/commands/conduct.md")" = 2 ] && ok "the interactive loop forbids --seen at both steps" || bad "conduct.md does not forbid --seen at both steps"
 after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
 is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
