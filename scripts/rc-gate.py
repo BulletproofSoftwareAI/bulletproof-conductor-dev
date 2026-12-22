@@ -118,7 +118,9 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
+              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock",
+              "docs/OPEN-ITEMS.md")
+OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # review-budget.py report; else the project's own list
 STATE_MISSING = "run_state:missing"
 # A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none, nor is
 # started_at or created_at, which another tool's workflow-state.json can have.
@@ -619,14 +621,12 @@ class Gate:
         self.tag: str | None = None
         self.out: Path | None = None
         self.started = now()
-        # The one place that reads the run's state. state_problem: why there is none although there should be one.
-        self.state, self.state_file, self.state_problem, self.state_missing = read_state(root)
-        if self.state and self.state_file == STATE_FILE and os.path.lexists(root / STATE_FILES[1]):
-            self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
-        if not self.state and not self.state_problem:
-            self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
-                "; this clone is shallow, so an earlier commit may hold one"
-                if (git_out(root, "rev-parse", "--is-shallow-repository") or "").strip() == "true" else ""))
+        # The run's state (RunState), read once in check_repo.
+        self.state: dict[str, Any] | None = None
+        self.state_file = STATE_FILE
+        self.state_problem: str | None = None
+        self.state_missing: str | None = None
+        self.state_other: dict[str, Any] | None = None
         self.config: dict[str, Any] = {}
         self.timeouts: dict[str, int] = {}
         self.tree_before: set[str] = set()
@@ -682,6 +682,14 @@ class Gate:
             self.miss("git", "the repository has no commit to tag")
             return False
         self.commit = head.strip()
+        # Not before GIT is the gate's own choice: git's history decides whether a run is missing.
+        self.state, self.state_file, self.state_problem, self.state_missing, self.state_other = read_state(self.root)
+        if self.state and self.state_file == STATE_FILE and os.path.lexists(self.root / STATE_FILES[1]):
+            self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
+        if not self.state and not self.state_problem:
+            self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
+                "; this clone is shallow, so an earlier commit may hold one"
+                if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() == "true" else ""))
         flags = git_out(self.root, "ls-files", "-v", "-z")
         if flags is None:
             self.miss("git", "git ls-files -v failed")
@@ -2036,7 +2044,7 @@ class Gate:
         rc, _ = run(["bash", str(helper), "health"], self.root, timeout=60, secrets=True)
         if rc != 0:
             return {"used": False, "reason": f"unreachable at {scrub_url(url)}"}
-        hardening = (self.state or {}).get("hardening") if self.state else None
+        hardening = (self.state or self.state_other or {}).get("hardening")
         scan_id = hardening.get("lastScanId") if isinstance(hardening, dict) else None
         if not isinstance(scan_id, str) or not SCAN_ID.match(scan_id):
             return {"used": False, "reason": f"no scan recorded in {self.state_file} hardening.lastScanId"}
@@ -2318,7 +2326,7 @@ class Gate:
             else:
                 f = matches[0]
                 waived.add(id(f))
-                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets),
+                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets), ("missing state", [lost]),
                                                     ("suppression", self.suppression_findings))
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
@@ -3474,15 +3482,34 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
 
 class RunState(NamedTuple):
     """What read_state found. `problem`: why there is no state although there should be one. `missing`: then, when it is
-    missing and not unreadable, the exception key for a run that was dropped on purpose."""
+    missing and not unreadable, the exception key for a run that was dropped on purpose. `other`: then, what a readable
+    STATE_FILE that names no run holds, for the scan recorded in it."""
     state: dict[str, Any] | None
     file: str
     problem: str | None = None
     missing: str | None = None
+    other: dict[str, Any] | None = None
 
 
 def names_run(state: Any) -> bool:
     return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
+
+
+def last_state(root: Path, name: str) -> tuple[str, str]:
+    """(the newest commit whose `name` names a run, its day), or empty. A later file that names none, as a refusal or a
+    recorded scan leaves it, does not hide the run. A STATE_FILE that cannot be parsed counts."""
+    for line in (git_out(root, "log", "--no-show-signature", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
+                 or "").splitlines():
+        commit, _, day = line.partition(" ")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            continue
+        try:
+            known = names_run(json.loads((git_out(root, "show", f"{commit}:./{name}") or "").lstrip("\ufeff")))
+        except (ValueError, RecursionError):
+            known = name == STATE_FILE
+        if known:
+            return commit, day
+    return "", ""
 
 
 def read_state(root: Path) -> RunState:
@@ -3506,20 +3533,15 @@ def read_state(root: Path) -> RunState:
         unnamed = state
     signs, older = [], ""
     for name in STATE_FILES:
-        last, _, day = (git_out(root, "log", "-1", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
-                        or "").strip().partition(" ")
-        if last:
-            try:
-                known = names_run(json.loads((git_out(root, "show", f"{last}:./{name}") or "").lstrip("\ufeff")))
-            except (ValueError, RecursionError):
-                known = name == STATE_FILE
-            last = last if known else ""
+        last, day = last_state(root, name)
         if last:
             signs.append((f"commit {last[:12]} holds {name}", last.encode()))
-            older = older or f"; `git checkout {last[:12]} -- {name}` gives the state of {day}, without what was found later"
+            older = older or f"; `git restore --source={last[:12]} -- {name}` gives the state of {day}, without what was found later"
     for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
         try:
-            signs.append((rel(root, path), path.read_bytes()))
+            data = path.read_bytes()
+            if path.name != "OPEN-ITEMS.md" or data.startswith(OPEN_ITEMS_HEAD):
+                signs.append((rel(root, path), data))
         except OSError:
             signs.append((rel(root, path) + ", which cannot be read", b""))
     if not signs:
@@ -3529,7 +3551,8 @@ def read_state(root: Path) -> RunState:
     return RunState(None, STATE_FILE, (
         f"{'there is no ' + STATE_FILE if unnamed is None else STATE_FILE + ' names no run'}, but this project had a Conductor run "
         f"({signs[0][0]}), so nothing shows whether its findings are closed. Copy the state file from the folder of that run or a "
-        f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason"), key)
+        f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason; a clone without "
+        "the run's ignored records can name another key, and both may be listed"), key, unnamed)
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:

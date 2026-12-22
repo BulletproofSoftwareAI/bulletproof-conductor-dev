@@ -271,7 +271,12 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused. A scan result whose severity nothing states counts as CRITICAL;
-- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item).
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item);
+- the run's state file (`conductor-state.json`, else `workflow-state.json`), when the project shows a
+  Conductor run: a state file in an earlier commit, `.conductor/design.json`, the kernel's records or
+  the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which findings are open, so the
+  gate says where to get it back. A run dropped on purpose needs the exception the refusal names,
+  with a reason. A clone in which none of these is committed shows no run and is only noted.
 
 Otherwise it refuses and lists each missing item by name. A scanner or `bpc` that is not
 installed is a listed gap, never a pass. A test run that exits 0 counts only when its output
