@@ -2,7 +2,9 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.4.2 — 2026-12-22
+
+Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
 
 ### Fixed
 
@@ -10,6 +12,10 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **Clearer refusals from the scans.** A scan over its time limit names the limit and `CONDUCTOR_RC_SCAN_TIMEOUT`, a file that cannot be read is named, a refusal of `trivy` gives its version, and `gate-result.json` has semgrep's limit for one rule also when the scan fails.
 - **Long lists no longer stop the tag.** The tag message lists at most 50 files of a kind and gives the number of the others, which are in `gate-result.json`; git reads the message from standard input, so its length is not limited by the system.
 - **A secret in a merge commit counts as a copy only when its whole text is the same.** Before, only the first 50 lines were compared. When git cannot find the file under the name that `gitleaks` reports (a name that is not UTF-8), the finding of the merge counts on its own and needs its own exception.
+
+### Changed
+
+- **Version 1.4.1 -> 1.4.2** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ## 1.4.1 — 2026-12-22
 
