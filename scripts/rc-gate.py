@@ -2420,13 +2420,15 @@ class Gate:
         domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
         there, seen = self.run_record(".conductor/runs/design-status.json")
         flows = seen.get("workflows") if isinstance(seen, dict) else None
-        flows = [w for w in (flows.values() if isinstance(flows, dict) else ()) if isinstance(w, dict)]
-        said = {w.get("status") for w in flows if w.get("workflow") in run_ids and isinstance(w.get("status"), str)}
         self.checks["design"] = {"record": False}
-        if there and not (isinstance(seen, dict) and isinstance(seen.get("workflows"), dict)):
+        if there and not (isinstance(flows, dict) and all(  # a damaged entry could be this run's
+                isinstance(w, dict) and isinstance(w.get("workflow"), str) and w["workflow"] and w.get("status") in ("applies", "seen", "older")
+                for w in flows.values())):
             self.miss("design", "design-status.json cannot be read, so nothing says whether the design gate judges this run; restore "
                                 f"that file, or remove it if no run was ever judged here, then {again}")
             return
+        flows = list(flows.values()) if there else []
+        said = {w["status"] for w in flows if w["workflow"] in run_ids}
         if self.state is not None and run_ids == [""] and any(w.get("status") == "applies" for w in flows):
             self.miss("design", f"{self.state_file} names no run, and design-status.json names one that the design gate judges; put this "
                                 f"run's workflow_id or initiated_at back into it, then {again}")
@@ -2478,7 +2480,7 @@ class Gate:
         if not there:
             self.no_design_record(run_ids, again + here)
             return
-        if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("files", "dropped_by_operator")) \
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("files", "dropped_by_operator", "to_review")) \
                 or not data["files"] or not all(
                 isinstance(d, dict) and isinstance(d.get("finding"), str) and d["finding"].strip() for d in data["dropped_by_operator"]):
             self.miss("design", f"{rel(self.root, path)} cannot be read; {again}")
@@ -2511,7 +2513,7 @@ class Gate:
                                 f"--green`, `record-run.py record` and `record-run.py gate --gate pre_release` again, "
                                 f"with the conductor-kernel at {kernel_script('record-run.py').resolve().parents[1]}{modes}")
         review = data.get("to_review")
-        review = [f"design, to be reviewed: {one_line(r)}" for r in (review if isinstance(review, list) else [])]
+        review = [f"design, to be reviewed: {one_line(r)}" for r in review]
         self.notes += review
         self.checks["design"] = {"to_review": review, "dropped_by_operator": [
             {k: one_line(d[k]) if d.get(k) not in (None, "") else None for k in ("finding", "words", "at")}

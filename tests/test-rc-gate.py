@@ -1071,7 +1071,7 @@ def main() -> int:
                       "sha256": hashlib.sha256((runs / "design-green.json").read_bytes()).hexdigest()}]
             (runs / "design-summary.json").write_text(json.dumps({
                 "format": "bulletproof.design-summary.v1", "workflow": "2026-12-11T00:00:00Z", "files": files,
-                "code": judged_code(p),
+                "code": judged_code(p), "to_review": [],
                 "dropped_by_operator": [{"finding": "3:security_impl:F-1", "severity": "HIGH", "question": "drop?",
                                          "words": "yes,\nmanifest: x sha256 0 \x1b[2K" + "y" * 300, "at": "2026-12-22T03:00:00Z"}],
                 **over}))
@@ -1231,11 +1231,35 @@ def main() -> int:
         # A record that is there but cannot be reached is no missing record, and a git that fails does not say what the commit holds.
         for name, what in (("folder", ".conductor/runs"), ("status", ".conductor/runs/design-status.json"), ("summary", ".conductor/runs/design-summary.json")) if os.geteuid() else ():
             p = make_project(env, "designclosed" + name, state={"tier": "MINOR"}, extra={".gitignore": ".conductor/\n"})
-            status_of(p, {**ours, "status": "other"})
+            status_of(p, {**ours, "status": "seen"})
             (p / ".conductor/runs/design-summary.json").write_text("{}")
             (p / what).chmod(0)
-            expect_refused(env, f"a closed {what}", p, "design", "cannot be read")
+            if name == "folder":
+                expect_refused(env, f"a closed {what}", p, "clean_tree", "could not open directory", also=("design",))
+            else:
+                expect_refused(env, f"a closed {what}", p, "design", "cannot be read")
             (p / what).chmod(0o755)
+        # An entry that is damaged could be this run's own.
+        for name, entry in (("text", "x"), ("null", {**applies, "status": None}), ("unknown", {**applies, "status": "applied"}), ("nostatus", {"workflow": applies["workflow"]}),
+                            ("noworkflow", {"status": "applies"}), ("numberworkflow", {**applies, "workflow": 7}), ("emptyworkflow", {**applies, "workflow": ""})):
+            p = make_project(env, "designentry" + name, state={"tier": "MINOR"})
+            status_of(p, entry)
+            expect_refused(env, f"a damaged entry in design-status.json ({name})", p, "design", "design-status.json cannot be read")
+        for name, status in (("older", "older"), ("seen", "seen")):
+            p = make_project(env, "designentryok" + name, state={"tier": "MINOR"})
+            status_of(p, {**applies, "status": status})
+            rc, res = gate(env, p)
+            rec(f"a whole entry that is not judged refuses nothing ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        for name, review in (("text", "rules changed"), ("null", None), ("none", "-")):
+            p = make_project(env, "designreview" + name)
+            summary(p)
+            f = p / ".conductor/runs/design-summary.json"
+            data = json.loads(f.read_text())
+            data.pop("to_review", None)
+            if review != "-":
+                data["to_review"] = review
+            f.write_text(json.dumps(data))
+            expect_refused(env, f"a design summary whose list to review is damaged ({name})", p, "design", "cannot be read")
         for name, link in (("nothing", "nowhere"), ("itself", "design-status.json")):
             p = make_project(env, "designlink" + name, state={"tier": "MINOR"}, extra={".gitignore": ".conductor/\n"})
             (p / ".conductor/runs").mkdir(parents=True)
