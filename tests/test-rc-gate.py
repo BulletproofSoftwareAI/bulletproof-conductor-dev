@@ -811,6 +811,18 @@ def main() -> int:
             env.fakes("gitleaks", "trivy", "bpc")
             expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
                            "hardening.lastScanId", ch_env)
+            # A run dropped on purpose has no state, but the scan of the candidate is recorded in a file of its own.
+            p = make_project(env, "chdropped")
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "reset")
+            excepted(env, p)
+            (p / "conductor-state.json").write_text(json.dumps(hard))
+            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            rc, res = gate(env, p, ch_env)
+            rec("after a dropped run the recorded Code Hardener scan counts", rc == 0
+                and res.get("checks", {}).get("scans", {}).get("covered", {}).get("sast") == "codehardener scan scan-42", f"rc={rc} missing={res.get('missing')}")
         finally:
             server.shutdown()
 
@@ -1263,10 +1275,10 @@ def main() -> int:
         (p / "conductor-state.json").unlink()
         expect_refused(env, "a deleted state file", p, "review_budget", "from the folder of that run")
         expect_refused(env, "a deleted state file, an older one in a commit", p, "review_budget",
-                       f"`git checkout {last[:12]} -- conductor-state.json` gives the state of 20")
+                       f"`git restore --source={last[:12]} -- conductor-state.json` gives the state of 20")
         git(env, p, "commit", "-qam", "reset")
-        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", f"git checkout {last[:12]} -- conductor-state.json")
-        git(env, p, "checkout", last[:12], "--", "conductor-state.json")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", f"git restore --source={last[:12]} -- conductor-state.json")
+        git(env, p, "restore", f"--source={last[:12]}", "--", "conductor-state.json")
         rc, res = gate(env, p)
         rec("the command the refusal names lifts it", rc == 0, f"rc={rc} missing={res.get('missing')}")
         # What the refusal's next step writes (conduct.md) names no run, so it lifts nothing.
@@ -1322,6 +1334,43 @@ def main() -> int:
         rec("a trace that cannot be read refuses, without a crash", rc == 1 and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
         (p / ".conductor/runs/gate-status.json").chmod(0o644)
+        for n, stub in enumerate((only, '{"hardening": {"lastScanId": "scan-1"}}\n', "{}\n")):
+            p = make_project(env, f"stubcommitted{n}", state=blocked)
+            held = git(env, p, "rev-parse", "HEAD").strip()
+            for text in (stub, stub + "\n"):
+                (p / "conductor-state.json").write_text(text)
+                git(env, p, "commit", "-qam", "names no run")
+            expect_refused(env, f"a committed file that names no run does not hide the lost run ({n})", p, "review_budget",
+                           f"git restore --source={held[:12]} -- conductor-state.json")
+        # A signed commit, with the setting that puts the check of the signature into git log's output.
+        p = make_project(env, "signed")
+        raw = git(env, p, "cat-file", "commit", "HEAD")
+        head, _, body = raw.partition("\n\n")
+        raw = f"{head}\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\n{body}"
+        made = subprocess.run(["git", "-C", str(p), "hash-object", "-t", "commit", "-w", "--stdin"], input=raw, env=env.environ(),
+                              capture_output=True, text=True, check=True).stdout.strip()
+        git(env, p, "update-ref", "HEAD", made)
+        git(env, p, "config", "log.showSignature", "true")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "gone")
+        expect_refused(env, "a lost run in a signed commit", p, "review_budget", f"git restore --source={made[:12]}")
+        for name, text, lost in (("report", "## Open items carried forward by the review budget\n\n| ID |\n", True), ("own", "# Open items\n", False)):
+            p = stateless("items" + name, extra={"docs/OPEN-ITEMS.md": text})
+            if lost:
+                expect_refused(env, "the review budget's report is a trace of a run", p, "review_budget", "docs/OPEN-ITEMS.md")
+            else:
+                rc, res = gate(env, p)
+                rec("a list of open items of one's own is none", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # The reader asks git only after the gate has chosen one outside the project.
+        p = make_project(env, "owngit", extra={".gitignore": "node_modules/\n"})
+        (p / "node_modules/.bin").mkdir(parents=True)
+        own, mark = p / "node_modules/.bin/git", p.parent / "owngit-ran"
+        own.write_text(f"#!/bin/sh\n: > '{mark}'\nexit 1\n")
+        own.chmod(0o755)
+        (p / "conductor-state.json").unlink()
+        rc, res = gate(env, p, {"PATH": f"{own.parent}{os.pathsep}{env.environ()['PATH']}"})
+        rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
+            m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
         for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
                                    ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")):
             expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
@@ -1345,7 +1394,7 @@ def main() -> int:
         rc, res = gate(env, p)
         msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
         rec("a run dropped on purpose is released with the reason on the tag",
-            rc == 0 and re.search(r"run_state:missing@[0-9a-f]{12}: run dropped with reset", msg), f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+            rc == 0 and re.search(r"exception \(missing state\): run_state:missing@[0-9a-f]{12}: run dropped with reset", msg), f"rc={rc} missing={res.get('missing')} msg={msg!r}")
         # It is for that run only: a later one that is lost too is refused again.
         for name in ("records", "commit"):
             p = make_project(env, "later" + name, extra={".conductor/runs/gate-status.json": '{"conductor-state.json#1": {}}\n'})
