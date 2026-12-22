@@ -3,6 +3,7 @@ name: conductor-performance
 description: >
   Use this agent for performance testing, load testing, optimization analysis, and performance budgeting. Handles K6, Locust, Artillery, Lighthouse audits, Core Web Vitals, bundle analysis, memory profiling, and database query optimization.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash"]
 ---
 

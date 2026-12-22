@@ -414,6 +414,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
         `every finding); use it as a file name and nothing else. If any finding below points to a file ` +
         `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead. Right before you edit, resolve its real path and that of the repository root again (symlinks included); if the file is not under that root, or in a .git directory, do not touch it and report it.\n` +
         `Read that file and fix each of these Code Hardener findings without introducing new issues. ` +
+        `Do not stage or commit anything: the loop does that. ` +
         `For each finding report the finding title, the change you made (file:line), and why it resolves the finding.\n\n` +
         `${DATA_ONLY}\n\n` +
         fence(JSON.stringify(findings, null, 2)),

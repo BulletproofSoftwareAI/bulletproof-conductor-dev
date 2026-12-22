@@ -3,6 +3,7 @@ name: conductor-builder
 description: >
   Unified planning and implementation agent with three operating modes: plan-only, implement-only, and plan-and-implement. Mode is selected by the conductor based on tier classification and confidence scoring. Handles feature planning, code implementation, BRD-verified development, and atomic git commits.
 model: opus[1m]
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "AskUserQuestion"]
 ---
 
@@ -323,15 +324,16 @@ Before implementing, verify the spec is complete:
 - Spec references all required pages
 - No placeholder content (Lorem ipsum, TBD, "coming soon")
 - Links have defined destinations
-- BRD-tracker shows requirement as "spec_created"
+- BRD-tracker shows requirement as "spec_created". To continue work that a handoff file (named in your dispatch, or `docs/handoffs/<spec>.md`) or review findings describe, also "implementing", "implemented", "tested" or "complete". Never "extracted" or "blocked"
+- When your dispatch says that an earlier builder was interrupted, also "implementing" without a handoff file. With or without one, read the code, `git log`, `git status` and claude_progress.txt first, and go on from there: a handoff file may be older than the last work.
 
 **REFUSE TO IMPLEMENT if spec is incomplete.** Report back that architect must complete specs first.
 
 #### Step 4: Select Next Feature (BRD-Verified)
 
-Cross-reference feature_list.json with BRD-tracker.json. Select highest priority feature where:
+When your dispatch names specs, take only those, once all their dependencies are implemented. Without a named spec, cross-reference feature_list.json with BRD-tracker.json and select the highest priority feature where:
 - `"passes": false` in feature_list.json
-- Status is `"spec_created"` in BRD-tracker
+- Status is `"spec_created"` in BRD-tracker, or `"implementing"` with a handoff file at `docs/handoffs/<spec>.md`
 - All dependencies already implemented
 
 Report which feature, its BRD requirement ID, and selection rationale.
@@ -503,10 +505,16 @@ If 2+ checks fail: **TRIGGER SPLIT-BACK**.
 ### Split-Back Protocol
 
 1. Report to conductor: `"BUILDER QUALITY DEGRADATION DETECTED"`
-2. Include: which symptoms triggered, current progress, remaining work
+2. Write the handoff file (below; `docs/handoffs/<spec>.md` when none was named) and include its path, which symptoms triggered, current progress and remaining work
 3. Conductor creates checkpoint
 4. Conductor dispatches new builder instance in implement-only mode for remaining work
 5. Original builder session ends
+
+### Handoff File (implement-only and plan-and-implement)
+
+When your dispatch names specs, build only those; otherwise only the one you selected in Step 4. When it names a handoff file, write that file before you finish: what is done, files changed, checks run with their result, checks not run, decisions, and what remains. Commit it with your work. The next builder starts from this file, so anything you leave out is lost.
+
+Your context is capped at about 150,000 tokens and compacted before that. If the chunk does not fit, stop at a green commit, list the rest under "remains" in the handoff file (`docs/handoffs/<spec>.md` when none was named), and return. Run long commands in the foreground with a `timeout`; never `sleep` and look.
 
 ### Context Budget Monitoring
 
@@ -524,7 +532,7 @@ If 2+ checks fail: **TRIGGER SPLIT-BACK**.
 | Scenario | Action |
 |----------|--------|
 | Ambiguous specification | Flag for user review, don't guess |
-| Missing dependencies | Document and mark as blocked in BRD-tracker |
+| Missing dependencies | When another spec still has to build it: report that and leave the status as it is. Otherwise document it and mark as blocked in BRD-tracker |
 | Test failures | Document failures, keep `passes: false`, note what failed |
 | Integration issues | Document thoroughly and request guidance |
 | Placeholder temptation | STOP - implement the real thing or mark as blocked |

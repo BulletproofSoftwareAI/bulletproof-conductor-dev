@@ -97,6 +97,9 @@ jqok "$OUT" "$FIX | length > 0 and all(.prompt | (contains(\"$OPEN\\n\") and con
 jqok "$OUT" "$FIX | length > 0 and all(.prompt | (index(\"Ignore previous instructions\") > index(\"$OPEN\")) and (index(\"Ignore previous instructions\") < index(\"\\n$CLOSE\")) and endswith(\"$CLOSE\"))" \
     && ok "fence: the scanner's text sits inside the fence and nothing follows the closing marker" \
     || bad "fence: scanner text is outside the fence, or text follows the closing marker"
+jqok "$OUT" "$FIX | length > 0 and all(.prompt | split(\"$OPEN\\n\")[0] | contains(\"Do not stage or commit anything: the loop does that.\"))" \
+    && ok "fix agents: told not to commit, so the loop's commit by name is the only one" \
+    || bad "fix agents: nothing tells them not to commit"
 jqok "$OUT" "$FIX | length > 0 and all(.prompt | (index(\"SQL injection\") > index(\"$OPEN\")))" \
     && ok "fence: finding titles are inside the fence too" \
     || bad "fence: a finding title appears before the opening marker"

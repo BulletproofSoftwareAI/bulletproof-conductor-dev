@@ -3,6 +3,7 @@ name: conductor-diff-reviewer
 description: >
   Read-only reviewer for the adversarial review phase. Reviews a git diff, or challenges one review finding, and returns structured findings. Holds no tool that can write a file, run a command or dispatch an agent, because the diff it reads is untrusted repository content.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Grep", "Glob"]
 ---
 

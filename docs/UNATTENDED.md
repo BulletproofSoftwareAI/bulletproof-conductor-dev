@@ -4,6 +4,8 @@ The conductor can run with nobody at the keyboard: `claude -p "/conductor-dev:co
 
 Interactive runs (a person in a terminal session) behave exactly as before.
 
+**Start it with a context cap:** `claude --autocompact 150k -p "/conductor-dev:conduct new ..."`. The flag is what keeps the conductor under about 150,000 tokens; without it the run works, but costs more.
+
 ## Run mode
 
 `/conduct new` and `/conduct resume` decide the mode first and record it in `conductor-state.json` under `run_mode`. `scripts/run-mode.sh` prints the decision as one line of JSON, for example `{"mode":"unattended","source":"env CLAUDE_CODE_SESSION_ATTENDED=0"}`. The first signal present wins:
@@ -52,7 +54,7 @@ The block is marked `derived: true` and carries `derived_from` (the PRD headings
 Each place in the prompts where the conductor or an agent would ask, confirm with, escalate to or wait for a person is listed in a table. For conductor-dev the table is `data/unattended-ask-points.json`; the kernel's own points are in conductor-kernel `lib/unattended-ask-points.json`. Each entry has one of three behaviours:
 
 - **default**: the run continues with the documented default. The conductor appends `{ask_point, behaviour, decision, at, phase}` to `run_mode.decisions`.
-- **hard_stop**: used only for a risky action. Allowed risks are `destructive`, `security`, `hard_limit`, `human_only`, `spend`, `operator_only_command`, and `no_input` (nothing to build). The action is not taken. The conductor sets `run_mode.stopped` to `{ask_point, reason, at}`, commits the state, writes the final report and stops.
+- **hard_stop**: used only for a risky action. Allowed risks are `destructive`, `security`, `hard_limit`, `human_only`, `spend`, `operator_only_command`, and `no_input` (nothing to build). The action is not taken. The conductor sets `run_mode.stopped` to `{ask_point, reason, at}`, commits the state (not after a refused release candidate gate), writes the final report and stops.
 - **not_an_ask**: the wording matched, but nothing waits on a person. Examples are a tool grant, a rule that restates the unattended behaviour, and a prompt sent to a model.
 
 If the conductor meets an ask point the table does not list, it takes the most conservative option that stays inside the PRD's scope and hard limits, records it as `unclassified`, and continues.

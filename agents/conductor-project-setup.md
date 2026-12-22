@@ -3,6 +3,7 @@ name: conductor-project-setup
 description: >
   Project initialization agent that establishes the Effective Harness environment with directory setup, git initialization, BRD-tracker creation, and progress tracking artifacts. Creates the foundation for conductor-orchestrated workflows.
 model: haiku
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash", "AskUserQuestion"]
 ---
 
@@ -1219,10 +1220,9 @@ Once setup is complete:
 
 1. **Update claude_progress.txt** with completion status including BRD extraction results
 
-2. **Commit all changes**:
+2. **Commit the files this setup created**, and no others. Write one line per file, `:(top,literal)<path from the repository root>`, to a file outside the repository with the Write tool (`FILE_LIST`). Files, never a folder: git takes everything in a folder. Leave out a name with a control character (a line break would start another line) and report it. Leave out `conductor-state.json` while it names no run (it has no `workflow_id`, `initiated_at` or `session_started_at`): once committed, it makes the release candidate gate look for a run that never was. Then look at `git status --porcelain --untracked-files=all` and name every other uncommitted file to the user (one that was there before, for example a requirements document or an `.env`), and leave them as they are: they stay uncommitted. List them again in the handoff summary. This is information, no question: go on at once, attended or not. When you changed a file that already had uncommitted changes, say so before the commit.
 ```bash
-git add -A
-git commit -m "Initial project setup with Effective Harness infrastructure
+git add --pathspec-from-file="FILE_LIST" && git commit --only --pathspec-from-file="FILE_LIST" -m "Initial project setup with Effective Harness infrastructure
 
 - Created directory structure (TODO, COMPLETE, tests, docs, src)
 - Initialized git with comprehensive .gitignore

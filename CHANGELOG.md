@@ -2,7 +2,9 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.6.1 — 2026-12-22
+
+No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`).
 
 ### Fixed
 
@@ -11,13 +13,111 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **`CODEHARDENER_URL` is printed only when it is just a host, port and path.** `scripts/codehardener-curl.sh` refuses any other URL, and one with the API key in it (percent-encoded too), without repeating it, for every request, for the new `url` command that the conductor uses, and for the session-start notice; the release candidate gate does not repeat such a value either. `workflows/hardening-loop.js` no longer takes `args.codehardenerUrl`: the scripts read the environment.
 - **Every open finding is accounted for before the workflow converges.** The number of findings to fix, outside the repository, left out by severity or scanner, and not shown has to equal Code Hardener's total; a finding without an id, or with one that came before, does not count. A finding with an unknown severity counts as one to fix. `history` entries have the new `leftOut`.
 - **Both loops use the Code Hardener project whose name and repository agree.** The new `scripts/codehardener-project.sh` creates it when there is none, and stops when several match or the list is not complete (more than 100 projects). Project and scan ids may have only letters, digits, `-` and `_`. A name such as `my%20app` is not taken for the folder `my app`.
-- **The interactive loop commits only the files the fix agents changed, in the target repository,** and the adversarial review commits its fixes before the new scan. Both loops commit with the new `scripts/hardening-checkpoint.py`: it leaves alone what somebody else has staged, and names a file that git ignores. A file in a repository inside the target, such as a submodule, goes to the operator. When a fix cannot be committed, or a file outside a submodule changed that no agent was given, the loop stops without a result instead of scanning again; the workflow lists these files in the new `notCommitted`. The script builds the commit itself, from `HEAD` and the repaired files, so nothing the operator has staged or a commit hook adds can get into it. A repaired file that already had uncommitted changes of the operator is committed whole: the commit message and the result (`mixed`, in the workflow `alsoOperatorChanges`) name it.
+- **Both loops commit with a script of their own,** the new `scripts/hardening-checkpoint.py`, in place of the git commands of 1.6.0, and the adversarial review commits its fixes before the new scan. The script commits only the files the fix agents changed, in the target repository. It leaves alone what somebody else has staged, and names a file that git ignores. A file in a repository inside the target, such as a submodule, goes to the operator. When a fix cannot be committed, or a file outside a submodule changed that no agent was given, the loop stops without a result instead of scanning again; the workflow lists these files in the new `notCommitted`. The script builds the commit itself, from `HEAD` and the repaired files, so nothing the operator has staged or a commit hook adds can get into it. A repaired file that already had uncommitted changes of the operator is committed whole: the commit message and the result (`mixed`, in the workflow `alsoOperatorChanges`) name it.
 - **The loops never write to the operator's files around a commit.** When the project has commit hooks, every uncommitted file is stored first; without hooks only the files the loop repaired (uncommitted: changed, staged, or new and not ignored; of a symbolic link only the link). When it cannot be told whether there are hooks, all are stored. They are stored with their exact bytes, and with what is staged of them, as git objects that one commit object holds. No branch, tag or stash refers to it, and `git log` does not show it. When a file cannot be stored, no hook runs and nothing is committed. After the hooks the script compares. Whatever differs stays as it is, and the result names the file and the command that gives its text back under a new name; a hook or a person can have made the change, the script does not guess, and a program that a hook left running can change files later. A repaired file that is not as in the commit does not count as fixed, and the loop stops, also in an unattended run.
 - **git's own cleanup removes what was stored, the script never does.** It stays for at least two weeks (`gc.pruneExpire`), and goes when git cleans up after that. Earlier only with a shorter `gc.pruneExpire` or a cleanup by hand (`--prune=now`). The hash is in the result (`saved`, in the workflow `savedFiles`) and in `conductor-hardening-list` in the git folder that all worktrees share: `git cat-file commit <hash>` lists the files, `git cat-file blob <hash>:files/<path>` shows one.
 - **Private files: know where these objects go.** Cloning from a local path, or copying the project folder or its `.git` (a backup, for example), takes the stored files along, including uncommitted private files that are not ignored. A push, a bundle and a clone over the network do not. Whoever can read `.git` can read them, also when the file itself was readable only by you.
-- **A stopped checkpoint holds up the next one until the operator has looked.** After one was stopped (killed, no power), a commit hook of it can still be running. So every later start in that worktree is refused, attended or not (in every worktree, when that one is gone), and the release candidate gate refuses, too (`clean_tree`). The message names the files that differ and how to get them back, or says that git has cleaned them up since. The operator goes on with `hardening-checkpoint.py <repository> --seen <hash>`, which removes nothing; both loops are told never to run it. A list that is empty, damaged or cannot be read is refused as well. A list that is missing cannot be told from a new project, and one that has lost whole lines at its end cannot be told from a shorter one, so nothing is refused then.
+- **A stopped checkpoint holds up the next one until the operator has looked.** After one was stopped (killed, no power), a commit hook of it can still be running. So every later start in that worktree is refused, attended or not (in every worktree, when that one is gone), and the release candidate gate refuses, too (`clean_tree`). The message names the files that differ and how to get them back, or says that git has cleaned them up since. The operator goes on with `hardening-checkpoint.py <repository> --seen <hash>`, which removes nothing; both loops are told never to run it. When a worktree is gone whose checkpoint had made its commit and not yet updated git's index, the message names the commit and the command for the index, in case the folder comes back. A list that is empty, damaged or cannot be read is refused as well. A list that is missing cannot be told from a new project, and one that has lost whole lines at its end cannot be told from a shorter one, so nothing is refused then.
 - **What is not stored:** files that git ignores or that are marked `assume-unchanged` or `skip-worktree`, files in a submodule or another repository inside this one, the conductor's own files, and what a `post-index-change` hook changes, which git also starts for a plain `git status`, before anything is stored. The same goes for a filter from git's settings (`filter.<name>.clean`, as Git LFS uses): git runs it when a repaired file is added, before anything is stored, so what it might change in other files is not covered. By git's documentation the script needs git 2.13 or later; only 2.54 was tested.
 - **What is different from `git commit` in the loops' commits.** `pre-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit` run as usual and can refuse; `commit.gpgsign` is followed. But a further file that a hook adds stays out of the commit and is named (`notes`, in the workflow `checkpointNotes`). When a `post-commit` hook amends or undoes the commit, the script reports it and repairs nothing. During a merge, rebase, cherry-pick or revert it commits nothing. `commit.cleanup` is not followed (lines with `#` stay in the message), hooks have no terminal, and git's automatic maintenance does not start. Only one checkpoint runs in a worktree at a time.
+- **Version 1.6.0 -> 1.6.1** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+## 1.6.0 — 2026-12-22
+
+No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`).
+
+### Changed
+
+- **The release candidate gate refuses on open HIGH findings too**, not only on CRITICAL ones: `security-severity` 7.0 or more, severity HIGH, `semgrep`'s ERROR, and Code Hardener's high. An exception in `.conductor/rc-gate.json`, by key and with a reason, works as before. Open items of the review budget still refuse at CRITICAL only: an unresolved HIGH finding of a review round is named in a note, with its id, and does not refuse yet. The refusal prints the missing exception entry of each HIGH finding to copy; its reason is empty and has to be filled in.
+- **The rule "a Code Hardener scan counts only for exactly the commit it scanned" is loosened in one case.** A scan also counts for a later commit when every commit since then changed nothing but `.conductor/rc-gate.json`. Before, an exception for a Code Hardener finding could never be used: committing it moved `HEAD`, and a new scan gives every finding a new id. `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count. After a refusal `commands/conduct.md` leaves `conductor-state.json` uncommitted and starts no new scan for an exception: either would void it.
+- **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
+- **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
+- **Version 1.5.0 -> 1.6.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+### Fixed
+
+- **The release candidate gate no longer passes a run whose state file is gone.** Without `conductor-state.json` its review
+  budget check found no open finding, so an open one did not stop the tag. Now the gate reads `workflow-state.json` too. When both
+  files name a run it refuses until the finished run's file is moved out of the project, and it refuses when one of them cannot
+  be read. When neither names a run, these projects are refused from now on:
+  - a project in whose history any commit touches `conductor-state.json`, even one that never held a real run, or that has
+    other records of a Conductor run (`.conductor/design.json`, the kernel's records, the review budget's `docs/OPEN-ITEMS.md`);
+  - a project where the gate cannot find out whether there was a run: a shallow clone (run `git fetch --unshallow`), a damaged
+    repository, a git command that fails, warns or takes over two minutes, or a record or its folder that cannot be read.
+
+  There are two ways out. Put the state file of the run back, or, for a run dropped on purpose (`/conduct reset`) or a project that never had one, commit the
+  exception that the refusal names (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it. The
+  exception has to be renewed whenever another commit touches `conductor-state.json` or the records change, and it does not help
+  where the gate cannot find out. A project whose state file names a run is not asked for its history, and one that never had a
+  run is judged as before, with a note. **Not found:** in a clone, the gate only sees what git holds. Commit the state file, or run
+  the gate where the run took place. Also not found is a run that left only a `workflow-state.json`, removed since: the gate does not
+  look for that file in earlier commits, because other tools use the name. The note says both.
+- **The release candidate gate refuses when the only `git` on `PATH` is inside the project or a virtual environment**, instead of
+  running that one. It also refuses when git cannot list all ignored files that can reach the compliance report.
+- **The release candidate gate gives its reason when `.conductor` or a folder above the project cannot be opened.** With Python
+  3.13 or older it ended with a traceback; it made no tag then either.
+- **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
+  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change. The refusal
+  names the way out, also for a change that is staged and for a run without an id.
+- **The loop and the project setup commit only their own files.** The interactive hardening loop and the first commit of a new
+  project took everything that was uncommitted, new files included. Now each names its files, and every other uncommitted file
+  is listed for the operator and left as it is, staged or not. The hardening workflow's commit no longer takes what was already
+  staged. A repaired file that already had changes of the operator is still committed with them; the interactive loop says so
+  before. The fix agents of both loops are told not to commit on their own. The interactive loop and the setup need git 2.25 or
+  later for this.
+- **A CRITICAL finding of a review round counts as open until a later round resolves it.** The gate counted it only once the
+  rounds of its review were used up. Its key is `open_item:<phase>:<gate>:<id>`, as for
+  the other open items from now on, and the refusal prints it. An exception with the short key `open_item:<id>` keeps working
+  while only one finding has that id; when several do, it waives none and the refusal names the whole keys. A note asks to replace a short key that was used, because a
+  later finding with the same id would be waived, too. A whole key may name an id with brackets, `*` or `?`, too. A run whose reviews ended with
+  PASS is not affected: conductor-kernel gives no PASS while a CRITICAL finding is unresolved.
+
+### Known limits
+
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags, or of an earlier one when only `.conductor/rc-gate.json` changed since. The fix is a separate change and follows.
+
+## 1.5.0 — 2026-12-22
+
+Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
+
+### Changed
+
+- All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
+- `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
+- `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
+- `agents/conductor-builder.md`, `agents/conductor.md`: a spec that an interrupted builder left at `implementing` can be taken again, and the conductor sets a `blocked` spec back to `spec_created` when the cause is gone. Before, no builder could take either, so the run could not end.
+- **Version 1.4.2 -> 1.5.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+### Known limits
+
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags. The fix is a separate change and follows.
+
+## 1.4.2 — 2026-12-22
+
+Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
+
+### Fixed
+
+- **A time limit in the release candidate gate ends the child processes too.** Tests, build and scanners each run in a session of their own, and a time limit or a signal to the gate (SIGTERM, SIGINT, SIGHUP, now also SIGQUIT) ends the whole process group. Before, a scanner's own child processes (`semgrep-core`) ran on after the limit. A test that opens `/dev/tty` finds no terminal any more, as in CI. SIGKILL to the gate does not reach them.
+- **Clearer refusals from the scans.** A scan over its time limit names the limit and `CONDUCTOR_RC_SCAN_TIMEOUT`, a file that cannot be read is named, a refusal of `trivy` gives its version, and `gate-result.json` has semgrep's limit for one rule also when the scan fails.
+- **Long lists no longer stop the tag.** The tag message lists at most 50 files of a kind and gives the number of the others, which are in `gate-result.json`; git reads the message from standard input, so its length is not limited by the system.
+- **A secret in a merge commit counts as a copy only when its whole text is the same.** Before, only the first 50 lines were compared. When git cannot find the file under the name that `gitleaks` reports (a name that is not UTF-8), the finding of the merge counts on its own and needs its own exception.
+
+### Changed
+
+- **Version 1.4.1 -> 1.4.2** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+## 1.4.1 — 2026-12-22
+
+Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
+
+### Fixed
+
+- **The release candidate gate counts a scan only when its output proves that it is complete.** This holds for `semgrep`, `gitleaks`, `trivy` and Code Hardener's scanners; files that were only partly read and dependency files that were not checked are listed in the report and the tag message. README "Release Candidate Gate (on by default)" has the rules and the known limits. Newly refused: a shallow or partial clone, git before 2.31, a dependency file that is not in its format (JSON, XML, and TOML with Python 3.11 or later), a secret that only a merge commit adds, and a `semgrep` rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file.
+
+### Changed
+
+- **Version 1.4.0 -> 1.4.1** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
 ## 1.4.0 — 2026-12-21
 

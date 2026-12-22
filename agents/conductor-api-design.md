@@ -3,6 +3,7 @@ name: conductor-api-design
 description: >
   Use this agent for API-first development, OpenAPI specification generation, GraphQL schema design, contract testing, versioning strategy, and SDK scaffolding. Handles RESTful API design, breaking change detection, mock server generation, and Pact contract testing.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash"]
 ---
 

@@ -3,6 +3,7 @@ name: conductor-qa-review
 description: >
   Multi-model adversarial review orchestrator. Coordinates Claude, Gemini CLI, and Codex CLI for independent code reviews, design reviews, gap analysis, and compliance audits. Merges findings through a consensus engine with fingerprint-based dedup, regression tracking, and gate verdicts (PASS / PASS WITH NOTES / NEEDS CHANGES / BLOCK).
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Bash", "Skill"]
 ---
 

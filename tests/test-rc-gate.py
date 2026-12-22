@@ -26,10 +26,14 @@ Exit 0 = all pass.
 
 from __future__ import annotations
 
+import ast
 import base64
+import hashlib
 import http.server
+import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,15 +74,28 @@ code = int(opt("FAKE_" + name.upper() + "_EXIT", "0"))
 if code:
     print(name + ": simulated failure"); sys.exit(code)
 args = sys.argv[1:]
+if args[:1] == ["show"]:
+    print("severity = `Error"); sys.exit(0)
 out = None
 for flag in ("--output", "--report-path"):
     if flag in args:
         out = args[args.index(flag) + 1]
-results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}}] if name == "semgrep" else []
+results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}, "locations": [{"physicalLocation": {
+    "artifactLocation": {"uri": "README.md"}, "region": {"startLine": 1}}}]}] if name == "semgrep" else []
 if opt("FAKE_" + name.upper() + "_RESULTS"):
     results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
 with open(out, "w") as fh:
-    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name}}, "results": results}]}, fh)
+    json.dump({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": name, "rules": [{"id": "r"}]}}, "results": results,
+                                             **({"invocations": [{"executionSuccessful": True}]} if name == "semgrep" else {})}]}, fh)
+# What the real scanners print about a complete scan (tests/test-scan-proof.py has the incomplete ones).
+if name == "gitleaks":
+    print("9:00PM INF 100000 commits scanned.")
+    print(f"9:00PM WRN leaks found: {len(results)}" if results else "9:00PM INF no leaks found")
+if name == "trivy":
+    print("t\tINFO\tNumber of language-specific files\tnum=1")
+    for folder, _, files in os.walk("."):
+        for f in files:
+            print('t\tDEBUG\t[x] Scanning packages for vulnerabilities\tfile_path=' + json.dumps(os.path.relpath(os.path.join(folder, f), ".")))
 side = [a.split("=", 1)[1] for a in args if a.startswith("--json-output=")]
 if side:
     def where(r):
@@ -86,7 +103,9 @@ if side:
         return str((ph.get("artifactLocation") or {}).get("uri") or ""), (ph.get("region") or {}).get("startLine") or 0
     with open(side[0], "w") as fh:
         json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
-                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results]}, fh)
+                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results],
+                   "errors": [{"code": 3, "level": "warn", "type": "Syntax error", "path": "app.py"}] if opt("FAKE_SEMGREP_UNREAD") else [],
+                   "paths": {"scanned": ["app.py"], "skipped": []}}, fh)
 ''' + ('# What the gitleaks binary embeds: its default config, with a global allowlist the gate leaves out.\n'
        '_EMBEDDED = """title = "gitleaks config"\nminVersion = "v8.0.0"\n\n[allowlist]\n'
        'description = "global allow lists"\npaths = ["package-lock[.]json"]\n\n[[rules]]\n'
@@ -307,7 +326,6 @@ def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
 
 def ckey(base: str, flagged: str) -> str:
     """A SARIF finding key: base (sarif:<tool>:<rule>@<path>:<line>...) and the hash of the flagged lines."""
-    import hashlib
     return base + "#" + hashlib.sha256(flagged.encode()).hexdigest()[:16]
 
 
@@ -336,8 +354,40 @@ def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, ext
         f"tags={tags(env, repo)} att={attestations(repo)}")
 
 
+HISTORY_PROBE = """import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("rc_gate", sys.argv[1])
+g = sys.modules["rc_gate"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+g.HISTORY_LIMIT = float(sys.argv[4])
+root = Path(sys.argv[2]).resolve()
+found = g.read_state(root, sys.argv[3])
+print(json.dumps([g.had_run(root, sys.argv[3])[0], found.problem or "", found.missing or "", found.state is not None]))
+"""
+
+
+def history(env: Env, p: Path, extra: dict[str, str] | None = None, limit: float = 60, commit: str = "") -> list:
+    """What the gate's reader finds in `p`: [its answer about the history, the refusal, the exception's key, a state]."""
+    commit = commit or subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=p, env=env.environ(), capture_output=True, text=True).stdout.strip()
+    run = subprocess.run([sys.executable, "-B", "-c", HISTORY_PROBE, str(GATE), str(p), commit, str(limit)], env=env.environ(extra), capture_output=True, text=True)
+    return json.loads(run.stdout) if run.returncode == 0 else ["crash", run.stderr[-300:], "", False]
+
+
+def excepted(env: Env, p: Path) -> dict[str, str]:
+    """Commit the exception that the refusal of `p` names."""
+    _, res = gate(env, p)
+    found = re.search(r"run_state:missing@[0-9a-f]{12}", " ".join(m["detail"] for m in res.get("missing", [])))
+    config = json.dumps({"exceptions": [{"finding": found[0] if found else "?", "reason": "run dropped with reset"}]})
+    (p / ".conductor").mkdir(exist_ok=True)
+    (p / ".conductor/rc-gate.json").write_text(config)
+    git(env, p, "add", ".conductor/rc-gate.json")
+    git(env, p, "commit", "-qm", "exception")
+    return {".conductor/rc-gate.json": config}
+
+
 class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     scanners: list[dict] = []
+    level: str | None = "good"
     status = "completed"
     commit: str | None = None
     findings: list[dict] = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
@@ -351,7 +401,7 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         if self.path in ("/health",):
             body = {"status": "healthy"}
         elif self.path == "/api/v1/scans/scan-42":
-            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "commit": self.commit,
+            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "qualityLevel": self.level, "commit": self.commit,
                              "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
                              "scannerResults": self.scanners}}
         elif self.path.startswith("/api/v1/scans/scan-42/findings"):
@@ -413,7 +463,6 @@ def main() -> int:
         ev = repo / (res.get("evidence_dir") or "missing")
         subj = {s["name"]: s["digest"]["sha256"] for s in statement.get("subject", [])}
         src = ev / "complete-v1.2.3-rc.1.src.tar"
-        import hashlib
         rec("provenance: the subject digest is the source archive's sha256",
             src.is_file() and subj.get(src.name) == hashlib.sha256(src.read_bytes()).hexdigest(), f"subj={subj}")
         pred = statement.get("predicate", {})
@@ -613,13 +662,170 @@ def main() -> int:
             rec("a local scanner fills the category Code Hardener did not cover",
                 rc == 0 and covered.get("dependencies") == "trivy" and covered.get("sast") == "codehardener scan scan-42",
                 f"rc={rc} covered={covered} missing={res.get('missing')}")
-            env.fakes("gitleaks", "trivy", "bpc")
-            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            # Code Hardener sends the status success, skipped or error, and a skipReason with skipped. A scanner that gave up
+            # takes its own category away. A nameless one and a scan without a known quality level take all three away.
+            full = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+
+            def skipped(scanner, reason):
+                return {"scanner": scanner, "status": "skipped", **({"skipReason": reason} if reason else {})}
+
+            every = ("scan_dependencies", "scan_sast", "scan_secrets")
             env.fakes("bpc")
-            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "high", "scanner": "trivy"} for i in range(55)] \
-                + [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            for label, name, scanners, level, items, needle in (
+                    ("a second SAST scanner that failed", "cherror", [*full, {"scanner": "bandit", "status": "error"}], "good", every[1:2], "bandit (error)"),
+                    ("a secrets scanner that scanned nothing", "chvacuous", [*full, skipped("trufflehog", "vacuous_success")], "good",
+                     every[2:], "trufflehog (vacuous_success)"),
+                    ("a scanner that is not installed", "chnotool", [*full, skipped("grype", "tool_not_installed")], "good", every[:1], "grype (tool_not_installed)"),
+                    ("a scanner that failed and is listed again as not needed", "chtwice",
+                     [*full, {"scanner": "bandit", "status": "error"}, skipped("bandit", "no_python_project")], "good", every[1:2], "bandit (error)"),
+                    ("a scanner that is listed as done and again as failed", "chagain", [*full, {"scanner": "gitleaks", "status": "error"}], "good",
+                     every[2:], "gitleaks (error)"),
+                    ("a scanner whose name is no text", "chlistname", [*full, {"scanner": ["bandit"], "status": "error"}], "good", every, "without a name"),
+                    ("a scanner skipped without a reason", "chnoreason", [*full, skipped("gosec", None)], "good", every[1:2], "gosec (skipped)"),
+                    ("a scanner skipped for a reason it does not know", "chnewreason", [*full, skipped("gosec", "a_new_reason")], "good", every[1:2], "a_new_reason"),
+                    ("only a scanner that the profile left out", "chleftout", [*full[1:], skipped("opengrep", "not_in_profile")], "good", every[1:2], "semgrep"),
+                    ("a scanner without a name", "chnameless", [*full, {"status": "success"}], "good", every, "without a name"),
+                    ("scanners that are no list", "chnolist", 7, "good", every, "without a name"),
+                    ("a quality level of unknown", "chunknown", full, "unknown", every, "no known quality level"),
+                    ("no quality level", "chnolevel", full, None, every, "no known quality level")):
+                p = ch_project(name)
+                FakeCodeHardener.scanners, FakeCodeHardener.level = scanners, level
+                rc, res = gate(env, p, ch_env)
+                missing = {m["item"]: m["detail"] for m in res.get("missing") or []}
+                rec(f"Code Hardener scan with {label}: refused for {', '.join(items)} only",
+                    rc == 1 and sorted(k for k in missing if k.startswith("scan_")) == sorted(items) and needle in missing[items[0]], f"rc={rc} {missing}")
+            FakeCodeHardener.scanners, FakeCodeHardener.level = [*full, skipped("gosec", "no_matching_files"), skipped("bandit", "not_in_profile")], "poor"
+            rc, res = gate(env, ch_project("chskipped"), ch_env)
+            rec("a Code Hardener scanner that had nothing to scan, or that the profile left out, takes nothing away", rc == 0,
+                f"rc={rc} missing={res.get('missing')}")
+            rec("the one that the profile left out is named in the report", res["checks"]["scans"]["codehardener"].get("not_run") == ["bandit"],
+                res["checks"]["scans"]["codehardener"])
+            FakeCodeHardener.scanners = full
+            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "medium", "scanner": "trivy"} for i in range(55)] \
+                + [{"id": "s1", "severity": "high", "scanner": "gitleaks"}]  # refused as a secret only, not as a HIGH finding too
             expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
                            "secret_findings", "codehardener:s1", ch_env)
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            expect_refused(env, "a HIGH finding of Code Hardener", ch_project("chhigh"), "critical_findings", "codehardener:h1 (HIGH)", ch_env)
+            # Its way out: the scan still counts when only .conductor/rc-gate.json changed since, and gitleaks read that file.
+            before_since = FakeCodeHardener.scanners
+            FakeCodeHardener.scanners = [{"scanner": x, "status": "success"} for x in ("opengrep", "gitleaks", "trivy")]
+            conf = ".conductor/rc-gate.json"
+
+            def put(p: Path, files: dict[str, str | None], msg: str = "c") -> None:
+                for name, text in files.items():
+                    (p / name).parent.mkdir(parents=True, exist_ok=True)
+                    if text is None:
+                        (p / name).unlink()
+                    else:
+                        (p / name).write_text(text)
+                    git(env, p, "add", "--", name)
+                git(env, p, "commit", "-qm", msg, "--allow-empty")
+
+            def entry(reason: str = "no fixed version yet") -> str:
+                return json.dumps({"exceptions": [{"finding": "codehardener:h1", "reason": reason}]})
+
+            env.fakes("gitleaks", "bpc")
+            p = ch_project("chsince")
+            rc, res = gate(env, p, ch_env)
+            copied = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+            text = gate(env, p, ch_env, "--format", "text")[1].get("_stdout", "")
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "critical", "scanner": "trivy"}]
+            crit = gate(env, p, ch_env)[1]
+            FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "scanner": "gitleaks"}]
+            by_gitleaks = gate(env, p, ch_env)[1]
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            advice = {name: f"commit only {conf}" in x and "do not scan again" in x for name, x in (
+                ("text", text), ("JSON", str(res.get("missing"))), ("CRITICAL", str(crit.get("missing"))), ("gitleaks", str(by_gitleaks.get("missing"))))}
+            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again, also as JSON, for a CRITICAL finding and for a secret",
+                all(advice.values()) and [m["item"] for m in by_gitleaks.get("missing", [])] == ["secret_findings"], f"has the advice: {advice}")
+            state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
+            (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
+            put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
+            put(p, {conf: entry("a better reason")})
+            put(p, {}, "nothing changed")
+            rc2, res = gate(env, p, ch_env)
+            rec("Code Hardener: the printed entry, committed after the scan, is applied and the scan still counts",
+                rc == 1 and [e["finding"] for e in copied] == ["codehardener:h1"] and rc2 == 0
+                and any("only .conductor/rc-gate.json changed" in n for n in res.get("notes") or [])
+                and res["checks"]["scans"]["codehardener"].get("commit") == FakeCodeHardener.commit, f"rc={rc},{rc2} {res.get('missing')} {res.get('notes')}")
+            att = p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+            names = [b["name"] for b in json.loads(base64.b64decode(json.loads(att.read_text())["payload"]))["predicate"]["runDetails"]["byproducts"]] if att.is_file() else []
+            rec("Code Hardener: the provenance names every evidence file once", names and len(names) == len(set(names)), f"{names}")
+            for name, what, data in (("chsinceutf16", "UTF-16", entry().encode("utf-16")), ("chsincenul", "a NUL byte", entry().encode() + b"\0"),
+                                     ("chsincelatin", "a byte that is not UTF-8", entry("caf").encode() + b"\xe9")):
+                p = ch_project(name)
+                (p / conf).parent.mkdir(exist_ok=True)
+                (p / conf).write_bytes(data)
+                git(env, p, "add", "--", conf)
+                git(env, p, "commit", "-qm", "odd")
+                put(p, {conf: entry("one")})
+                put(p, {conf: entry("two")})
+                expect_refused(env, f"after Code Hardener's scan, one version of the exceptions file has {what}", p, "scan_sast",
+                               "not plain UTF-8 text", ch_env, also=("scan_dependencies",))
+            p = ch_project("chsinceunread")
+            put(p, {conf: entry()})
+            pages = FakeCodeHardener.findings
+            FakeCodeHardener.findings = [{"severity": "high", "scanner": "trivy"}]  # without an id: the list cannot be used
+            rc, res = gate(env, p, ch_env)
+            FakeCodeHardener.findings = pages
+            rec("Code Hardener: a scan whose findings cannot be read is not said to count", rc == 1 and not any("it counts because" in n for n in res.get("notes") or [])
+                and any("could not all be read" in m["detail"] for m in res.get("missing", [])), f"{res.get('notes')} {res.get('missing')}")
+            p = ch_project("chsinceempty")
+            put(p, {}, "nothing changed")
+            FakeCodeHardener.findings = []
+            rc, res = gate(env, p, ch_env)
+            rec("Code Hardener: commits without a change after the scan are no problem", rc == 0, f"rc={rc} {res.get('missing')}")
+            FakeCodeHardener.findings = [{"id": "h1", "severity": "high", "scanner": "trivy"}]
+            p = ch_project("chsincesecret")
+            put(p, {conf: entry()})
+            leaked = json.dumps([{"ruleId": "generic-api-key", "message": {"text": "s"}, "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": conf}, "region": {"startLine": 1}}}]}])
+            expect_refused(env, "a secret in the exceptions file committed after Code Hardener's scan", p, "secret_findings",
+                           f"sarif:gitleaks:generic-api-key@{conf}:1", {**ch_env, "FAKE_GITLEAKS_RESULTS": leaked})
+            env.fakes("bpc")
+            expect_refused(env, "the exceptions file changed after Code Hardener's scan and gitleaks is missing", p, "scan_sast",
+                           "could not be checked for secrets: gitleaks: not installed", ch_env, also=("scan_secrets", "scan_dependencies"))
+            env.fakes("gitleaks", "bpc")
+            for name, what, steps in (
+                    ("chsinceother", "app.py: changed too", [{conf: entry(), "app.py": "def shorten(url):\n    return url[:8]  # edited\n"}]),
+                    ("chsinceback", "app.py: changed and changed back", [{"app.py": "x = 1\n"}, {"app.py": None}, {conf: entry()}]),
+                    ("chsinceconductor", "another file in .conductor/", [{conf: entry(), ".conductor/other.json": "{}"}])):
+                p = ch_project(name)
+                same = (p / "app.py").read_text()
+                for step in steps:
+                    put(p, {k: same if v is None else v for k, v in step.items()})
+                expect_refused(env, f"after Code Hardener's scan, {what}", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
+            p = ch_project("chsincelink")
+            (p / "docs").mkdir(exist_ok=True)
+            (p / ".conductor").mkdir(exist_ok=True)
+            (p / conf).symlink_to("../app.py")
+            git(env, p, "add", "--", conf)
+            git(env, p, "commit", "-qm", "a link")
+            rc, res = gate(env, p, ch_env)
+            rec("after Code Hardener's scan, the exceptions file became a link: the scan does not count",
+                rc == 1 and any(m["item"] == "scan_sast" and "not a regular file" in m["detail"] for m in res.get("missing", [])), f"{res.get('missing')}")
+            for name, side, want in (("chsincemerge", {conf: entry()}, 0), ("chsincemerge2", {"app.py": "x = 1\n"}, 1)):
+                p = ch_project(name)
+                main_branch = git(env, p, "branch", "--show-current").strip()
+                same = (p / "app.py").read_text()
+                git(env, p, "switch", "-qc", "side")
+                put(p, side)
+                if "app.py" in side:
+                    put(p, {"app.py": same, conf: entry()})
+                git(env, p, "switch", "-q", main_branch)
+                put(p, {}, "main went on")
+                git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "side")
+                rc, res = gate(env, p, ch_env)
+                rec(f"after Code Hardener's scan, a merged branch that changed {'another file, and changed it back' if want else 'only the exceptions file'}: "
+                    + ("the scan does not count" if want else "it counts"), rc == want, f"rc={rc} {res.get('missing')}")
+            p = ch_project("chsinceapart")
+            head = git(env, p, "rev-parse", "HEAD").strip()
+            git(env, p, "commit", "-q", "--amend", "--no-edit", "--date", "2020-01-01T00:00:00Z")
+            FakeCodeHardener.commit = head
+            expect_refused(env, "Code Hardener's scan of a commit that is not in the history", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
+            FakeCodeHardener.scanners = before_since
+            FakeCodeHardener.findings = [{"id": f"m{i}", "severity": "medium", "scanner": "trivy"} for i in range(56)]
             FakeCodeHardener.total_override = 60
             env.fakes(*ALL_FAKES)  # its scan is then not used: the local scanners cover the categories
             expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
@@ -660,6 +866,18 @@ def main() -> int:
             env.fakes("gitleaks", "trivy", "bpc")
             expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
                            "hardening.lastScanId", ch_env)
+            # A run dropped on purpose has no state, but the scan of the candidate is recorded in a file of its own.
+            p = make_project(env, "chdropped")
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "reset")
+            excepted(env, p)
+            (p / "conductor-state.json").write_text(json.dumps(hard))
+            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+            FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
+            env.fakes("bpc")
+            rc, res = gate(env, p, ch_env)
+            rec("after a dropped run the recorded Code Hardener scan counts", rc == 0
+                and res.get("checks", {}).get("scans", {}).get("covered", {}).get("sast") == "codehardener scan scan-42", f"rc={rc} missing={res.get('missing')}")
         finally:
             server.shutdown()
 
@@ -881,6 +1099,12 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("the conductor's .conductor-cache files do not block the tag",
             rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):  # the mark that the kernel leaves when two state files name a run
+            p = make_project(env, f"cachemark{n}", extra={".gitignore": ignore})
+            (p / ".conductor-cache").mkdir()
+            (p / ".conductor-cache/two_runs").write_text("")
+            rc, res = gate(env, p)
+            rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
 
         # ---- a run that exits 0 counts as passed only when it shows a passing test ----
         for label, name, summary, needle in (
@@ -912,16 +1136,18 @@ def main() -> int:
         # ---- a time limit that is not a number is a refusal with a result file, not a traceback ----
         p = make_project(env, "badtimeout")
         proc = subprocess.run([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
-                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc"}),
+                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc",
+                                               "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": "0"}),
                               capture_output=True, text=True, timeout=600)
         try:
             res = json.loads(proc.stdout)
         except ValueError:
             res = {}
         detail = json.dumps(res.get("missing"))
-        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: refused under 'config' naming each, no traceback, no tag",
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT, or 0 (no limit for semgrep): refused under 'config' naming each, no traceback, no tag",
             proc.returncode == 1 and [m.get("item") for m in res.get("missing", [])] == ["config"]
             and "CONDUCTOR_RC_TEST_TIMEOUT='30m'" in detail and "CONDUCTOR_RC_BPC_TIMEOUT='abc'" in detail
+            and "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT='0'" in detail
             and "Traceback" not in proc.stderr and tags(env, p) == [],
             f"rc={proc.returncode} missing={res.get('missing')} stderr={proc.stderr[-300:]!r}")
         written = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "gate-result.json"
@@ -986,6 +1212,69 @@ def main() -> int:
         expect_refused(env, "a CRITICAL trivy finding (security-severity 9.8)", make_project(env, "critsarif"),
                        "critical_findings", "sarif:trivy:CVE-2026-0001@pyproject.toml:1",
                        {"FAKE_TRIVY_RESULTS": vuln})
+        for score, name in (("7.0", "highsarif"), ("8.9", "highsarif2")):
+            expect_refused(env, f"a HIGH trivy finding (security-severity {score})", make_project(env, name),
+                           "critical_findings", "(HIGH)", {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", score)})
+        p = make_project(env, "mediumsarif")
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", "6.9")})
+        rec("a trivy finding below HIGH (security-severity 6.9) does not refuse", rc == 0, f"rc={rc} {res.get('missing')}")
+        # The way out of a HIGH finding: the entry as printed, with a reason, in the committed config.
+        high = vuln.replace("9.8", "7.5")
+        route = "app/[id]/page.tsx"
+        paths = {route: "export default 1\n"}
+        for name, results, count in (("highway", high.replace("pyproject.toml", route), 1),
+                                     ("hightwins", json.dumps([{**r, "message": {"text": f"Package: {x}"}} for r in json.loads(high) for x in "ab"]), 2)):
+            p = make_project(env, name, extra=paths)
+            rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+            entries = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+            rec(f"{name}: a HIGH finding refuses, with an entry to copy for each finding",
+                rc == 1 and [e.get("reason") for e in entries] == [""] * count and tags(env, p) == [], f"rc={rc} {entries}")
+            for label, reason, want in (("as printed, without a reason", "", 1), ("with a reason", "no fixed version yet", 0)):
+                (p / ".conductor").mkdir(exist_ok=True)
+                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": reason} for e in entries]}))
+                git(env, p, "add", ".conductor/rc-gate.json")
+                git(env, p, "commit", "-qm", label, "--allow-empty")
+                rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+                rec(f"{name}: the entry {label}: {'refused' if want else 'tagged'}", rc == want, f"rc={rc} {res.get('missing')}")
+            msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+            rec(f"{name}: the tag names each exception with its reason",
+                msg.count(f"exception (high): {entries[0]['finding'] if entries else '?'}: no fixed version yet") == count, msg)
+        p = make_project(env, "highonce", extra={".conductor/rc-gate.json": json.dumps({"exceptions": entries[:1] and [{**entries[0], "reason": "one of two"}]})})
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+        rec("a key that two HIGH findings share, listed once, waives none", rc == 1 and "list it once for each" in str(res.get("missing"))
+            and len(res["checks"]["exceptions"]["to_copy"]) == 1, f"rc={rc} {res.get('missing')}")
+        rec("the refusal counts both findings of a shared key", "2 open CRITICAL or HIGH" in str(res.get("missing")) and "(x2)" in str(res.get("missing")), str(res.get("missing")))
+        # One is listed already: only the missing entry is printed, and with it the gate passes.
+        p = make_project(env, "highmore", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{**entries[0], "reason": "one of two"}] if entries else []})})
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+        more = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+        for extra_entries, want in ((more, 0), (more * 2, 1)):
+            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in entries[:1] + extra_entries]}))
+            git(env, p, "add", ".conductor/rc-gate.json")
+            git(env, p, "commit", "-qm", "entries", "--allow-empty")
+            rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
+            rec(f"a shared key listed {1 + len(extra_entries)} times for 2 findings: {'refused, with how many to remove, and no entry to copy' if want else 'tagged'}",
+                len(more) == 1 and rc == want and (not want or ("remove 1" in str(res.get("missing")) and not res["checks"]["exceptions"].get("to_copy"))), f"rc={rc} {more} {res.get('missing')}")
+        # A HIGH and a lower finding share a key: an exception has to be listed for each of them.
+        pair = json.dumps([{**json.loads(high)[0], "properties": {"security-severity": x}} for x in ("7.5", "5.0")])
+        p = make_project(env, "highlow")
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
+        both = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+        put_conf = p / ".conductor" / "rc-gate.json"
+        put_conf.parent.mkdir(exist_ok=True)
+        put_conf.write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in both]}))
+        git(env, p, "add", ".conductor/rc-gate.json")
+        git(env, p, "commit", "-qm", "entries")
+        rc2, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
+        rec("a HIGH and a lower finding with one key: the printed entries are enough", rc == 1 and len(both) == 2 and rc2 == 0, f"rc={rc},{rc2} {both} {res.get('missing')}")
+        p = make_project(env, "unread")
+        rc, res = gate(env, p, {"FAKE_SEMGREP_UNREAD": "1"})
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("a file that semgrep cannot read, no CRITICAL rule: tagged, named in a note and in the tag message",
+            rc == 0 and any("app.py (100% unread)" in n for n in res.get("notes") or []) and "partly read: app.py (100%" in msg, f"rc={rc} {res.get('notes')} {msg}")
+        text = gate(env, make_project(env, "hightext"), {"FAKE_TRIVY_RESULTS": high}, "--format", "text")[1].get("_stdout", "")
+        rec("the text output says that fixing comes first and prints the entry",
+            "Fix each HIGH finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": ""}' in text, text[-900:])
         expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
             env, "critopen", state={"review_budget": {"open_items": [
                 {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
@@ -1017,7 +1306,607 @@ def main() -> int:
             p = make_project(env, name)
             (p / "conductor-state.json").write_text(state_text if isinstance(state_text, str)
                                                     else json.dumps(state_text))
+            git(env, p, "commit", "-qam", "state")
             expect_refused(env, label, p, item, needle)
+        # Which run this is: conductor-state.json, else workflow-state.json, as the kernel reads it.
+        blocked = {"review_budget": {"open_items": [{"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}
+
+        def stateless(name: str, **kw) -> Path:
+            """A project that never had a state file."""
+            p = make_project(env, name, **kw)
+            git(env, p, "rm", "-q", "--cached", "conductor-state.json")
+            (p / "conductor-state.json").unlink()
+            git(env, p, "commit", "-q", "--amend", "-m", "no state")
+            return p
+        p = make_project(env, "wsblocks", state=blocked)
+        git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+        git(env, p, "commit", "-qm", "other state file")
+        expect_refused(env, "an open finding that only workflow-state.json holds", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = stateless("wsbroken", extra={"workflow-state.json": "{"})
+        expect_refused(env, "a truncated workflow-state.json", p, "review_budget", "workflow-state.json is present but is not a readable")
+        p = make_project(env, "statebom", state=blocked)
+        (p / "conductor-state.json").write_bytes(b"\xef\xbb\xbf" + (p / "conductor-state.json").read_bytes())
+        expect_refused(env, "a state file with a byte order mark is read", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = make_project(env, "statelink")
+        (p / "conductor-state.json").unlink()
+        (p / "conductor-state.json").symlink_to("nowhere.json")
+        git(env, p, "commit", "-qam", "a link")
+        expect_refused(env, "a state file that is a dead link", p, "review_budget", "conductor-state.json is present but is not a readable")
+        # No state file: a problem where the repository shows a run, none where there was never one.
+        p = make_project(env, "stategone")
+        (p / "conductor-state.json").unlink()
+        expect_refused(env, "a deleted state file", p, "clean_tree", "commit the removal of conductor-state.json, or bring it back", also=("review_budget",))
+        git(env, p, "commit", "-qam", "reset")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", "`git log --full-history -- conductor-state.json`")
+        (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
+        expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
+        (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
+        rc, res = gate(env, p)
+        rec("the state file of an earlier commit lifts it", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # What the refusal's next step writes (conduct.md) names no run, so it lifts nothing.
+        only = '{"release_candidate": {"status": "refused"}}\n'
+        p = make_project(env, "patchonly")
+        (p / "conductor-state.json").write_text(only)
+        git(env, p, "commit", "-qam", "names no run")
+        expect_refused(env, "a state file that names no run", p, "review_budget", "conductor-state.json names no run")
+        p = make_project(env, "patchbeside", state=blocked)
+        git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+        (p / "conductor-state.json").write_text(only)
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "refused")
+        expect_refused(env, "a file that names no run does not hide the run's own", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = stateless("statemerged")
+        git(env, p, "checkout", "-qb", "run")
+        (p / "conductor-state.json").write_text('{"tier": "MINOR"}')
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "run")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "gone")
+        git(env, p, "checkout", "-q", "main")
+        git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "run")
+        expect_refused(env, "a run on a merged branch, its state removed there", p, "review_budget", "had a Conductor run")
+        # Another tool's workflow-state.json is no Conductor state, now or in an earlier commit.
+        for name, text in (("list", "[]\n"), ("other", '{"steps": 3, "created_at": "2026-01-01"}\n')):
+            p = stateless("foreign" + name, extra={"workflow-state.json": text})
+            rc, res = gate(env, p)
+            rec(f"another tool's workflow-state.json is not judged ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+            git(env, p, "rm", "-q", "workflow-state.json")
+            git(env, p, "commit", "-qm", "gone")
+            rc, res = gate(env, p)
+            rec(f"nor when it is gone ({name})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "lostbeside")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        (p / "workflow-state.json").write_text('{"created_at": "2026-01-01"}\n')
+        git(env, p, "add", "workflow-state.json")
+        git(env, p, "commit", "-qm", "another tool")
+        expect_refused(env, "another tool's file does not stand in for a lost state", p, "review_budget", "had a Conductor run")
+        p = stateless("patchcommitted")
+        (p / "conductor-state.json").write_text(only)
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "outcome of a release")
+        expect_refused(env, "any committed conductor-state.json counts as a run", p, "review_budget", "had a Conductor run")
+        expect_refused(env, "and the refusal says what to do when there was no run", p, "review_budget", "or this project never had one")
+        excepted(env, p)
+        rc, res = gate(env, p)
+        rec("and the exception releases it, with a note that no budget was checked", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        for n, loose in enumerate((only, '{"hardening": {"lastScanId": "scan-1"}}\n')):
+            p = stateless(f"patchloose{n}")
+            (p / "conductor-state.json").write_text(loose)
+            rc, res = gate(env, p)
+            rec(f"a release's outcome or a scan's id that is not committed is no run, and the note says so ({n})", rc == 0
+                and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        # Two state files that name a run: nobody knows whose findings count, so one has to go. Moving it away leads to a tag.
+        going = {"workflow_id": "run-b", "tier": "MAJOR"}
+        for name, second, words in (("clean", going, "the run \"run-b\""), ("blocked", {**going, **blocked}, "the run \"2026-12-11T00:00:00Z\""),
+                                    ("noid", {"tier": "MAJOR"}, "a run without an id")):
+            p = make_project(env, "two" + name, state={"workflow_complete": True}, extra={"workflow-state.json": json.dumps(second)})
+            expect_refused(env, f"two state files that name a run ({name})", p, "review_budget", words)
+            detail = " ".join(m["detail"] for m in gate(env, p)[1].get("missing", []))
+            rec(f"and the refusal names both files, the way out and no exception ({name})", "conductor-state.json" in detail and "workflow-state.json" in detail
+                and "Move the state file of the finished run out of the project and commit that" in detail and "run_state:missing" not in detail, detail)
+        for name, old, state in (("first", "conductor-state.json", going), ("second", "workflow-state.json", {**going, "workflow_complete": True})):
+            p = make_project(env, "twomoved" + name, extra={"workflow-state.json": json.dumps(state)})
+            (p / old).rename(p.parent / f"kept-{name}.json")
+            git(env, p, "commit", "-qam", "the finished run's state is kept elsewhere")
+            rc, res = gate(env, p)
+            rec(f"moving the finished run's file away leads to a tag ({old})", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "twothenblocked", state={"workflow_complete": True}, extra={"workflow-state.json": json.dumps({**going, **blocked})})
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "moved")
+        expect_refused(env, "and then the other run's open finding counts", p, "review_budget", "open item Y (HIGH) blocks the run")
+        for name, text in (("list", "[]\n"), ("other", '{"steps": 3}\n')):
+            p = make_project(env, "twoforeign" + name, extra={"workflow-state.json": text})
+            rc, res = gate(env, p)
+            rec(f"another tool's file beside the run's own refuses nothing and is noted ({name})", rc == 0
+                and any(n.startswith("workflow-state.json names no run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        p = make_project(env, "twostarted", state={"note": 1})
+        git(env, p, "mv", "conductor-state.json", "workflow-state.json")
+        (p / "conductor-state.json").write_text('{"started_at": "2026-12-01T00:00:00Z"}')
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "states")
+        rc, res = gate(env, p)
+        rec("a conductor-state.json that names no run beside the run's own file is noted", rc == 0
+            and any(n.startswith("conductor-state.json names no run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
+        # An uncommitted change to a state file passes only as progress of the run that the commit names: the tag is on the commit.
+        A, B, old = "conductor-state.json", "workflow-state.json", {"workflow_id": "run-a", "tier": "MINOR"}
+
+        def loose(label: str, held: dict[str, dict], act, passes: bool = False, named: str = A, extra: dict[str, str] | None = None, way: str = "") -> None:
+            """The gate on a commit that holds `held`, after the uncommitted `act`."""
+            p = stateless("loose" + re.sub(r"\W", "", label), extra={"other.txt": "1\n"})
+            for name, state in held.items():
+                (p / name).write_text(json.dumps(state))
+                git(env, p, "add", name)
+            git(env, p, "commit", "-q", "--allow-empty", "-m", "states")
+            act(p)
+            rc, res = gate(env, p, extra)
+            detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
+            rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
+                and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them") if not way else True)
+                and (way in detail if way else "git restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
+
+        def text(name: str, what: str):
+            return lambda p: (p / name).write_text(what)
+
+        def folder(p: Path) -> None:
+            (p / A).unlink()
+            (p / A).mkdir()
+            (p / A / "x").write_text("1")
+
+        def link(p: Path) -> None:
+            (p / A).rename(p.parent / f"linked-{p.name}.json")
+            (p / A).symlink_to(p.parent / f"linked-{p.name}.json")
+
+        def staged(p: Path) -> None:
+            text(A, json.dumps({**old, "note": 1}))(p)
+            git(env, p, "add", A)
+        fine, open_ = {"workflow_id": "run-b", "tier": "MINOR"}, {"workflow_id": "run-b", "tier": "MAJOR", **blocked}
+        loose("the same run goes on", {A: old}, text(A, json.dumps({**old, "note": "a\u2028b"}, ensure_ascii=False)), passes=True)
+        loose("the same run goes on in the other file", {B: old}, text(B, json.dumps({**old, "note": 1})), passes=True)
+        loose("a line separator in the commit's file", {A: {**old, "note": "x"}}, lambda p: (text(A, json.dumps({**old, "note": "a\u2028b"}, ensure_ascii=False))(p),
+              git(env, p, "commit", "-qam", "s"), text(A, json.dumps(old))(p)), passes=True)
+        loose("a new file", {}, text(A, json.dumps(old)), passes=True)
+        loose("a new file that is staged", {}, lambda p: (text(A, json.dumps(old))(p), git(env, p, "add", A)), passes=True)
+        for label, act in (("deleted", lambda p: (p / A).unlink()), ("cut to nothing", text(A, "")), ("emptied", text(A, "{}")), ("broken", text(A, "{")),
+                           ("another run", text(A, json.dumps({**old, "workflow_id": "run-c"}))), ("no id any more", text(A, '{"tier": "MINOR"}')),
+                           ("a folder instead", folder), ("renamed", lambda p: (p / A).rename(p / "kept.json")),
+                           ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
+                           ("another run and staged", lambda p: (text(A, json.dumps(fine))(p), git(env, p, "add", A)))):
+            loose(label, {A: old}, act)
+        unstage = "`git restore --staged conductor-state.json`"
+        loose("staged only", {A: old}, staged, named="", way=unstage)
+        loose("staged and changed again", {A: old}, lambda p: (staged(p), text(A, json.dumps({**old, "note": 2}))(p)), named="", way=unstage)
+        loose("staged, then unstaged as the refusal says", {A: old}, lambda p: (staged(p), git(env, p, "restore", "--staged", A)), passes=True)
+        loose("a link to the same run instead", {A: old}, link, named="")
+        loose("its removal staged only", {A: old}, lambda p: git(env, p, "rm", "-q", "--cached", A), named="", way=unstage)
+        # The same run by its ids, as the kernel compares: each one that both files have is equal, and there is one.
+        w, t, u = {"workflow_id": "run-a"}, {"initiated_at": "2026-12-01T00:00:00Z"}, {"session_started_at": "2026-12-02T00:00:00Z"}
+        for label, held, here, passes in (
+                ("an id that came later", t, {**w, **t}, True), ("an id that went away", {**w, **t}, t, True), ("three equal ids", {**w, **t, **u}, {**w, **t, **u}, True),
+                ("the same id and another start", {**w, **t}, {**w, "initiated_at": "2026-12-09T00:00:00Z"}, False),
+                ("the same id and another session start", {**w, **u}, {**w, "session_started_at": "2026-12-09T00:00:00Z"}, False),
+                ("another id and the same start", {**w, **t}, {"workflow_id": "run-c", **t}, False), ("no id in common", w, t, False)):
+            loose(label, {A: {**held, "tier": "MINOR"}}, text(A, json.dumps({**here, "tier": "MINOR", "note": 1})), passes=passes)
+        # A file monitor of the repository's own settings that says that nothing changed.
+        def monitored(p: Path) -> None:
+            (p.parent / f"monitor-{p.name}").write_text("#!/bin/sh\nprintf 'token\\0'\n")
+            (p.parent / f"monitor-{p.name}").chmod(0o755)
+            git(env, p, "config", "core.fsmonitor", str(p.parent / f"monitor-{p.name}"))
+            git(env, p, "status")
+            git(env, p, "status")
+            (p / B).unlink()
+            rec("the fixture: git status with that monitor sees no change", git(env, p, "status", "--porcelain") == "", git(env, p, "status", "--porcelain"))
+        loose("a second file deleted behind a file monitor", {A: old, B: open_}, monitored, named=B)
+        loose("the commit's file has no id", {A: {"tier": "MINOR"}}, text(A, '{"tier": "MINOR", "note": 1}'), way="commit an `initiated_at` in conductor-state.json once")
+        loose("the commit's file has no id, and an id was committed once", {A: {"tier": "MINOR"}}, lambda p: (text(A, json.dumps({"tier": "MINOR", **t}))(p),
+              git(env, p, "commit", "-qam", "id"), text(A, json.dumps({"tier": "MINOR", **t, "note": 1}))(p)), passes=True)
+        loose("a second file deleted", {A: old, B: open_}, lambda p: (p / B).unlink(), named=B)
+        loose("a second file emptied", {A: old, B: open_}, text(B, "{}"), named=B)
+        loose("the first of two deleted", {A: {**old, **blocked}, B: fine}, lambda p: (p / A).unlink())
+        loose("the only file, the other name, deleted", {B: open_}, lambda p: (p / B).unlink(), named=B)
+        real, own = shutil.which("git", path=env.environ()["PATH"]), env.base / "loosegit"
+        own.mkdir()
+        (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *" cat-file blob "*state.json) exit 128;; esac\nexec "{real}" "$@"\n')
+        (own / "git").chmod(0o755)
+        loose("git cannot show the commit's file", {A: old}, text(A, json.dumps({**old, "note": 1})), extra={"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
+        p = stateless("onto", extra={"other.txt": "1\n"})
+        git(env, p, "mv", "other.txt", B)
+        expect_refused(env, "a file renamed to a state file's name is still a removed file", p, "clean_tree", "other.txt")
+        # A new run in a project whose last run is committed: refused until it is committed, as the candidate scan's step 1 does.
+        p = make_project(env, "newrun", state={"workflow_complete": True})
+        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR"}))
+        expect_refused(env, "a new run that is not committed", p, "clean_tree", "commit the removal of")
+        git(env, p, "commit", "-qam", "the new run")
+        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR", "hardening": {"lastScanId": "scan-9"}}))
+        rc, res = gate(env, p)
+        rec("and once it is committed, its uncommitted scan id passes", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "twobroken", extra={"workflow-state.json": "{"})
+        expect_refused(env, "a second state file that is broken", p, "review_budget", "workflow-state.json is present but is not a readable")
+        p = make_project(env, "twolink")
+        (p / "workflow-state.json").symlink_to("nowhere.json")
+        expect_refused(env, "a second state file that is a dead link", p, "review_budget", "workflow-state.json is present but is not a readable")
+        # The question for ignored folders: any failure refuses, wherever git says it.
+        for n, (body, needle) in enumerate((("exit 128", "exit 128"), ("i=0; while [ $i -lt 60 ]; do echo 'warning: something else' >&2; i=$((i+1)); done; "
+                                                                      "echo \"warning: could not open directory 'x/'\" >&2; exit 0", "could not open directory"))):
+            own = env.base / f"closedgit{n}"
+            own.mkdir()
+            (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *"--no-replace-objects"*" ls-files "*) {body};; esac\nexec "{real}" "$@"\n')
+            (own / "git").chmod(0o755)
+            expect_refused(env, f"git cannot list the ignored files ({n})", make_project(env, f"closedgit-p{n}"), "clean_tree", needle, {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
+        p = stateless("traceclosed", extra={".conductor/design.json": "{}\n"})
+        (p / ".conductor/runs").mkdir()
+        (p / ".conductor/runs/gate-status.json").write_text("{}")
+        (p / ".conductor/runs/gate-status.json").chmod(0)
+        rc, res = gate(env, p)
+        rec("a trace that cannot be read refuses, without a crash", rc == 1 and any(
+            m["item"] == "review_budget" and "could not find out" in m["detail"] for m in res.get("missing", [])), f"rc={rc} {res}")
+        (p / ".conductor/runs/gate-status.json").chmod(0o644)
+        report = "## Open items carried forward by the review budget\n\nNone: no review gate or external validation reached its cap.\n\n"  # as the kernel prints it
+        for name, text, lost in (("report", report, True), ("bom", "\ufeff" + report, True), ("title", "# Open items\n\n" + report, True),
+                                 ("space", report.replace("budget\n", "budget  \n"), True), ("own", "# Open items\n", False)):
+            p = stateless("items" + name, extra={"docs/OPEN-ITEMS.md": text})
+            if lost:
+                expect_refused(env, f"the review budget's report is a trace of a run ({name})", p, "review_budget", "docs/OPEN-ITEMS.md")
+            else:
+                rc, res = gate(env, p)
+                rec("a list of open items of one's own is none", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # The reader asks git only after the gate has chosen one outside the project.
+        p = make_project(env, "owngit", extra={".gitignore": "node_modules/\n"})
+        (p / "node_modules/.bin").mkdir(parents=True)
+        own, mark = p / "node_modules/.bin/git", p.parent / "owngit-ran"
+        own.write_text(f"#!/bin/sh\n: > '{mark}'\nexit 1\n")
+        own.chmod(0o755)
+        (p / "conductor-state.json").unlink()
+        rc, res = gate(env, p, {"PATH": f"{own.parent}{os.pathsep}{env.environ()['PATH']}"})
+        rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
+            m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
+        for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
+                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+                                   ".conductor-cache/review-budget.lock")):
+            expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
+                           "review_budget", "from the folder of that run")
+        p = stateless("neverrun", extra={".conductor/rc-gate.json": "{}\n", ".conductor/checks.json": "{}\n", "BRD-tracker.json": "{}\n",
+                                         ".conductor/change-log.jsonl": "{}\n", ".conductor/runs/lint.json": "{}\n"})
+        rc, res = gate(env, p)
+        rec("a project that uses only the gate needs no state file", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        rec("and the result says that none was found, and what was not looked for", any(n.startswith("no state file of a Conductor run")
+            and "workflow-state.json that an earlier commit had is not looked for" in n
+            and "In a clone, this gate only sees what git holds. Commit the state file, or run the gate where the run took place." in n for n in res["notes"]), f"{res['notes']}")
+        # What git says about a lost run: "had a run", or "could not find out", which refuses too. Never "never had one".
+        def lostrun(name: str) -> Path:
+            """A small repository whose first commit holds a state file and whose second removes it."""
+            p = env.base / ("h-" + name)
+            p.mkdir()
+            git(env, p, "init", "-q", "-b", "main")
+            (p / "a").write_text("1\n")
+            (p / "conductor-state.json").write_text('{"tier": "MAJOR"}\n')
+            git(env, p, "add", "-A")
+            git(env, p, "commit", "-qm", "one")
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "gone")
+            return p
+
+        def plain(name: str) -> Path:
+            """One without any."""
+            p = lostrun(name)
+            git(env, p, "checkout", "-q", "--orphan", "clean")
+            git(env, p, "commit", "-qm", "clean")
+            return p
+
+        def had(label: str, p: Path, extra: dict[str, str] | None = None) -> None:
+            got = history(env, p, extra)
+            rec(f"history, a run is found: {label}", got[0] == "had a run" and "had a Conductor run" in got[1] and bool(got[2]) and not got[3], str(got))
+
+        def unknown(label: str, needle: str, p: Path, extra: dict[str, str] | None = None, **kw) -> None:
+            got = history(env, p, extra, **kw)
+            rec(f"history, no answer refuses and nothing excepts it: {label}", got[0] == "could not find out" and "could not find out" in got[1]
+                and needle in got[1] and got[2:] == ["", False], str(got))
+        got = history(env, plain("none"))
+        rec("history: never a run", got == ["never had one", "", "", False], str(got))
+        had("removed", lostrun("plain"))
+        settings = (("log.showRoot", "false"), ("log.date", "bogus"), ("log.diffMerges", "bogus"), ("diff.orderFile", "/nonexistent"),
+                    ("log.showSignature", "true"), ("diff.algorithm", "bogus"), ("diff.renameLimit", "bogus"), ("log.follow", "true"),
+                    ("diff.external", "false"), ("format.pretty", "%s"))
+        for n, (key, value) in enumerate(settings):
+            p = lostrun(f"set{n}")
+            git(env, p, "config", key, value)
+            had(f"{key}={value}", p)
+        p = plain("mergeadds")
+        git(env, p, "checkout", "-qb", "side")
+        git(env, p, "commit", "-q", "--allow-empty", "-m", "side")
+        git(env, p, "checkout", "-q", "clean")
+        git(env, p, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (p / "conductor-state.json").write_text("{}\n")
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "merge")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "gone")
+        had("added only by a merge", p)
+        p = plain("mergedrops")
+        git(env, p, "checkout", "-qb", "side")
+        (p / "conductor-state.json").write_text("{}\n")
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "run")
+        git(env, p, "checkout", "-q", "clean")
+        git(env, p, "merge", "-q", "--no-ff", "--no-commit", "side")
+        git(env, p, "rm", "-qf", "conductor-state.json")
+        git(env, p, "commit", "-qm", "merge")
+        had("dropped by the merge", p)
+        p = plain("renamed")
+        (p / "conductor-state.json").write_text('{"tier": "MAJOR", "project_name": "renamed"}\n')
+        git(env, p, "add", "conductor-state.json")
+        git(env, p, "commit", "-qm", "run")
+        git(env, p, "mv", "conductor-state.json", "old-state.json")
+        git(env, p, "commit", "-qm", "renamed")
+        had("renamed", p)
+        src = lostrun("source")
+        git(env, src, "worktree", "add", "-q", "--detach", str(env.base / "h-worktree"))
+        had("a worktree", env.base / "h-worktree")
+        p = plain("super")
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", src.as_uri(), "sub"], cwd=p,
+                       env=env.environ({"PATH": os.environ["PATH"]}), check=True, capture_output=True)  # it is a shell script
+        had("a submodule", p / "sub")
+        git(env, src, "config", "uploadpack.allowFilter", "true")
+        for how, name in (("blob:none", "noblobs"), ("tree:0", "notrees")):
+            git(env, src, "clone", "-q", "--no-checkout", f"--filter={how}", src.as_uri(), str(env.base / f"h-{name}"))
+            git(env, env.base / f"h-{name}", "remote", "set-url", "origin", "file:///nonexistent")
+        had("a clone without blobs, its remote gone", env.base / "h-noblobs")
+        unknown("a clone without trees, its remote gone", "git fetch --refetch --no-filter", env.base / "h-notrees")
+        p = lostrun("damaged")
+        first = git(env, p, "rev-parse", "HEAD~1").strip()
+        (p / ".git/objects" / first[:2] / first[2:]).rename(p / "away")
+        unknown("an older commit is missing", "git rev-list", p)
+        p = env.base / "h-empty"
+        p.mkdir()
+        git(env, p, "init", "-q", "-b", "main")
+        unknown("a repository without a commit", "no commit", p)
+        rc, res = gate(env, p)
+        rec("the gate refuses a repository without a commit", rc == 1 and [m["item"] for m in res.get("missing", [])] == ["git"], f"rc={rc} {res}")
+        # The environment: a graft, another repository or settings from it do not change the answer.
+        p = lostrun("env")
+        (env.base / "h-graft").write_text(git(env, p, "rev-parse", "HEAD"))
+        had("GIT_GRAFT_FILE hides the parent", p, {"GIT_GRAFT_FILE": str(env.base / "h-graft")})
+        had("GIT_GRAFT_FILE=/dev/null", p, {"GIT_GRAFT_FILE": os.devnull})
+        had("GIT_SHALLOW_FILE hides the parent", p, {"GIT_SHALLOW_FILE": str(env.base / "h-graft")})
+        had("GIT_DIR names another repository", p, {"GIT_DIR": str(env.base / "h-none/.git")})
+        had("GIT_OBJECT_DIRECTORY", p, {"GIT_OBJECT_DIRECTORY": str(env.base / "h-none/.git/objects")})
+        had("GIT_LITERAL_PATHSPECS and a prefix", p, {"GIT_LITERAL_PATHSPECS": "1", "GIT_NAMESPACE": "x"})
+        had("settings from the environment", p, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree", "GIT_CONFIG_VALUE_0": "/nonexistent"})
+        tree = git(env, p, "rev-parse", "HEAD^{tree}").strip()
+        git(env, p, "replace", git(env, p, "rev-parse", "HEAD").strip(), git(env, p, "commit-tree", tree, "-m", "no parent").strip())
+        had("a replaced commit", p)
+        # A commit graph that says no commit has a parent.
+        p = lostrun("graph")
+        git(env, p, "commit-graph", "write", "--reachable")
+        graph = p / ".git/objects/info/commit-graph"
+        data = bytearray(graph.read_bytes())
+        chunk = {bytes(data[8 + 12 * i:12 + 12 * i]): int.from_bytes(data[12 + 12 * i:20 + 12 * i], "big") for i in range(data[6])}
+        for i in range(2):
+            data[chunk[b"CDAT"] + 36 * i + 20:chunk[b"CDAT"] + 36 * i + 24] = (0x70000000).to_bytes(4, "big")
+        data[-20:] = hashlib.sha1(data[:-20]).digest()
+        graph.chmod(0o644)
+        graph.write_bytes(data)
+        had("a commit graph without parents", p)
+        # An older run that a merge brings in later ends the exception too.
+        p = lostrun("oldermerged")
+        before = history(env, p)[2]
+        git(env, p, "checkout", "-qb", "old")
+        old = env.environ({"GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"})
+        (p / "conductor-state.json").write_text('{"tier": "CRITICAL"}\n')
+        git(env, p, "add", "conductor-state.json")
+        subprocess.run(["git", "commit", "-qm", "older run"], cwd=p, env=old, check=True)
+        git(env, p, "rm", "-q", "conductor-state.json")
+        subprocess.run(["git", "commit", "-qm", "older run gone"], cwd=p, env=old, check=True)
+        git(env, p, "checkout", "-q", "main")
+        git(env, p, "merge", "-q", "--no-ff", "-m", "merge", "old")
+        rec("history: the key changes with an older run merged later", history(env, p)[2] not in ("", before), f"{before} {history(env, p)}")
+        unknown("the commit is not in this repository", "git rev-list", p, commit="1" * 40)
+        # A git that fails, in each way.
+        real = shutil.which("git", path=env.environ()["PATH"])
+        p = plain("failing")
+        ask = 'case " $* " in *" rev-list "*)'
+        for name, body, needle, limit in (
+                ("exits 1 and says nothing", f"{ask} exit 1;; esac", "git rev-list", 60), ("is killed", f"{ask} kill -9 $$;; esac", "git rev-list", 60),
+                ("exits 0 with a warning", f"{ask} echo 'warning: history is cut' >&2; exit 0;; esac", "history is cut", 60),
+                ("prints no commit", f"{ask} echo rubbish; exit 0;; esac", "git rev-list", 60),
+                ("names a remote with a password", f"{ask} echo 'fatal: https://me:first@second/third fourth@host.example/x?token=fifth gone' >&2; exit 128;; esac", "said: fatal: https://host.example/x gone", 60),
+                ("takes too long", f"{ask} exec {shutil.which('sleep')} 30;; esac", "within", 2),
+                ("cannot say whether the clone is shallow", 'case " $* " in *shallow*) exit 0;; esac', "shallow", 60),
+                ("is gone after the first question", f'case " $* " in *shallow*) {shutil.which("rm")} -- "$0"; echo false; exit 0;; esac', "git could not run", 60),
+                ("fails when asked whether the clone is shallow", 'case " $* " in *shallow*) exit 1;; esac', "git rev-parse", 60)):
+            own = env.base / ("h-git-" + str(abs(hash(name))))
+            own.mkdir()
+            (own / "git").write_text(f'#!/bin/sh\n{body}\nexec "{real}" "$@"\n')
+            (own / "git").chmod(0o755)
+            if "gone" in name:  # nothing else named git is left to find
+                got = history(env, p, {"PATH": str(own)}, commit=git(env, p, "rev-parse", "HEAD").strip())
+                rec(f"history, no answer refuses: git {name}", needle in got[1] and got[2:] == ["", False], str(got))
+                continue
+            unknown(f"git {name}", needle, p, {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"}, limit=limit)
+        got = history(env, p, {"PATH": str(env.base / "h-nowhere")}, commit=git(env, p, "rev-parse", "HEAD").strip())
+        rec("history, no answer refuses: no git", got[0] == "could not find out" and "could not find out" in got[1] and got[2:] == ["", False], str(got))
+        # Every file and folder the reader looks at, in every state: only what is certainly not there counts as no run.
+        status, runs = ".conductor/runs/gate-status.json", ".conductor/runs"
+        text = "## Open items carried forward by the review budget\n"
+        yes, no, unsure = "had a run", "never had one", "could not find out"
+
+        def put(q: Path, what: str) -> None:
+            """Make `q` what the case says."""
+            q.parent.mkdir(parents=True, exist_ok=True)
+            if what in ("closed folder", "folder without listing", "folder", "folder without entry"):
+                q.mkdir(exist_ok=True)
+            elif what == "link to nothing":
+                q.symlink_to("nowhere")
+            elif what == "link to itself":
+                q.symlink_to(q.name)
+            elif what == "pipe":
+                os.mkfifo(q)
+            elif what == "link to a file":
+                (q.parent / "elsewhere").write_text("{}")
+                q.symlink_to("elsewhere")
+            elif what != "missing":
+                q.write_text({"empty": "", "broken": "{", "report": text}.get(what, "{}"))
+            if what in ("closed folder", "closed file"):
+                q.chmod(0)
+            elif what == "folder without listing":
+                q.chmod(0o311)
+            elif what == "folder without entry":
+                q.chmod(0o600)
+        cases = [(status, w, a) for w, a in (("missing", no), ("closed file", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", unsure),
+                                             ("pipe", unsure), ("link to a file", yes), ("empty", yes), ("broken", yes))]
+        cases += [(d, w, a) for d in (runs, ".conductor", ".conductor-cache", "docs") for w, a in (
+            ("closed folder", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", no), ("file", no))]
+        cases += [(runs, "folder without listing", unsure), (runs, "folder without entry", unsure), (".conductor/runs/design-x.json", "closed file", unsure),
+                  (".conductor/runs/design-x.json", "file", yes), (".conductor/runs/design-x.json", "link to nothing", unsure), ("docs/OPEN-ITEMS.md", "report", yes),
+                  ("docs/OPEN-ITEMS.md", "file", no), ("docs/OPEN-ITEMS.md", "closed file", unsure), ("docs/OPEN-ITEMS.md", "folder", unsure)]
+        for n, (name, what, want) in enumerate(cases if os.geteuid() else []):
+            p = plain(f"look{n}")
+            put(p / name, what)
+            got = history(env, p)
+            for q in (p / name, p / name.split("/")[0]):
+                if q.is_dir() and not q.is_symlink():
+                    q.chmod(0o755)
+            rec(f"history, {name} is a {what}: {want}", got[0] == want and bool(got[1]) == (want != no) and bool(got[2]) == (want == yes) and not got[3], str(got))
+        for n, (name, what) in enumerate([(f, w) for f in ("conductor-state.json", "workflow-state.json") for w in (
+                "closed file", "link to nothing", "link to itself", "folder", "pipe", "empty", "broken")] if os.geteuid() else []):
+            p = plain(f"state{n}")
+            put(p / name, what)
+            got = history(env, p)
+            rec(f"history, the state file {name} is a {what}: refused, and nothing excepts it",
+                f"{name} is present but is not a readable JSON object" in got[1] and got[2:] == ["", False], str(got))
+        # Read twice, a file has to be the same: one that changes meanwhile is no answer.
+        import types
+        spec = importlib.util.spec_from_file_location("rc_gate_look", GATE)
+        mod = sys.modules["rc_gate_look"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sizes = iter((1, 2))
+        mod.os = types.SimpleNamespace(**{**vars(os), "fstat": lambda fd: types.SimpleNamespace(st_size=next(sizes), st_mtime_ns=0)})
+        try:
+            said = str(mod.look(env.base / "h-none", "a"))
+        except OSError as exc:
+            said = f"refused: {exc}"
+        rec("history: a file that changes while it is read is no answer", said.startswith("refused: ") and "changed" in said, said)
+        p = plain("wentaway")
+        put(p / runs, "folder")
+        mod.os = types.SimpleNamespace(**{**vars(os), "listdir": lambda q: ["design-green.json"]})
+        got = mod.had_run(p, git(env, p, "rev-parse", "HEAD").strip())
+        rec("history: a listed record that is gone when it is read is no answer", got[0] == unsure and "went away" in got[2], str(got))
+        # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
+        calls: dict[str, set[str]] = {}
+        for node in ast.parse(GATE.read_text()).body:
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_ids"):
+                calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
+                                    for c in ast.walk(node) if isinstance(c, ast.Call)}
+        plainly = {"RunState", "all", "any", "len", "values", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
+                   "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run", "run_ids"}, "names_run": set(), "run_ids": set()}
+        extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
+        rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
+        # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
+        for n, trace in enumerate((status, ".conductor-cache/conductor_last_phase") if os.geteuid() else ()):
+            p = make_project(env, f"closed{n}", extra={".gitignore": ".conductor/\n.conductor-cache/\nconductor-state.json\n"})
+            (p / "conductor-state.json").unlink()  # it was never committed
+            put(p / trace, "file")
+            (p / trace).parent.chmod(0)
+            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "clean_tree", "could not open directory", also=("review_budget",))
+            (p / trace).parent.chmod(0o755)
+        for name in ("with", "without") if os.geteuid() else ():
+            p = make_project(env, f"closedrun{name}state", extra={".gitignore": ".conductor/\nconductor-state.json\n"})
+            put(p / ".conductor/runs/stray.txt", "file")
+            put(p / "compliance-evidence/attestations/stray.txt", "file")
+            if name == "without":
+                (p / "conductor-state.json").unlink()
+            for folder in (".conductor/runs", ".conductor", "compliance-evidence/attestations", "compliance-evidence"):
+                (p / folder).chmod(0)
+                rc, res = gate(env, p)
+                (p / folder).chmod(0o755)
+                items = [m["item"] for m in res.get("missing", [])]
+                rec(f"a closed {folder} is refused with its reason, not with a crash ({name} a state file)", rc == 1 and "clean_tree" in items
+                    and ("review_budget" in items) == (name == "without" and folder.startswith(".conductor")) and tags(env, p) == [], f"rc={rc} {items or res}")
+        if os.geteuid():
+            closed = env.base / "closedparent"
+            (closed / "project").mkdir(parents=True)
+            closed.chmod(0)
+            proc = subprocess.run([sys.executable, str(GATE), "--project", str(closed / "project")], capture_output=True, text=True, env=env.environ())
+            closed.chmod(0o755)
+            rec("a project in a folder that cannot be opened is refused with a reason, not with a crash", proc.returncode == 2
+                and "is not a directory, or it cannot be opened" in proc.stderr and "Traceback" not in proc.stderr, f"rc={proc.returncode} {proc.stderr[-400:]}")
+        # The only git on PATH is the project's own.
+        p = make_project(env, "onlyowngit", extra={".gitignore": "node_modules/\n"})
+        own, mark, rest = p / "node_modules/.bin/git", p.parent / "onlyowngit-ran", env.base / "h-nogit"
+        own.parent.mkdir(parents=True)
+        own.write_text(f"#!/bin/sh\n: > '{mark}'\nexec '{real}' \"$@\"\n")
+        own.chmod(0o755)
+        rest.mkdir()
+        for tool in env.sysbin.iterdir():
+            if tool.name != "git":
+                (rest / tool.name).symlink_to(tool.resolve())
+        expect_refused(env, "the only git is inside the project", p, "git", "git was found only at", {"PATH": f"{env.fakebin}{os.pathsep}{own.parent}{os.pathsep}{rest}"})
+        rec("and it never ran", not mark.exists())
+        # The same through the whole gate, on a project that never had a run: no answer is not tagged, whatever is excepted.
+        p = stateless("nohistory", extra={".gitignore": "x\n"})
+        own = env.base / "h-git-gate"
+        own.mkdir()
+        (own / "git").write_text(f'#!/bin/sh\ncase " $* " in *" rev-list "*"conductor-state.json"*) exit 128;; esac\nexec "{real}" "$@"\n')
+        (own / "git").chmod(0o755)
+        expect_refused(env, "git cannot tell whether there was a run", p, "review_budget", "could not find out", {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
+        for n, (key, value) in enumerate(settings[:4]):
+            p = make_project(env, f"lostset{n}", state=blocked)
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "gone")
+            git(env, p, "config", key, value)
+            expect_refused(env, f"a lost run with {key}={value}", p, "review_budget", "had a Conductor run")
+        # A shallow clone matters only when no state file is there.
+        p = make_project(env, "deep")
+        shallow = p.parent / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", p.as_uri(), str(shallow)], env=env.environ(), check=True)
+        rc, res = gate(env, shallow)
+        rec("a shallow clone with the state file is not asked for its history (the secrets scan needs it)",
+            [m["item"] for m in res.get("missing", [])] == ["scan_secrets"], f"rc={rc} missing={res.get('missing')}")
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "gone")
+        excepted(env, p)
+        for depth in ("1", "2"):
+            shallow = p.parent / f"shallow{depth}"
+            subprocess.run(["git", "clone", "-q", "--depth", depth, p.as_uri(), str(shallow)], env=env.environ(), check=True)
+            expect_refused(env, f"a shallow clone without it (depth {depth})", shallow, "scan_secrets", "shallow", also=("review_budget",))
+            got = history(env, shallow)
+            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and "git fetch --unshallow" in got[1] and got[2] == "", str(got))
+        git(env, shallow, "fetch", "-q", "--unshallow")
+        rc, res = gate(env, shallow)
+        rec("and with its history the exception counts", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # A run dropped on purpose (/conduct reset) has no state to put back: a committed reason, shown on the tag.
+        p = make_project(env, "stateexcepted", extra={".conductor/runs/gate-status.json": '{"conductor-state.json#1": {}}\n'})
+        git(env, p, "rm", "-q", "conductor-state.json")
+        git(env, p, "commit", "-qm", "reset")
+        config = excepted(env, p)
+        rc, res = gate(env, p)
+        msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
+        rec("a run dropped on purpose is released with the reason on the tag",
+            rc == 0 and re.search(r"exception \(missing state\): run_state:missing@[0-9a-f]{12}: run dropped with reset", msg), f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+        # It is for that run only: a later one that is lost too is refused again.
+        for name in ("records", "commit"):
+            p = make_project(env, "later" + name, extra={".conductor/runs/gate-status.json": '{"conductor-state.json#1": {}}\n'})
+            git(env, p, "rm", "-q", "conductor-state.json")
+            git(env, p, "commit", "-qm", "reset")
+            excepted(env, p)
+            if name == "records":
+                (p / ".conductor/runs/gate-status.json").write_text('{"conductor-state.json#1": {}, "conductor-state.json#2": {}}\n')
+                git(env, p, "commit", "-qam", "second run")
+            else:
+                (p / "conductor-state.json").write_text('{"tier": "MAJOR"}\n')
+                git(env, p, "add", "conductor-state.json")
+                git(env, p, "commit", "-qm", "second run")
+                git(env, p, "rm", "-q", "conductor-state.json")
+                git(env, p, "commit", "-qm", "lost")
+            expect_refused(env, f"the exception ends with the next run ({name})", p, "review_budget", "had a Conductor run")
+            notes = [n for n in gate(env, p)[1].get("notes", []) if "matched no finding" in n]
+            rec(f"and the note does not say to remove it, as it may be right for another clone ({name})", len(notes) == 1 and "remove it" not in notes[0], str(notes))
+        p = make_project(env, "exceptedbroken", extra=config)
+        (p / "conductor-state.json").write_text("{")
+        git(env, p, "commit", "-qam", "broken")
+        expect_refused(env, "that exception does not cover a state file that is there", p, "review_budget", "not a readable JSON object")
+        p = make_project(env, "exceptedblocked", extra=config, state=blocked)
+        expect_refused(env, "nor an open finding", p, "review_budget", "open item Y (HIGH) blocks the run")
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})
@@ -1048,11 +1937,21 @@ def main() -> int:
         rec("an exception whose key matches two findings is refused as config and waives neither",
             rc == 1 and "matches 2 findings" in cfg
             and "secret_findings" in [m.get("item") for m in res.get("missing", [])], f"rc={rc} {res.get('missing')}")
+        p = make_project(env, "duptwice", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
+            {"finding": leak_key, "reason": "one"}, {"finding": leak_key, "reason": "two"}]})})
+        rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
+        rec("two secrets that share a key are not waived by listing it twice",
+            rc == 1 and {"config", "secret_findings"} <= {m.get("item") for m in res.get("missing", [])}, f"rc={rc} items={[m.get('item') for m in res.get('missing', [])]}")
         sast = json.dumps([{"ruleId": "demo.os-system", "level": "error", "message": {"text": "x"},
                             "locations": loc("app.py", 2)}])
         expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",
                        make_project(env, "sgcrit"), "critical_findings", "sarif:semgrep:demo.os-system@app.py:2",
                        {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": "CRITICAL"})
+        for sev in ("HIGH", "ERROR"):
+            expect_refused(env, f"a semgrep finding of a severity {sev} rule (only in its JSON)",
+                           make_project(env, "sg" + sev.lower()), "critical_findings",
+                           "sarif:semgrep:demo.os-system@app.py:2",
+                           {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": sev})
         expect_refused(env, "a trivy finding with no stated severity (counted as CRITICAL)",
                        make_project(env, "trivyunknown"), "critical_findings", "severity not stated",
                        {"FAKE_TRIVY_RESULTS": json.dumps([{"ruleId": "CVE-X", "message": {"text": "x"},
@@ -1724,13 +2623,27 @@ def main() -> int:
                            "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
             p = make_project(env, "glbuiltin", extra={"package-lock.json": f'{{"t": "{token}"}}\n',
                                                       "node_modules/x/index.js": f'var t = "{token}";\n',
-                                                      "config/deploy.gitleaks.toml": f't = "{token}"\n'})
+                                                      "config/deploy.gitleaks.toml": f't = "{token}"\n',
+                                                      "x/@octokit/auth-token/README.md": f't = "{token}"\n'})
             rc, res = gate(env, p)
             detail = json.dumps(res.get("missing"))
             rec("real gitleaks: a token in package-lock.json, tracked node_modules/ and *.gitleaks.toml (gitleaks' "
                 "built-in allowlist) is found", rc == 1 and all(f in detail for f in (
-                    "@package-lock.json:", "@node_modules/x/index.js:", "@config/deploy.gitleaks.toml:")),
+                    "@package-lock.json:", "@node_modules/x/index.js:", "@config/deploy.gitleaks.toml:",
+                    "@x/@octokit/auth-token/README.md:")),
                 f"rc={rc} missing={res.get('missing')}")
+            rc, res = gate(env, make_project(env, "glhealthy"))
+            rec("real gitleaks: a project without a secret is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+            for key, value in {"log.showRoot": "false", "core.bigFileThreshold": "1", "color.ui": "always",
+                               "diff.orderFile": "/nonexistent", "info/attributes": "* -diff"}.items():
+                p = make_project(env, "gl" + key.replace(".", "").replace("/", ""), extra={"cfg.py": f'VALUE = "{token}"\n'})
+                if key == "info/attributes":
+                    (p / ".git" / "info").mkdir(exist_ok=True)
+                    (p / ".git" / "info" / "attributes").write_text(value + "\n")
+                else:
+                    git(env, p, "config", key, value)
+                expect_refused(env, f"real gitleaks: a GitHub token with {key} {value} in the local .git", p,
+                               "secret_findings", "sarif:gitleaks:github-pat@cfg.py:1")
         else:
             print("SKIP: real gitleaks is not installed; its suppression flags were not exercised")
         if real_semgrep:
@@ -2248,41 +3161,54 @@ def main() -> int:
         else:
             print(f"SKIP: real Yarn 1 or node is not installed (yarn --version: {yver!r}); the Yarn 1 file:/link: and "
                   "workspace-root runs were not exercised")
-        # SIGTERM during the test run: the checkout and its worktree registration are removed, nothing is tagged.
-        p = make_project(env, "sigterm", extra={".conductor/rc-gate.json": json.dumps({
-            "test_command": ["python3", "-c", "import time; time.sleep(60)"]})})
-        (env.fakebin / "control.json").write_text("{}")
-        proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
-                                env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        checkout = None
+        # A signal during the test run: the checkout and its worktree registration are removed, nothing is tagged, and
+        # what the tests started ends too.
+        import signal as _signal
         import time as _time
-        for _ in range(300):
-            lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
-                     if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
-            if lines and (Path(lines[0]) / "app.py").is_file():
-                checkout = Path(lines[0])
-                break
-            _time.sleep(0.1)
-        _time.sleep(0.5)
-        proc.terminate()
-        try:
-            proc.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-        left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
-        rec("SIGTERM during the test run: exit 143, the checkout and its worktree registration are removed",
-            checkout is not None and proc.returncode == 143 and left == 1 and not checkout.parent.exists()
-            and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+        for sig in (_signal.SIGTERM, _signal.SIGQUIT):
+            child = env.base / f"child-{sig.name}"
+            p = make_project(env, sig.name.lower(), extra={".conductor/rc-gate.json": json.dumps({
+                "test_command": ["python3", "-c", "import subprocess, time; c = subprocess.Popen(['sleep', '120']); "
+                                 f"open({str(child)!r}, 'w').write(str(c.pid)); time.sleep(60)"]})})
+            (env.fakebin / "control.json").write_text("{}")
+            proc = subprocess.Popen([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
+                                    env=env.environ(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            checkout = None
+            for _ in range(1200):
+                if proc.poll() is not None:
+                    break
+                lines = [ln[9:] for ln in git(env, p, "worktree", "list", "--porcelain").splitlines()
+                         if ln.startswith("worktree ") and "rc-gate-checkout" in ln]
+                if lines and child.is_file() and child.read_text():
+                    checkout = Path(lines[0])
+                    break
+                _time.sleep(0.1)
+            proc.send_signal(sig)
+            try:
+                proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            left = git(env, p, "worktree", "list", "--porcelain").count("worktree ")
+            rec(f"{sig.name} during the test run: exit {128 + sig}, the checkout and its worktree registration are removed",
+                checkout is not None and proc.returncode == 128 + sig and left == 1 and not checkout.parent.exists()
+                and tags(env, p) == [], f"checkout={checkout} rc={proc.returncode} worktrees={left}")
+            _time.sleep(0.5)
+            state = subprocess.run(["ps", "-o", "stat=", "-p", child.read_text() if child.is_file() else "0"],
+                                   capture_output=True, text=True).stdout.strip()
+            rec(f"{sig.name} during the test run: a process that the tests started ends too",
+                child.is_file() and (not state or state.startswith("Z")), f"state={state!r}")
         # Review budget: only what the review budget writes closes an item.
         p = make_project(env, "rbresolvedstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "CRITICAL", "status": "resolved"}]}}))
+        git(env, p, "commit", "-qam", "state")
         expect_refused(env, "an open item marked 'resolved' that its gate's history does not show resolved", p,
                        "critical_findings", "open_item:X", also=("review_budget",))
         p = make_project(env, "rbbogusstatus")
         (p / "conductor-state.json").write_text(json.dumps({"review_budget": {"open_items": [
             {"id": "X", "severity": "LOW", "status": "closed"}]}}))
+        git(env, p, "commit", "-qam", "state")
         expect_refused(env, "an open item with a status the review budget never writes ('closed')", p,
                        "review_budget", "never writes")
         # An extra round the operator authorized (kernel 0.2.16): a reopened item is still open, and the
@@ -2291,7 +3217,7 @@ def main() -> int:
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "reopened", "phase": "3", "gate": "post_qa"}],
             "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}]}}}})
         expect_refused(env, "a reopened CRITICAL open item (an authorized extra round not yet passed) is still open",
-                       p, "critical_findings", "open_item:C-1")
+                       p, "critical_findings", "open_item:3:post_qa:C-1")
         p = make_project(env, "rbresolvedkernel", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
                             "phase": "3", "gate": "post_qa"}],
@@ -2309,7 +3235,7 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a finding reported again after the authorized round resolved it is open once, with no "
-                       "history problem", p, "critical_findings", "open_item:C-1")
+                       "history problem", p, "critical_findings", "open_item:3:post_qa:C-1")
         p = make_project(env, "rbdoubleclaim", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
                             "phase": "3", "gate": "post_qa"},
@@ -2319,7 +3245,7 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a recurrence marked resolved with the round that closed the earlier occurrence", p,
-                       "critical_findings", "open_item:C-1", also=("review_budget",))
+                       "critical_findings", "open_item:3:post_qa:C-1", also=("review_budget",))
         p = make_project(env, "rbresolvedwronground", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 3,
                             "phase": "3", "gate": "post_qa"}],
@@ -2327,7 +3253,7 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a 'resolved' item whose round's history does not resolve it", p,
-                       "critical_findings", "open_item:C-1", also=("review_budget",))
+                       "critical_findings", "open_item:3:post_qa:C-1", also=("review_budget",))
         p = make_project(env, "rbhistory", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
             "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
@@ -2335,8 +3261,86 @@ def main() -> int:
         rec("an open item that a later round resolved (its gate's findings history) is closed: tagged",
             rc == 0, f"rc={rc} missing={res.get('missing')}")
 
+        # A finding of a review round that no later round resolved. The review budget makes it an open item only when the
+        # rounds are used up; before that it is only in its gate's history. The entries are as conductor-kernel 0.2.17 writes them.
+        def entry(fid: str, severity: str, resolved: bool, **more: object) -> dict:
+            return {"id": fid, "id_digest": hashlib.sha256(fid.encode()).hexdigest(), "severity": severity, "category": "", "title": "made up",
+                    "source": "", "security": False, "stop_level": severity == "CRITICAL", "round": 1, "resolved": resolved,
+                    **({"resolved_round": 2} if resolved else {}), **more}
+
+        def rounds(name: str, *entries: dict, used: int = 1, items: tuple = (), config: dict | None = None) -> Path:
+            return make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": list(items), "cap_hits": [], "gates": {
+                "3:security_impl": {"phase": "3", "gate": "security_impl", "rounds_used": used, "findings": list(entries)}}}}, **({"extra": {".conductor/rc-gate.json": json.dumps(config)}} if config else {}))
+
+        expect_refused(env, "a CRITICAL finding of a first review round (REVISE), never resolved", rounds("hrevise", entry("F-1", "CRITICAL", False)),
+                       "critical_findings", "open_item:3:security_impl:F-1")
+        expect_refused(env, "an unresolved finding whose severity nobody knows", rounds("hodd", entry("F-1", "urgent", False)), "critical_findings", "open_item:3:security_impl:F-1")
+        expect_refused(env, "an unresolved finding with 'resolved' as a word", rounds("hword", {**entry("F-1", "CRITICAL", False), "resolved": "yes"}),
+                       "critical_findings", "open_item:3:security_impl:F-1")
+        rc, res = gate(env, rounds("hpass", entry("F-1", "CRITICAL", True), entry("F-2", "HIGH", True), used=2))
+        rec("REVISE and then PASS, as the review budget writes it (all listed under resolved): tagged, without a note on findings",
+            rc == 0 and not any("unresolved HIGH" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
+        rc, res = gate(env, rounds("hhigh", entry("F-1", "CRITICAL", True), entry("F-2", "HIGH", False), entry("F-3\nx", "HIGH", False), entry("F-4", "LOW", False), used=2))
+        said = next((n for n in res["notes"] if "unresolved HIGH" in n), "")
+        rec("unresolved HIGH findings of review rounds do not refuse: a note has their number and ids",
+            rc == 0 and said.startswith("2 unresolved HIGH") and "F-2" in said and "F-3" in said and "\n" not in said and "F-4" not in said, f"rc={rc} {said}")
+        both = {"id": "F-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "security_impl"}
+        rc, res = gate(env, rounds("honce", entry("F-1", "CRITICAL", False), items=(both,), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a finding that is an open item and in the history counts once: one exception is enough", rc == 0, f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, rounds("hexcept", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a finding that is only in the history can be excepted by its short key, as in exceptions written before", rc == 0, f"rc={rc} {res.get('missing')}")
+        # The key that the refusal prints is the one to enter; with the same id at two gates only that one is taken.
+        gates = {g: {"phase": g[0], "gate": g[2:], "rounds_used": 1, "findings": [entry("F-1", "CRITICAL", False)]} for g in ("3:security_impl", "4:post_build")}
+        def twice(name: str, *keys: str) -> tuple[int, dict]:
+            return gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [], "cap_hits": [], "gates": gates}},
+                                          extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+        rc, res = twice("htwo")
+        said = json.dumps(res.get("missing"))
+        full = [k for k in ("open_item:3:security_impl:F-1", "open_item:4:post_build:F-1") if k in said]
+        rec("the same id at two gates: two findings, and the refusal prints a key for each", rc == 1 and len(full) == 2 and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, res = twice("hshort", "open_item:F-1")
+        said = json.dumps(res.get("missing"))
+        rec("the short key waives neither of them, and the refusal names the whole keys", rc == 1 and "can mean 2 findings" in said and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, res = twice("hshorttwice", "open_item:F-1", "open_item:F-1")
+        rec("the short key listed twice waives neither of them", rc == 1 and "2 open CRITICAL" in json.dumps(res.get("missing")), f"rc={rc} {res.get('missing')}")
+        rc, res = twice("hone", *full[:1])
+        said = json.dumps(res.get("missing"))
+        rec("the whole key of one waives only that one", rc == 1 and "1 open CRITICAL" in said and "open_item:4:post_build:F-1" in said, f"rc={rc} {said}")
+        rc, res = twice("hboth", *full)
+        rec("the printed keys, entered as they are, waive both", rc == 0 and len(full) == 2, f"rc={rc} {res.get('missing')}")
+
+        # An open item without a gate (written by hand) stands for its finding in one gate, not for the same id in several.
+        def loose_item(name: str, where: dict, *keys: str) -> tuple[int, str]:
+            rc, res = gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "F-1", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": where}},
+                                             extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+            return rc, json.dumps(res.get("missing"))
+        rc, said = loose_item("hnogate", gates, "open_item:F-1")
+        rec("one exception for an open item without a gate does not waive the same id at two gates", rc == 1 and all(k in said for k in full) and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, said = loose_item("hnogateone", {"3:security_impl": gates["3:security_impl"]}, "open_item:F-1")
+        rec("with the id at one gate only, it is that finding: one exception is enough", rc == 0, f"rc={rc} {said}")
+        # Reviewers choose the ids. The key that the refusal prints has to be one that the config takes.
+        for n, fid in enumerate(("app/[id]/page.tsx:3", "why? *", "a: b")):
+            key = f"open_item:3:security_impl:{fid}"
+            expect_refused(env, f"an unresolved CRITICAL finding with the id {fid}", rounds(f"hodd{n}", entry(fid, "CRITICAL", False)), "critical_findings", key)
+            rc, res = gate(env, rounds(f"hoddkey{n}", entry(fid, "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rec(f"its whole key waives it ({fid})", rc == 0, f"rc={rc} {res.get('missing')}")
+            rc, res = gate(env, rounds(f"hoddother{n}", entry(fid, "CRITICAL", False), entry("F-9", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            said = json.dumps(res.get("missing"))
+            rec(f"and no other finding ({fid})", rc == 1 and "1 open CRITICAL" in said and "open_item:3:security_impl:F-9" in said, f"rc={rc} {said}")
+        for n, key in enumerate(("open_item:*", "open_item:3:*:F-1", "open_item:*:security_impl:F-1", "open_item:3:security_impl:*")):
+            rc, res = gate(env, rounds(f"hwild{n}", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rec(f"a wildcard for review findings is still bad config ({key})", rc == 1 and {"config", "critical_findings"} <= {m["item"] for m in res["missing"]}, f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, make_project(env, "hunnamed", state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "a[1]", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": {}}}))
+        rec("a CRITICAL finding that no exception can name is said to be one", rc == 1 and "no exception can name open_item:a[1]" in json.dumps(res["missing"]), f"rc={rc} {res.get('missing')}")
+        closes = 'until a later round of that review lists its id under "resolved"'
+        rc, res = gate(env, rounds("hcloses", entry("F-1", "CRITICAL", False)))
+        rec("the refusal says how a review finding is closed", closes in " ".join(m["detail"] for m in res["missing"]), f"{res.get('missing')}")
+        rc, res = gate(env, rounds("hshortnote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a short key that is used is noted, with the whole key to replace it", rc == 0 and any("'open_item:F-1'" in n and "open_item:3:security_impl:F-1" in n and "replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
+        rc, res = gate(env, rounds("hwholenote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:3:security_impl:F-1", "reason": "made up"}]}))
+        rec("a whole key is not", rc == 0 and not any("replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
+
         # ---- unit checks: credential scrubbing and malformed coverage ----
-        import importlib.util
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -2355,23 +3359,23 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: a finding reported again after the authorized round resolved it is open exactly "
-            "once, with no problem", rb_out == [{"key": "open_item:C-1", "critical": True}] and rb_problems == [],
+            "once, with no problem", rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and rb_problems == [],
             f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1].update(status="resolved", resolved_round=4)
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: one resolved history entry closes one item, not the recurrence too",
-            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
             f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1]["phase"] = 3
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: the same gate named by phase \"3\" and 3 still gives one claim per history entry",
-            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
             f"out={rb_out} problems={rb_problems}")
         for bad in ([], {"r": 4}, "4", True):
             rec_state["review_budget"]["open_items"][1].update(phase="3", resolved_round=bad)
             try:
                 rb_out, rb_problems = mod.review_budget_items(rec_state)
-                ok = rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
+                ok = rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
             except Exception as exc:  # a crash is the failure this pins
                 ok, rb_out, rb_problems = False, repr(exc), []
             rec(f"review_budget_items: resolved_round {bad!r} is a refusal, not a crash", ok,
@@ -2387,6 +3391,12 @@ def main() -> int:
         rb_out, rb_problems = mod.review_budget_items(eq)
         rec("review_budget_items: numerically equal non-string ids (1, 1.0) never share one resolution",
             len(rb_out) == 2 and len(rb_problems) == 2, f"out={rb_out} problems={rb_problems}")
+        two = {"review_budget": {"open_items": [{"id": "C-1", "severity": "CRITICAL", "phase": "3", "gate": "a"}, {"id": "C-2", "severity": "CRITICAL"}], "gates": {
+            "3:a": {"findings": [{"id": "C-1", "severity": "critical ", "resolved": False}, {"id": "C-2", "severity": "CRITICAL", "resolved": False}]},
+            "4:b": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}, {"severity": "CRITICAL", "resolved": False}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(two)
+        rec("review_budget_items: the same id at two gates is two findings, an item without a gate covers its id, and an entry without an id is a problem",
+            [i["key"] for i in rb_out] == ["open_item:3:a:C-1", "open_item:C-2", "open_item:4:b:C-1"] and len(rb_problems) == 1 and "without an id" in rb_problems[0], f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1].update(id=["C-1"], resolved_round=4)
         try:
             rb_out, rb_problems = mod.review_budget_items(rec_state)
@@ -2429,9 +3439,10 @@ def main() -> int:
                          "partialFingerprints": {"primaryLocationLineHash": "abc123"}},
                         {"ruleIndex": 1, "level": "error"}]}]}))
         got_f = mod.sarif_findings(crit, "trivy")
-        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 does not",
-            [(f["key"], f["critical"]) for f in got_f]
-            == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True), ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False)], f"{got_f}")
+        rec("sarif_findings: a CRITICAL tag on the rule makes a result CRITICAL; level error with 7.5 is HIGH",
+            [(f["key"], f["critical"], f.get("high")) for f in got_f]
+            == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True, False),
+                ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False, True)], f"{got_f}")
         bare = env.base / "bare.sarif"
         bare.write_text(json.dumps({"runs": [{"results": [
             {"ruleId": "R3", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "b"},
@@ -2444,9 +3455,9 @@ def main() -> int:
             f"{got_b}")
         chf = mod.codehardener_findings([{"id": "f9", "severity": "critical", "scanner": "gitleaks"},
                                          {"id": "f8", "severity": "high", "scanner": "opengrep"}])
-        rec("codehardener_findings: severity critical and a secrets scanner are read",
-            [(f["key"], f["critical"], f["secrets"]) for f in chf]
-            == [("codehardener:f9", True, True), ("codehardener:f8", False, False)], f"{chf}")
+        rec("codehardener_findings: severity critical, severity high and a secrets scanner are read",
+            [(f["key"], f["critical"], f.get("high"), f["secrets"]) for f in chf]
+            == [("codehardener:f9", True, False, True), ("codehardener:f8", False, True, False)], f"{chf}")
         chu = mod.codehardener_findings([{"id": "u1", "scanner": "opengrep"},
                                          {"id": "u2", "severity": "bogus", "scanner": "opengrep", "status": "fixed"}])
         rec("codehardener_findings: a missing or unknown severity is CRITICAL; the status is kept",
@@ -2585,6 +3596,15 @@ def main() -> int:
     rec("commands/conduct.md: documents the gate and routes `/conduct rc` to the script",
         "## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)" in conduct
         and '### If `$ARGUMENTS` starts with "rc":' in conduct and conduct.count("scripts/rc-gate.py") >= 3, "")
+    # A commit of a state file counts as a run, so one that names none (step 4 of the candidate scan makes it) stays out.
+    steps = {"after /conduct rc": "3. If the run's state file exists", "step 1 of the candidate scan": "1. Commit everything the run still owes",
+             "after a refusal": "1. Write `state_patch.release_candidate` (status `refused`", "after a tag": "**On success:** write `state_patch.release_candidate`"}
+    for name, begin in steps.items():
+        line = next((x for x in conduct.split("\n") if x.startswith(begin)), "")
+        rec(f"commands/conduct.md: {name}, a state file that names no run is never committed", "a state file that names no run is never committed" in line, line[:300])
+    reset = conduct.split('### If `$ARGUMENTS` is "reset":', 1)[-1].split("\n### ", 1)[0]
+    rec("commands/conduct.md: `/conduct reset` says that the deletion is committed before the exception, which it would end",
+        "commit its deletion before you add an exception" in reset, reset[:600])
     rec("commands/conduct.md: a refusal never becomes a question or a pass",
         "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
 
@@ -2615,13 +3635,32 @@ def main() -> int:
     refusal = rcsec.split("**On refusal", 1)[-1].split("**On success", 1)[0]
     rec("commands/conduct.md: every re-run after a refusal scans the candidate again first",
         "re-running the candidate scan and then the gate" in refusal, "")
+    rec("commands/conduct.md: after a refusal the state file stays uncommitted, and an exception needs no new scan",
+        "leave it uncommitted" in refusal and "commit it" not in refusal and "without a new scan" in refusal, refusal[:900])
+    rec("commands/conduct.md: the candidate scan is left out when only the exceptions file was committed since",
+        order(cand, "**Leave this scan out**", "`hardening.lastScanId` completed", "changed nothing but `.conductor/rc-gate.json`", "git log -m --name-only --format=",
+              "the gate has not said that the scan does not count", "In every other case", "(for a commit of only `.conductor/rc-gate.json`, run the gate)")[0], cand[-900:])
+    ending = conductor.split("## CONDUCTOR SESSION END PROTOCOL (MANDATORY)", 1)[-1].split("\n## ", 1)[0]
+    summary = conductor.split("## SUMMARY.MD HISTORICAL RECORD", 1)[-1].split("\n## ", 1)[0]
+    stop = next((x for x in conductor.split("\n") if x.startswith("- `hard_stop`")), "")
+    rec("agents/conductor.md: the end of a session commits nothing after a refused gate",
+        order(ending, "**Commit State Files**", "**Not after the release candidate gate refused:** commit nothing", "`SUMMARY.md` and `BRD-tracker.json`")[0]
+        and "not after a refused release candidate gate" in summary and "not after a refused release candidate gate" in stop, ending)
+    report = next((x for x in conductor.split("\n") if x.startswith("**Open-items report.**")), "")
+    unattended = next((x for x in (ROOT / "docs" / "UNATTENDED.md").read_text().split("\n") if x.startswith("- **hard_stop**")), "")
+    rec("the open-items report and docs/UNATTENDED.md: nothing is committed after a refused gate",
+        "not after a refused release candidate gate" in report and "not after a refused release candidate gate" in unattended, f"{report} {unattended}")
+    rec("commands/conduct.md: the scan's id goes into the file that the gate reads", "`hardening.lastScanId` in the run's state file" in cand, "")
     rcsub = conduct.split('### If `$ARGUMENTS` starts with "rc":', 1)[-1].split("\n### ", 1)[0]
+    rec("commands/conduct.md: `/conduct rc` leaves the state file uncommitted after a refusal, and does not scan again for an exception",
+        "after a refusal leave it uncommitted" in rcsub and "unless only `.conductor/rc-gate.json` was committed since the last one that completed" in rcsub, rcsub[:900])
     good, why = order(rcsub, "**Candidate scan**", "scripts/rc-gate.py")
     rec("commands/conduct.md: `/conduct rc` runs the candidate scan before the gate", good, why)
     step4 = phase7.split("4. **Release Candidate Gate", 1)[-1].split("\n5. ", 1)[0]
     good, why = order(step4, "**Candidate scan**", "commit everything still owed", "scan `HEAD`", "wait",
                       "`hardening.lastScanId`", "commit nothing more", "scripts/rc-gate.py")
     rec("agents/conductor.md: Phase 7 scans the candidate commit before it runs the gate", good, why)
+    rec("agents/conductor.md: Phase 7 does not scan again for an exception", "unless only `.conductor/rc-gate.json` was committed since" in step4, "")
     print(f"\nRESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

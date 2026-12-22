@@ -6,6 +6,7 @@ description: >
   async invocation with job polling, authentication, rate limiting, and context sharing
   with governance metadata. Only agents marked external_callable are exposed.
 model: sonnet
+autoCompactWindow: 150000
 tools: ["Read", "Write", "Edit", "Glob", "Bash"]
 ---
 
