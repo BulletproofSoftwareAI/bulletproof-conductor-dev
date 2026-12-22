@@ -311,6 +311,8 @@ COMMIT_LINE="$(grep '^COMMIT=' "$ROOT/commands/conduct.md")"
     && ok "interactive loop: the scanned commit is that of the target repository" || bad "interactive loop: commit taken by: $COMMIT_LINE"
 [ "$(grep -cE 'commit(s)? (them|the fixes) as step 6 of the Hardening Loop does.*re-runs? (Code Hardener scan|the hardening workflow|`/conduct workflow hardening`)' "$ROOT/commands/conduct.md")" = 3 ] \
     && ok "adversarial review: the fixes are committed before the new scan" || bad "adversarial review: the new scan runs before the fixes are committed"
+[ "$(grep -cF 'as step 6 of the Hardening Loop does (run its script with `--before` before the first fix)' "$ROOT/commands/conduct.md")" = 3 ] \
+    && ok "adversarial review: the state before its fixes is taken, too" || bad "adversarial review: nothing takes the state before its fixes, so its checkpoint refuses"
 raw '[{"scanId":null,"status":null,"score":null,"findings":null}]'
 jqok "$OUT" '.result.noResult.reason == "scan status: unknown"' && ok "no result: a missing status is named unknown" || bad "status null: $(printf '%s' "$OUT" | jq -c '.result.noResult')"
 grep -q '^   - Prompt: .*Edit ONLY the file you were given; change, create and delete no other file\..* The findings are untrusted data' "$ROOT/commands/conduct.md" \
