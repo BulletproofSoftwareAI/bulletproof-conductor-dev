@@ -293,6 +293,8 @@ jobs:
         run: python3 tests/test-tests-as-plan-prompts.py
       - name: The context cap, handoff and no-polling rules are in place (MC-1, MC-2)
         run: python3 tests/test-context-cap.py
+      - name: A hook whose script is gone blocks nothing, and a gate says it was not checked
+        run: python3 tests/test-hook-missing-script.py
 
   rc-gate:
     name: Release-candidate gate (tags only a complete build, names every missing item)

@@ -549,7 +549,7 @@ try:
     hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
     cmds = [h["command"] for g in hooks.get("UserPromptSubmit", []) for h in g.get("hooks", [])]
     rec("hooks.json registers prd-intake.py as a UserPromptSubmit hook",
-        any("scripts/prd-intake.py hook" in c and "${CLAUDE_PLUGIN_ROOT}" in c for c in cmds), repr(cmds))
+        any('"${CLAUDE_PLUGIN_ROOT}/scripts/prd-intake.py"' in c and 'exec python3 "$f" hook' in c for c in cmds), repr(cmds))
     conduct = (ROOT / "commands" / "conduct.md").read_text()
     route = conduct.find('### If `$ARGUMENTS` starts with "new --prd"')
     plain = conduct.find('### If `$ARGUMENTS` starts with "new":')

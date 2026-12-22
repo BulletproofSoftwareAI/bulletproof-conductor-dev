@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/session-start.sh",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/session-start.sh\"; if [ -f \"$f\" ]; then exec bash \"$f\"; fi; exit 0",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/prd-intake.py hook",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/scripts/prd-intake.py\"; if [ -f \"$f\" ]; then exec python3 \"$f\" hook; fi; echo '{\"systemMessage\": \"PRD NOT CHECKED: prd-intake.py of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 15
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/ask-guard.sh",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/ask-guard.sh\"; if [ -f \"$f\" ]; then exec bash \"$f\"; fi; exit 0",
             "timeout": 10
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/post-state-write.sh",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/post-state-write.sh\"; if [ -f \"$f\" ]; then exec bash \"$f\"; fi; echo '{\"systemMessage\": \"PHASE GATES NOT CHECKED: post-state-write.sh of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 30
           }
         ]
@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/change-tracker.sh",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/change-tracker.sh\"; if [ -f \"$f\" ]; then exec bash \"$f\"; fi; exit 0",
             "timeout": 5
           }
         ]

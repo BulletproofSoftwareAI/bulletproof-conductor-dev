@@ -84,6 +84,10 @@ Patch release. No dependency change; still requires conductor-kernel 0.2.16 or a
 
 - **Version 1.4.0 -> 1.4.1** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
 
+### Fixed
+
+- **A hook whose script is gone says so.** When a plugin update removes the running version in the middle of a session, its hook lines still run. Every line in `hooks/hooks.json` now looks for its script first. If it is gone, the help hooks (`session-start.sh`, `ask-guard.sh`, `change-tracker.sh`) do nothing, and the gates (`prd-intake.py`, `post-state-write.sh`) say `NOT CHECKED` with the script's name and ask for a restart of Claude Code; before, a headless session said nothing. **Limit:** they cannot block without their script, so that gate is not enforced until the restart. `tests/test-hook-missing-script.py` (new CI step) runs every line with its script missing.
+
 ## 1.4.0 — 2026-12-21
 
 Requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).
