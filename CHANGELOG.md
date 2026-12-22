@@ -10,7 +10,8 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 
 - `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
   with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
-  `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`.
+  `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. The release gate of this version does not record what it needs yet, so
+  until that change it gives only a list per requirement, not a dossier.
 
 ### Changed
 

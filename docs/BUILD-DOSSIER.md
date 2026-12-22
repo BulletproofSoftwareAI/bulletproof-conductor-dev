@@ -19,7 +19,7 @@ listed as missing.
 |---|---|---|
 | `bpc` with `bpc dossier build --fingerprint` | the bulletproof-compliance plugin, or `BPC_BIN` | no dossier; it says how to get it |
 | A release candidate tagged by a release gate that records these inputs | `/conduct rc` | no dossier, only the list described below |
-| A result per test | JUnit XML in the gate's `junit/` folder, or a green design run (`record-run.py design --green`, in a conductor-kernel that has `design`) recorded before the gate | no dossier |
+| A result per test | JUnit XML in the folder the gate names in `$CONDUCTOR_JUNIT_DIR`, one file per run (the gate's own pytest run writes it; a configured `test_command` has to), or a green design run (`record-run.py design --green`, in a conductor-kernel that has `design`) recorded before the gate | no dossier |
 | A signing key | `bpc dossier keygen FILE` outside the project, then `BPC_DOSSIER_KEY=FILE` and `BPC_DOSSIER_PUBLIC_KEY=<the public key it prints>` | a dossier marked UNSIGNED; the script never makes a key |
 | `CONDUCTOR_KERNEL_ROOT` | the installed conductor-kernel | recorded checks and design rules are left out, each by name |
 
@@ -39,20 +39,27 @@ the requirement asks.
 The tag. Its message names the hash of `rc-manifest.json`, and that file lists the hash of every other piece of
 evidence: the JUnit files, the scan reports, the recorded checks and design rules, and the gate's copy of
 `conductor-state.json`. The requirements are read from the released commit itself. Only a file whose hash matches is
-used. Everything else is a gap by name: a file that changed or was added later, evidence of a release that was
+used. A listed test result, design record or summary that is gone, changed or unreadable stops the dossier, because
+what it showed is not known; `.conductor/runs/` is often not in git, so a fresh clone can lack it. Everything else is
+a gap by name: a file that changed or was added later, evidence of a release that was
 refused, and the build's own output in `artifacts/`. A moved tag, a changed manifest or a changed copy of the state
 stops the dossier.
 
 **A dossier needs a release made by a gate that records these inputs** (JUnit files, the recorded runs and its copy
 of the state in `rc-manifest.json`). An older release has none of them, so it can get no dossier; run `/conduct rc`
-again with the newer gate.
+again with the newer gate. The release gate of this version does not record them yet: until it does, the script gives
+only the list described below.
+
+The project has to be the top folder of its repository, because the release gate takes no other. Integrations
+(`INT-...`) of the tracker are not joined to tests; the output names them as not covered.
 
 For a refused release, or without one, the output starts with `NOT A DOSSIER, nothing is signed`. It then lists what
 each requirement has and what to do next, and nothing is kept.
 
 A recorded check or design rule must also have run on the released code, by its code fingerprint, and a check with
-the command that the released `.conductor/checks.json` declares. Files in `.conductor/rc/` that git does not ignore
-count as code there, so ignore that folder. When the kernel wrote `design-summary.json`, every finding an operator
+the command that the released `.conductor/checks.json` declares. Files that an
+earlier release attempt left in `.conductor/rc/` count as code there: commit or remove them before you record. Rules
+of an earlier workflow do not count. When the kernel wrote `design-summary.json`, every finding an operator
 dropped is named and never counts as met.
 
 The dossier is of the release, not of the project as it is now: line 2 of the output names the commit.
@@ -60,14 +67,14 @@ The dossier is of the release, not of the project as it is now: line 2 of the ou
 The signature shows who made the dossier and that nothing changed since. It does not show that the recorded run
 happened as recorded: whoever holds the key vouches for that.
 
-## What stays out, and what goes in whole
+## What stays out, and what goes in
 
 Log text stays out. A JUnit file is reduced to test names and outcomes, and a check or rule to its known fields, with
 the SHA-256 of its output. `BRD-tracker.json`, `conductor-state.json` and the commands of recorded checks go in as
 they are, so look at them before you share the folder. Code Hardener's reports are not copied, because they can quote code and secrets.
 gitleaks' report (run with `--redact`) keeps the rule, file, line and commit of a finding, not the commit's author,
-mail address, date or message. The other scan reports are copied as the gate wrote them, and semgrep's can quote
-source lines, so look at it before you share the folder.
+mail address, date or message. All scan reports go in without the source lines they
+quote.
 
 ## Where it goes
 

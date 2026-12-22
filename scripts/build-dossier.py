@@ -13,20 +13,21 @@ What it reads, and what binds it to the release:
                                    scan reports, and the JUnit XML files in junit/, whatever wrote them
   .conductor/runs/                 recorded checks and design rules (conductor-kernel's record-run.py)
 The tag's message names the hash of rc-manifest.json, and that lists the hash of every other file. Only a file whose
-hash matches is used. Any other file, whatever it says, is a gap by name, and so is all evidence of a release that was
+hash matches is used. Any other file, whatever it says, is a gap by name. A listed test result or design record that is
+gone, changed or unreadable stops the dossier, because what it showed is not known. No proof is also all evidence of a release that was
 refused: without a tag nothing binds it. Then no dossier is made, only a list, headed "NOT A DOSSIER", of what each
 requirement has and what to do next. The gate's artifacts/ folder is output, never proof. A recorded check or
 rule must also have run on the released code, by the kernel's own code fingerprint (CONDUCTOR_KERNEL_ROOT).
 
 What stays out: log text. A JUnit file is reduced to test names and outcomes, a recorded check or rule to its known
-fields, without its output (the record holds its SHA-256), and the gate's result is not copied (the state file names
-its outcome).
+fields, without its output (the record holds its SHA-256), and a scan report to its findings without the source lines
+it quotes.
 
 Signing: BPC_DOSSIER_KEY names the private key file (`bpc dossier keygen FILE` makes one) and
 BPC_DOSSIER_PUBLIC_KEY holds the public key it printed. With neither, the dossier is UNSIGNED and says so.
 This script never makes a key.
 
-The dossier goes to .conductor-dossier/<tag or commit>-<n>/ in the project, ignored by git, with the full list of
+The dossier goes to .conductor-dossier/<tag>-<n>/ in the project, ignored by git, with the full list of
 gaps beside it (<name>.gaps.json). Exit codes: 0 built and verified with no gap, 1 built and verified with gaps,
 2 usage error, 3 no dossier.
 """
@@ -43,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.parsers.expat as expat
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -69,6 +71,9 @@ BPC_TIMEOUT = 900
 GET_BPC = ("install the bulletproof-compliance plugin, which provides bpc, or: pip install 'bulletproof-compliance @ "
            "git+https://github.com/BulletproofSoftwareAI/bulletproof-compliance'; or set BPC_BIN to it")
 RECORD = 'python3 "$CONDUCTOR_KERNEL_ROOT/scripts/record-run.py"'
+RESTORE = "restore the file as it was (the folder in which the release was made still has it), or run /conduct rc again"
+WORDS = {"status": r"[A-Za-z]{1,12}", "result": r"[A-Za-z]{1,12}", "timestamp": r"[0-9TZ:.+ -]{1,40}"}  # never a sentence
+SCANNERS = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
 GREEN = f"{RECORD} design --green (needs a conductor-kernel whose record-run.py has `design`)"
 
 
@@ -81,7 +86,7 @@ class Unreadable(Exception):
 
 
 class Stop(Exception):
-    """The evidence contradicts itself: nothing may be signed."""
+    """The evidence contradicts itself, or part of it is unknown: nothing may be signed. Stop(why, what to do)."""
 
 
 def read(path: Path, base: Path) -> bytes:
@@ -96,6 +101,12 @@ def read(path: Path, base: Path) -> bytes:
         return path.read_bytes()
     except OSError as exc:
         raise Unreadable(f"cannot be read ({exc.strerror})") from None
+
+
+def one_line(text: str) -> str:
+    """Foreign text for a terminal: what steers it, hides, or turns the text around is shown as [U+001B]."""
+    return re.sub("[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
+                  "\U000e0000-\U000e007f]", lambda m: f"[U+{ord(m[0]):04X}]", text)
 
 
 def as_dict(value: Any) -> dict[str, Any]:
@@ -123,15 +134,20 @@ def kept(record: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
             for k, v in record.items() if k in fields}
 
 
+def no_doctype(*_: Any) -> None:
+    raise Unreadable("has a DOCTYPE declaration")
+
+
 def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
     """The file's test names, outcomes and commits and nothing a test printed; None when it is not a JUnit file. A
     commit given is named for the whole file: the release gate ran these tests in a fresh checkout of it."""
     try:
         text = raw.decode("utf-8-sig")  # parsed as text, so no declared encoding can hide a DOCTYPE from this check
-        if re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.IGNORECASE):
-            raise Unreadable("has a DOCTYPE or an ENTITY declaration")
+        parser = expat.ParserCreate("utf-8")
+        parser.StartDoctypeDeclHandler = no_doctype  # a real one, not the HTML a test printed
+        parser.Parse(text.encode("utf-8"), True)
         root = ET.fromstring(text)
-    except (UnicodeDecodeError, ET.ParseError):
+    except (UnicodeError, ET.ParseError, expat.ExpatError):
         raise Unreadable("is not well-formed XML in UTF-8") from None
     for el in root.iter():  # `{urn:x}failure` is a failure
         el.tag = el.tag.rsplit("}", 1)[-1]
@@ -142,7 +158,7 @@ def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
     for el in list(root.iter()):
         el.text = el.tail = None
         el.attrib = {k: v for k, v in el.attrib.items() if k in JUNIT_KEPT.get(el.tag, ())
-                     and (k not in ("status", "result") or re.fullmatch(r"[a-z]{1,12}", v))}  # `notrun`, never a sentence
+                     and (k not in WORDS or re.fullmatch(WORDS[k], v))}
         for child in list(el):
             if child.tag not in JUNIT_KEPT or (child.tag == "property" and child.get("name") != "commit"):
                 el.remove(child)
@@ -158,17 +174,18 @@ def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
         raise Unreadable("nests its suites too deeply") from None
 
 
-def without_people(raw: bytes) -> bytes:
-    """A gitleaks SARIF report as the proof needs it (rule, file, line, commit), without the commit's author, mail
-    address, date and message: a dossier is handed to other people."""
+def without_text(raw: bytes) -> bytes:
+    """A SARIF report as the proof needs it (rule, message, file, line, commit), without the source lines it quotes and
+    without a commit's author, mail address, date and message: a dossier is handed to other people."""
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: {c: v[c] for c in ("commitSha",) if c in as_dict(v)} if k == "partialFingerprints" else clean(v)
+                    for k, v in value.items() if k not in ("snippet", "contextRegion", "fixes", "codeFlows", "contents")}
+        return [clean(v) for v in value] if isinstance(value, list) else value
     report = parsed(raw)
-    for run in as_list(report.get("runs")):
-        for result in as_list(as_dict(run).get("results")):
-            marks = as_dict(as_dict(result).get("partialFingerprints"))
-            as_dict(result)["partialFingerprints"] = {k: v for k, v in marks.items() if k == "commitSha"}
     if not report:
         raise Unreadable("is not a JSON object")
-    return (json.dumps(report, indent=1) + "\n").encode()
+    return (json.dumps(clean(report), indent=1) + "\n").encode()
 
 
 class Run:
@@ -228,10 +245,16 @@ class Run:
         missing = [str(as_dict(m).get("item") or m)[:60] for m in as_list(gate.get("missing")) or as_list(rc.get("missing"))]
         what = f"the release gate refused this release; missing: {', '.join(missing) or 'not stated'}" \
             if "refused" in (gate.get("status"), rc.get("status")) else "no usable release gate result was recorded"
-        self.gap("release", what + ". Only a tag binds evidence to a release, so there is no dossier", "/conduct rc")
+        if self.git("rev-parse", "--show-prefix") not in (b"\n", None):
+            self.gap("release", what + ". The release gate only takes a project that is the top folder of its repository, and "
+                                       "this one is in a subfolder, so it can get no dossier")
+        else:
+            self.gap("release", what + ". Only a tag binds evidence to a release, so there is no dossier", "/conduct rc")
         return gate
 
     def check_manifest(self, ref: str) -> None:
+        if not self.commit_of(ref):
+            raise Stop(f"the tag {ref} is not in this repository", "git fetch --tags, or make the release again: /conduct rc")
         if self.commit_of(ref) != self.commit:
             raise Stop(f"the tag {ref} is not on the commit the release gate tagged")
         try:
@@ -257,18 +280,32 @@ class Run:
             raise Unreadable("changed after the release was tagged")
         return raw
 
+    def on_disk_or_listed(self, folder: Path, end: str) -> list[Path]:
+        """The files of a folder, with those the manifest lists there and that are gone."""
+        listed = {self.root / rel for rel in self.listed if rel.endswith(end) and (self.root / rel).parent == folder}
+        return sorted(listed | set(folder.glob("*" + end)))
+
+    def needed(self, path: Path, use: Any) -> Any:
+        """use(the file's bytes). A listed file that cannot be used stops the dossier: what it showed is not known, and
+        without it a requirement it left unproven would look proven."""
+        try:
+            return use(self.evidence(path))
+        except Unreadable as exc:
+            rel = path.relative_to(self.root).as_posix()
+            if rel in self.listed:
+                raise Stop(f"{rel} {exc}, so what it showed is not known", RESTORE) from None
+            self.gap("test_results" if path.suffix == ".xml" else "recorded_run", f"{rel} {exc}; left out")
+            return None
+
     def collect_tests(self) -> None:
         # Only the folder the gate gives its test runs. An XML file anywhere else, such as a build artifact, is no run.
-        for path in sorted((self.release / "junit").glob("*.xml")) if self.release else ():
-            try:
-                junit = reduced_junit(self.evidence(path), self.commit)
-                if junit is None:
-                    raise Unreadable("is not a JUnit file")
-            except Unreadable as exc:
-                self.gap("test_results", f"{path.relative_to(self.root)} {exc}; left out")
-                continue
-            self.add("--run", path.name, junit)
-            self.proof = True
+        for path in self.on_disk_or_listed(self.release / "junit", ".xml") if self.release else ():
+            junit = self.needed(path, lambda raw: reduced_junit(raw, self.commit) or b"")
+            if junit:
+                self.add("--run", path.name, junit)
+                self.proof = True
+            elif junit is not None:
+                self.gap("test_results", f"{path.relative_to(self.root)} is not a JUnit file; left out")
 
     def collect_scans(self, gate: dict[str, Any]) -> None:
         scans = as_dict(as_dict(gate.get("checks")).get("scans"))
@@ -277,12 +314,12 @@ class Run:
             if tool.startswith("codehardener"):  # `codehardener scan <id>`
                 self.gap("scan", f"{kind}: Code Hardener covered it, but its report can quote code and secrets, so it is "
                                  "not copied into the dossier")
-            elif tool not in ("semgrep", "gitleaks", "trivy"):
+            elif tool != SCANNERS[kind]:
                 self.gap("scan", f"{kind}: no scan of the release was recorded", "/conduct rc")
             else:
                 try:
                     raw = self.evidence(self.release / "scans" / f"{tool}.sarif")
-                    self.add("--scan", f"{tool}.sarif", without_people(raw) if tool == "gitleaks" else raw)
+                    self.add("--scan", f"{tool}.sarif", without_text(raw))
                 except Unreadable as exc:
                     self.gap("scan", f"{kind}: {tool}'s report {exc}", "/conduct rc")
 
@@ -311,8 +348,8 @@ class Run:
         if self.fingerprint is None:
             return "cannot be tied to the release: CONDUCTOR_KERNEL_ROOT does not name a usable conductor-kernel"
         if as_dict(record.get("code")).get("fingerprint") != self.fingerprint:
-            return ("ran on code that is not the released code (files in .conductor/rc/ that git does not ignore count as "
-                    "code, so ignore that folder or record before the release gate runs)")
+            return ("ran on code that is not the released code (what an earlier release attempt left in .conductor/rc/ counts "
+                    "as code too: commit or remove it, then record again, then run the release gate)")
         try:
             output = read(self.root / RUNS / Path(str(record.get("output_file"))).name, self.root)
         except Unreadable as exc:
@@ -331,7 +368,7 @@ class Run:
     def collect_checks(self) -> None:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
-        found = {p.stem for p in (self.root / RUNS).glob("*.json")} - {"gate-status"}
+        found = {p.stem for p in self.on_disk_or_listed(self.root / RUNS, ".json")} - {"gate-status"}
         found = {n for n in found if not n.startswith("design-")}  # the design gate's own files
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
@@ -347,18 +384,31 @@ class Run:
             else:
                 self.add("--check-record", f"{name}.json", json.dumps(kept(record, CHECK_KEPT), indent=1).encode())
 
+    def design_file(self, name: str) -> dict[str, Any]:
+        """A record of the design gate, or {} when there is none."""
+        path = self.root / RUNS / name
+        if path.relative_to(self.root).as_posix() not in self.listed and not os.path.lexists(path):
+            return {}
+
+        def use(raw: bytes) -> dict[str, Any]:
+            if not parsed(raw):
+                raise Unreadable("is no record")
+            return parsed(raw)
+        return self.needed(path, use) or {}
+
     def design_record(self, name: str) -> bytes | None:
-        record = parsed(self.recorded(name))
+        record = self.design_file(name)
         if not record:
             return None
         rules = {k: kept(as_dict(v), RULE_KEPT) for k, v in as_dict(record.get("rules")).items()}
-        return json.dumps({**kept(record, ("format", "run", "recorder", "code_changed_during_run")), "rules": rules},
-                          indent=1).encode()
+        revised = {k: kept(as_dict(v), ("id", "change")) for k, v in as_dict(record.get("revised")).items()}
+        return json.dumps({**kept(record, ("format", "run", "recorder", "code_changed_during_run")), "rules": rules,
+                           **({"revised": revised} if revised else {})}, indent=1).encode()
 
     def collect_summary(self) -> None:
         """What the design gate judged (design-summary.json), if the kernel wrote one: what an operator dropped is named
         and never counts as met."""
-        summary = parsed(self.recorded("design-summary.json"))
+        summary = self.design_file("design-summary.json")
         if not summary:
             return
         if summary.get("workflow") not in self.workflows:
@@ -387,7 +437,7 @@ class Run:
         if red:
             self.add("--design", "design-red.json", red)
         for rule, record in sorted(rules.items()):
-            why = self.untied(record)
+            why = "is of another workflow" if record.get("workflow", "") not in ["", *self.workflows] else self.untied(record)
             if why:
                 self.gap("design_rule", f"the green run is left out: {rule} {why}", again)
                 return
@@ -406,24 +456,35 @@ class Run:
         What changed since then cannot change a verdict; a changed requirement is named."""
         def rows(raw: bytes) -> dict[str, Any]:
             data = json.loads(raw)
-            return {str(q["id"]): {k: v for k, v in q.items() if k != "status"}
-                    for q in (data["requirements"] if isinstance(data, dict) else data)}
-        released = self.git("show", f"{self.commit}:./BRD-tracker.json")
+            both = [*data["requirements"], *as_list(data.get("integrations"))] if isinstance(data, dict) else data
+            return {str(q["id"]): {k: v for k, v in q.items() if k != "status"} for q in both}
+        broken = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
+        released, where = self.git("show", f"{self.commit}:./BRD-tracker.json"), f"commit {self.commit[:12]}"
         if released is None:
-            raise Stop("the released commit holds no BRD-tracker.json, so nothing says what was asked for")
+            raise Stop(f"{where} holds no BRD-tracker.json, so nothing says what was asked for", "commit it, then /conduct rc")
+        try:
+            then = rows(released)
+        except broken:
+            raise Stop(f"the BRD-tracker.json of {where} cannot be read as a list of requirements", "correct it, commit it, "
+                       "then /conduct rc") from None
         try:
             state = self.evidence((self.release if self.bound else self.root) / "conductor-state.json")
         except Unreadable as exc:
-            raise Stop(f"the release gate's copy of conductor-state.json {exc}") from None
+            raise Stop(f"the release gate's copy of conductor-state.json {exc}", RESTORE + "; a release gate that keeps no "
+                       "copy is too old for a dossier") from None
         self.workflows = [v for k in WORKFLOW_KEYS if (v := parsed(state).get(k)) and isinstance(v, str)] or [""]
+        more = [str(as_dict(q).get("id")) for q in as_list(parsed(released).get("integrations"))]
+        if more:
+            self.gap("integrations", f"{', '.join(more[:20])}{' and more' if more[20:] else ''}: not covered, because the "
+                                     "dossier joins only requirements to tests; check them yourself")
         folder = self.work / "project"
         folder.mkdir()
         (folder / "BRD-tracker.json").write_bytes(released)
         (folder / "conductor-state.json").write_bytes(state)
         try:
-            then, today = rows(released), rows(read(self.root / "BRD-tracker.json", self.root))
+            today = rows(read(self.root / "BRD-tracker.json", self.root))
             changed = sorted(i for i in then.keys() | today.keys() if then.get(i) != today.get(i))
-        except (Unreadable, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        except (Unreadable, *broken):
             changed = ["cannot be compared"]
         if changed:
             self.gap("requirements", f"BRD-tracker.json changed since the released commit ({', '.join(changed)}); the "
@@ -454,8 +515,12 @@ def signing(root: Path) -> tuple[str, str] | None:
     if not key or not public:
         raise Usage("set both BPC_DOSSIER_KEY (the key file) and BPC_DOSSIER_PUBLIC_KEY (what `bpc dossier keygen` "
                     "printed), or neither for an unsigned dossier")
-    path = Path(key).expanduser().resolve()
-    if not path.is_file():
+    try:
+        path = Path(key).expanduser().resolve()
+        there = path.is_file()
+    except (OSError, ValueError, RuntimeError):  # the message could hold the text of a key given in place of its path
+        there = False
+    if not there:
         raise Usage("BPC_DOSSIER_KEY does not name a file")
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True).stdout.strip()
     if path.is_relative_to(root) or top and path.is_relative_to(Path(top).resolve()):
@@ -483,33 +548,37 @@ def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: P
     return rc == 0
 
 
+def standing(r: dict[str, Any]) -> tuple[str, str]:
+    """(what one requirement of bpc's model has, what to do next)."""
+    tests = r["tests"]
+    bad = sorted({t["test"] for t in tests if t["outcome"] in ("failed", "error")})
+    passed = {t["test"] for t in tests if t["outcome"] == "passed"}
+    idle = sorted({t["test"] for t in tests} - passed) + r["unseen_test_files"] + r["unsettled_rule_tests"]
+    if r["verdict"] == "proven":
+        return "its tests passed", "nothing for this requirement; the release itself is what is missing"
+    if bad:
+        return f"a test for it failed: {', '.join(bad[:3])}", "make it pass"
+    if idle:
+        return f"no passing run of: {', '.join(idle[:3])}", "make every test for it run and pass"
+    return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
+        ("a test of its name was skipped as well as passed", "make every test for it run and pass")
+
+
 def without_release(run: Run, project: Path) -> tuple[str, list[dict[str, str]]]:
     """(headline, what each requirement has and needs) when no tag binds the evidence. bpc works the verdicts out in a
     folder that is thrown away: nothing is signed and nothing is kept."""
     bpc, draft = find_bpc(run), run.work / "draft"
+    head = "NOT A DOSSIER, nothing is signed."
     if bpc and run.proof and make(run, bpc, None, project, draft):
         rows = json.loads((draft / "dossier.json").read_text(encoding="utf-8"))["requirements"]
-    else:
-        data = json.loads((project / "BRD-tracker.json").read_bytes())
-        rows = [{"id": str(as_dict(q).get("id")), "verdict": "unknown"}
-                for q in as_list(data.get("requirements") if isinstance(data, dict) else data)]
-    out = []
-    for r in rows:
-        tests = r.get("tests", [])
-        bad = sorted({t["test"] for t in tests if t["outcome"] in ("failed", "error")})
-        passed = {t["test"] for t in tests if t["outcome"] == "passed"}
-        idle = sorted({t["test"] for t in tests} - passed) + r.get("unseen_test_files", []) + r.get("unsettled_rule_tests", [])
-        has, todo = {
-            "proven": ("its tests passed", "nothing for this requirement; the release itself is what is missing"),
-            "failing": (f"a test for it failed: {', '.join(bad[:3])}", "make it pass"),
-            "unknown": ("no result per test was recorded", "see test_results below"),
-        }.get(r["verdict"]) or (
-            (f"no passing run of: {', '.join(idle[:3])}", "make every test for it run and pass") if idle else
-            ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files"))
-        out.append({"id": r["id"], "has": has, "next": todo})
-    count = sum(r["verdict"] == "proven" for r in rows)
-    return f"NOT A DOSSIER, nothing is signed. The tests of {count} of {len(rows)} requirements passed, but no release " \
-           "binds them.", out
+        count = sum(r["verdict"] == "proven" for r in rows)
+        return f"{head} The tests of {count} of {len(rows)} requirements passed, but no release binds them.", [
+            dict(zip(("id", "has", "next"), (r["id"], *standing(r)))) for r in rows]
+    has, todo = ("no result per test was recorded", "see test_results below") if bpc and not run.proof else \
+        ("not known: a usable bpc is needed to work it out", "see bpc below")
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    return head, [{"id": str(as_dict(q).get("id")), "has": has, "next": todo}
+                  for q in as_list(data.get("requirements") if isinstance(data, dict) else data)]
 
 
 def build(run: Run, keys: tuple[str, str] | None, project: Path) -> Path | None:
@@ -522,7 +591,13 @@ def build(run: Run, keys: tuple[str, str] | None, project: Path) -> Path | None:
         raise Usage(f"{OUT_ROOT} is a symbolic link or not a folder")
     out_root.mkdir(exist_ok=True)
     if not os.path.lexists(out_root / ".gitignore"):
-        write_new(out_root / ".gitignore", "*\n")
+        try:
+            write_new(out_root / ".gitignore", "*\n")
+        except FileExistsError:  # another run at the same time
+            pass
+    if run.git("check-ignore", "-q", f"{OUT_ROOT}/x/dossier.md") is None:
+        run.gap("output", f"{OUT_ROOT} is not ignored by git, so the next release gate would find an unclean project",
+                f"put * into {OUT_ROOT}/.gitignore")
     with tempfile.TemporaryDirectory(prefix=".draft-", dir=out_root) as tmp:
         draft = Path(tmp) / "dossier"
         if not make(run, bpc, keys, project, draft):
@@ -531,10 +606,13 @@ def build(run: Run, keys: tuple[str, str] | None, project: Path) -> Path | None:
         if rc != (0 if keys else 3):  # 3: consistent, but unsigned
             run.gap("verification", f"the dossier did not verify and was not kept: {' '.join(out.split())[:600]}")
             return None
-        n = 1
-        while any(os.path.lexists(out_root / f"{run.name}-{n}{end}") for end in ("", ".gaps.json")):
-            n += 1
-        return draft.rename(out_root / f"{run.name}-{n}")
+        for n in range(1, 10000):
+            if not any(os.path.lexists(out_root / f"{run.name}-{n}{end}") for end in ("", ".gaps.json")):
+                try:
+                    return draft.rename(out_root / f"{run.name}-{n}")
+                except OSError:  # another run took the number in between
+                    continue
+        raise Usage(f"{OUT_ROOT} is full")
 
 
 def execute(root: Path, work: Path) -> dict[str, Any]:
@@ -553,8 +631,9 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         run.collect_design()
         if not run.proof:
             run.gap("test_results", "no result per test was recorded, so no requirement can be proven",
-                    "let the release gate's test run write JUnit XML into $CONDUCTOR_JUNIT_DIR (pytest does so by itself), "
-                    f"or {GREEN}; then /conduct rc")
+                    "let the release gate's test run write JUnit XML into the folder $CONDUCTOR_JUNIT_DIR, one file per run "
+                    "(the gate's own pytest run does; a test_command has to, for example sh -c 'pytest "
+                    f"--junitxml=$CONDUCTOR_JUNIT_DIR/pytest.xml'), or {GREEN}; then /conduct rc")
         if run.bound and keys is None:
             run.gap("signature", "no signing key is set up, so the dossier is UNSIGNED and does not show who made it",
                     "bpc dossier keygen <file outside the project>, then set BPC_DOSSIER_KEY to that file and "
@@ -564,14 +643,17 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         else:
             result["headline"], result["requirements"] = without_release(run, project)
     except Stop as exc:
-        run.gap("release_evidence", f"{exc}; nothing was built")
+        why, *todo = exc.args
+        run.gap("release_evidence", f"{why}; nothing was built", todo[0] if todo else "/conduct rc")
+        if not run.bound and run.release is None:
+            result["headline"] = "NOT A DOSSIER, nothing is signed."
     result["commit"] = run.commit
     if folder:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
-        words = {"failing": "failing: a test for it failed", "no_passing_run": "not proven: no passing test was recorded"}
         for r in model["requirements"]:
             if r["verdict"] != "proven":
-                run.gap("requirement", f"{r['id']} {words[r['verdict']]}")
+                has, todo = standing(r)
+                run.gap("requirement", f"{r['id']} {'failing' if r['verdict'] == 'failing' else 'not proven'}: {has}", todo)
         for c in model.get("checks", []):
             if c["verdict"] != "passed":
                 run.gap("check", f"{c['check']} did not pass")
@@ -605,7 +687,7 @@ def render(result: dict[str, Any]) -> str:
         if seen[g["item"]] <= 10:
             lines.append(f"  - {g['item']}: {g['detail']}" + (f". Do: {g['fix']}" if g.get("fix") else ""))
     lines += [f"  - {item}: {n - 10} more; --format json lists all" for item, n in seen.items() if n > 10]
-    return "\n".join(lines) + "\n"
+    return "\n".join(map(one_line, lines)) + "\n"
 
 
 def main() -> int:
@@ -620,12 +702,13 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="build-dossier.") as work:
             result = execute(root, Path(work))
     except Usage as exc:
-        print(f"build-dossier: {exc}", file=sys.stderr)
+        print(one_line(f"build-dossier: {exc}"), file=sys.stderr)
         return 2
     except Exception as exc:  # a crash would exit 1, which says that a dossier was built
-        print(f"build-dossier: stopped by an unexpected error, {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(one_line(f"build-dossier: stopped by an unexpected error, {type(exc).__name__}: {exc}"), file=sys.stderr)
         return 3
-    sys.stdout.write(json.dumps(result, indent=2) + "\n" if args.format == "json" else render(result))
+    text = json.dumps(result, indent=2) + "\n" if args.format == "json" else render(result)
+    sys.stdout.buffer.write(text.encode("utf-8", "replace"))  # whatever encoding the terminal claims
     return 3 if result["status"] != "built" else 1 if result["gaps"] else 0
 
 
