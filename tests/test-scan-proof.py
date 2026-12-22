@@ -397,6 +397,7 @@ def process_cases():
         rec("run: at the time limit a grandchild ends too", stopped(Path(d)))
     with tempfile.TemporaryDirectory() as d:
         before = signal.signal(signal.SIGALRM, g._interrupted)
+        start = time.monotonic()
         signal.setitimer(signal.ITIMER_REAL, 4)
         try:
             g.run(argv, Path(d), timeout=50, project=True)
@@ -404,7 +405,8 @@ def process_cases():
         except g.Interrupted:
             ended = True
         signal.signal(signal.SIGALRM, before)
-        rec("run: a signal to the gate ends a grandchild too", ended and stopped(Path(d)))
+        took = time.monotonic() - start
+        rec("run: a signal to the gate ends a grandchild too, at once", ended and took < 40 and stopped(Path(d)), took)
     with tempfile.TemporaryDirectory() as d:
         rec("run: input, exit code and a missing program", g.run(["cat"], Path(d), stdin=b"abc", project=True) == (0, "abc")
             and g.run(["bash", "-c", "exit 3"], Path(d), project=True)[0] == 3 and g.run(["/no/such"], Path(d), project=True)[0] is None)
