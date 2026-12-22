@@ -531,6 +531,17 @@ seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc != 0 and not doc.get("dossier"), "a drop without its finding gives no dossier", doc)
 
+long = "Drop it only for this release, " * 40 + "and FIX IT LATER"
+put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": [
+    {**own["dropped_by_operator"][0], "words": long}, {"finding": "3:security_impl:F-2"},
+    {**own["dropped_by_operator"][0], "finding": "3:security_impl:F-3", "words": "w" * 900 + "END"}]})
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "design_rule", "F-1", 'Drop it only for this release, Drop', '…" (cut, all of it is in design-summary.json)')
+      and not gap(doc, "design_rule", "FIX IT LATER") and gap(doc, "design_rule", "F-3", 'wEND"'), "words that are cut are marked as cut", doc)
+check(gap(doc, "design_rule", "F-2 (severity not recorded), time not recorded: words not recorded") and "None" not in json.dumps(doc["gaps"]),
+      "what the record of a drop leaves out is not put in the operator's mouth", doc)
+
 # A test that changed after its first run: passed, but counted apart, since no record shows a review of it.
 p = project("changedtest", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
 design(p, "green", fp, SEC_1=("FR-1", "passed"))
@@ -548,6 +559,24 @@ put(p / ".conductor/runs" / "design-green.json", edit)
 seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and doc["headline"].startswith("2 of 3 requirements proven, 1 passed"), "a field nobody defined does not make it reviewed", doc)
+# What else speaks against the requirement is named beside it, each with its own way out.
+for name, one, two, says, never in (
+        ("a changed command", {"command_changed_after_red": True}, None, ["its test command changed after the first run: tests/test_app.py::test_SEC_1", "a person"],
+         ["no passing run", "make every test"]),
+        ("a changed test and a skipped one", {"test_changed_after_red": True}, {"result": "skipped"},
+         ["passed, test changed, review not recorded: tests/test_app.py::test_SEC_1", "no passing run of: tests/test_app.py::test_SEC_2", "a person", "make every test"], []),
+        ("a skipped test", {}, {"result": "skipped"}, ["no passing run of: tests/test_app.py::test_SEC_2", "make every test"], ["a person", "test_SEC_1"])):
+    q = project("why-" + name.replace(" ", ""), junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+    design(q, "green", fp, SEC_1=("FR-1", "passed"), SEC_2=("FR-1", "passed"))
+    edit = json.loads((q / ".conductor/runs" / "design-green.json").read_text())
+    edit["rules"]["SEC-1"].update(one)
+    edit["rules"]["SEC-2"].update(two or {})
+    put(q / ".conductor/runs" / "design-green.json", edit)
+    seal(q)
+    rc, doc = build(q, env=SIGN)
+    said = " | ".join(f"{g['detail']} DO {g.get('fix')}" for g in doc["gaps"] if g["item"] == "requirement")
+    check(all(w in said for w in says) and not any(w in said for w in never) and all(said.count(w) == 1 for w in says), f"{name}: the real reason, once", said)
+
 p = project("changedrefused", junit=FULL, tagged=False, before_gate=lambda p: fp.update(fingerprint(p)))
 design(p, "green", fp, SEC_1=("FR-1", "passed"))
 edit = json.loads((p / ".conductor/runs" / "design-green.json").read_text())

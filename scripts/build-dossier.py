@@ -490,8 +490,11 @@ class Run:
         self.settled.add(f"{RUNS}/design-summary.json")
         ours = summary.get("workflow") in self.workflows
         for d in map(as_dict, summary["dropped_by_operator"]):
-            self.gap("design_rule", f"dropped by the operator: {str(d.get('finding'))[:80]} ({str(d.get('severity'))[:20]}), "
-                                    f"{str(d.get('at'))[:30]}: \"{str(d.get('words'))[:200]}\"{'' if ours else ', in another workflow'}")
+            said = {k: str(d[k]) if d.get(k) not in (None, "") else None for k in ("severity", "at", "words")}
+            words = "words not recorded" if said["words"] is None else f'"{said["words"]}"' if len(said["words"]) <= 1000 else \
+                f'"{said["words"][:1000]}…" (cut, all of it is in design-summary.json)'
+            self.gap("design_rule", f"dropped by the operator: {str(d.get('finding'))[:80]} ({(said['severity'] or 'severity not recorded')[:30]}), "
+                                    f"{(said['at'] or 'time not recorded')[:30]}: {words}{'' if ours else ', in another workflow'}")
         if not ours:
             self.gap("design_rule", "design-summary.json is of another workflow; left out")
             return None
@@ -650,22 +653,31 @@ def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: P
     return rc == 0
 
 
-def standing(r: dict[str, Any]) -> tuple[str, str]:
-    """(what one requirement of bpc's model has, what to do next)."""
+def changed_commands(model: dict[str, Any]) -> set[str]:
+    """The tests of design rules whose command changed after the first run."""
+    return {r["test"] if r["test"].startswith(r["file"] + "::") else f"{r['file']}::{r['test']}"
+            for run in model.get("design", []) if run["run"] == "green" for r in run["rules"] if r.get("command_changed_after_red")}
+
+
+def standing(r: dict[str, Any], commands: set[str]) -> tuple[str, str]:
+    """(what one requirement of bpc's model has, what to do next). `commands`: see changed_commands()."""
     tests = r["tests"]
-    bad = sorted({t["test"] for t in tests if t["outcome"] in ("failed", "error")})
-    passed = {t["test"] for t in tests if t["outcome"] == "passed"}
-    idle = sorted({t["test"] for t in tests} - passed) + r["unseen_test_files"] + r["unsettled_rule_tests"]
     if r["verdict"] == "proven":
         return "its tests passed", "nothing for this requirement; the release itself is what is missing"
-    if r["verdict"] == "unreviewed":
-        changed = sorted({t["test"] for t in tests if t["outcome"] == "passed_but_test_changed"})
-        return f"passed, test changed, review not recorded: {', '.join(changed[:3])}", \
-            "a person looks at what changed in that test since its first run; no record can show that yet"
+    bad = sorted({t["test"] for t in tests if t["outcome"] in ("failed", "error")})
     if bad:
         return f"a test for it failed: {', '.join(bad[:3])}", "make it pass"
-    if idle:
-        return f"no passing run of: {', '.join(idle[:3])}", "make every test for it run and pass"
+    passed = {t["test"] for t in tests if t["outcome"] == "passed"}
+    changed = {t["test"] for t in tests if t["outcome"] == "passed_but_test_changed"}
+    idle = {t["test"] for t in tests} - passed | {*r["unseen_test_files"], *r["unsettled_rule_tests"]}
+    parts = [(f"{what}: {', '.join(sorted(names)[:3])}", todo) for what, names, todo in (
+        ("passed, test changed, review not recorded", changed - commands,
+         "a person looks at what changed in that test since its first run; no record can show that yet"),
+        ("its test command changed after the first run", idle & commands,
+         "a person looks at what changed in that command since the first run; no record can show that yet"),
+        ("no passing run of", idle - changed - commands, "make every test for it run and pass")) if names]
+    if parts:
+        return "; ".join(has for has, _ in parts), "; ".join(todo for _, todo in parts)
     return ("no test checks it", f"write a test whose name carries {r['id']}, or name its file in test_files") if not tests else \
         ("a test of its name was skipped as well as passed", "make every test for it run and pass")
 
@@ -681,12 +693,13 @@ def without_release(run: Run, project: Path) -> tuple[str, list[dict[str, str]]]
     bpc, draft = find_bpc(run), run.work / "draft"
     head = "NOT A DOSSIER, nothing is signed."
     if bpc and run.proof and make(run, bpc, None, project, draft):
-        rows = json.loads((draft / "dossier.json").read_text(encoding="utf-8"))["requirements"]
+        model = json.loads((draft / "dossier.json").read_text(encoding="utf-8"))
+        rows, commands = model["requirements"], changed_commands(model)
         count = sum(r["verdict"] == "proven" for r in rows)
         doubt = run.open_rules
         count -= sum(r["verdict"] == "proven" and r["id"] in doubt for r in rows)
         return f"{head} The tests of {count} of {len(rows)} requirements passed{changed_tests(rows)}, but no release binds them.", [
-            dict(zip(("id", "has", "next"), (r["id"], *(standing(r) if r["id"] not in doubt else
+            dict(zip(("id", "has", "next"), (r["id"], *(standing(r, commands) if r["id"] not in doubt else
                  (f"its design rule {doubt[r['id']]} did not plainly pass, and that run does not count", GREEN))))) for r in rows]
     has, todo = ("no result per test was recorded", "see test_results below") if bpc and not run.proof else \
         ("not known: a usable bpc is needed to work it out", "see bpc below")
@@ -773,7 +786,7 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
         for r in model["requirements"]:
             if r["verdict"] != "proven":
-                has, todo = standing(r)
+                has, todo = standing(r, changed_commands(model))
                 run.gap("requirement", f"{r['id']} {'failing' if r['verdict'] == 'failing' else 'not proven'}: {has}", todo)
         for c in model.get("checks", []):
             if c["verdict"] != "passed":
