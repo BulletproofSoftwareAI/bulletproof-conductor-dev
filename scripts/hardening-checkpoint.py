@@ -356,7 +356,7 @@ class Store:
         return True
 
     def back(self, path, gone=()):
-        """The commands that give the stored file back, under a name that is free, and that compare."""
+        """The command that gives the stored file back, under a name that is free."""
         kind, mode, oid = self.files[path]
         if oid in gone:
             return "What was stored of it is gone: git has cleaned it up"
@@ -369,8 +369,7 @@ class Store:
         read, target = f"git -C {shlex.quote(self.top)} cat-file blob {oid}", shlex.quote(target)
         if kind == "link":  # the shell drops line breaks at the end of a target; the object has them
             return f'To get it back: ln -s -- "$({read})" {target}'
-        there = f" . To compare: {read} | diff - {shlex.quote(path)}" if path.isprintable() and os.path.isfile(path) else ""
-        return f"To get it back: (umask 077; set -C; {read} > {target}) && chmod {mode:o} {target}{there}"  # set -C: overwrites nothing
+        return f"To get it back: (umask 077; set -C; {read} > {target}) && chmod {mode:o} {target}"  # set -C: overwrites nothing
 
     def differs(self, exempt, new=None):
         """{file: what the operator has to know} of every stored file that is not as it was. new: {file: "mode oid" or None} of a
@@ -413,7 +412,7 @@ def finish(top, store, lines, new):
     if late and "indexed" not in {line[2] for line in lines}:
         answer = git(top, "update-index", "-z", "--index-info", stdin=index_lines(top, late, len(new)))
         good = answer.returncode == 0
-        text += (" git's index now has it, too, for " if good else f" git's index shows it as undone and could not be updated ({words(answer)}): run git reset -q HEAD -- for ") + shlex.join(late)
+        text += (" git's index now has it, too, for " if good else f" git's index shows it as undone and could not be updated ({words(answer)}), so the next commit would undo it, for ") + shlex.join(late) + ("" if good else ". The next start tries again until you have used --seen; after that, stage these files again before you commit")
     return text, made, good
 
 
@@ -427,7 +426,7 @@ def stopped(top, folder, root, log, exempt, only=None):
         text = [f"The checkpoint {saved} (started {lines[0][1]}" + ("" if own else f", in the worktree {unquote(lines[0][5])}, which is gone") + ") was stopped before it had ended."]
         if not store.load(saved):
             text.append("What it had stored of your uncommitted files is gone: git has cleaned it up (it keeps it for two weeks at least, if gc.pruneExpire is not shorter). "
-                        "So nothing can be compared or got back; look at your files yourself." + (f" It was about to make the commit {new}: when git log has that and git status shows its files as undone, run git reset -q HEAD -- for them." if new else ""))
+                        "So nothing can be compared or got back; look at your files yourself." + (f" It was about to make the commit {new}: when git log has it, check before the next commit that what is staged does not undo it." if new else ""))
         else:
             made = {}
             if own and new:
@@ -436,8 +435,9 @@ def stopped(top, folder, root, log, exempt, only=None):
                 if good and "indexed" not in {line[2] for line in lines}:
                     log.add("indexed", saved, new)
             elif new and "indexed" not in {line[2] for line in lines}:
-                text.append(f"It had made the commit {new}, and git's index of that worktree may not have it. If its folder comes back, run there, before any other commit: "
-                            f"git reset -q HEAD -- {shlex.join(made_by(top, store, new))}\nWithout that the fix looks undone, and the next commit there takes it out again.")
+                files = shlex.join(os.path.relpath(path, top) for path in made_by(top, store, new))  # no command: what is right depends on what that worktree looks like then
+                text.append(f"It was making the commit {new}" + f", which repairs {files}" * bool(files) + ". If that worktree comes back and its git log has this commit, check there "
+                            "before the next one that what is staged does not undo it.")
             text.append("A commit hook of it can still be running and change files later." if store.hooks else "There was no commit hook.")
             shown = store.differs(exempt, made) if own else {}
             text.append("Not as stored:" if shown else "At the moment nothing differs from what is stored. Stored are:" if own else "Stored are:")
@@ -614,10 +614,10 @@ class Commit:
         for path, entry in wanted.items():
             was = staged.get(path)
             if answer.returncode != 0:
-                out[path] = f"it is committed, but git's index could not be updated and shows it as undone ({words(answer)}): run git reset -q HEAD -- for it"
+                out[path] = f"it is committed, but git's index could not be updated and shows it as undone ({words(answer)}): stage this file again before the next commit, which would undo the repair otherwise"
             elif was not in (head.get(path), entry):
                 self.notes.append({"file": path, "note": "you had staged another version of it; it is no longer staged" + (
-                    f", but git still has it: git cat-file -p {was.split()[1]}" if was and was != "conflict" else " (its removal)" if not was else "")})
+                    f", but git still has it: git -C {shlex.quote(self.top)} cat-file blob {was.split()[1]}" if was and was != "conflict" else " (its removal)" if not was else "")})
         code, said = self.hook("post-commit", index=self.real_index)
         if code != 0:
             self.notes.append({"file": self.hook_file("post-commit"), "note": f"the hook post-commit ended with {code}: {said}"})
@@ -764,10 +764,10 @@ def main():
         sys.exit(say(f"the list of checkpoints {log.path} is empty: the first one was stopped before it had begun, or the lines were lost. For the operator, never for an agent: if a "
                      "checkpoint ever ran here, what it stored of your uncommitted files can still be there as git objects. This lists them: "
                      f"git -C {shlex.quote(top)} fsck --unreachable | sed -n 's/^unreachable commit //p' | git -C {shlex.quote(top)} log --stdin --no-walk --author='hardening checkpoint' --format='%H %cd'\n"
-                     "(git cat-file commit <number> shows the files of one.) When you have what you need, move the list somewhere else") or 2)
+                     f"(git -C {shlex.quote(top)} cat-file commit <number> shows the files of one.) When you have what you need, move the list somewhere else") or 2)
     except (OSError, ValueError) as why:
         sys.exit(say(f"the list of checkpoints {log.path} cannot be used: {why}. So nobody can tell whether a checkpoint was stopped, and none starts here. For the operator, never for an "
-                     "agent: the long numbers in it are git objects with your uncommitted files from before a checkpoint (git cat-file commit <number> lists them). Look at the last ones, then "
+                     f"agent: the long numbers in it are git objects with your uncommitted files from before a checkpoint (git -C {shlex.quote(top)} cat-file commit <number> lists them). Look at the last ones, then "
                      "repair the list or move it somewhere else") or 2)
     if seen:
         sys.exit(say(f"no stopped checkpoint {seen} blocks this worktree; give the whole hash") or 2)

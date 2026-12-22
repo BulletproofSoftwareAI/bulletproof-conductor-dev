@@ -462,7 +462,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
   }
 }
 
-if (savedFiles.length > 0) log(`NOTE: files as they were before each commit are in git objects (git cat-file commit <hash> lists them): every uncommitted file when the project has commit hooks, without hooks only the files the loop repaired. git keeps them for at least two weeks, unless gc.pruneExpire is shorter or somebody cleans up earlier — see savedFiles: ${savedFiles.map((s) => s.hash).join(', ')}`);
+if (savedFiles.length > 0) log(`NOTE: files as they were before each commit are in git objects, listed by the commit objects named here: every uncommitted file when the project has commit hooks, without hooks only the files the loop repaired. git keeps them for at least two weeks, unless gc.pruneExpire is shorter or somebody cleans up earlier — see savedFiles: ${savedFiles.map((s) => s.hash).join(', ')}`);
 const last = history[history.length - 1];
 return {
   history,

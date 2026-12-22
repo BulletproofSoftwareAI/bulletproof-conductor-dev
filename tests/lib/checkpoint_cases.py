@@ -164,9 +164,18 @@ class Repo:
                 found[name] = (mode, os.fsdecode(data) if kind == "link" else hashlib.sha256(data).hexdigest(), data)
         return found
 
+    def prints(self, command, text, *folders):
+        """Whether a printed command gives this text in each shell, in a folder without a repository and in these."""
+        for shell in ("/bin/bash", "/bin/sh") + (("/bin/zsh",) if os.path.exists("/bin/zsh") else ()):
+            for folder in (TMP, self.dir, *folders):
+                done = subprocess.run([shell, "-c", command], cwd=folder, env=ENV, capture_output=True, text=True)
+                if done.returncode or text not in done.stdout:
+                    return False
+        return True
+
     def back(self, name, text):
         """Whether the command in `text` gives this file back as it was, when it is pasted into a shell. It overwrites nothing."""
-        command = re.search(r"To get it back: (.*?)( \. To compare: (.*?))?( \. (Also, |The commit has it).*)?$", text, re.S)
+        command = re.search(r"To get it back: (.*?)( \. (Also, |The commit has it).*)?$", text, re.S)
         if not command:
             return False
         was, here = self.before[name], self.work()
@@ -479,11 +488,13 @@ def stopped_anywhere():
         with open(r.path(r.LIST), "wb") as fh:
             fh.write(os.fsencode(text))
         answers = [r.note(), r.see(old[0][3])]
+        named = re.search(r"\((git -C .*? cat-file commit )<number>", answers[0].stderr)
+        rec(f"the list has {what}: and the command for its numbers works", named and r.prints(named[1] + old[0][3], '"files"'), answers[0])
         rec(f"the list has {what}: every start is refused with the reason, and the list stays as it is", all(x.returncode == 2 and "cannot be used" in x.stderr and "never for an agent" in x.stderr
             and "Traceback" not in x.stderr and not re.search(r.DELETES, x.stderr) for x in answers) and open(r.path(r.LIST), "rb").read() == os.fsencode(text), answers)
     write(r.path(r.LIST), "")
     answer = r.note()
-    rec("the list is there, but empty: refused with the reason", answer.returncode == 2 and "cannot be used" in answer.stderr and "Traceback" not in answer.stderr, answer)
+    rec("the list is there, but empty: refused with the reason", answer.returncode == 2 and "is empty" in answer.stderr and "Traceback" not in answer.stderr, answer)
     os.unlink(r.path(r.LIST))
     os.mkdir(r.path(r.LIST))
     answer = r.note()
@@ -547,14 +558,11 @@ def stopped_anywhere():
     os.rename(r.dir, aside)
     others, seen = main.note(), main.see()
     os.rename(aside, r.dir)
-    rec("killed before the index step, and that worktree is gone: the refusal and --seen name the commit and the command for its index",
-        others.returncode == 2 and all(new in x and "git reset -q HEAD -- a.py" in x for x in (others.stderr, seen.stdout)), (others, seen))
-    behind = r.git("status", "--porcelain", "--", "a.py")
-    r.git("reset", "-q", "HEAD", "--", "a.py")
-    write(r.path("later.py"), "later\n")
-    r.git("add", "later.py")
-    r.git("commit", "-q", "--no-verify", "-m", "later")
-    rec("and with that command the next commit there keeps the fix", behind.startswith("MM") and r.git("rev-parse", "HEAD:a.py") == r.git("rev-parse", new + ":a.py"), behind)
+    line = lambda text: next((x for x in text.split("\n") if new in x), "")
+    rec("killed before the index step, and that worktree is gone: the refusal and --seen name the commit, its file and what to check, and give no command for it",
+        others.returncode == 2 and all(f"making the commit {new}, which repairs a.py. If" in line(x) and "what is staged does not undo it" in line(x) and "git reset" not in x and main.dir not in line(x)
+                                       for x in (others.stderr, seen.stdout)), (others, seen))
+    rec("and what it says to check is so", r.git("status", "--porcelain", "--", "a.py").startswith("MM") and new in r.git("log", "--format=%H"))
 
     main = Repo()
     main.git("worktree", "add", "-q", "-b", "other", os.path.join(TMP, "w 4"))
@@ -563,13 +571,24 @@ def stopped_anywhere():
     r.note()
     child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
     child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
-    record = main.path(".git/worktrees/w 4/gitdir")
+    record = os.path.join(r.git("rev-parse", "--absolute-git-dir").strip(), "gitdir")
     if os.geteuid():
         os.chmod(record, 0)
         others = main.note()
         os.chmod(record, 0o644)
         rec("git's record of a worktree cannot be read: refused with that reason, and without the advice to move the list away",
             others.returncode == 2 and "record of a worktree" in others.stderr and "move it somewhere else" not in others.stderr, others)
+
+    # So many files that the refusal does not name them all.
+    r = Repo()
+    for number in range(60):
+        write(r.path(f"mine {number}.py"), "mine\n")
+    r.note()
+    r.hook("pre-commit", "kill -9 $PPID; sleep 1")
+    child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after fsync 2"})
+    child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+    more = re.search(r"and \d+ more: (.*)", r.note().stderr)
+    rec("more files than fit: the command for the rest works from any folder", more and r.prints(more[1], "mine 59.py"), more)
 
     r = Repo()
     write(r.path("private.txt"), "made up\n")
@@ -581,10 +600,19 @@ def stopped_anywhere():
     answer = r.note()
     command = answer.stderr.partition("lists them: ")[2].split("\n")[0]
     found = subprocess.run(["bash", "-c", command], env=ENV, capture_output=True, text=True) if command else None
+    named = re.search(r"\((git -C .*? cat-file commit )<number>", answer.stderr)
+    rec("an empty list: both commands work from any folder", r.prints(command, saved) and named and r.prints(named[1] + saved, "private.txt"), answer)
     rec("an empty list: refused with advice for an empty one, and its command finds what was stored", answer.returncode == 2 and "Look at the last ones" not in answer.stderr
         and found is not None and found.returncode == 0 and saved in found.stdout and len(found.stdout.split("\n")) == 2, (answer, found))
     os.unlink(place)
     rec("and without the empty list the next one starts", r.note().returncode == 0)
+
+
+def printed():
+    """Every git command that the script prints names its repository: it is pasted anywhere."""
+    lines = [line for line in open(SCRIPT, encoding="utf-8").read().split("\n") if not line.strip().startswith(("#", '"""')) and '"""' not in line]
+    bare = [line.strip()[:160] for line in lines if re.search(r"\bgit (reset|cat-file|fsck|log -|status -|stash|add|restore|checkout|switch|update-index|gc|worktree|diff|show)\b", line)]
+    rec("no printed git command without its repository", not bare, bare)
 
 
 def stored_in_git():
@@ -734,7 +762,7 @@ def the_index():
     r.note()
     r.run("a.py")
     note = r.notes.get("a.py", "")
-    kept = r.git("cat-file", "-p", note.split()[-1], check=False) if note else ""
+    kept = "what he had staged\n" if note and r.prints(note.split("still has it: ")[-1], "what he had staged\n") else ""
     rec("another staged version of the repaired file is named, and git still has it", r.rc == 0 and "another version" in note and kept == "what he had staged\n" and r.said["mixed"] == [r.path("a.py")], (r.said, kept))
     rec("the repaired file is not shown as undone", not r.git("status", "--porcelain", "--", "a.py"), r.git("status", "--porcelain"))
     r = Repo()
@@ -930,13 +958,14 @@ def nothing_is_lost():
     r.run("a.py")
     note = r.notes.get("both.py", "")
     rec("a partly staged file that is unstaged while the hooks run: what was staged is named and can be had back",
-        "what is staged of it changed" in note and r.blob(note.split("cat-file blob ")[-1].split()[0]) == b"both.py: staged\n" and r.work() == r.before, detail(r))
+        "what is staged of it changed" in note and r.prints(note.split("It was: ")[-1], "both.py: staged\n") and r.work() == r.before, detail(r))
     r = Repo()
     r.hook("reference-transaction", 'if [ "$1" = committed ] && grep -q refs/heads/main; then echo > .git/index.lock; fi')
     r.run("a.py")
     os.unlink(r.path(".git/index.lock"))
-    rec("the index cannot be updated after the commit: it says so, with the command that helps",
-        r.rc == 1 and r.held() == ["a.py"] and "git reset -q HEAD" in r.reasons.get("a.py", ""), detail(r))
+    r.git("add", "a.py")
+    rec("the index cannot be updated after the commit: it says so, and staging the file again helps",
+        r.rc == 1 and r.held() == ["a.py"] and "stage this file again" in r.reasons.get("a.py", "") and not r.git("status", "--porcelain", "--", "a.py"), detail(r))
     r = Repo(work=False)
     write(r.path("a.py"), "a.py: the operator's\n")
     r.note()
@@ -1072,7 +1101,7 @@ def real_tools():
 
 
 try:
-    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, stopped_anywhere, stored_in_git, real_tools):
+    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, stopped_anywhere, printed, stored_in_git, real_tools):
         try:
             part()
         except Exception:  # one broken case must not hide the others

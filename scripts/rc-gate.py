@@ -160,9 +160,12 @@ GATE_OUTPUT = re.compile(
 # (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
-    r"|audit-sink-migration-noticed|round-findings\.json|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
+    r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
     r"|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
+
+# Findings of a review round on their way into the state file: agents/conductor.md deletes the file once they are recorded.
+ROUND_FINDINGS = ".conductor-cache/round-findings.json"
 
 # The tests, scanners and build run in the checkout, with dependencies installed there from the committed
 # lockfile, so an ignored file of the working tree (its .venv/, venv/ and node_modules/ included) reaches them
@@ -704,6 +707,9 @@ class Gate:
             return False
         dirty, stray = tree
         self.tree_before = set(dirty) | set(stray)
+        if os.path.lexists(self.root / ROUND_FINDINGS):
+            self.miss("clean_tree", f"a review round was not recorded, or the review ended with a stop ({ROUND_FINDINGS} is there): record it, or delete the file if it was")
+            dirty, stray = ([p for p in paths if p != ROUND_FINDINGS] for paths in tree)
         closed = ask_git(self.root, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *IGNORED_DIRS, *BPC_INPUTS)[1]
         if closed:  # for a folder that it cannot open git only warns, and lists none of the files in it
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
@@ -738,12 +744,16 @@ class Gate:
             return None
         own, common = places.split("\n")[:2]
         script = Path(__file__).resolve().parent / "hardening-checkpoint.py"
+        if not script.is_file():
+            return f"{script} is missing, so stopped checkpoints of the hardening loop cannot be looked for: install the plugin again"
         spec = importlib.util.spec_from_file_location("hardening_checkpoint", script)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         log = module.Log(os.path.realpath(self.root / common), own)
         try:
             found = list(log.stopped())
+        except module.NoRecord as why:
+            found = [f"unknown, because {why}"]
         except (OSError, ValueError) as why:
             found = [f"unknown, because the list {log.path} cannot be used ({why})"]
         if not found:

@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1123,18 +1124,59 @@ def main() -> int:
             rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
 
         # Every file that the instructions, the hooks and the scripts leave in .conductor-cache/ in a normal run: none may stop the release.
+        # Not round-findings.json, which goes when the round is recorded (below).
         written = cache_names(ROOT)
         rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase",
                                                       "audit-outbox.json", "cold_start_count"} <= set(written), str(written))
         for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):
             p = make_project(env, f"cachewritten{n}", extra={".gitignore": ignore})
             (p / ".conductor-cache").mkdir()
-            for name in {*written, "review-budget.lock", "audit-events.jsonl"}:  # the last two: conductor-kernel
+            for name in {*written, "review-budget.lock", "audit-events.jsonl"} - {"round-findings.json"}:  # the last two: conductor-kernel
                 (p / ".conductor-cache" / name).write_text("[]\n")
             rc, res = gate(env, p)
             rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "cachelike", extra={".gitignore": ".conductor-cache/\\n"})
+        (p / ".conductor-cache").mkdir()
         (p / ".conductor-cache" / "round-findings.json.py").write_text("")
         expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
+
+        # The command of agents/conductor.md that records a round, with a stand-in for the kernel's script that ends with `code`.
+        text = (ROOT / "agents" / "conductor.md").read_text(encoding="utf-8")
+        block = next(b for b in re.findall(r"```bash\n(.*?)```", text, re.S) if '"$RB" round' in b)
+        kernel = env.home / "stand-in-kernel"
+        (kernel / "scripts").mkdir(parents=True)
+        sentence = "a review round was not recorded, or the review ended with a stop (.conductor-cache/round-findings.json is there): record it, or delete the file if it was"
+        p = make_project(env, "roundfile", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        left = p / ".conductor-cache" / "round-findings.json"
+        for code in (20, 2, 1, 11, 10, None, 0):
+            left.write_text('[{"id": "CRITICAL-1", "severity": "CRITICAL"}]')
+            script = kernel / "scripts" / "review-budget.py"
+            script.unlink(missing_ok=True)
+            if code is not None:
+                script.write_text(f"print('REVIEW-BUDGET: made up'); raise SystemExit({code})\n")
+            done = subprocess.run(["bash", "-c", block], cwd=p, env=os.environ | {"CONDUCTOR_KERNEL_ROOT": str(kernel), "CLAUDE_CONFIG_DIR": str(kernel)}, capture_output=True, text=True)
+            rec(f"conductor.md: the round ends with {code}: the findings file {'goes' if code in (0, 10, 11) else 'stays'}, and the exit status is passed on",
+                done.returncode == (code or 0) and left.exists() == (code not in (0, 10, 11)) and done.stdout.startswith("REVIEW-BUDGET"), f"{done} {left.exists()}")
+            if code == 2:
+                expect_stray("a round that was not recorded", p, sentence)
+        rc, res = gate(env, p)
+        rec("a round that was recorded with the command of conductor.md does not block the tag", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        # What the kernel's script writes for a stop at the cap: the operator has to see the finding, too.
+        stop = {"stopped": {"phase": "2", "gate": "post_architect", "reason": "made up", "finding_ids": ["S-1"]},
+                "open_items": [{"id": "S-1", "severity": "HIGH", "category": "security", "phase": "2", "gate": "post_architect", "round": 2, "status": "blocks_run"}]}
+        p = make_project(env, "roundstop", state={"workflow_id": "made-up", "review_budget": stop}, extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "round-findings.json").write_text("[]")
+        rc, res = gate(env, p)
+        said = {m["item"]: m["detail"] for m in res.get("missing", [])}
+        rec("a review that ended with a stop: refused with the finding and with the file", rc == 1 and said.get("clean_tree") == sentence and "S-1" in said.get("review_budget", ""), str(said))
+        p = make_project(env, "roundfileopen", extra={".gitignore": "node_modules/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "round-findings.json").write_text("[]")
+        rc, res = gate(env, p)
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("the same when git does not ignore it, and nothing says to commit it", rc == 1 and detail == sentence, f"rc={rc} missing={res.get('missing')}")
 
         # ---- a run that exits 0 counts as passed only when it shows a passing test ----
         for label, name, summary, needle in (
@@ -3374,13 +3416,24 @@ def main() -> int:
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        alone = env.home / "gate-alone"
+        alone.mkdir()
+        shutil.copy(GATE, alone / "rc-gate.py")
+        lone = importlib.util.spec_from_file_location("rc_gate_alone", alone / "rc-gate.py")
+        other = importlib.util.module_from_spec(lone)
+        lone.loader.exec_module(other)
+        try:
+            said = other.Gate.stopped_checkpoints(types.SimpleNamespace(root=ROOT))
+        except OSError as why:
+            said = repr(why)
+        rec("the checkpoint script is missing beside the gate: a reason, no traceback", said.endswith("install the plugin again"), said)
         # A new file in .conductor-cache/ has to be added to CONDUCTOR_CACHE, too, or it stops every release.
         for what, root in (("this plugin", ROOT), ("conductor-kernel", os.environ.get("CONDUCTOR_KERNEL_ROOT"))):
             if not root:
                 print(f"SKIP the names of {what}'s cache files: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
                 continue
             names = cache_names(Path(root))
-            unknown = {name: place for name, place in names.items() if not mod.exempt(f".conductor-cache/{name}")}
+            unknown = {name: place for name, place in names.items() if not mod.exempt(f".conductor-cache/{name}") and f".conductor-cache/{name}" != mod.ROUND_FINDINGS}
             rec(f"every file that {what} leaves in .conductor-cache/ is on the gate's list ({len(names)} names)", len(names) > 5 and not unknown, str(unknown))
         cases = {
             "https://user:p@ss@example.invalid/org/r.git?token=abc#x": "https://example.invalid/org/r.git",
