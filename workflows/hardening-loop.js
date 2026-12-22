@@ -232,12 +232,13 @@ const CHECKPOINT_SCHEMA = {
   properties: {
     printed: {
       type: ['object', 'null'],
-      required: ['status', 'files', 'ignored', 'failed'],
+      required: ['status', 'files', 'ignored', 'failed', 'mixed'],
       properties: {
         status: { type: 'string' },
         files: { type: 'integer' },
         ignored: { type: 'array', items: { type: 'string' } },
         failed: { type: 'array', items: { type: 'object', required: ['file', 'reason'] } },
+        mixed: { type: 'array', items: { type: 'string' } },
       },
     },
   },
@@ -273,6 +274,7 @@ const history = [];
 const droppedOutOfRoot = [];
 const droppedUnsafe = [];
 const notCommitted = [];
+const alsoOperatorChanges = [];
 let lastScanId = null;
 let noResult = null;
 let attempts = 0;
@@ -436,6 +438,9 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
     ...list(done && done.ignored).map((file) => ({ iteration: iter, file: String(file), reason: 'ignored by git' })),
   ];
   notCommitted.push(...leftOut);
+  const mixed = list(done && done.mixed).map((file) => ({ iteration: iter, file: String(file), note: 'also contains your own changes from before' }));
+  alsoOperatorChanges.push(...mixed);
+  if (mixed.length > 0) log(`NOTE: ${mixed.length} committed files also contain the operator's own changes from before — see alsoOperatorChanges`);
   if (leftOut.length > 0) log(`WARNING: ${leftOut.length} files are not in the commit — see notCommitted`);
   // A scan reads the files, but it is tied to the commit: without the fixes in it, the next scan would prove nothing.
   if (!done || !['committed', 'nothing_to_commit'].includes(done.status) || done.files !== files.length || !Array.isArray(done.ignored) || !Array.isArray(done.failed) || done.failed.length > 0) {
@@ -458,4 +463,5 @@ return {
   droppedOutOfRoot,
   droppedUnsafe,
   notCommitted,
+  alsoOperatorChanges,
 };

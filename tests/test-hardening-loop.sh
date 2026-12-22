@@ -458,8 +458,8 @@ checkpoint() {  # checkpoint <interactive|workflow> <work>...: the agents work, 
     SAID="$(cd "$TMP/elsewhere" && as_t CLAUDE_PLUGIN_ROOT="$ROOT" bash -c "$CMD" 2>"$TMP/cp.err")"; RC=$?
     COMMITS="$(git -C "$C" rev-list --count HEAD)"; IN="$(git -C "$C" -c core.quotePath=false show --name-only --format= HEAD | sort | tr '\n' ' ')"; STAGED="$(git -C "$C" diff --cached --name-only | tr '\n' ' ')"
 }
-said() {  # said <what> <rc> <commits> <jq test of the printed object>
-    [ "$RC" = "$2" ] && [ "$COMMITS" = "$3" ] && printf '%s' "$SAID" | jq -e "$4" >/dev/null 2>&1 \
+said() {  # said <what> <rc> <commits> <jq test of the printed object> [jq option...]
+    [ "$RC" = "$2" ] && [ "$COMMITS" = "$3" ] && printf '%s' "$SAID" | jq -e "${@:5}" "$4" >/dev/null 2>&1 \
         && ok "checkpoint ($kind): $1" || bad "checkpoint ($kind): $1: rc $RC, $COMMITS commits, in it: $IN, staged: $STAGED, said: $SAID $(head -c 300 "$TMP/cp.err")"
 }
 for kind in interactive workflow; do
@@ -534,6 +534,91 @@ ACCENT="$(printf 'cafe\314\201.py')"; kind=script; fresh late; echo a > "$C/$ACC
 python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo b > "$C/$ACCENT"
 SAID="$(echo "fixed $C/$ACCENT" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m)"; RC=$?; COMMITS="$(git -C "$C" rev-list --count HEAD)"
 said "a name with a separate accent is found" 0 3 '.status == "committed" and .failed == []'
+direct() {  # direct <target> <line of the list>...: the checkpoint without a loop around it
+    D="$1"; shift; SAID="$(printf '%s\n' "$@" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$D" m 2>"$TMP/cp.err")"; RC=$?
+    COMMITS="$(git -C "$C" rev-list --count HEAD)"; IN="$(git -C "$C" -c core.quotePath=false show --name-only --format= HEAD | sort | tr '\n' ' ')"; STAGED="$(git -C "$C" diff --cached --name-only | tr '\n' ' ')"
+}
+hook() { printf '#!/bin/sh\n%s\n' "$1" > "$C/.git/hooks/pre-commit"; chmod +x "$C/.git/hooks/pre-commit"; }
+FINE='.status == "committed" and .failed == []'
+for pkg in pkg PKG; do
+    fresh late; mkdir "$C/pkg"; echo a > "$C/pkg/p.py"; [ -e "$C/$pkg" ] || continue
+    python3 "$ROOT/scripts/hardening-checkpoint.py" "$C/$pkg" --before; echo b > "$C/pkg/p.py"; echo s > "$C/pkg/conductor-state.json"
+    direct "$C/$pkg" "fixed $C/$pkg/p.py"; said "the target is the folder $pkg of a repository: the conductor's own files in it are no problem" 0 2 "$FINE"
+done
+fresh late; echo mine >> "$C/x.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; git -C "$C" checkout -q -- x.py; find "$C/new.py" -delete
+direct "$C" "open $C/x.py" "fixed $C/new.py"
+said "an earlier change of a listed file that is gone is named" 1 1 '(.failed | map(.file | split("/")[-1]) | sort) == ["new.py", "x.py"] and all(.failed[]; .reason | contains("is gone"))'
+fresh late; git -C "$C" checkout -q -- a.py; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; printf 'fix\n' | tee -a "$C/a.py" "$C/new.py" "$C/it's \"q\".py" >/dev/null
+direct "$C" "fixed $C/a.py" "fixed $C/new.py" "fixed $C/it's \"q\".py" "open $C/[ab].py"
+said "the result names the committed files that had the operator's changes, and no other" 0 2 '.failed == [] and (.mixed | map(.[($c | length) + 1:]) | sort) == ["it'"'"'s \"q\".py", "new.py"]' --arg c "$C"
+BODY="$(git -C "$C" log -1 --format=%B)"; [ "$BODY" = "$(printf '%s\n' m '' 'These files also contain your own changes from before:' "- it's \"q\".py" '- new.py')" ] \
+    && ok "checkpoint (script): the commit message names them, too" || bad "checkpoint (script): the commit message: $BODY"
+fresh late; git -C "$C" checkout -q -- a.py; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+[ "$(git -C "$C" log -1 --format=%B)" = m ] && ok "checkpoint (script): without such a file the message stays as it is" || bad "checkpoint (script): the message says more: $(git -C "$C" log -1 --format=%B)"
+fresh; hook 'echo hook >> same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py" "open $C/same.py"
+said "a commit hook that changes a listed file without a fix is a failure that names it" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
+fresh; hook 'echo hook >> same.py; git add same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "a commit hook that changes and adds another file is fine" 0 2 "$FINE"
+[ "$IN" = "a.py same.py " ] && [ -z "$(git -C "$C" status --porcelain -- same.py)" ] && [ "$STAGED" = "b.py " ] && ok "checkpoint (script): that file is clean, and what was staged stays staged" \
+    || bad "checkpoint (script): after such a hook: in the commit: $IN, staged: $STAGED, $(git -C "$C" status --porcelain -- same.py)"
+fresh; hook 'echo hook >> same.py; git add same.py; echo more >> same.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "a commit hook that adds another file and changes it again is a failure" 1 2 '(.failed | map(.file | split("/")[-1])) == ["same.py"]'
+fresh; hook 'git add x.py new.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "a commit hook that commits the operator's file is a failure, and there is no commit" 1 1 '(.failed | map(.file | split("/")[-1]) | sort) == ["a.py", "new.py"] and all(.failed[]; .reason | contains("taken back"))'
+[ "$(cat "$C/new.py")" = x ] && [ "$(tail -1 "$C/a.py")" = fix ] && [ "$(git -C "$C" status --porcelain -- new.py)" = "?? new.py" ] && [ "$STAGED" = "a.py b.py " ] \
+    && ok "checkpoint (script): the operator's file is as it was, and the fix is staged" || bad "checkpoint (script): after it was taken back: staged: $STAGED, $(git -C "$C" status --porcelain -- new.py a.py)"
+fresh; hook 'git add b.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "the same for a file that the operator had staged" 1 1 '.failed | map(.file | split("/")[-1]) | index("b.py") != null'
+[ "$STAGED" = "a.py b.py " ] && ok "checkpoint (script): it stays staged" || bad "checkpoint (script): the operator's staged file: staged: $STAGED"
+fresh; hook 'git add -u'; echo fix >> "$C/a.py"; echo half >> "$C/x.py"; echo stray >> "$C/same.py"; direct "$C" "fixed $C/a.py" "open $C/x.py"
+said "a commit hook that commits a change without a fix or outside the list is a failure, and there is no commit" 1 1 '(.failed | map(.file | split("/")[-1])) as $f | all("x.py", "same.py"; . as $n | $f | index($n) != null)'
+after_commit() { hook "$1"; mv "$C/.git/hooks/pre-commit" "$C/.git/hooks/post-commit"; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"; }
+ONCE='[ -e .git/once ] && exit 0; touch .git/once;'
+names() { printf '%s' "(.failed | map(.file | split(\"/\")[-1]) | sort) == $1"; }
+fresh; after_commit "$ONCE git add new.py; git commit -q --amend --no-edit"
+said "a hook that puts the operator's files into the commit afterwards is a failure, and there is no commit" 1 1 "$(names '["a.py", "b.py", "new.py"]')"  # --amend takes what is staged, too
+fresh; after_commit "$ONCE git add new.py; git commit -qm second -- new.py"
+said "a hook that commits the operator's file on its own is a failure" 1 3 "$(names '["new.py"]')"
+fresh; after_commit "$ONCE echo hook >> same.py; git add same.py; git commit -qm second -- same.py"
+said "a hook that makes a second commit with its own file is fine" 0 3 "$FINE"
+for how in soft hard; do
+    fresh late; git -C "$C" reset -q --hard; find "$C/new.py" "$C/folder/in.py" -delete; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; after_commit "git reset -q --$how HEAD^"
+    said "a hook that undoes the commit ($how) is a failure that names the fix" 1 1 "$(names '["a.py"]')"
+done
+fresh; hook 'git mv same.py other.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "a hook that renames a file without changes is fine" 0 2 "$FINE"
+fresh late; echo mine >> "$C/x.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; hook 'git mv x.py other.py'; echo fix >> "$C/a.py"; direct "$C" "fixed $C/a.py"
+said "a hook that renames the operator's file is a failure, and there is no commit" 1 1 '.failed | map(.file | split("/")[-1]) | index("x.py") != null'
+OLD="$C"; C="$TMP/first"; git init -q "$C"; echo a > "$C/a.py"; echo mine > "$C/new.py"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; hook 'git add new.py'; echo fix >> "$C/a.py"
+SAID="$(echo "fixed $C/a.py" | as_t python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" m 2>"$TMP/cp.err")"; RC=$?
+[ "$RC" = 1 ] && ! git -C "$C" rev-parse -q --verify HEAD >/dev/null && [ "$(cat "$C/new.py")" = mine ] && ok "checkpoint (script): a first commit is taken back, too" || bad "checkpoint (script): a first commit: rc $RC $SAID $(head -c 300 "$TMP/cp.err")"
+C="$OLD"
+fresh; echo new.py >> "$C/.gitignore"; direct "$C" "fixed $C/.gitignore"
+said "a file that a fix makes git ignore is not lost" 0 2 "$FINE"
+fresh; echo new.py >> "$C/.gitignore"; echo other > "$C/new.py"; direct "$C" "fixed $C/.gitignore"
+said "a file that is ignored now and has other content is named" 1 2 '(.failed | map(.file | split("/")[-1])) == ["new.py"]'
+[ ! -e "$C/SAME.PY" ] || { python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; direct "$C" "open $C/SAME.PY"
+    said "an unchanged file in other letter case is no problem" 0 2 '.status == "nothing_to_commit" and .failed == []'; }
+fresh late; ONE="$(printf 'caf\303\251.py')"; echo a > "$C/$ONE"; echo a > "$C/$ACCENT"
+if [ "$(find "$C" -maxdepth 1 -name 'caf*' | wc -l | tr -d ' ')" = 2 ]; then  # not on a Mac: there the two names are one file
+    git -C "$C" add -- "$ONE" "$ACCENT"; as_t git -C "$C" commit -qm two -- "$ONE" "$ACCENT"; python3 "$ROOT/scripts/hardening-checkpoint.py" "$C" --before; echo b > "$C/$ONE"
+    direct "$C" "fixed $C/$ACCENT"; said "two files whose names differ only in the form of an accent are not mixed up" 1 2 '.failed | length == 1 and (.[0].reason | contains("not on the list"))'
+fi
+python3 - "$ROOT/scripts/hardening-checkpoint.py" "$C/a.py" <<'PY' && ok "checkpoint (script): a file that vanishes while it is read is no crash" || bad "checkpoint (script): a file that vanishes while it is read is a crash"
+import builtins, importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("cp", sys.argv[1]); cp = importlib.util.module_from_spec(spec); spec.loader.exec_module(cp)
+real = builtins.open
+def gone(path, *a, **k):
+    if path != sys.argv[2]:  # a traceback opens the script itself
+        return real(path, *a, **k)
+    os.unlink(path)
+    raise FileNotFoundError(path)
+builtins.open = gone
+try:
+    sys.exit(0 if isinstance(cp.content(sys.argv[2]), str) else 1)
+except OSError:
+    sys.exit(1)
+PY
 # A repository inside the target brings its own settings, and git runs the commands in them: no git call may read them.
 for inner in nested bare module; do
     fresh late; MARK="$TMP/mark $inner"; printf '#!/bin/sh\necho x >> "%s"\nexit 1\n' "$MARK" > "$TMP/cmd"; chmod +x "$TMP/cmd"
@@ -586,6 +671,8 @@ after '{"printed":{"status":"failed","files":2,"ignored":["/r/c.local"],"failed"
 is "what was not committed is in the result" '.result.notCommitted == [{iteration: 1, file: "/r/a.py", reason: "hook says no"}, {iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
 after '{"printed":{"status":"committed","files":2,"ignored":["/r/c.local"],"failed":[]}}'
 is "an ignored file is in the result, and the loop goes on" '.result.converged and .result.iterations == 2 and .result.notCommitted == [{iteration: 1, file: "/r/c.local", reason: "ignored by git"}]'
+after '{"printed": {"status": "committed", "files": 2, "ignored": [], "failed": [], "mixed": ["/r/a.py"]}}'
+is "a committed file that had the operator's changes is in the result, and the loop goes on" '.result.converged and .result.notCommitted == [] and .result.alsoOperatorChanges == [{iteration: 1, file: "/r/a.py", note: "also contains your own changes from before"}]'
 after '{"printed":{"status":"nothing_to_commit","files":2,"ignored":[],"failed":[]}}'
 is "nothing to commit is no failure" '.result.converged and .result.iterations == 2 and .result.notCommitted == []'
 jq --arg f "$REPO/src/a.py" --argjson s "$(jq -nc "[$F1, $(finding src/z.py t d)] | $SCRIPT_ANSWER")" 'del(.checkpoint) | .noFix = [$f] | .scans[0].findings = $s' "$TMP/loop2.json" > "$TMP/loop3.json"

@@ -41,7 +41,7 @@ const agent = async (prompt, opts) => {
   }
   const files = asked;
   asked = 0;
-  return scenario.checkpoint === undefined ? { printed: { status: 'committed', files, ignored: [], failed: [] } } : scenario.checkpoint;
+  return scenario.checkpoint === undefined ? { printed: { status: 'committed', files, ignored: [], failed: [], mixed: [] } } : scenario.checkpoint;
 };
 const parallel = async (thunks) => Promise.all(thunks.map((t) => t()));
 const phase = () => {};
