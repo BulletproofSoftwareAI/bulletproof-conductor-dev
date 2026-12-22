@@ -364,6 +364,10 @@
               "type": "string"
             }
           },
+          "reason": {
+            "type": "string",
+            "description": "Why a task was skipped or failed. Optional."
+          },
           "duration_minutes": {
             "type": "number",
             "minimum": 0

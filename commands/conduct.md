@@ -57,7 +57,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
 2. If no description provided after "new", ask for one
 3. Initialize a new workflow:
    a. Run tier classification using the 5-signal weighted matrix (canonical block §1), then apply the dev-domain **Adoption Default** (`agents/conductor.md`): if the request adopts or updates existing software instead of building it, the tier is MINOR unless the operator raises it
-   b. Create `conductor-state.json` with initial state (see canonical block §4), including `run_mode` from the run-mode step
+   b. Create `conductor-state.json` with initial state (see canonical block §4), including `run_mode` from the run-mode step and the "concurrency check" entry in `completed_tasks` with `outcome` `skipped` and `reason` "not reached" (`agents/conductor.md`, step 13a)
    c. Record the workflow initiator (NC-13): set `verification_status.workflow_initiator` to the plain string `conductor-dev:conduct`. This is written **only here, at init** — it is the provenance the kernel's `post-state-write.sh` cross-checks against `domain`. A state that declares a known non-dev domain (which sheds the dev-domain gates) while a dev initiator authored it is audited as `domain_initiator_mismatch`. Self-declared applicability with no cross-check is an honour system, not an access-control decision. Absence is **not** an error and is never reported — no state file written before this existed carries the field, and retrofitting is out of scope.
    d. Display tier classification results
    e. Begin the tier-appropriate workflow (canonical block §7)
@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-21T00:00:00Z
   Kernel version: 0.2.16
-  sync_hash:     6f0f32eae4eb8422865ccb5ce3d3da1d0cf50efd90ae30bc5984b2063b4dbf05
+  sync_hash:     b075abea64eb7c85d6fd9cd408291434ba4109dcd54b9000e5199f2b0adc92c9
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="6f0f32eae4eb8422865ccb5ce3d3da1d0cf50efd90ae30bc5984b2063b4dbf05" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="b075abea64eb7c85d6fd9cd408291434ba4109dcd54b9000e5199f2b0adc92c9" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -586,7 +586,7 @@ The architecture stays at the interface level: contracts, data shapes, file and 
 
 A turn that only sleeps and looks re-sends the whole conversation and does no work. Never wait with `sleep`, and never read a running task's output file to see whether it is done.
 
-- **Headless (`claude -p`):** dispatch every agent in the foreground (`run_in_background: false`), independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
+- **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
 - **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background as `(<command>; echo "exit $?") > <log> 2>&1 &` and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>`. The last line is its exit status; without that line it did not finish.
 - Wait for a starting service in ONE command: `curl -sf --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
@@ -638,7 +638,7 @@ The `conductor-kernel:context-management` skill is the canonical reference for c
 - **Cap: about 150,000 tokens for every agent, the orchestrator included when it was started with the cap**, whatever the model's window. Each kernel and domain agent sets `autoCompactWindow: 150000` in its frontmatter, so Claude Code compacts it before the cap. The orchestrator is the session itself and has no frontmatter: start it with `claude --autocompact 150k`. The cap never drops a check: an open check stays open in the state.
 - State lives on disk, not in the conversation: after a compaction, or in a new session, re-read the state file and the latest handoff, not the old transcript.
 - Below the cap, the 60% rule applies to the effective window: stop absorbing new context at 60% of it and start shedding via handoff documents.
-- Small chunks: one implementer dispatch covers one TODO spec and ends with a handoff file that the next one reads.
+- Small chunks: one implementer dispatch covers one TODO spec and, when another one follows, ends with a handoff file that the next one reads.
 - Generate handoff documents at phase boundaries.
 - Spawn subagents with fresh context for each TODO spec.
 
@@ -841,7 +841,7 @@ SCAN_ID=$(bash "$CH" POST /api/v1/scans \
 
 2. **Poll until complete** (max 900 s, the bound `workflows/hardening-loop.js` uses; a comprehensive scan runs ~59 tools and usually takes about 2 minutes), in one call that waits up to 450 s, not in one call per look. Use a Bash `timeout` of 600000 and set `CH` and `SCAN_ID` in the same call. If the scan still runs at the end, send the call once more. Go on to step 3 only when the status is `completed`; with any other status there is no scan result, so report that and do not read a score:
 ```bash
-for i in $(seq 1 45); do
+END=$((SECONDS + 450)); while [ $SECONDS -lt $END ]; do
   STATUS=$(bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq -r '.data.status')
   case "$STATUS" in completed|failed|cancelled) break ;; *) sleep 10 ;; esac
 done
