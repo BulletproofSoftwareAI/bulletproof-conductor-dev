@@ -279,6 +279,7 @@ def gitleaks_cases(base):
     refused(repo, "gitleaks", "the log does not say what was found", say(line=""))
     refused(repo, "gitleaks", "the log does not say how many commits", {**say(), "log": "9:00PM INF no leaks found"})
     refused(repo, "gitleaks", "the log says twice how many commits", say(more="9:00PM INF 0 commits scanned.\n"))
+    refused(repo, "gitleaks", "the log says twice what was found", say(more="9:00PM INF no leaks found\n"), "what it found")
     refused(repo, "gitleaks", "it logged an error", say(more='9:00PM ERR could not read a patch error="made up"\n'), "could not read a patch")
     refused(repo, "gitleaks", "it scanned a part", say(line="9:00PM WRN no leaks found in partial scan"))
     refused(repo, "gitleaks", "no run in the report", say(report={"version": "2.1.0", "runs": []}))
