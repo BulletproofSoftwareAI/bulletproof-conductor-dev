@@ -103,8 +103,9 @@ def sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def reduced_junit(raw: bytes) -> bytes | None:
-    """The file's test names and outcomes and nothing a test printed; None when it is not a JUnit file."""
+def reduced_junit(raw: bytes, commit: str | None = None) -> bytes | None:
+    """The file's test names, outcomes and commits and nothing a test printed; None when it is not a JUnit file. A
+    commit given is named for the whole file: the release gate ran these tests in a fresh checkout of it."""
     try:
         text = raw.decode("utf-8-sig")  # parsed as text, so no declared encoding can hide a DOCTYPE from this check
         if re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.IGNORECASE):
@@ -124,6 +125,10 @@ def reduced_junit(raw: bytes) -> bytes | None:
                 el.remove(child)
         if el.tag == "property" and not re.fullmatch(r"[0-9a-fA-F]{7,64}", el.get("value") or ""):
             el.set("value", "not a commit id")
+    if commit:
+        properties = ET.Element("properties")
+        ET.SubElement(properties, "property", {"name": "commit", "value": commit})
+        root.insert(0, properties)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -223,7 +228,7 @@ class Run:
     def collect_tests(self, by_hand: list[str]) -> None:
         for path in sorted(self.release.rglob("*.xml")) if self.release else ():
             try:
-                junit = reduced_junit(self.evidence(path))
+                junit = reduced_junit(self.evidence(path), self.commit)
             except Unreadable as exc:
                 self.gap("test_results", f"{path.relative_to(self.root)} {exc}; left out")
                 continue

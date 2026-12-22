@@ -141,6 +141,7 @@ check(doc.get("headline") == "1 of 3 requirements proven", "the headline gives t
 check(gap(doc, "requirement", "FR-2", "failing") and gap(doc, "requirement", "FR-3", "not proven"),
       "a failing and an untested requirement are named", doc["gaps"])
 check(gap(doc, "release", "refused", "readme"), "a refused release is named with what it lacks", doc["gaps"])
+check(not gap(doc, "note", "names no commit"), "results from the gate are of the commit it names", doc["gaps"])
 check(LOG_TEXT not in everything(p, doc) and str(p) not in everything(p, doc),
       "no log text and no local path reaches the dossier")
 check(sh(TMP, BPC, "dossier", "verify", str(p / doc["dossier"]), "--anchor", PUB).returncode == 0,
@@ -304,7 +305,8 @@ check(LOG_TEXT not in everything(p, doc), "a JUnit property's text stays out of 
 p = project("byhand", junit=None)
 put(TMP / "hand.xml", JUNIT)
 rc, doc = build(p, "--run", str(TMP / "hand.xml"), env=SIGN)
-check(doc["status"] == "built" and gap(doc, "test_results", "hand.xml", "by hand"), "a file given by hand is used and named as such", doc)
+check(doc["status"] == "built" and gap(doc, "test_results", "hand.xml", "by hand")
+      and gap(doc, "note", "names no commit"), "a file given by hand is used and named as such", doc)
 p = project("people")
 put(p / RC / "scans/gitleaks.sarif", {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "gitleaks"}}, "results": [{
     "ruleId": "generic-api-key", "message": {"text": "found in a.py"}, "locations": [{"physicalLocation": {
