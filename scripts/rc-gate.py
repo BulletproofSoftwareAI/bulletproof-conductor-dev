@@ -105,7 +105,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 from xml.etree import ElementTree
 
@@ -115,6 +115,15 @@ MANIFEST_SCHEMA = "conductor-dev.rc-manifest/v1"
 BUILD_TYPE = "https://bulletproofsoftware.ai/conductor-dev/rc-gate/v1"
 IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
 STATE_FILE = "conductor-state.json"
+STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel reads them
+# What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
+# check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
+RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
+              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/review-budget.lock")
+STATE_MISSING = "run_state:missing"
+# A state file that names a run has one of these. What the refusal's next step writes (release_candidate) is none, nor is
+# started_at or created_at, which another tool's workflow-state.json can have.
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")
 CONFIG_FILE = ".conductor/rc-gate.json"
 EVIDENCE_ROOT = ".conductor/rc"
 ATTESTATIONS = "compliance-evidence/attestations"
@@ -123,7 +132,7 @@ ATTESTATIONS = "compliance-evidence/attestations"
 # conductor rewrites while it works (the same set the phase-gate ratchet ignores,
 # plus the two directories this gate writes into). Nothing else under .conductor/
 # is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
-IGNORED_FILES = {STATE_FILE, "workflow-state.json", "claude_progress.txt", ".conductor/change-log.jsonl"}
+IGNORED_FILES = {*STATE_FILES, "claude_progress.txt", ".conductor/change-log.jsonl"}
 # In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
 # directory as a whole: `bpc report` reads the project's working tree, so any other file there, ignored or
 # not, could change the compliance report. No name below is source code.
@@ -309,13 +318,15 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
-#   open_item:<id>  a review-budget open item in conductor-state.json.
+#   open_item:<id>  a review-budget open item in the run's state file.
+#   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
+#       refusal names the id; a later run has another.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one), unless it is no secret and the key is listed once for
 # each of them (one CVE in two packages of one file; the key does not name the package); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
-EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^codehardener:[A-Za-z0-9_.:-]+$"
+EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$"
                            r"|^sarif:[^\n]+#[0-9a-f]{16}$")  # complete, so *, ? and [ are part of a file's name
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
 # them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
@@ -588,12 +599,14 @@ class Gate:
         self.tag: str | None = None
         self.out: Path | None = None
         self.started = now()
-        self.state = read_json(root / STATE_FILE) if (root / STATE_FILE).is_file() else None
-        self.state_problem: str | None = None
-        if (root / STATE_FILE).exists() and not isinstance(self.state, dict):
-            self.state_problem = f"{STATE_FILE} is present but is not a readable JSON object"
-        if not isinstance(self.state, dict):
-            self.state = None
+        # The one place that reads the run's state. state_problem: why there is none although there should be one.
+        self.state, self.state_file, self.state_problem, self.state_missing = read_state(root)
+        if self.state and self.state_file == STATE_FILE and os.path.lexists(root / STATE_FILES[1]):
+            self.notes.append(f"{STATE_FILES[1]} was not read: {STATE_FILE} names the run, and it comes first")
+        if not self.state and not self.state_problem:
+            self.notes.append("no state file of a Conductor run found, so no review budget was checked" + (
+                "; this clone is shallow, so an earlier commit may hold one"
+                if (git_out(root, "rev-parse", "--is-shallow-repository") or "").strip() == "true" else ""))
         self.config: dict[str, Any] = {}
         self.timeouts: dict[str, int] = {}
         self.tree_before: set[str] = set()
@@ -1097,7 +1110,7 @@ class Gate:
             if not (isinstance(e, dict) and set(e) == {"finding", "reason"} and isinstance(e["finding"], str)
                     and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
                 problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
-                                "or open_item:, no wildcard), \"reason\": a non-empty reason}")
+                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a non-empty reason}")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -1998,7 +2011,7 @@ class Gate:
         hardening = (self.state or {}).get("hardening") if self.state else None
         scan_id = hardening.get("lastScanId") if isinstance(hardening, dict) else None
         if not isinstance(scan_id, str) or not SCAN_ID.match(scan_id):
-            return {"used": False, "reason": f"no scan recorded in {STATE_FILE} hardening.lastScanId"}
+            return {"used": False, "reason": f"no scan recorded in {self.state_file} hardening.lastScanId"}
         # stdout only: the helper writes its warnings (for example "no API key") to stderr.
         rc, raw = run_bytes(["bash", str(helper), "GET", f"/api/v1/scans/{scan_id}"], self.root, timeout=120)
         body = raw.decode("utf-8", "replace")
@@ -2311,6 +2324,9 @@ class Gate:
                                            "a secret, CRITICAL or HIGH")
         items, problems = review_budget_items(self.state)
         found += items + self.suppression_findings
+        lost = {"key": self.state_missing, "critical": False}
+        if self.state_missing:
+            found.append(lost)
         critical = [f for f in found if f["critical"]]
         high = [f for f in found if f.get("high") and not any(f is s for s in secrets)]  # a secret is refused as one
         exceptions = self.config.get("exceptions") or []
@@ -2373,7 +2389,7 @@ class Gate:
                                            + (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do "
                                               "not scan again: a new scan gives every finding a new id"
                                               if any(f["key"].startswith("codehardener:") and id(f) not in waived for f in critical + high) else ""))
-        if self.state_problem:
+        if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
         if problems:
             self.miss("review_budget", "; ".join(problems))
@@ -2439,7 +2455,7 @@ class Gate:
         # check, so it can only add the requirement; turning it off takes the committed config.
         chars = (self.state or {}).get("project_characteristics")
         if isinstance(chars, dict) and chars.get("has_api") is True:
-            return True, f"{STATE_FILE} project_characteristics.has_api"
+            return True, f"{self.state_file} project_characteristics.has_api"
         py_text = ""
         for name in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
             if (self.work / name).is_file():
@@ -3397,8 +3413,68 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
+class RunState(NamedTuple):
+    """What read_state found. `problem`: why there is no state although there should be one. `missing`: then, when it is
+    missing and not unreadable, the exception key for a run that was dropped on purpose."""
+    state: dict[str, Any] | None
+    file: str
+    problem: str | None = None
+    missing: str | None = None
+
+
+def names_run(state: Any) -> bool:
+    return isinstance(state, dict) and any(state.get(k) not in (None, "") for k in RUN_KEYS)
+
+
+def read_state(root: Path) -> RunState:
+    """The run's state: the first of STATE_FILES that names a run, as the kernel looks for it. Without one, a problem when
+    the project shows a run (a state file in an earlier commit, or RUN_TRACES), because its open findings are then unknown."""
+    unnamed = None
+    for name in STATE_FILES:
+        if not os.path.lexists(root / name):
+            continue
+        try:
+            state = json.loads((root / name).read_text(encoding="utf-8-sig")) if (root / name).is_file() else None
+        except (OSError, ValueError, RecursionError):
+            state = None
+        else:
+            if (root / name).is_file() and name != STATE_FILE and not names_run(state):
+                continue  # another tool's file of that name
+        if not isinstance(state, dict):
+            return RunState(None, name, f"{name} is present but is not a readable JSON object")
+        if names_run(state):
+            return RunState(state, name)
+        unnamed = state
+    signs, older = [], ""
+    for name in STATE_FILES:
+        last, _, day = (git_out(root, "log", "-1", "--full-history", "--format=%H %cs", "--diff-filter=d", "HEAD", "--", name)
+                        or "").strip().partition(" ")
+        if last:
+            try:
+                known = names_run(json.loads((git_out(root, "show", f"{last}:./{name}") or "").lstrip("\ufeff")))
+            except (ValueError, RecursionError):
+                known = name == STATE_FILE
+            last = last if known else ""
+        if last:
+            signs.append((f"commit {last[:12]} holds {name}", last.encode()))
+            older = older or f"; `git checkout {last[:12]} -- {name}` gives the state of {day}, without what was found later"
+    for path in sorted(p for t in RUN_TRACES for p in root.glob(t) if p.is_file()):
+        try:
+            signs.append((rel(root, path), path.read_bytes()))
+        except OSError:
+            signs.append((rel(root, path) + ", which cannot be read", b""))
+    if not signs:
+        return RunState(unnamed, STATE_FILE)
+    # The key holds for this run only: the next one changes the records or the last commit with a state.
+    key = f"{STATE_MISSING}@{hashlib.sha256(json.dumps([[s, hashlib.sha256(b).hexdigest()] for s, b in signs]).encode()).hexdigest()[:12]}"
+    return RunState(None, STATE_FILE, (
+        f"{'there is no ' + STATE_FILE if unnamed is None else STATE_FILE + ' names no run'}, but this project had a Conductor run "
+        f"({signs[0][0]}), so nothing shows whether its findings are closed. Copy the state file from the folder of that run or a "
+        f"backup{older}. If the run was dropped on purpose, commit {CONFIG_FILE} with the exception {key} and the reason"), key)
+
+
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
-    """The review budget's open items (conductor-state.json review_budget, written by conductor-kernel
+    """The review budget's open items (review_budget in the state file, written by conductor-kernel
     scripts/review-budget.py; its cap_hits name the same items by finding_ids) as findings keyed
     open_item:<id>, plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
     of the wrong type, an item without id or severity, a status the review budget never writes, a stopped run,
@@ -3411,7 +3487,7 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         return [], []
     rb = state["review_budget"]
     if not isinstance(rb, dict):
-        return [], ["review_budget in conductor-state.json is not an object"]
+        return [], ["review_budget in the state file is not an object"]
     problems: list[str] = []
     items = rb.get("open_items", [])
     if not isinstance(items, list):

@@ -11,6 +11,15 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
 - **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
 
+### Fixed
+
+- **The release candidate gate no longer passes a run whose state file is gone.** Without `conductor-state.json` its review
+  budget check found no open finding, so an open one did not stop the tag. Now the gate reads `workflow-state.json` when the
+  first is missing, as the kernel does, and refuses when neither names a run but the project shows one. The refusal says
+  where to get the file back. A run dropped on purpose (`/conduct reset`) needs the exception the refusal names
+  (`run_state:missing@<id>`) with a reason in `.conductor/rc-gate.json`; the tag shows it, and it does not cover a later run. A
+  project that never had a run is judged as before, with a note.
+
 ## 1.5.0 — 2026-12-22
 
 Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
