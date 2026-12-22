@@ -77,7 +77,8 @@ For a refused release, or without one, the output starts with `NOT A DOSSIER, no
 each requirement has and what to do next, and nothing is kept.
 
 A recorded check or design rule must also have run on the released code, by its code fingerprint, and a check with
-the command that the released `.conductor/checks.json` declares. Files that an
+the command that the released `.conductor/checks.json` declares. A record that says it was declared, but is not in that
+list, is left out by name. Files that an
 earlier release attempt left in `.conductor/rc/` count as code there: commit or remove them before you record. Rules
 of an earlier workflow prove nothing. When the kernel wrote `design-summary.json`, every finding an operator
 dropped is named and never counts as met: in the output, and in `dossier.md` above the matrix with the question, the
@@ -94,7 +95,9 @@ that came after the last judgement, and a record the kernel set aside because so
 The dossier is of the release, not of the project as it is now: line 2 of the output names the commit.
 
 The signature shows who made the dossier and that nothing changed since. It does not show that the recorded run
-happened as recorded: whoever holds the key vouches for that.
+happened as recorded: whoever holds the key vouches for that. The records are not signed. Whoever can edit them before
+the release gate runs, or can make its manifest and tag again afterwards, can also fake what they say, such as a command,
+an exit code or a result. The dossier proves what the tag names, not that nobody forged it.
 
 ## What stays out, and what goes in
 

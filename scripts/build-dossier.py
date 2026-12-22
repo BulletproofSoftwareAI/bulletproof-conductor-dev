@@ -391,6 +391,7 @@ class Run:
         runs = self.root / RUNS
         found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
         found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
+        unlisted = "says that it was declared, but the released .conductor/checks.json does not list it"
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
             record = parsed(raw)
@@ -399,6 +400,7 @@ class Run:
                 f"holds the record of another check, {str(record.get('check'))[:32]}" if record.get("check") != name else \
                 "was recorded with another command than the released .conductor/checks.json declares" \
                 if name in declared and (record.get("declared") is not True or record.get("argv") != declared[name]) else \
+                unlisted if name not in declared and record.get("declared") is True else \
                 self.untied(record)
             self.settled.add(f"{RUNS}/{name}.json")  # a check proves no requirement, so a gap is enough
             if name.startswith("design-") and record and record.get("check") != name:
@@ -407,7 +409,9 @@ class Run:
                          "update conductor-dev, then build the dossier again")
                 continue
             if why:
-                self.gap("check", f"{name} {why}", f"{RECORD} record --project . --check {name}, then /conduct rc")
+                again = f"add {name} to .conductor/checks.json, commit, and record all checks again, or remove its record" if why == unlisted else \
+                    f"{RECORD} record --project . --check {name}"
+                self.gap("check", f"{name} {why}", f"{again}, then /conduct rc")
             else:
                 self.add("--check-record", f"{name}.json", json.dumps(kept(record, CHECK_KEPT), indent=1).encode())
 

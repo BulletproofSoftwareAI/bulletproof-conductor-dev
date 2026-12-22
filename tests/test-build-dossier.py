@@ -346,6 +346,11 @@ rc, doc = build(p, env=SIGN)
 check(doc.get("headline") == "1 of 3 requirements proven" and gap(doc, "note", "2 tests", "another commit")
       and gap(doc, "requirement", "FR-1", "not proven"), "tests that name another commit do not count, their neighbours do", doc)
 check(LOG_TEXT not in everything(p, doc), "a JUnit property's text stays out of the dossier")
+check('name="env"' not in everything(p, doc), "nor does a property other than the commit stay in the file")
+p = project("capitals", junit=FULL.replace("name='test_FR_1_ok'", "name='test_FR_1_ok' status='Passed'").replace("name='test_FR_2_ok'", "name='test_FR_2_ok' status='FAILED'"))
+rc, doc = build(p, env=SIGN)
+check(doc.get("headline") == "2 of 3 requirements proven" and 'status="Passed"' in everything(p, doc) and 'status="FAILED"' in everything(p, doc),
+      "a status with capital letters is the same word", doc)
 p = project("artifact", junit=None)
 put(p / RC / "artifacts/report.xml", JUNIT)
 put(p / RC / "junit.xml", JUNIT)
@@ -361,7 +366,7 @@ put(p / RC / "scans/gitleaks.sarif", {"version": "2.1.0", "runs": [{"tool": {"dr
 seal(p)
 rc, doc = build(p, env=SIGN)
 text = everything(p, doc)
-check("Ann" not in text and "ann@" not in text and "2026-12-01" not in text, "no commit author, address or message in the dossier")
+check("Ann Example" not in text and "Ann's message" not in text and "ann@" not in text and "2026-12-01" not in text, "no commit author, address or message in the dossier")
 check("c" * 40 in text and "generic-api-key" in text and [s["findings"] for s in model(p, doc)["scans"]][1] == 1,
       "the finding itself stays: rule, file, line, commit")
 p = project("doctype", junit='<!DOCTYPE x [<!ENTITY a "b">]><testsuites/>')
@@ -373,6 +378,14 @@ sneaky = '<?xml version="1.0" encoding="cp037"?>'.encode() + JUNIT.replace(
 seal(p)
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "UTF-8"), "a DOCTYPE hidden by another encoding is not read either", doc)
+named = '<?xml version="1.0" encoding="iso-8859-1"?>' + FULL.replace("test_FR_1_ok", "test_FR_1_\u00fc")
+p = project("encoding", junit=named)
+rc, doc = build(p, env=SIGN)
+check("test_FR_1_\u00fc" in everything(p, doc), "a test's name is read as UTF-8, whatever encoding the file declares", doc)
+(p / RC / "junit/pytest.xml").write_bytes(named.encode("iso-8859-1"))
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "UTF-8"), "a result file that is not UTF-8 is refused", doc)
 p = project("link", junit=None)
 (p / RC / "junit").mkdir()
 put(TMP / "elsewhere.xml", JUNIT)
@@ -386,6 +399,11 @@ state["release_candidate"]["evidence_dir"] = "../signed/" + RC
 put(p / "conductor-state.json", state)
 rc, doc = build(p, env=SIGN)
 check(not gap(doc, "release", "refused") and gap(doc, "release", "/conduct rc"), "an evidence folder outside the project is not read", doc)
+shutil.copytree(p / RC, p / "docs/rc")
+state["release_candidate"]["evidence_dir"] = "docs/rc"
+put(p / "conductor-state.json", state)
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "release", "/conduct rc"), "nor is a folder of the project that is not the release gate's", doc)
 p = project("mismatch")
 state = json.loads((p / "conductor-state.json").read_text())
 state["release_candidate"]["commit"] = "0" * 40
@@ -462,6 +480,29 @@ def edit_record(name, **fields):
     return edit
 
 
+p = project("nofingerprint", junit=FULL, checks=LINT, before_gate=edit_record("lint", code={}))
+rc, doc = build(p, env={**SIGN, "CONDUCTOR_KERNEL_ROOT": ""})
+check(rc == 1 and gap(doc, "check", "lint", "CONDUCTOR_KERNEL_ROOT") and "checks" not in model(p, doc),
+      "without a kernel a record that names no fingerprint does not count either", doc)
+p = project("othercommand", junit=FULL, checks=LINT, before_gate=edit_record("lint", argv=["echo"]))
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "check", "lint", "another command") and [c["check"] for c in model(p, doc)["checks"]] == ["type"],
+      "nor does a record that says it was declared, with another command than the released one", doc)
+def not_listed(p):
+    record_all(p)
+    path = p / ".conductor/runs/type.json"
+    put(p / ".conductor/runs/lint.json", {**json.loads(path.read_text()), "check": "lint"})
+
+
+p = project("notlisted", junit=FULL, checks={"type": {"argv": ["true"]}}, before_gate=not_listed)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "check", "lint", "does not list it", "commit, and record all checks again", "remove its record") and [c["check"] for c in model(p, doc)["checks"]] == ["type"],
+      "a record that says it was declared, but is not in the released list, is left out by name", doc)
+p = project("ownrun", junit=FULL, checks={"type": {"argv": ["true"]}}, before_gate=lambda p: (
+    record_all(p), recorder(p, "exec", "--project", ".", "--name", "lint", "--", "true")))
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and [(c["check"], c["declared"]) for c in model(p, doc)["checks"]] == [("lint", False), ("type", True)],
+      "a run that nobody declared stays in, and is not called declared", doc)
 p = project("morefields", junit=FULL, checks=LINT, before_gate=lambda p: (
     edit_record("lint", stdout=LOG_TEXT)(p), fp.update(fingerprint(p))))
 design(p, "green", fp, SEC_1=("FR-1", "passed"))
@@ -672,6 +713,31 @@ sys.dont_write_bytecode = True
 spec.loader.exec_module(script)
 script.BPC_TIMEOUT = 0.2
 check(script.call("sleep", "20")[0] == 124, "a bpc that hangs is stopped")
+put(TMP / "there.txt", "mine")
+(TMP / "link.txt").symlink_to(TMP / "there.txt")
+for there in (TMP / "there.txt", TMP / "link.txt"):
+    try:
+        script.write_new(there, "new")
+    except FileExistsError:
+        pass
+check((TMP / "there.txt").read_text() == "mine", "a file that is there is never written over, nor through a link to it")
+
+
+class NoSuchPath(type(Path())):
+    def is_file(self, **kw):  # as up to Python 3.13, when a key's text stands where its path belongs
+        raise OSError(63, "File name too long", str(self))
+
+
+plain, script.Path = script.Path, NoSuchPath
+os.environ.update({**SIGN, "BPC_DOSSIER_KEY": "KEY-TEXT"})
+try:
+    said = script.signing(TMP)
+except Exception as exc:
+    said = str(exc)
+script.Path = plain
+for name in SIGN:
+    del os.environ[name]
+check(said == "BPC_DOSSIER_KEY does not name a file", "no error prints a key given in place of its path")
 script.execute = lambda *a: 1 / 0
 sys.argv = ["build-dossier.py", "--project", str(p)]
 check(script.main() == 3, "an unexpected error exits 3, never 1")
@@ -870,6 +936,18 @@ SHAPE["status"] = {**SHAPE["later"], "no workflows": lambda d: d.pop("workflows"
 FILES = {f"{RUNS}/design-status.json": SHAPE["status"], f"{RUNS}/design-plans.json": SHAPE["later"], f"{RUNS}/design-answers.json": SHAPE["later"],
          f"{RC}/junit/second.xml": XML, f"{RUNS}/design-red.json": RULES, f"{RUNS}/design-green.json": RULES,
          f"{RUNS}/design-summary.json": SHAPE["summary"], f"{RUNS}/extra.json": SHAPE["check"]}
+p = project("noresult", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "red", fp, SEC_1=("FR-1", "failed"))
+design(p, "green", fp, SEC_1=("FR-1", "passed"))
+edit_json(p / ".conductor/runs/design-green.json", lambda d: d["rules"]["SEC-1"].pop("result"))
+seal(p)
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and gap(doc, "release_evidence", "design-green.json", "no record of what its name says"), "a rule without a result stops the dossier", doc)
+p = project("tworules", junit=FULL, before_gate=lambda p: fp.update(fingerprint(p)))
+design(p, "red", fp, SEC_1=("FR-1", "failed"), SEC_2=("FR-2", "failed"))
+design(p, "green", {**fp, "fingerprint": "sha256:" + "1" * 64}, SEC_1=("FR-1", "passed"), SEC_2=("FR-2", "passed"))
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and all(gap(doc, "design_rule", "left out", rule) for rule in ("SEC-1", "SEC-2")), "every rule that is left out is named, not only the first", doc)
 
 
 def before(p):
