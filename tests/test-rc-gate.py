@@ -3311,6 +3311,9 @@ def main() -> int:
     for name, begin in steps.items():
         line = next((x for x in conduct.split("\n") if x.startswith(begin)), "")
         rec(f"commands/conduct.md: {name}, a state file that names no run is never committed", "a state file that names no run is never committed" in line, line[:300])
+    reset = conduct.split('### If `$ARGUMENTS` is "reset":', 1)[-1].split("\n### ", 1)[0]
+    rec("commands/conduct.md: `/conduct reset` says that the deletion is committed before the exception, which it would end",
+        "commit its deletion before you add an exception" in reset, reset[:600])
     rec("commands/conduct.md: a refusal never becomes a question or a pass",
         "never a question" in conduct and "never record a refused gate as a pass" in conduct, "")
 

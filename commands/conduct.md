@@ -91,7 +91,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
 1. Check if `conductor-state.json` exists
 2. Ask for confirmation: "This will delete conductor-state.json and reset the workflow. Its open findings are then no longer known, so `/conduct rc` refuses until a new run or the exception it names, with a reason in `.conductor/rc-gate.json`. Are you sure?"
 3. If confirmed, delete conductor-state.json
-4. Report: "Workflow reset. Use `/conduct new <description>` to start fresh."
+4. Report: "Workflow reset. Use `/conduct new <description>` to start fresh." When git tracks the file (`git ls-files conductor-state.json` prints it), add: "To release without a new run, commit its deletion before you add an exception: a later commit of it would end the exception." Do not commit it yourself.
 
 ### If `$ARGUMENTS` is "validate":
 1. Check if `conductor-state.json` exists in the current working directory
