@@ -6,6 +6,16 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/efficiency-guard.py` (foreground agents when headless).
 
+### Added
+
+- **The release candidate gate records what a proof dossier needs.** Test runs get a folder for JUnit XML (`CONDUCTOR_JUNIT_DIR`), and
+  the gate's own pytest run writes there. `rc-manifest.json` also lists these files, the recorded runs in `.conductor/runs/` and a copy
+  of the run's state with this release's outcome. Recorded runs no longer make the working tree count as changed.
+- **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
+  the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the commit holds
+  `.conductor/design.json` and the run is one the design gate judges. In every other run the result and the tag message say
+  `design: no record`.
+
 ### Changed
 
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.

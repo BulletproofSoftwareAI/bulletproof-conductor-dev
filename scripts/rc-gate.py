@@ -134,7 +134,7 @@ GATE_OUTPUT = re.compile(
     r"|tests-(?:python|node|configured)\.log|install-(?:python|node)\.log|coverage-python\.json"
     r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
     rf"|provenance-signing-key\.pub\.pem|scans/semgrep\.json|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
-    r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
+    r"|conductor-state\.json|junit/[A-Za-z0-9._-]+\.xml|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
 CONDUCTOR_CACHE = re.compile(
@@ -291,7 +291,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, and every open CRITICAL finding or review item. Each finding has one key, printed in
@@ -532,10 +532,16 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
+# What conductor-kernel's record-run.py keeps in .conductor/runs/ (its .gitignore hides the folder from git).
+NON_DEV_DOMAINS = ("soc", "clue", "clue-soc")  # conductor-kernel's gate-contract.json, known_non_dev_domains
+RECORDED_RUNS = re.compile(r"^\.conductor/runs/(?:\.gitignore|design\.lock|[a-z][a-z0-9_-]{0,31}\.(?:json|out)|design-[0-9a-f]{16}\.out)$")
+
+
 def exempt(path: str) -> bool:
     """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
     conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
-    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path))
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path)
+                                         or RECORDED_RUNS.match(path))
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -562,6 +568,12 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
+
+
+def one_line(value: Any) -> str:
+    """Foreign text for one line of a message: printable characters only, at most 200."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+    return text if len(text) <= 200 else text[:199] + "…"
 
 
 def shown(paths: list[str]) -> str:
@@ -1535,6 +1547,13 @@ class Gate:
         info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
         return []
 
+    def junit_env(self) -> dict[str, str]:
+        """Where a test runner leaves JUnit XML for the proof dossier; jest-junit reads its own variable."""
+        assert self.out is not None
+        folder = self.out / "junit"
+        folder.mkdir(exist_ok=True)
+        return {"CONDUCTOR_JUNIT_DIR": str(folder), "JEST_JUNIT_OUTPUT_DIR": str(folder)}
+
     def _run_python(self) -> dict[str, Any]:
         assert self.out is not None
         py = self._python()
@@ -1554,7 +1573,8 @@ class Gate:
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.work,
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        f"--junitxml={self.junit_env()['CONDUCTOR_JUNIT_DIR']}/pytest.xml"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         res["log"] = rel(self.root, log)
@@ -1703,7 +1723,7 @@ class Gate:
         before = {c: report_mtime(self.work, c) for c in cands}
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([exe, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE, **self.cache_env()},
+        rc, out = run([exe, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE, **self.cache_env(), **self.junit_env()},
                       timeout=timeout, project=True)
         self.expected_outputs.append("coverage/")  # where the gate looks for its coverage report
         self.byproducts.append(log)
@@ -1874,7 +1894,7 @@ class Gate:
         before = report_mtime(self.work, report) if report else None
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        env = {**NO_BYTECODE, **self.cache_env()}
+        env = {**NO_BYTECODE, **self.cache_env(), **self.junit_env()}
         problem = self.command_origin_problem(argv[0], res) or active_env_reference(argv)
         if problem:
             res.update(passed=False, detail=problem)
@@ -2324,6 +2344,58 @@ class Gate:
         if lines is None or start > len(lines):
             return None
         return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
+
+    def no_design_record(self, run_ids: list[str], again: str) -> None:
+        """This run has no record of what the design gate judged. Refused when it must have one: the tagged commit holds
+        .conductor/design.json, and the kernel's design gate judges runs of this tier and domain. A run that was already
+        past the design when the kernel got that gate ("older") has none. Otherwise only noted."""
+        state = self.state or {}
+        governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
+        tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+        domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
+        status = self.root / ".conductor" / "runs" / "design-status.json"
+        seen = read_json(status) if inside(self.root, status) and status.is_file() else None
+        flows = seen.get("workflows") if isinstance(seen, dict) else None
+        older = any(isinstance(w, dict) and w.get("workflow") in run_ids and w.get("status") == "older"
+                    for w in (flows.values() if isinstance(flows, dict) else ()))
+        if (git_out(self.root, "cat-file", "-e", f"{self.commit}:.conductor/design.json") is not None
+                and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS and not older):
+            self.miss("design", f"no record of what the design gate judged in this run, although the commit holds "
+                                f".conductor/design.json; {again}")
+        else:
+            self.notes.append("design: no record of what a design gate judged in this run")
+        self.checks["design"] = {"record": False}
+
+    def check_design(self) -> None:
+        """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
+        it judged must be the ones here now."""
+        path = self.root / ".conductor" / "runs" / "design-summary.json"
+        again = "run `record-run.py gate --gate pre_release`, which judges the design again and renews the summary"
+        keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+        run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
+        if not os.path.lexists(path):
+            self.no_design_record(run_ids, again)
+            return
+        data = read_json(path) if inside(self.root, path) and path.is_file() else None
+        if not isinstance(data, dict) or not isinstance(data.get("files"), list):
+            self.miss("design", f"{rel(self.root, path)} cannot be read; {again}")
+            return
+        if data.get("workflow") not in run_ids:
+            self.notes.append(f"{rel(self.root, path)} is of an earlier workflow; not used")
+            self.no_design_record(run_ids, again)
+            return
+        changed = []
+        for f in data["files"]:
+            name = str(f.get("path")) if isinstance(f, dict) else "an entry without a path"
+            p = self.root / name
+            if not (isinstance(f, dict) and inside(self.root, p) and p.is_file() and sha256_file(p) == f.get("sha256")):
+                changed.append(one_line(name))
+        if changed:
+            self.miss("design", f"not the files the design gate judged: {shown(changed)}; {again}")
+        dropped = data.get("dropped_by_operator")
+        self.checks["design"] = {"dropped_by_operator": [
+            {k: one_line(d.get(k)) for k in ("finding", "words", "at")}
+            for d in (dropped if isinstance(dropped, list) else []) if isinstance(d, dict)]}
 
     def check_docs(self) -> None:
         readme = next((self.work / n for n in README_NAMES
@@ -3620,9 +3692,11 @@ def execute(gate: Gate) -> dict[str, Any]:
     if not gate.read_timeouts():
         return finish(gate, "refused")
     gate.check_tests()
+    gate.byproducts += sorted(p for p in (gate.out or gate.root).glob("junit/*.xml") if p.is_file() and not p.is_symlink())
     gate.check_scans()
     gate.check_findings()
     gate.check_docs()
+    gate.check_design()
     gate.recheck_tree("test run and scans")
     bpc = gate.check_bpc_available()
     if gate.missing:
@@ -3689,7 +3763,16 @@ def slsa_level_note(keyid: str | None) -> str:
 def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
     assert gate.out is not None
     files = []
-    for p in [*gate.artifacts, *gate.byproducts, att]:
+    # For the proof dossier (scripts/build-dossier.py): the run's state as it is now, since the conductor rewrites it
+    # after the release, with this release's outcome in place of an earlier attempt's; and the recorded runs.
+    copy = gate.out / STATE_FILE
+    if inside(gate.root, copy):
+        copy.unlink(missing_ok=True)  # of an attempt that made no tag
+        state = {**(gate.state or {}), "release_candidate": {
+            "status": "tagged", "tag": gate.tag, "candidate_tag": gate.tag, "commit": gate.commit, "missing": []}}
+        write_new(gate.root, copy, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+    runs = [p for p in sorted((gate.root / ".conductor" / "runs").glob("*.json")) if inside(gate.root, p)]
+    for p in [*gate.artifacts, *gate.byproducts, att, copy, *runs]:
         if p.is_file() and rel(gate.root, p) not in {f["path"] for f in files}:
             files.append({"path": rel(gate.root, p), "sha256": sha256_file(p), "bytes": p.stat().st_size})
     doc = {"schema": MANIFEST_SCHEMA, "tag": gate.tag, "version": gate.version, "commit": gate.commit,
@@ -3730,6 +3813,10 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
                  f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
     for e in (gate.checks.get("exceptions") or {}).get("applied") or []:
         lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
+    if (gate.checks.get("design") or {}).get("record") is False:
+        lines.append("design: no record")
+    for d in (gate.checks.get("design") or {}).get("dropped_by_operator") or []:
+        lines.append(f"dropped by the operator: {d['finding']} \"{d['words']}\" {d['at']}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
     return "\n".join(lines) + "\n"
 
