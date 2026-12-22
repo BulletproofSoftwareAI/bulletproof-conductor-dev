@@ -57,7 +57,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
 2. If no description provided after "new", ask for one
 3. Initialize a new workflow:
    a. Run tier classification using the 5-signal weighted matrix (canonical block §1), then apply the dev-domain **Adoption Default** (`agents/conductor.md`): if the request adopts or updates existing software instead of building it, the tier is MINOR unless the operator raises it
-   b. Create `conductor-state.json` with initial state (see canonical block §4), including `run_mode` from the run-mode step and the "concurrency check" entry in `completed_tasks` with `outcome` `skipped` and `reason` "not reached" (`agents/conductor.md`, step 13a)
+   b. Create `conductor-state.json` with initial state (see canonical block §4), including `run_mode` from the run-mode step
    c. Record the workflow initiator (NC-13): set `verification_status.workflow_initiator` to the plain string `conductor-dev:conduct`. This is written **only here, at init** — it is the provenance the kernel's `post-state-write.sh` cross-checks against `domain`. A state that declares a known non-dev domain (which sheds the dev-domain gates) while a dev initiator authored it is audited as `domain_initiator_mismatch`. Self-declared applicability with no cross-check is an honour system, not an access-control decision. Absence is **not** an error and is never reported — no state file written before this existed carries the field, and retrofitting is out of scope.
    d. Display tier classification results
    e. Begin the tier-appropriate workflow (canonical block §7)
@@ -67,7 +67,7 @@ The same check runs headless for CI or a `claude -p` driver: `python3 scripts/pr
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
 3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
 4. Display current position (phase, step, assigned agent) and the run mode
-5. Verify no steps were skipped (the "concurrency check" entry with the reason "not reached" is a placeholder, not a skipped step)
+5. Verify no steps were skipped
 6. Continue from the current step
 
 ### If `$ARGUMENTS` is "status":
