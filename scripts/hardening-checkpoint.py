@@ -1,79 +1,137 @@
 #!/usr/bin/env python3
-"""hardening-checkpoint.py <repository> <commit message> < list
+"""hardening-checkpoint.py <repository> --before
+       notes which files have uncommitted changes, before the fix agents of an iteration start
+   hardening-checkpoint.py <repository> <commit message> < list
+       commits what these agents changed
 
-Commits what the fix agents of one hardening iteration changed. The list has one line per file:
-  fixed <absolute path>   its agent reported a fix
-  open <absolute path>    its agent failed or reported no fix, so the file should not have changed
-Prints one JSON object:
+The list has one line per file that an agent was given:
+  fixed <absolute path>   the agent reported a fix
+  open <absolute path>    the agent failed or reported no fix
+Only the "fixed" files are committed, never what else is staged. Prints one JSON object:
   status   committed | nothing_to_commit | failed
   files    how many files the list has
   ignored  files that git ignores: they are not committed, and no error
-  failed   [{file, reason}]: changed files that are in no commit
+  failed   [{file, reason}]: files that changed since --before and are in no commit, listed or not
 Exit 1 when `failed` is not empty (the other files are committed all the same): a new scan would then read fixes that
-the commit does not have. Exit 2 when the list or the arguments are wrong.
+the commit does not have. Exit 2 when the arguments, the list or the note of --before are missing or wrong.
 
-Nothing else is committed, also when somebody else has staged it.
+The files that the conductor itself writes while it works do not count. In a repository inside this one (a submodule, for
+example) nothing is looked at: its own settings can name commands that git would run.
 """
+import hashlib
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 
 
-def git(folder, *args):
-    return subprocess.run(["git", "-C", folder, "--literal-pathspecs", *args], capture_output=True, text=True, errors="replace")
+def load(name):
+    """A script of this folder as a module."""
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
+    module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", root, "--literal-pathspecs", *args], capture_output=True, text=True, errors="surrogateescape")
 
 
 def words(answer):
-    return (answer.stderr.strip() or answer.stdout.strip() or f"git ended with {answer.returncode}")[-300:]
+    text = answer.stderr.strip() or answer.stdout.strip() or f"git ended with {answer.returncode}"
+    return text[-300:].encode("utf-8", "replace").decode()
 
 
-def status(folder, path):
-    return git(folder, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all", "--", path)
+def status(root, path, *options):
+    # --ignore-submodules=all: git does not start itself in a submodule
+    return git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=all", *options, "--", path)
+
+
+def content(path):
+    if os.path.islink(path):
+        return os.readlink(path)
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def changes(root, top):
+    """{absolute path: [git's two letters, content]} of the uncommitted changes under root."""
+    answer = status(root, root)
+    if answer.returncode != 0:
+        sys.exit(f"hardening-checkpoint.py: {words(answer)}")
+    entries = [(e[:2], os.path.join(top, e[3:])) for e in answer.stdout.split("\0") if e]
+    return {path: [letters, content(path)] for letters, path in entries}
 
 
 def main():
-    lines = [os.fsdecode(line) for line in sys.stdin.buffer.read().split(b"\n") if line.strip()]
-    entries = [line.partition(" ")[::2] for line in lines]
-    root = sys.argv[1].rstrip("/") if len(sys.argv) == 3 else ""
-    if not os.path.isabs(root) or not all(
-        kind in ("fixed", "open") and path.startswith(root + "/") and ".." not in path.split("/") for kind, path in entries
-    ):
+    root = os.path.realpath(sys.argv[1]) if len(sys.argv) == 3 and os.path.isabs(sys.argv[1]) else ""
+    if not root.strip("/"):
         sys.exit(print(__doc__, file=sys.stderr) or 2)
-    top = git(root, "rev-parse", "--show-toplevel").stdout
-    ignored, failed, ready = [], [], []
+    place = git(root, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+    if place.returncode != 0:
+        sys.exit(f"hardening-checkpoint.py: {words(place)}")
+    top, folder = place.stdout.splitlines()
+    note = os.path.join(folder, "conductor-hardening.json")
+    if sys.argv[2] == "--before":
+        with open(note, "w", encoding="utf-8") as fh:
+            json.dump(changes(root, top), fh)
+        return 0
+
+    given = sys.argv[1].rstrip("/") + "/"
+    entries = [os.fsdecode(line).partition(" ")[::2] for line in sys.stdin.buffer.read().split(b"\n") if line.strip()]
+    if not all(kind in ("fixed", "open") and path.startswith(given) and ".." not in path.split("/") for kind, path in entries):
+        sys.exit(print(__doc__, file=sys.stderr) or 2)
+    try:
+        with open(note, encoding="utf-8") as fh:
+            before = json.load(fh)
+        os.unlink(note)  # it is for this iteration only
+    except (OSError, ValueError):
+        sys.exit(print("hardening-checkpoint.py: run it with --before before the fix agents start", file=sys.stderr) or 2)
+
+    inner, exempt = load("findings-in-repository").inner_repository, load("rc-gate").exempt
+    now = changes(root, top)
+    ignored, failed, ready, listed = [], [], [], set()
     fail = lambda path, reason: failed.append({"file": path, "reason": reason})
     for kind, path in entries:
-        state = status(root, path)
-        if state.returncode == 0 and state.stdout.startswith("!!"):
-            ignored.append(path)
-            continue
-        # git says nothing here about a changed file in a submodule or another repository inside this one.
-        folder = os.path.dirname(path)
-        other = os.path.isdir(folder) and git(folder, "rev-parse", "--show-toplevel").stdout != top
-        if other:
-            state = status(folder, path)
-        if state.returncode != 0:
-            fail(path, words(state))
-        elif not state.stdout:
-            continue  # it did not change
-        elif other:
+        real = os.path.normpath(os.path.join(root, path[len(given):]))
+        listed.add(real)
+        if inner(root, real):
             fail(path, "it belongs to another git repository inside this one")
-        elif os.path.isdir(path) and not os.path.islink(path):
+        elif os.path.isdir(real) and not os.path.islink(real):
             fail(path, "it is a folder")
+        elif status(root, real, "--ignored=matching").stdout.startswith("!!"):
+            ignored.append(path)
+        elif real not in now:
+            shown = git(root, "ls-files", "-v", "--", real).stdout[:1]
+            if (shown.islower() or shown == "S") if shown else os.path.lexists(real):
+                fail(path, "git does not show changes of it: it has the flag assume-unchanged or skip-worktree, or another name in git")
         elif kind == "open":
-            fail(path, "it changed, but no fix was reported for it")
+            if before.get(real) != now[real]:
+                fail(path, "it changed, but no fix was reported for it")
+        elif now[real][0][0] == "D" and not os.path.lexists(real):
+            ready.append((path, real))  # already removed from the index
         else:
-            added = git(root, "add", "--", path)
+            added = git(root, "add", "--", real)
             if added.returncode != 0:
                 fail(path, words(added))
-            elif status(root, path).stdout:  # nothing is left when only line endings differed
-                ready.append(path)
+            elif status(root, real).stdout:  # nothing is left when only line endings differed
+                ready.append((path, real))
+    for path in sorted(set(now) - listed):
+        if before.get(path) != now[path] and not exempt(os.path.relpath(path, root)):
+            fail(path, "it changed while the fix agents worked, and it is not on the list")
     if ready:
-        commit = git(root, "commit", "-m", sys.argv[2], "--", *ready)
-        if commit.returncode != 0:
-            for path in ready:
-                fail(path, words(commit))
+        commit = git(root, "commit", "-m", sys.argv[2], "--", *(real for _, real in ready))
+        for path, real in ready:
+            if commit.returncode != 0:
+                fail(path, f"{words(commit)} (it stays staged)")
+                continue
+            if os.path.lexists(real):  # a hook that formats the file leaves the old text in the index
+                git(root, "add", "--", real)
+            if status(root, real).stdout:
+                fail(path, "it changed after the commit, by a commit hook for example")
     result = "failed" if failed else "committed" if ready else "nothing_to_commit"
     print(json.dumps({"status": result, "files": len(entries), "ignored": ignored, "failed": failed}))
     return 1 if failed else 0

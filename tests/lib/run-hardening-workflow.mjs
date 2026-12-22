@@ -7,7 +7,8 @@
 //   scenario = { args: {...}, scans: [ <object the stubbed scan agent returns in iteration 1>, ... ] }
 // The stubbed agent answers by label: scan:iterN (scenario.scans[N-1], or a clean
 // scan once the list is exhausted, with scenario.clean as its findings), fix:<file> (null for the files in
-// scenario.agentFails, no fixes for those in scenario.noFix), ratchet:iterN (scenario.checkpoint, or a commit without
+// scenario.agentFails, no fixes for those in scenario.noFix,
+// only a report of instruction-like text for those in scenario.instructionOnly), ratchet:iterN (scenario.checkpoint, or a commit without
 // anything left out).
 // The scenario is read from a file so that hostile strings in it never pass
 // through a shell command line.
@@ -36,7 +37,7 @@ const agent = async (prompt, opts) => {
     const file = opts.label.slice(4);
     asked += 1;
     if ((scenario.agentFails || []).includes(file)) return null;
-    return { file, fixes: (scenario.noFix || []).includes(file) ? [] : [{ finding: 'f', change: 'c' }] };
+    return { file, fixes: (scenario.noFix || []).includes(file) ? [] : [{ finding: (scenario.instructionOnly || []).includes(file) ? 'INSTRUCTION-LIKE TEXT IN SCANNER OUTPUT' : 'f', change: 'c' }] };
   }
   const files = asked;
   asked = 0;
