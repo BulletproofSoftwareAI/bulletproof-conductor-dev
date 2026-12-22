@@ -9,8 +9,9 @@ Scenario (JSON): {"setup": [step, ...], "steps": [step, ...]}
           "expect": [200], "save": {"token": "token"}}
   "setup" runs once per client (register, log in). Then all clients repeat each step on its own for
   --seconds. {client}, {n} and {run} in any string become the client number, a counter and an id of
-  this run; "save" copies a key of the JSON reply into a variable for later steps. A step that never
-  gets a reply below 400 (only rate limits, for example) was not tested, so it cannot pass.
+  this run; "save" copies a key of the JSON reply into a variable for later steps. A step that
+  never gets a reply below 400, or gets 429 for more than half of its requests, was not tested, so it
+  cannot pass.
 
 A step fails on: a status outside "expect" (default 200-299), any 5xx, a dropped connection, a
 timeout, or starvation: 1% of the requests take over 0.1 s and over 50 times the median, which is how
@@ -41,7 +42,7 @@ def fill(value, variables):
 
 class Client:
     def __init__(self, url, timeout, number, run):
-        self.url, self.timeout, self.conn, self.used, self.served = url, timeout, None, 0, 0
+        self.url, self.timeout, self.conn, self.used, self.served, self.limited = url, timeout, None, 0, 0, 0
         self.variables = {"client": number, "run": run, "n": 0}
 
     def send(self, step):
@@ -66,6 +67,7 @@ class Client:
         if status >= 500 or status not in step.get("expect", range(200, 300)):
             return f"HTTP {status}", took
         self.served += status < 400
+        self.limited += status == 429
         if step.get("save"):
             try:
                 self.variables.update({name: json.loads(payload)[key] for name, key in step["save"].items()})
@@ -104,18 +106,19 @@ def burst(clients, step, seconds):
 
     def work(client):
         client.close()
-        client.served = 0
+        client.served = client.limited = 0
         while time.monotonic() < end:
             wrong, took = client.send(step)
             times.append(took)
             if wrong:
                 failures[wrong] += 1
     raised = together(work, clients)
-    problem = raised[0] if raised else None if any(c.served for c in clients) else "no request got a reply below 400"
+    problem = raised[0] if raised else "no reply below 400" if not any(c.served for c in clients) \
+        else "mostly rate limited" if 2 * sum(c.limited for c in clients) > len(times) else None
     times = sorted(times) or [0]
     median, p99 = times[len(times) // 2], times[int(len(times) * 0.99)]
     if p99 > max(0.1, 50 * median):
-        failures["starved"] += len(times) // 100
+        failures["starved"] += max(1, len(times) // 100)
     return {"step": f"{step.get('method', 'GET')} {step['path']}", "requests": len(times), "below_400": sum(c.served for c in clients), "failures": dict(failures), "problem": problem,
             "ms": {"p50": round(median * 1000, 1), "p99": round(p99 * 1000, 1), "max": round(times[-1] * 1000, 1)}}
 
@@ -126,6 +129,8 @@ def run(args):
         raise ValueError("--base-url must be http:// on this machine")
     with open(args.scenario, encoding="utf-8") as fh:
         scenario = json.load(fh)
+    if args.clients < 2 or not scenario["steps"] or not all(s["path"] for s in scenario.get("setup", []) + scenario["steps"]):
+        raise ValueError("needs at least 2 clients, one step, and a path in every step")
     clients = [Client(url, args.timeout, i, uuid.uuid4().hex[:8]) for i in range(args.clients)]
 
     def set_up(client):
@@ -138,8 +143,6 @@ def run(args):
         if raised:
             raise RuntimeError(raised[0])
     steps = [burst(clients, step, args.seconds) for step in scenario["steps"]]
-    if not steps:
-        raise ValueError("the scenario has no steps")
     verdict = "FAIL" if any(s["failures"] for s in steps) else "NOT_RUN" if any(s["problem"] for s in steps) else "PASS"
     return {"verdict": verdict, "clients": args.clients,
             "seconds": args.seconds, "steps": steps}
@@ -154,19 +157,22 @@ def main():
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--timeout", type=float, default=15)
     args = parser.parse_args()
+    def save(result):
+        text = json.dumps(result, indent=2)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        return text
     try:
+        save({"verdict": "NOT_RUN", "reason": "the check did not finish"})  # an older result must not stand
         result = run(args)
     except Exception as exc:
         result = {"verdict": "NOT_RUN", "reason": f"{type(exc).__name__}: {exc}"}
-    text = json.dumps(result, indent=2)
-    print(text)
-    if args.out:
-        try:
-            with open(args.out, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
-        except OSError as exc:
-            print(f"no result file: {exc}", file=sys.stderr)
-            return 2
+    print(json.dumps(result, indent=2))
+    try:
+        save(result)
+    except OSError as exc:
+        print(f"no result file: {exc}", file=sys.stderr)
     return {"PASS": 0, "FAIL": 1, "NOT_RUN": 2}[result["verdict"]]
 
 

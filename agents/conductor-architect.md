@@ -840,7 +840,7 @@ Before saving ANY specification, you MUST complete this checklist:
 
 ### Size Limit
 
-Each spec file must use **≤50% of context window** (~100K tokens max). Split large features into multiple specs.
+Each spec file must use **≤50% of context window** (~75K tokens max). Split large features into multiple specs.
 
 ---
 

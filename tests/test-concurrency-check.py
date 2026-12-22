@@ -31,11 +31,11 @@ class App(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         with App.lock:
             App.active += 1
             crowd = App.active
-        status = 429 if self.path == "/limited" else 200 if self.path == "/login" or self.headers.get("Authorization") == "Bearer t1" else 401
+        status = (200 if b"c0-" in sent else 429) if self.path == "/limited" else 200 if self.path == "/login" or self.headers.get("Authorization") == "Bearer t1" else 401
         if status == 200 and self.path == "/items":
             if App.fault == "errors" and crowd > 5:
                 status = 500
@@ -90,15 +90,17 @@ for fault, sign in (("errors", "HTTP 500"), ("dropped", "RemoteDisconnected"), (
     check(code == 1 and sign in text, f"found: {fault}", text)
 code, text = run({"steps": [WRITE]})
 check(code == 1 and "HTTP 401" in text, "a service that rejects every client does not pass", text)
-for name, scenario, url in (("setup fails", {"setup": [WRITE], "steps": [WRITE]}, None), ("no steps", {"steps": []}, None),
+for name, scenario, url in (("setup fails", {"setup": [WRITE], "steps": [WRITE]}, None), ("no steps", {"steps": []}, None), ("a step without a path", {"steps": [WRITE, {}]}, None),
                             ("nothing listens", GOOD, "http://127.0.0.1:9"), ("another host", GOOD, "http://example.com")):
+    with open(OUT, "w", encoding="utf-8") as fh:
+        fh.write('{"verdict": "PASS"}')
     code, text = run(scenario, url) if url else run(scenario)
-    with open(OUT, encoding="utf-8") if os.path.exists(OUT) else open(os.devnull, encoding="utf-8") as fh:
+    with open(OUT, encoding="utf-8") as fh:
         check(code == 2 and '"NOT_RUN"' in fh.read(), f"not run, never a pass, and the old result is replaced: {name}", text)
 
 
 code, text = run({"steps": [{**LOGIN, "path": "/limited", "expect": [200, 429], "save": {}}]})
-check(code == 2 and "no request got a reply below 400" in text, "a step that only meets the rate limit is not a pass", text)
+check(code == 2 and "mostly rate limited" in text, "a step where one client is served and the others meet the rate limit is not a pass", text)
 code, text = run({"setup": [LOGIN], "steps": [WRITE, {**LOGIN, "headers": {"X": "a\nb"}}]}, fault="errors")
 check(code == 1 and "HTTP 500" in text and "ValueError" in text, "a later problem does not hide a failure that was found", text)
 code, text = run({"steps": [{**LOGIN, "save": {"x": "absent"}}]})
@@ -119,7 +121,7 @@ def prose(path):
 conductor = prose("agents/conductor.md")
 for words in ("One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target",
               "or when you are not sure", "One of the two always runs", "Exit 2 means it did not run, which is not a pass", "launch `conductor-performance` instead",
-              "one dispatch per TODO spec, two at most",
+              "one dispatch per TODO spec.",
               "`skipped` when it did not run for any reason", "the answer is `not run`: add the entry with `outcome` `skipped`"):
     check(words in conductor, f"conductor.md: {words}")
 check("When it names a handoff file, write that file before you finish" in prose("agents/conductor-builder.md"), "conductor-builder.md: the handoff file")

@@ -74,7 +74,7 @@ Every `/conduct new` and `/conduct resume` decides the run mode before any other
 
 Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in an unattended workflow.
 
-**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, `run_mode.stopped` when set, and the `Concurrency check:` line with its `completed_tasks` entry (Phase 7, step 3), also when the run ends early. This sign-off comes after the work; it is the only human step the run expects.
+**Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, `run_mode.stopped` when set, and the `Concurrency check:` line with its `completed_tasks` entry, or that of the performance phase that replaced it (Phase 7, step 3), also when the run ends early. This sign-off comes after the work; it is the only human step the run expects.
 
 ---
 
@@ -727,7 +727,7 @@ Before ending ANY conductor session:
 **CRITICAL RULES: NO STUBS, NO PLACEHOLDERS, NO SHELLS, WORKING CODE ONLY**
 
 10a. **Implementation Planning** - Launch `conductor-builder` in plan-only mode (STANDARD/MAJOR)
-11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec, two at most. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
+11. **Code Generation** - Launch `conductor-builder` (implement-only or plan-and-implement), one dispatch per TODO spec. When the work takes more than one builder, name in each prompt the specs and a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads
 12. **Integration Verification** - Verify each integration actually connects
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
@@ -741,7 +741,7 @@ Before ending ANY conductor session:
 **Performance, sized to the requirements (step 13a).** One rule: launch `conductor-performance` when a requirement in the tracker or the PRD states a performance target (a number for load, latency, throughput, concurrency, page speed or size), when the operator asks for it, or when you are not sure. Otherwise run one short concurrency check yourself. One of the two always runs. Only the short check has an exception, software that serves no concurrent callers (a library, a single-user command): then record that reason.
 
 1. Write `docs/performance/concurrency-scenario.json` (format: the header of `scripts/concurrency-check.py`) with every endpoint that writes or authenticates, and the reads on the same data.
-2. Start the release candidate with empty test data and run, in the foreground with a `timeout` of 600000: `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json`. It takes 20 seconds per endpoint: with more than 20 endpoints, use several scenario files and result files, one call each. The check has passed only when every one passed.
+2. Start the release candidate with empty test data and run, in the foreground with a `timeout` of 600000: `python3 <conductor-dev>/scripts/concurrency-check.py --base-url http://127.0.0.1:<port> --scenario docs/performance/concurrency-scenario.json --out docs/performance/concurrency-check.json`. It takes 20 seconds per endpoint: with more than 15 endpoints, use several scenario files and result files, one call each. The check has passed only when every one passed.
 3. Exit 1 is a HIGH finding for the builder; run the same check again after the fix. Exit 2 means it did not run, which is not a pass: correct the scenario and run it once more. If the script cannot test this software (HTTPS only, form login), launch `conductor-performance` instead. A 429 from a limit that the requirements ask for is no finding: add it to `expect` and raise the limit through test configuration, never in the product.
 4. Record it in `completed_tasks`: `name` "concurrency check", `outcome` `success`, `failed`, or `skipped` when it did not run for any reason, `deliverables` the result file. The check is short: do not call the software load-tested.
 

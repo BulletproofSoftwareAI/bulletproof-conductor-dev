@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-21T00:00:00Z
   Kernel version: 0.2.16
-  sync_hash:     5d1778ff690a6b9dbf94539fd5b06d2ee1ecd4683958f86b49b48cac9a05c535
+  sync_hash:     6f0f32eae4eb8422865ccb5ce3d3da1d0cf50efd90ae30bc5984b2063b4dbf05
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="5d1778ff690a6b9dbf94539fd5b06d2ee1ecd4683958f86b49b48cac9a05c535" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="6f0f32eae4eb8422865ccb5ce3d3da1d0cf50efd90ae30bc5984b2063b4dbf05" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -588,7 +588,7 @@ A turn that only sleeps and looks re-sends the whole conversation and does no wo
 
 - **Headless (`claude -p`):** dispatch every agent in the foreground (`run_in_background: false`), independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
-- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background with its output in a file and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>`.
+- **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. For a command that needs more than 10 minutes, start it in the background as `(<command>; echo "exit $?") > <log> 2>&1 &` and wait in one call, repeated if needed: `while kill -0 <pid> 2>/dev/null; do sleep 5; done; tail -5 <log>`. The last line is its exit status; without that line it did not finish.
 - Wait for a starting service in ONE command: `curl -sf --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
 
 ---
@@ -635,10 +635,10 @@ The base state schema is `schemas/workflow-state.schema.json` (kernel v3.0). Dom
 The `conductor-kernel:context-management` skill is the canonical reference for context-budget rules. Key invariants:
 
 - Maximum 3 specs per planning session.
-- **Absolute cap: about 150,000 tokens for every agent, the orchestrator included**, whatever the model's window. Each kernel and domain agent sets `autoCompactWindow: 150000` in its frontmatter, so Claude Code compacts it before the cap. The orchestrator is the session itself and has no frontmatter: start it with `claude --autocompact 150k`. The cap never drops a check: an open check stays open in the state.
+- **Cap: about 150,000 tokens for every agent, the orchestrator included when it was started with the cap**, whatever the model's window. Each kernel and domain agent sets `autoCompactWindow: 150000` in its frontmatter, so Claude Code compacts it before the cap. The orchestrator is the session itself and has no frontmatter: start it with `claude --autocompact 150k`. The cap never drops a check: an open check stays open in the state.
 - State lives on disk, not in the conversation: after a compaction, or in a new session, re-read the state file and the latest handoff, not the old transcript.
 - Below the cap, the 60% rule applies to the effective window: stop absorbing new context at 60% of it and start shedding via handoff documents.
-- Small chunks: one implementer dispatch covers one TODO spec, two at most, and ends with a handoff file that the next one reads.
+- Small chunks: one implementer dispatch covers one TODO spec and ends with a handoff file that the next one reads.
 - Generate handoff documents at phase boundaries.
 - Spawn subagents with fresh context for each TODO spec.
 
@@ -846,7 +846,7 @@ for i in $(seq 1 45); do
   case "$STATUS" in completed|failed|cancelled) break ;; *) sleep 10 ;; esac
 done
 echo "scan status: ${STATUS:-no answer}"
-bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.status, .data.score, .data.findingsCount'
+[ "$STATUS" = completed ] && bash "$CH" GET "/api/v1/scans/$SCAN_ID" | jq '.data.score, .data.findingsCount'
 ```
 
 3. **Check score**: If score = 1000 and total open findings = 0 → exit loop, proceed to adversarial review.
