@@ -324,7 +324,7 @@ Before implementing, verify the spec is complete:
 - Spec references all required pages
 - No placeholder content (Lorem ipsum, TBD, "coming soon")
 - Links have defined destinations
-- BRD-tracker shows requirement as "spec_created"
+- BRD-tracker shows requirement as "spec_created", or your dispatch continues it from a handoff file or review findings
 
 **REFUSE TO IMPLEMENT if spec is incomplete.** Report back that architect must complete specs first.
 
