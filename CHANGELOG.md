@@ -10,7 +10,9 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
   the gate's own pytest run writes there. `rc-manifest.json` also lists these files, the recorded runs in `.conductor/runs/` and a copy
   of the run's state with this release's outcome. Recorded runs no longer make the working tree count as changed.
 - **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
-  the operator dropped. Without `.conductor/runs/design-summary.json` nothing changes.
+  the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the commit holds
+  `.conductor/design.json` and the run is one the design gate judges. In every other run the result and the tag message say
+  `design: no record`.
 
 ### Fixed
 

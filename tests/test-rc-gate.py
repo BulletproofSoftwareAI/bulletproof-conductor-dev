@@ -1042,6 +1042,42 @@ def main() -> int:
         summary(p)
         (p / ".conductor/runs/design-red.json.tampered-1766390000").write_text("{}")
         expect_refused(env, "a record the kernel set aside as written by hand", p, "clean_tree", "design-red.json.tampered-1766390000")
+        # No record of what the design gate judged: refused when the tagged commit has a design and the run is one the
+        # design gate judges, else noted in the result and in the tag message.
+        design = {".conductor/design.json": '{"rules": []}\n'}
+        p = make_project(env, "designdeleted", extra=design)
+        expect_refused(env, "a run with a design and no summary of it", p, "design", "gate --gate pre_release")
+        p = make_project(env, "designstale", extra=design)
+        summary(p, workflow="an-earlier-run")
+        expect_refused(env, "a run with a design and only an earlier run's summary", p, "design", "gate --gate pre_release")
+        p = make_project(env, "designhidden", extra=design)
+        (p / ".conductor/design.json").unlink()
+        rc, res = gate(env, p)
+        rec("a design deleted from the working tree only does not switch the check off",
+            rc == 1 and "design" in [m["item"] for m in res["missing"]], f"rc={rc} missing={res.get('missing')}")
+        ours = {"workflow": "2026-12-11T00:00:00Z", "status": "older"}
+        for name, more, state, status in (
+                ("nodesign", {}, {}, None), ("designminor", design, {"tier": "MINOR"}, None),
+                ("designgov", design, {"tier": None, "governance": {"conductor_tier": "TRIVIAL"}}, None),
+                ("designsoc", design, {"domain": " SOC "}, None), ("designolder", design, {}, ours)):
+            p = make_project(env, name, extra=more, state=state)
+            if status:
+                (p / ".conductor/runs").mkdir(parents=True)
+                (p / ".conductor/runs/.gitignore").write_text("*\n")
+                (p / ".conductor/runs/design-status.json").write_text(json.dumps({"workflows": {"x#1": status}}))
+            rc, res = gate(env, p)
+            msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
+            rec(f"no design record where none is due is noted, not refused ({name})",
+                rc == 0 and any(n.startswith("design: no record") for n in res["notes"]) and "\ndesign: no record\n" in msg,
+                f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} msg={msg!r}")
+        for name, status in (("designother", {**ours, "workflow": "another"}), ("designapplies", {**ours, "status": "applies"})):
+            p = make_project(env, name, extra=design)
+            (p / ".conductor/runs").mkdir(parents=True)
+            (p / ".conductor/runs/.gitignore").write_text("*\n")
+            (p / ".conductor/runs/design-status.json").write_text(json.dumps({"workflows": {"x#1": status}}))
+            rc, res = gate(env, p)
+            rec(f"a status that does not say 'older' for this run excuses nothing ({name})",
+                rc == 1 and [m["item"] for m in res["missing"]] == ["design"], f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "designgone")
         summary(p, files=[{"path": "../outside.json", "sha256": "0" * 64, "bytes": 1}])
         expect_refused(env, "a judged file that is not in the project", p, "design", "../outside.json")

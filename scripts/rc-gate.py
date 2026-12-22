@@ -533,6 +533,7 @@ def rel(root: Path, path: Path) -> str:
 
 
 # What conductor-kernel's record-run.py keeps in .conductor/runs/ (its .gitignore hides the folder from git).
+NON_DEV_DOMAINS = ("soc", "clue", "clue-soc")  # conductor-kernel's gate-contract.json, known_non_dev_domains
 RECORDED_RUNS = re.compile(r"^\.conductor/runs/(?:\.gitignore|design\.lock|[a-z][a-z0-9_-]{0,31}\.(?:json|out)|design-[0-9a-f]{16}\.out)$")
 
 
@@ -2344,21 +2345,44 @@ class Gate:
             return None
         return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
 
+    def no_design_record(self, run_ids: list[str], again: str) -> None:
+        """This run has no record of what the design gate judged. Refused when it must have one: the tagged commit holds
+        .conductor/design.json, and the kernel's design gate judges runs of this tier and domain. A run that was already
+        past the design when the kernel got that gate ("older") has none. Otherwise only noted."""
+        state = self.state or {}
+        governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
+        tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+        domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
+        status = self.root / ".conductor" / "runs" / "design-status.json"
+        seen = read_json(status) if inside(self.root, status) and status.is_file() else None
+        flows = seen.get("workflows") if isinstance(seen, dict) else None
+        older = any(isinstance(w, dict) and w.get("workflow") in run_ids and w.get("status") == "older"
+                    for w in (flows.values() if isinstance(flows, dict) else ()))
+        if (git_out(self.root, "cat-file", "-e", f"{self.commit}:.conductor/design.json") is not None
+                and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS and not older):
+            self.miss("design", f"no record of what the design gate judged in this run, although the commit holds "
+                                f".conductor/design.json; {again}")
+        else:
+            self.notes.append("design: no record of what a design gate judged in this run")
+        self.checks["design"] = {"record": False}
+
     def check_design(self) -> None:
         """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
         it judged must be the ones here now."""
         path = self.root / ".conductor" / "runs" / "design-summary.json"
-        if not os.path.lexists(path):
-            return
         again = "run `record-run.py gate --gate pre_release`, which judges the design again and renews the summary"
+        keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+        run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
+        if not os.path.lexists(path):
+            self.no_design_record(run_ids, again)
+            return
         data = read_json(path) if inside(self.root, path) and path.is_file() else None
         if not isinstance(data, dict) or not isinstance(data.get("files"), list):
             self.miss("design", f"{rel(self.root, path)} cannot be read; {again}")
             return
-        keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
-        run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
         if data.get("workflow") not in run_ids:
             self.notes.append(f"{rel(self.root, path)} is of an earlier workflow; not used")
+            self.no_design_record(run_ids, again)
             return
         changed = []
         for f in data["files"]:
@@ -3789,6 +3813,8 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
                  f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
     for e in (gate.checks.get("exceptions") or {}).get("applied") or []:
         lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
+    if (gate.checks.get("design") or {}).get("record") is False:
+        lines.append("design: no record")
     for d in (gate.checks.get("design") or {}).get("dropped_by_operator") or []:
         lines.append(f"dropped by the operator: {d['finding']} \"{d['words']}\" {d['at']}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
