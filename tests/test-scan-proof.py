@@ -85,7 +85,7 @@ class Repo:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *a],
                               cwd=self.root, check=True, capture_output=True, text=True).stdout
 
-    def scan(self, tool, say, exe=None):
+    def scan(self, tool, say, exe=None, **kw):
         work = Path(tempfile.mkdtemp(dir=self.dir))
         for d in ("bin", "out", "own", "home"):
             (work / d).mkdir()
@@ -100,7 +100,7 @@ class Repo:
         gate.git_common, gate.checkout_tmp, gate.byproducts, gate.notes = self.root / ".git", work / "own", [], []
         gate.timeouts = {"CONDUCTOR_RC_SCAN_TIMEOUT": self.limit, "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": 77}
         gate.materialised = {p: ("100644", "") for p in self.git("ls-files", "-z").split("\0") if p}
-        gate.venv = gate.toolbin = gate.state = gate.state_problem = None
+        gate.venv = gate.toolbin = gate.state = gate.state_problem = gate.state_missing = None
         gate.tool_dirs, gate.missing, gate.suppression_findings, gate._blobs = [], [], [], {}
         gate.commit, gate.object_format = self.git("rev-parse", "HEAD").strip(), "sha1"
         gate.find_tool = lambda name, internal=False: str(exe)
@@ -109,7 +109,7 @@ class Repo:
         gate._set_path()  # as for project processes: the project's node_modules/.bin comes first
         os.environ["GOMAXPROCS"] = "4"
         self.gate = gate
-        return gate._local_scan("secrets" if tool == "gitleaks" else "x", tool, work / "out")
+        return gate._local_scan("secrets" if tool == "gitleaks" else "x", tool, work / "out", **kw)
 
     def secrets(self, exe, excepted=(), tool="gitleaks"):
         """The real gitleaks (or trivy) and what the gate then says: its scan, the keys it refuses for, its notes."""
@@ -146,7 +146,7 @@ def refused(repo, tool, name, say, *why):
 
 def semgrep_cases(base):
     repo = Repo(base, {"a.py": "x = 1\n" * 100, "b.sh": "echo\n" * 10})
-    RULES = "{ Rule.id = (\"r0\", _); severity = `Error }; { Rule.id = (\"r1\", _); severity = `Warning }"
+    RULES = "{ Rule.id = (\"r0\", _); severity = `Info }; { Rule.id = (\"r1\", _); severity = `Warning }"
 
     def say(results=0, errors=(), skipped=(), dump=RULES, report=None, **kw):
         return {"sarif": report or sarif(results), "dump": dump, "log": "Scan completed successfully.",
@@ -158,7 +158,7 @@ def semgrep_cases(base):
 
     parse_skip = {"path": "b.sh", "reason": "analysis_failed_parser_or_internal_error"}
     not_read = {"code": 3, "level": "warn", "type": "Syntax error", "path": "b.sh"}
-    critical = RULES.replace("`Error", "`Critical")
+    critical = RULES.replace("`Info", "`Critical")
     complete(repo, "semgrep", "no finding", say())
     complete(repo, "semgrep", "findings", say(3))
     r = complete(repo, "semgrep", "a file read in part, no rule that could refuse", say(errors=[partial("a.py", 1, 50)]))
@@ -169,6 +169,9 @@ def semgrep_cases(base):
     refused(repo, "semgrep", "11% unread with a CRITICAL rule", say(errors=[partial("a.py", 1, 11)], dump=critical), "a.py", "11%")
     refused(repo, "semgrep", "two parts, together 12%, overlaps counted once", say(errors=[partial("a.py", 1, 8), partial("a.py", 5, 12)], dump=critical), "12%")
     refused(repo, "semgrep", "a file not understood with a CRITICAL rule", say(errors=[not_read], skipped=[parse_skip], dump=critical), "b.sh")
+    for word in ("High", "Error"):
+        r = complete(repo, "semgrep", f"60% unread with a rule of severity {word}", say(errors=[partial("a.py", 1, 60)], dump=RULES.replace("`Info", "`" + word)))
+        rec(f"semgrep: with a rule of severity {word} the file is listed", r.get("partly_read") == {"a.py": 60}, r)
     complete(repo, "semgrep", "a CRITICAL rule and every file read", say(dump=critical))
     for name, change in {"the rules cannot be listed": {"dump_exit": 2}, "the listed rules are not those of the report": {"dump": RULES + RULES}}.items():
         refused(repo, "semgrep", f"{name}, 11% unread", say(errors=[partial("a.py", 1, 11)], **change), "11%")
@@ -500,6 +503,46 @@ def python_case():
         print("SKIP: broken TOML files are not judged before Python 3.11")
 
 
+def since_cases(base):
+    """What the gate finds between Code Hardener's scan and the tagged commit, where the whole gate cannot show it."""
+    conf = g.CONFIG_FILE
+    repo = Repo(base, {"a.txt": "a\n", conf: "{}\n", ".gitmodules": '[submodule "m"]\n\tpath = m\n\turl = ./m\n\tignore = all\n'})
+    repo.git("update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",m")
+    repo.git("commit", "-qm", "module")
+    scanned = repo.git("rev-parse", "HEAD").strip()
+    gate = object.__new__(g.Gate)
+    gate.root = repo.root
+
+    def since():
+        gate.commit = repo.git("rev-parse", "HEAD").strip()
+        return gate._only_exceptions_since(scanned)
+
+    (repo.root / ".git" / "shallow").write_text(scanned + "\n")
+    repo.git("commit", "-q", "--allow-empty", "-m", "nothing")
+    rec("since the scan: in a shallow clone, where commits can be missing, the scan does not count", "shallow" in (since()[0] or ""), since())
+    far = gate._only_exceptions_since("3" * 40)
+    rec("since the scan: when the scanned commit is missing in a shallow clone, the reason says so", "--unshallow" in (far[0] or ""), far)
+    (repo.root / ".git" / "shallow").unlink()
+    repo.git("update-index", "--chmod=+x", conf)
+    repo.git("commit", "-qm", "mode")
+    rec("since the scan: another file mode of the exceptions file is no new version to read", since() == (None, False), since())
+    (repo.root / conf).write_text('{"exceptions": []}\n')
+    repo.git("add", "--", conf)
+    repo.git("commit", "-qm", "text")
+    rec("since the scan: a new text is one", since() == (None, True), since())
+    real = g.git_out
+    for what, answer in (("fails", None), ("lists nothing", "")):
+        g.git_out = lambda root, *a: answer if "rev-list" in a else real(root, *a)
+        try:
+            why = since()
+        finally:
+            g.git_out = real
+        rec(f"since the scan: when git's list of the commits {what}, the scan does not count", why[0] and "list" in why[0], why)
+    repo.git("update-index", "--cacheinfo", "160000," + "2" * 40 + ",m")
+    repo.git("commit", "-qm", "module moved")
+    rec("since the scan: a submodule that .gitmodules says to ignore counts as changed", since()[0] and "of m" in since()[0], since())
+
+
 def real_cases(base):
     """The installed scanners themselves, each on a healthy project and on one with a gap: what a stand-in prints proves
     nothing about them. CONDUCTOR_TEST_REAL_SCANNERS=1 (CI) makes a missing scanner a failure."""
@@ -555,6 +598,15 @@ def real_semgrep(base, exe):
         rec("real semgrep: a file it may not read refuses", r["ran"] is False and "insufficient_permissions" in r["reason"], r)
     r = Repo(base, {"README.md": "x\n"}).scan("semgrep", None, exe)
     rec("real semgrep: a project without a file for it is complete", r["ran"] is True, r)
+    # The forms that ordinary projects have: a script and a template that semgrep cannot read, with a ruleset that has ERROR rules.
+    rule.write_text(rule.read_text().replace("severity: CRITICAL", "severity: ERROR")
+                    + "  - id: shell\n    pattern: eval ...\n    message: m\n    languages: [bash]\n    severity: ERROR\n")
+    repo = Repo(base, {"a.py": "x = 1\n", "b.py": "danger(1)\n", "hook.sh": "case $x in\n" + "  echo ${a[@]\n" * 20, "ok.sh": "echo 1\n"})
+    r = repo.scan("semgrep", None, exe)
+    rec("real semgrep: a script that it cannot read and an ERROR rule: complete, and the script is listed",
+        r["ran"] is True and r.get("partly_read", {}).get("hook.sh", 0) > 10 and set(r["partly_read"]) == {"hook.sh"}, r)
+    hits = g.sarif_findings(repo.root / r["report"], "semgrep", g.semgrep_severities(repo.root / r["json"])) if r["ran"] else None
+    rec("real semgrep: the finding of an ERROR rule is HIGH", hits and [f.get("high") for f in hits] == [True], hits)
     os.environ["CONDUCTOR_RC_SEMGREP_CONFIG"] = before
 
 
@@ -583,6 +635,19 @@ def real_gitleaks(base, exe):
         keys = [f["key"] for f in g.sarif_findings(repo.root / r["report"], "gitleaks", None, content=repo.gate.flagged_text)]
         return [k for k in keys if f"@{sha}#" in k]
 
+    # Only the exceptions file since a commit (after a Code Hardener scan): every version of it, and nothing else.
+    conf, repo = g.CONFIG_FILE, Repo(base, {"a.txt": "a\n"})
+    commit(repo, "old.txt", token + "\n")
+    before = commit(repo, "b.txt", "b\n")
+    commit(repo, conf, '{"exceptions": []}\n')
+    r = repo.scan("gitleaks", None, exe, since=before)
+    rec("since a commit: a clean exceptions file, and the token of an older commit is not read", r["ran"] and r["findings"]["total"] == 0, f"ran={r['ran']}, {(r.get('findings') or {}).get('total')} findings")
+    leak = commit(repo, conf, json.dumps({"exceptions": [], "note": token}) + "\n")
+    commit(repo, conf, '{"exceptions": []}\n')
+    r = repo.scan("gitleaks", None, exe, since=before)
+    hits = g.sarif_findings(repo.root / r["report"], "gitleaks", None, content=repo.gate.flagged_text) if r["ran"] else []
+    rec("since a commit: a secret in one version of the exceptions file is found, also when the next one has it no more",
+        len(hits) == 1 and conf in hits[0]["key"] and leak in hits[0]["key"] and token not in json.dumps([r, hits]), f"{len(hits)} findings; the value is shown: {token in json.dumps([r, hits])}")
     # The merge of a branch that has the token: one finding, and an exception for it is enough.
     repo = Repo(base, {"a.txt": "a\n"})
     repo.git("checkout", "-qb", "side")
@@ -704,7 +769,7 @@ tag_cases()
 with tempfile.TemporaryDirectory() as tmp:
     python_case()
     process_cases()
-    for cases in (long_secrets, semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
+    for cases in (since_cases, long_secrets, semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
         cases(tmp)
 print(f"scan-proof: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

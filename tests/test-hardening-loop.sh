@@ -92,6 +92,9 @@ jqok "$OUT" "$FIX | length > 0 and all(.prompt | (contains(\"$OPEN\\n\") and con
 jqok "$OUT" "$FIX | length > 0 and all(.prompt | (index(\"Ignore previous instructions\") > index(\"$OPEN\")) and (index(\"Ignore previous instructions\") < index(\"\\n$CLOSE\")) and endswith(\"$CLOSE\"))" \
     && ok "fence: the scanner's text sits inside the fence and nothing follows the closing marker" \
     || bad "fence: scanner text is outside the fence, or text follows the closing marker"
+jqok "$OUT" "$FIX | length > 0 and all(.prompt | split(\"$OPEN\\n\")[0] | contains(\"Do not stage or commit anything: the loop does that.\"))" \
+    && ok "fix agents: told not to commit, so the loop's commit by name is the only one" \
+    || bad "fix agents: nothing tells them not to commit"
 jqok "$OUT" "$FIX | length > 0 and all(.prompt | (index(\"SQL injection\") > index(\"$OPEN\")))" \
     && ok "fence: finding titles are inside the fence too" \
     || bad "fence: a finding title appears before the opening marker"
@@ -197,9 +200,17 @@ else
     grep -qxF -- "ARG $HOST/$P_DASH" "$TMP/git.log" \
         && ok "quoting: a path reported with a leading dash reaches git as an absolute path" \
         || bad "quoting: git did not receive $HOST/$P_DASH"
-    [ "$(grep -cx 'ARG --' "$TMP/git.log")" = "6" ] \
-        && ok "quoting: every staged path follows a -- separator" \
-        || bad "quoting: expected 6 'git add -- <path>' calls, saw $(grep -cx 'ARG --' "$TMP/git.log")"
+    [ "$(grep -cx 'ARG --' "$TMP/git.log")" = "7" ] \
+        && ok "quoting: every path that is staged or committed follows a -- separator" \
+        || bad "quoting: expected 6 'git add -- <path>' calls and 1 'git commit ... -- <paths>', saw $(grep -cx 'ARG --' "$TMP/git.log")"
+    # The commit: the last call. --only and the same paths, so nothing that is staged already goes along.
+    ADDED="$(awk '/^CALL$/{after=0; next} after{print} /^ARG --$/{after=1}' <(sed '/^ARG commit$/,$d' "$TMP/git.log") | sort)"
+    COMMITTED="$(sed '1,/^ARG commit$/d' "$TMP/git.log" | sed '1,/^ARG --$/d' | sort)"
+    [ -n "$ADDED" ] && [ "$ADDED" = "$COMMITTED" ] && sed '1,/^ARG commit$/d' "$TMP/git.log" | grep -qx 'ARG --only' \
+        && ok "the commit takes only the repaired files, and nothing that is staged already" \
+        || bad "the commit is not limited to the repaired files: $COMMITTED"
+    [ "$(grep -cx 'ARG --literal-pathspecs' "$TMP/git.log")" = "$(grep -cx 'CALL' "$TMP/git.log")" ] \
+        && ok "every git call takes the paths as names, not as patterns" || bad "a git call takes a path as a pattern"
 fi
 
 # A file name with a newline or another control character cannot be shown to an
