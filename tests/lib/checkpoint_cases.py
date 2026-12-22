@@ -693,10 +693,16 @@ def stored_in_git():
     for name in odd:
         write(r.path(name), f"mine: {name}\r\n".encode("utf-8", "surrogateescape") + b"\x00 no end", 0o700 if name.startswith("deep") else None)
     write(r.path("private.txt"), "made up\n", 0o600)
+    # Made-up text, readable for others (644) and for the group (640) as an operator's files usually are: only these show that the
+    # command gives back permissions beyond the owner's.
+    for name, mask in (("usual.py", 0o022), ("group.py", 0o027)):
+        os.umask(mask)
+        write(r.path(name), "made up\n")
+        os.umask(0o077)
     os.symlink("no such 'target' $x", r.path("a link"))
     r.note()
     r.hook("pre-commit", "mkdir .git/moved; mv ./*.py ./*.txt deep 'a link' .git/moved/; git checkout -q -- clean.py; exit 1")
-    r.open_all = odd + ["private.txt", "a link"]
+    r.open_all = odd + ["private.txt", "usual.py", "group.py", "a link"]
     r.run("dir/b.py")
     said = {**r.reasons, **r.notes}
     bad = [name for name in r.open_all if not r.back(name, said.get(name, ""))]
