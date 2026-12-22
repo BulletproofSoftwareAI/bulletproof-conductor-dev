@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **A Code Hardener scan without a result is reported as no result.** `workflows/hardening-loop.js` asks for the scan's status and converges only on a completed scan with a valid score. Otherwise it returns the new `noResult` (`{ iteration, reason }`) with `converged: false` and `finalScore: null`. The hardening loop in `commands/conduct.md` checks the status before the score.
+
 ## 1.4.0 — 2026-12-21
 
 Requires conductor-kernel 0.2.16 or a later 0.2.x (`^0.2.16`).

@@ -56,7 +56,7 @@ scenario() {
     jq -n --arg host "$HOST" --arg nonce "$nonce" --arg echo "$NONCE" "
         { args: ({ projectName: \"p\", projectPath: \"/host-code/repo\", hostPath: \$host }
                  + (if \$nonce == \"\" then {} else { nonce: \$nonce } end)),
-          scans: [ { scanId: \"scan-1\", score: 700, findings: ($findings) } ] }" > "$TMP/$name.json"
+          scans: [ { scanId: \"scan-1\", status: \"completed\", score: 700, findings: ($findings) } ] }" > "$TMP/$name.json"
     OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/$name.json")"
 }
 # Every assertion also requires a clean run with a result, so a script that
@@ -217,6 +217,29 @@ jqok "$OUT" '[.calls[] | select((.label | startswith("fix:")) or (.label | start
 jqok "$OUT" '.result.droppedUnsafe | length == 1' \
     && ok "control characters: the withheld file is reported in result.droppedUnsafe" \
     || bad "control characters: not reported: $(printf '%s' "$OUT" | jq -c '.result.droppedUnsafe')"
+
+# ---------------------------------------------------------------- D. a scan without a result
+raw() {  # raw <scans array as JSON>
+    jq -n --arg host "$HOST" --arg nonce "$NONCE" --argjson scans "$1" \
+        '{ args: { projectName: "p", projectPath: "/host-code/repo", hostPath: $host, nonce: $nonce }, scans: $scans }' > "$TMP/raw.json"
+    OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/raw.json")"
+}
+raw '[{"scanId":"s","status":"completed","score":899,"findings":[]}]'
+jqok "$OUT" '.result.converged == true and .result.finalScore == 899 and .result.noResult == null and (.calls | length == 1)' \
+    && ok "result: a completed scan without findings converges" || bad "completed scan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+for change in '.status="failed"' '.status="cancelled"' '.status="running"' '.status="not_started"' '.status="Completed"' '.status=null' 'del(.status)' \
+              '.score=null' '.score=1001' '.score="1000"' '.findings=null' 'null'; do
+    raw "$(jq -nc '[{scanId: "s", status: "completed", score: 1000, findings: []} | '"$change"']')"
+    jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.actionableRemaining == null and (.result.noResult.reason | length > 0) and (.calls | length == 1)' \
+        && ok "no result: a scan with $change is not a pass" || bad "no result: $change: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+done
+raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
+jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.noResult == {iteration: 2, reason: "scan status: failed"} and .result.lastScanId == "s1"' \
+    && ok "no result: a failed rescan does not fall back to the scan before the fixes" || bad "failed rescan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up")] == [true]' \
+    && ok "prompt: the scan agent has to return the status" || bad "prompt: the scan agent is not asked for the status"
+grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`' "$ROOT/commands/conduct.md" \
+    && ok "interactive loop: the status is checked before the score" || bad "interactive loop: the status is not checked"
 
 echo "hardening-loop: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

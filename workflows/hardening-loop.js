@@ -166,10 +166,11 @@ const MAX_FIX_AGENTS = args.maxFixAgents || 12;
 
 const SCAN_SCHEMA = {
   type: 'object',
-  required: ['scanId', 'score', 'findings'],
+  required: ['scanId', 'status', 'score', 'findings'],
   properties: {
     scanId: { type: 'string' },
-    score: { type: 'integer' },
+    status: { type: 'string' },
+    score: { type: ['integer', 'null'] },
     findings: {
       type: 'array',
       items: {
@@ -230,7 +231,9 @@ const scanPrompt = (iter) =>
   `and takes roughly 2 minutes; allow up to 900s before giving up.\n` +
   `4. GET /api/v1/scans/<scanId>/findings?status=open&limit=5000 to list open findings. ` +
   `Note the default page size is small — pass limit explicitly or you will silently under-report.\n` +
-  `Return ONLY: scanId (string), score (integer 0-1000), and findings (array of ` +
+  `Return ONLY: scanId (string), status (string: the scan's status exactly as the last GET /api/v1/scans/<scanId> gave it, ` +
+  `also when it is not "completed" or the 900s are over; "not_started" when no scan was started), score (integer 0-1000, ` +
+  `or null when the scan has none; never make one up), and findings (array of ` +
   `{file,line,title,description,severity}). Report every open finding; the workflow does its own ` +
   `severity filtering. This is hardening iteration ${iter}.`
 
@@ -238,6 +241,7 @@ const history = [];
 const droppedOutOfRoot = [];
 const droppedUnsafe = [];
 let lastScanId = null;
+let noResult = null;
 
 for (let iter = 1; iter <= MAX_ITER; iter++) {
   phase('Scan');
@@ -247,6 +251,13 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
     schema: SCAN_SCHEMA,
     agentType: 'conductor-dev:conductor-qa',
   });
+  // A scan that failed, was cancelled or did not finish has no findings either. It proves nothing, so it never converges.
+  if (!scan || scan.status !== 'completed' || !Number.isInteger(scan.score) || scan.score < 0 || scan.score > 1000 || !Array.isArray(scan.findings)) {
+    const status = scan && /^[a-z_]{1,40}$/.test(String(scan.status)) ? scan.status : 'unknown';
+    noResult = { iteration: iter, reason: status === 'completed' ? 'the scan has no valid score or no list of findings' : `scan status: ${status}` };
+    log(`iteration ${iter}: NO SCAN RESULT (${noResult.reason}); escalating to conductor`);
+    break;
+  }
   lastScanId = scan.scanId;
 
   // Converge on actionable findings only. Gating on `score >= 1000 && zero
@@ -372,9 +383,10 @@ const last = history[history.length - 1];
 return {
   history,
   lastScanId,
-  finalScore: last ? last.score : null,
-  converged: !!last && last.actionableFindings === 0,
-  actionableRemaining: last ? last.actionableFindings : null,
+  noResult,
+  finalScore: last && !noResult ? last.score : null,
+  converged: !noResult && !!last && last.actionableFindings === 0,
+  actionableRemaining: last && !noResult ? last.actionableFindings : null,
   severityFloor: [...ACTIONABLE],
   iterations: history.length,
   hostPath: HOST_PATH,

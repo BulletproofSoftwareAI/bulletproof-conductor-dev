@@ -26,7 +26,8 @@ const agent = async (prompt, opts) => {
   calls.push({ label: opts.label, prompt, agentType: opts.agentType });
   const scan = /^scan:iter(\d+)$/.exec(opts.label);
   if (scan) {
-    return (scenario.scans || [])[Number(scan[1]) - 1] || { scanId: 'clean', score: 1000, findings: [] };
+    const given = (scenario.scans || [])[Number(scan[1]) - 1];
+    return given === undefined ? { scanId: 'clean', status: 'completed', score: 1000, findings: [] } : given;
   }
   if (opts.label.startsWith('fix:')) return { file: opts.label.slice(4), fixes: [] };
   return 'stub';
