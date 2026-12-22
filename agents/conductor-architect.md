@@ -308,7 +308,7 @@ The implementer writes a negative test for every security rule listed there, unl
 
 **Privacy.** For each field that holds personal data, state why it is needed, how long it is kept, who sees it, and how it is exported and deleted. Collect the minimum; keep it out of logs.
 
-**Rules file.** Write every acceptance criterion, security rule and privacy rule once, as a rule in `.conductor/design.json` (`id`, `kind`, `rule`, `requirements`; format: kernel `docs/DESIGN-GATE.md`), the rules of the CISO review included. A spec names the ids of its rules instead of repeating them. QA adds the tests.
+**Rules file.** Write every acceptance criterion, security rule and privacy rule once, as a rule in `.conductor/design.json` (`id`, `kind`, `rule`, `requirements`; the file starts with `"format": "bulletproof.design.v1"`; the full format is in the kernel's `docs/DESIGN-GATE.md`, whose path your dispatch gives), the rules of the CISO review included. If the design has no security or no privacy rule, give the reason under `none`. A spec names the ids of its rules instead of repeating them. QA adds the tests.
 
 ### 3.3 Specification Template (MANDATORY)
 

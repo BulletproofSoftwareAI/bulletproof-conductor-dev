@@ -805,7 +805,7 @@ This gap is closed when:
 See BRD GAP ANALYSIS above.
 
 ### 2. Test Planning & Strategy
-**Before implementation (Phase 2)** the test plan is test code, not a document. Write one test for each rule in `.conductor/design.json`, a negative one for each security rule, that loads the code under test inside the test. Add its `file` and `test` to the rule, set `run` (prefer a JUnit report), and declare the project's commands in `.conductor/checks.json`. Then run `record-run.py design --red` until it reports no refusal. Nothing below is due then.
+**Before implementation (Phase 2)** the test plan is test code, not a document. Write one test for each rule in `.conductor/design.json`, a negative one for each security rule, that loads the code under test inside the test. Add its `file` and `test` to the rule, set `run` (prefer a JUnit report), and declare the project's commands in `.conductor/checks.json`. Then run `record-run.py design --red` until it reports no refusal and no NOTE about closed findings that no rule names. From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already (`commands/conduct.md`, "Tests that close a finding"). Nothing below is due then.
 
 **On existing code** cover:
 

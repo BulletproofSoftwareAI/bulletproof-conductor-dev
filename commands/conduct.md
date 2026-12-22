@@ -269,10 +269,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-22T00:00:00Z
   Kernel version: 0.2.17
-  sync_hash:     4cdbbae90a499fabc1e7129cc2226d49767175ff057799526e064c6c7c630721
+  sync_hash:     aed3c4989c82835c06ddb2512884e818614b768ae7225f522bc1f7fc783cf11f
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="4cdbbae90a499fabc1e7129cc2226d49767175ff057799526e064c6c7c630721" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="aed3c4989c82835c06ddb2512884e818614b768ae7225f522bc1f7fc783cf11f" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -554,9 +554,9 @@ Scope freezes at the Phase-1 exit, after the spike. Record `scope_freeze` {`stat
 
 The architecture stays at the interface level: contracts, data shapes, file and module boundaries, acceptance criteria. Its "Security and failure modes" section names, for each new field or input, its writer, reader, type, behaviour when absent or malformed, the trust boundaries it crosses, and whether it is personal data.
 
-**One design step.** Threats, privacy points and acceptance criteria are rules in `.conductor/design.json`, one test each (steps and format: the kernel's `docs/DESIGN-GATE.md`), instead of a threat register and a test-plan document. The tests are written first (tests-as-plan), by QA where the domain's ladder says so, else by the implementer, with a negative, fail-closed test for every security rule. On blocking tiers a hook refuses Phase 3 until `record-run.py design --red` recorded them failing, and `post_implementation` and `pre_release` until `design --green` and `record` passed on the code as it is.
+**One design step.** Threats, privacy points and acceptance criteria are rules in `.conductor/design.json`, one test each (steps and format: the kernel's `docs/DESIGN-GATE.md`), instead of a threat register and a test-plan document. The tests are written first (tests-as-plan): on blocking tiers by QA in Phase 2, before the implementer is dispatched, else by the implementer, with a negative, fail-closed test for every security rule. On blocking tiers a hook refuses Phase 3 until `record-run.py design --red` recorded them failing, and `post_implementation` and `pre_release` until `design --green` and `record` passed on the code as it is.
 
-**A finding closes with a test.** A closed review finding is named in the `findings` of a rule whose test failed before the fix: the implementer adds both first. MEDIUM and lower may be dropped with a reason.
+**A finding closes with a test.** A closed review finding is named in the `findings` of a rule whose test failed before the fix: the implementer adds both first. MEDIUM and lower may be dropped with a reason, a wrong HIGH one only by the operator (option `Drop <finding>`, `docs/DESIGN-GATE.md`), a CRITICAL one never.
 
 The QA review reads the test code and checks each negative test fails when its rule is removed, only in a disposable checkout of the reviewed commit outside the project tree (for example `git worktree add <temporary directory> <revision_sha>`, removed afterwards), never in the checkout the other reviewers read.
 
@@ -688,6 +688,8 @@ MAJOR:    Same as STANDARD but ALL critic gates blocking.
 
 <!-- END_CANONICAL -->
 
+**Tests that close a finding (§2.9).** From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already: the record is kept per file, so one added test marks every other rule of that file as changed after its failing run, and a reviewer then has to look at all of them. The finding's own rule names the new file, so `design --red` and `design --green` record it.
+
 ---
 
 ## Dev-Domain Specifics
@@ -727,7 +729,7 @@ This is dev-domain hardening, bound to the local Code Hardener service. SOC and 
 
 After all implementation and verification phases complete, run the Code Hardener hardening loop.
 
-**Deterministic execution (opt-in).** This loop is also available as a deterministic Workflow script at `workflows/hardening-loop.js`, invoked via `/conduct workflow hardening`. The script encodes the scan-fix-rescan loop, the 5-iteration cap, the per-file fan-out, and the per-iteration git ratchet as code so no step can be skipped. The prose algorithm below remains the canonical spec the script implements; when the operator opts into workflow execution, prefer the script and consume its returned `{ history, finalScore, converged }`.
+**Deterministic execution (opt-in).** This loop is also available as a deterministic Workflow script at `workflows/hardening-loop.js`, invoked via `/conduct workflow hardening`. The script encodes the scan-fix-rescan loop, the 5-iteration cap, the per-file fan-out, and the per-iteration git ratchet as code so no step can be skipped. The prose algorithm below remains the canonical spec the script implements; when the operator opts into workflow execution, prefer the script and consume its returned `{ history, finalScore, converged }`. The design gate does not see the builders a Workflow script starts (Claude Code sends no hook event with their name that could refuse them), so nothing checks their plan: on blocking tiers run `record-run.py design --green`, `record` and `gate --gate pre_release` after the script.
 
 ### Prerequisites
 
@@ -830,7 +832,7 @@ bash "$CH" GET "/api/v1/scans/$SCAN_ID/findings?status=open" | jq '.data'
 ```
 
 5. **Group findings by file** and dispatch fix agents via Task tool:
-   - Each agent receives: file path, array of findings (title, description, line, fix description)
+   - Each agent receives: the lines `MODE: implement-only` and `PLAN: <file>` (the accepted plan, §2.3), file path, array of findings (title, description, line, fix description), and the request to put each finding's test in a new test file
    - Prompt: "Read the file, understand each finding, apply the fix. Do not introduce new issues."
 
 6. **Git checkpoint** before each iteration:
@@ -1107,7 +1109,7 @@ When nothing is missing the script writes the provenance (an in-toto statement w
 
 **On refusal (headless-safe, never a question):**
 1. Write `state_patch.release_candidate` (status `refused`, the missing item ids) into `conductor-state.json` with Write/Edit and commit it.
-2. Remediate what an agent can fix, at most two rounds, re-running the candidate scan and then the gate after each: `tests`/`coverage` → `conductor-dev:conductor-qa`, then `conductor-dev:conductor-builder`; `readme` → `conductor-dev:conductor-doc-gen`; `api_docs` → `conductor-dev:conductor-api-docs`; `clean_tree` → commit (git ratchet), or remove the stray ignored files it names; `version` → set the version in the project manifest; `secret_findings` → remove the secret from the code (it must also be rotated, which the run reports); `critical_findings` → `conductor-dev:conductor-builder` fixes the finding.
+2. Remediate what an agent can fix, at most two rounds, re-running the candidate scan and then the gate after each: `tests`/`coverage` → `conductor-dev:conductor-qa`, then `conductor-dev:conductor-builder`; `readme` → `conductor-dev:conductor-doc-gen`; `api_docs` → `conductor-dev:conductor-api-docs`; `clean_tree` → commit (git ratchet), or remove the stray ignored files it names (never `.conductor/runs/`: its failing runs cannot be recorded again); `version` → set the version in the project manifest; `secret_findings` → remove the secret from the code (it must also be rotated, which the run reports); `critical_findings` → `conductor-dev:conductor-builder` fixes the finding.
 3. Items an agent cannot fix (a scanner or `bpc` that is not installed, Code Hardener unreachable, a signing key that does not work, a finding that needs an exception) end the run: report the refusal list verbatim as the build's final result. Never mark the workflow complete, never tag by hand, and never record a refused gate as a pass.
 
 **On success:** write `state_patch.release_candidate` (status `tagged`, the tag, the provenance path, the SLSA level, the manifest sha256) with Write/Edit, then commit `conductor-state.json`, `.conductor/rc/<tag>/` and `compliance-evidence/attestations/<tag>.intoto.jsonl` (git ratchet). That commit follows the tagged one; the tag stays on the commit that was tested and scanned.
