@@ -325,7 +325,8 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
-#   open_item:<id>  a review-budget open item in the run's state file.
+#   open_item:<phase>:<gate>:<id>  a review-budget open item in the run's state file, or a CRITICAL finding of a review
+#       round that no later round resolved. The short form open_item:<id> works while only one of them has that id.
 #   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
 #       refusal names the id; a later run has another.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
@@ -2353,6 +2354,12 @@ class Gate:
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
                                            "a secret, CRITICAL or HIGH")
         items, problems = review_budget_items(self.state)
+        budget = (self.state or {}).get("review_budget")
+        late = [json.dumps(str(fid)[:80]) for _, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")]
+        if late:
+            self.notes.append(f"{len(late)} unresolved HIGH finding{'s' * (len(late) > 1)} of review rounds in the run's state file: {', '.join(late[:20])}"
+                              + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
+                              "which can also mean that nobody recorded the fix. Look at them before you release")
         found += items + self.suppression_findings
         lost = {"key": self.state_missing, "critical": False}
         if self.state_missing:
@@ -2366,8 +2373,13 @@ class Gate:
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
         said: set[str] = set()
         for e in exceptions:
-            matches = [f for f in found if f["key"] == e["finding"]]
-            if not matches:
+            matches = [f for f in found if f["key"] == e["finding"]] or [f for f in found if f.get("short") == e["finding"]]
+            if len(matches) > 1 and matches[0]["key"] != e["finding"]:
+                if e["finding"] not in said:
+                    self.miss("config", f"exception {printable(e['finding'])!r} in {CONFIG_FILE} can mean {len(matches)} findings, so it waives none of them. "
+                                        f"Use the whole key of the one you mean: {shown(sorted({f['key'] for f in matches}))}")
+                said.add(e["finding"])
+            elif not matches:
                 unmatched.append(e)
                 lost_run = self.state_problem and e["finding"].startswith(STATE_MISSING)  # may be right for a clone with other records
                 self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not "
@@ -3602,13 +3614,15 @@ def read_state(root: Path, commit: str) -> RunState:
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
     """The review budget's open items (review_budget in the state file, written by conductor-kernel
     scripts/review-budget.py; its cap_hits name the same items by finding_ids) as findings keyed
-    open_item:<id>, plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
+    open_item:<phase>:<gate>:<id> (open_item:<id> for an item without a gate), plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
     of the wrong type, an item without id or severity, a status the review budget never writes, a stopped run,
     an item that blocks the run. Severity is stripped and case-folded; a value outside REVIEW_SEVERITIES counts
     as CRITICAL. An item is closed, and dropped, only when its gate's per-finding history
     (gates["<phase>:<gate>"].findings) has entries with its id and severity and every one is resolved, which
     is how the review budget records a later round listing the id under "resolved". No state file, or none of
-    these keys, is no problem."""
+    these keys, is no problem.
+    The review budget makes a finding an open item only when a gate's rounds are used up. So every CRITICAL entry of
+    a gate's history that is not resolved counts as an open item, too, once when open_items has it already."""
     if not state or state.get("review_budget") is None:
         return [], []
     rb = state["review_budget"]
@@ -3632,6 +3646,7 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         why = stopped.get("reason") if isinstance(stopped, dict) else stopped
         problems.append(f"the review budget stopped the run: {str(why)[:300]}")
     out = []
+    counted: list[tuple[Any, ...]] = []  # (gate or None, id) of the CRITICAL items in out; an id can be of any type
     claimed: dict[tuple[Any, ...], int] = {}
     for i, it in enumerate(items):
         if not isinstance(it, dict) or it.get("id") in (None, "") or "severity" not in it:
@@ -3667,8 +3682,31 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
                             "later review round lists its id under \"resolved\"")
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
-        out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+        name = f"{it['phase']}:{it['gate']}" if "phase" in it and "gate" in it else None
+        out.append({"key": f"open_item:{name}:{it['id']}" if name else f"open_item:{it['id']}", "short": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+        if sev == "CRITICAL":
+            counted.append((name, it["id"]))
+    for name, fid in unresolved_findings(gates, "CRITICAL"):
+        if fid in (None, ""):
+            problems.append(f"review_budget.gates[{json.dumps(name[:80])}] has an unresolved CRITICAL finding without an id")
+        elif (name, fid) not in counted and (None, fid) not in counted:
+            out.append({"key": f"open_item:{name}:{fid}", "short": f"open_item:{fid}", "critical": True})
+            counted.append((name, fid))
     return out, problems
+
+
+def unresolved_findings(gates: Any, severity: str) -> list[tuple[str, Any]]:
+    """(gate, id) of the findings of review rounds with this severity that no later round has resolved. A severity outside
+    REVIEW_SEVERITIES counts as CRITICAL. gates: review_budget.gates; one that review_budget_items refuses gives none."""
+    found = []
+    for name, g in gates.items() if isinstance(gates, dict) else ():
+        entries = g.get("findings", []) if isinstance(g, dict) else []
+        for e in entries if isinstance(entries, list) else ():
+            if isinstance(e, dict) and e.get("resolved") is not True:
+                sev = str(e.get("severity", "")).strip().upper()
+                if (sev if sev in REVIEW_SEVERITIES else "CRITICAL") == severity:
+                    found.append((str(name), e.get("id")))
+    return found
 
 
 def summarise_counts(counts: dict[str, int]) -> str:

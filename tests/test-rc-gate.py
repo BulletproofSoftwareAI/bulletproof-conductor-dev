@@ -3133,7 +3133,7 @@ def main() -> int:
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "reopened", "phase": "3", "gate": "post_qa"}],
             "gates": {"3:post_qa": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}]}}}})
         expect_refused(env, "a reopened CRITICAL open item (an authorized extra round not yet passed) is still open",
-                       p, "critical_findings", "open_item:C-1")
+                       p, "critical_findings", "open_item:3:post_qa:C-1")
         p = make_project(env, "rbresolvedkernel", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
                             "phase": "3", "gate": "post_qa"}],
@@ -3151,7 +3151,7 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a finding reported again after the authorized round resolved it is open once, with no "
-                       "history problem", p, "critical_findings", "open_item:C-1")
+                       "history problem", p, "critical_findings", "open_item:3:post_qa:C-1")
         p = make_project(env, "rbdoubleclaim", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 4,
                             "phase": "3", "gate": "post_qa"},
@@ -3161,7 +3161,7 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a recurrence marked resolved with the round that closed the earlier occurrence", p,
-                       "critical_findings", "open_item:C-1", also=("review_budget",))
+                       "critical_findings", "open_item:3:post_qa:C-1", also=("review_budget",))
         p = make_project(env, "rbresolvedwronground", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "resolved", "resolved_round": 3,
                             "phase": "3", "gate": "post_qa"}],
@@ -3169,13 +3169,61 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": True, "resolved_round": 4},
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}})
         expect_refused(env, "a 'resolved' item whose round's history does not resolve it", p,
-                       "critical_findings", "open_item:C-1", also=("review_budget",))
+                       "critical_findings", "open_item:3:post_qa:C-1", also=("review_budget",))
         p = make_project(env, "rbhistory", state={"review_budget": {
             "open_items": [{"id": "C-1", "severity": "CRITICAL", "status": "open", "phase": "4", "gate": "post_build"}],
             "gates": {"4:post_build": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": True}]}}}})
         rc, res = gate(env, p)
         rec("an open item that a later round resolved (its gate's findings history) is closed: tagged",
             rc == 0, f"rc={rc} missing={res.get('missing')}")
+
+        # A finding of a review round that no later round resolved. The review budget makes it an open item only when the
+        # rounds are used up; before that it is only in its gate's history. The entries are as conductor-kernel 0.2.17 writes them.
+        def entry(fid: str, severity: str, resolved: bool, **more: object) -> dict:
+            return {"id": fid, "id_digest": hashlib.sha256(fid.encode()).hexdigest(), "severity": severity, "category": "", "title": "made up",
+                    "source": "", "security": False, "stop_level": severity == "CRITICAL", "round": 1, "resolved": resolved,
+                    **({"resolved_round": 2} if resolved else {}), **more}
+
+        def rounds(name: str, *entries: dict, used: int = 1, items: tuple = (), config: dict | None = None) -> Path:
+            return make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": list(items), "cap_hits": [], "gates": {
+                "3:security_impl": {"phase": "3", "gate": "security_impl", "rounds_used": used, "findings": list(entries)}}}}, **({"extra": {".conductor/rc-gate.json": json.dumps(config)}} if config else {}))
+
+        expect_refused(env, "a CRITICAL finding of a first review round (REVISE), never resolved", rounds("hrevise", entry("F-1", "CRITICAL", False)),
+                       "critical_findings", "open_item:3:security_impl:F-1")
+        expect_refused(env, "an unresolved finding whose severity nobody knows", rounds("hodd", entry("F-1", "urgent", False)), "critical_findings", "open_item:3:security_impl:F-1")
+        expect_refused(env, "an unresolved finding with 'resolved' as a word", rounds("hword", {**entry("F-1", "CRITICAL", False), "resolved": "yes"}),
+                       "critical_findings", "open_item:3:security_impl:F-1")
+        rc, res = gate(env, rounds("hpass", entry("F-1", "CRITICAL", True), entry("F-2", "HIGH", True), used=2))
+        rec("REVISE and then PASS, as the review budget writes it (all listed under resolved): tagged, without a note on findings",
+            rc == 0 and not any("unresolved HIGH" in n for n in res["notes"]), f"rc={rc} {res.get('missing')} {res.get('notes')}")
+        rc, res = gate(env, rounds("hhigh", entry("F-1", "CRITICAL", True), entry("F-2", "HIGH", False), entry("F-3\nx", "HIGH", False), entry("F-4", "LOW", False), used=2))
+        said = next((n for n in res["notes"] if "unresolved HIGH" in n), "")
+        rec("unresolved HIGH findings of review rounds do not refuse: a note has their number and ids",
+            rc == 0 and said.startswith("2 unresolved HIGH") and "F-2" in said and "F-3" in said and "\n" not in said and "F-4" not in said, f"rc={rc} {said}")
+        both = {"id": "F-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "security_impl"}
+        rc, res = gate(env, rounds("honce", entry("F-1", "CRITICAL", False), items=(both,), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a finding that is an open item and in the history counts once: one exception is enough", rc == 0, f"rc={rc} {res.get('missing')}")
+        rc, res = gate(env, rounds("hexcept", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rec("a finding that is only in the history can be excepted by its short key, as in exceptions written before", rc == 0, f"rc={rc} {res.get('missing')}")
+        # The key that the refusal prints is the one to enter; with the same id at two gates only that one is taken.
+        gates = {g: {"phase": g[0], "gate": g[2:], "rounds_used": 1, "findings": [entry("F-1", "CRITICAL", False)]} for g in ("3:security_impl", "4:post_build")}
+        def twice(name: str, *keys: str) -> tuple[int, dict]:
+            return gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [], "cap_hits": [], "gates": gates}},
+                                          extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+        rc, res = twice("htwo")
+        said = json.dumps(res.get("missing"))
+        full = [k for k in ("open_item:3:security_impl:F-1", "open_item:4:post_build:F-1") if k in said]
+        rec("the same id at two gates: two findings, and the refusal prints a key for each", rc == 1 and len(full) == 2 and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, res = twice("hshort", "open_item:F-1")
+        said = json.dumps(res.get("missing"))
+        rec("the short key waives neither of them, and the refusal names the whole keys", rc == 1 and "can mean 2 findings" in said and "2 open CRITICAL" in said, f"rc={rc} {said}")
+        rc, res = twice("hshorttwice", "open_item:F-1", "open_item:F-1")
+        rec("the short key listed twice waives neither of them", rc == 1 and "2 open CRITICAL" in json.dumps(res.get("missing")), f"rc={rc} {res.get('missing')}")
+        rc, res = twice("hone", *full[:1])
+        said = json.dumps(res.get("missing"))
+        rec("the whole key of one waives only that one", rc == 1 and "1 open CRITICAL" in said and "open_item:4:post_build:F-1" in said, f"rc={rc} {said}")
+        rc, res = twice("hboth", *full)
+        rec("the printed keys, entered as they are, waive both", rc == 0 and len(full) == 2, f"rc={rc} {res.get('missing')}")
 
         # ---- unit checks: credential scrubbing and malformed coverage ----
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
@@ -3196,23 +3244,23 @@ def main() -> int:
                 {"id": "C-1", "severity": "CRITICAL", "resolved": False, "round": 5}]}}}}
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: a finding reported again after the authorized round resolved it is open exactly "
-            "once, with no problem", rb_out == [{"key": "open_item:C-1", "critical": True}] and rb_problems == [],
+            "once, with no problem", rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and rb_problems == [],
             f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1].update(status="resolved", resolved_round=4)
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: one resolved history entry closes one item, not the recurrence too",
-            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
             f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1]["phase"] = 3
         rb_out, rb_problems = mod.review_budget_items(rec_state)
         rec("review_budget_items: the same gate named by phase \"3\" and 3 still gives one claim per history entry",
-            rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
+            rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1,
             f"out={rb_out} problems={rb_problems}")
         for bad in ([], {"r": 4}, "4", True):
             rec_state["review_budget"]["open_items"][1].update(phase="3", resolved_round=bad)
             try:
                 rb_out, rb_problems = mod.review_budget_items(rec_state)
-                ok = rb_out == [{"key": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
+                ok = rb_out == [{"key": "open_item:3:post_qa:C-1", "short": "open_item:C-1", "critical": True}] and len(rb_problems) == 1
             except Exception as exc:  # a crash is the failure this pins
                 ok, rb_out, rb_problems = False, repr(exc), []
             rec(f"review_budget_items: resolved_round {bad!r} is a refusal, not a crash", ok,
@@ -3228,6 +3276,12 @@ def main() -> int:
         rb_out, rb_problems = mod.review_budget_items(eq)
         rec("review_budget_items: numerically equal non-string ids (1, 1.0) never share one resolution",
             len(rb_out) == 2 and len(rb_problems) == 2, f"out={rb_out} problems={rb_problems}")
+        two = {"review_budget": {"open_items": [{"id": "C-1", "severity": "CRITICAL", "phase": "3", "gate": "a"}, {"id": "C-2", "severity": "CRITICAL"}], "gates": {
+            "3:a": {"findings": [{"id": "C-1", "severity": "critical ", "resolved": False}, {"id": "C-2", "severity": "CRITICAL", "resolved": False}]},
+            "4:b": {"findings": [{"id": "C-1", "severity": "CRITICAL", "resolved": False}, {"severity": "CRITICAL", "resolved": False}]}}}}
+        rb_out, rb_problems = mod.review_budget_items(two)
+        rec("review_budget_items: the same id at two gates is two findings, an item without a gate covers its id, and an entry without an id is a problem",
+            [i["key"] for i in rb_out] == ["open_item:3:a:C-1", "open_item:C-2", "open_item:4:b:C-1"] and len(rb_problems) == 1 and "without an id" in rb_problems[0], f"out={rb_out} problems={rb_problems}")
         rec_state["review_budget"]["open_items"][1].update(id=["C-1"], resolved_round=4)
         try:
             rb_out, rb_problems = mod.review_budget_items(rec_state)

@@ -8,7 +8,7 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
 
 ### Changed
 
-- **The release candidate gate refuses on open HIGH findings too**, not only on CRITICAL ones: `security-severity` 7.0 or more, severity HIGH, `semgrep`'s ERROR, and Code Hardener's high. An exception in `.conductor/rc-gate.json`, by key and with a reason, works as before. Open items of the review budget still refuse at CRITICAL only. The refusal prints the missing exception entry of each HIGH finding to copy; its reason is empty and has to be filled in.
+- **The release candidate gate refuses on open HIGH findings too**, not only on CRITICAL ones: `security-severity` 7.0 or more, severity HIGH, `semgrep`'s ERROR, and Code Hardener's high. An exception in `.conductor/rc-gate.json`, by key and with a reason, works as before. Open items of the review budget still refuse at CRITICAL only: an unresolved HIGH finding of a review round is named in a note, with its id, and does not refuse yet. The refusal prints the missing exception entry of each HIGH finding to copy; its reason is empty and has to be filled in.
 - **The rule "a Code Hardener scan counts only for exactly the commit it scanned" is loosened in one case.** A scan also counts for a later commit when every commit since then changed nothing but `.conductor/rc-gate.json`. Before, an exception for a Code Hardener finding could never be used: committing it moved `HEAD`, and a new scan gives every finding a new id. `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count. After a refusal `commands/conduct.md` leaves `conductor-state.json` uncommitted and starts no new scan for an exception: either would void it.
 - **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
 - **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
@@ -36,6 +36,12 @@ No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`
   running that one. It also refuses when git cannot list all ignored files that can reach the compliance report.
 - **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
   was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change.
+
+- **A CRITICAL finding of a review round counts as open until a later round resolves it.** The gate counted it only once the
+  rounds of its review were used up. Its key is `open_item:<phase>:<gate>:<id>`, as for
+  the other open items from now on, and the refusal prints it. An exception with the short key `open_item:<id>` keeps working
+  while only one finding has that id; when several do, it waives none and the refusal names the whole keys. A run whose reviews ended with
+  PASS is not affected: conductor-kernel gives no PASS while a CRITICAL finding is unresolved.
 
 ### Known limits
 

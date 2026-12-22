@@ -269,7 +269,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - the compliance report from `bpc report` (bulletproof-compliance);
 - no secrets finding, no open CRITICAL or HIGH finding (from the attached scans and every page of Code
   Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
-  in `conductor-state.json`, unless the
+  in the run's state file, a CRITICAL finding of any review round that no later round resolved included
+  (an unresolved HIGH one of a review round is only noted, with its id), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
   matching when different code is flagged at the same place. The hash covers only the flagged
