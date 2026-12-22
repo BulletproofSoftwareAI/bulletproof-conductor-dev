@@ -20,6 +20,8 @@ Optional services and tools (Code Hardener, `agy`) and every environment variabl
 /plugin install conductor-dev@bulletproof
 ```
 
+Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its lookup of the kernel's versions then use HTTPS.
+
 The `conductor-kernel` dependency in `.claude-plugin/plugin.json` names no marketplace, so Claude Code resolves it in the marketplace conductor-dev came from and installs it automatically; the install reports `+ 1 dependency: conductor-kernel`. No separate kernel install is needed.
 
 **Alternative — this repository's own marketplace** (named `conductor-dev`, listing conductor-dev and conductor-kernel). It also pulls the kernel automatically:

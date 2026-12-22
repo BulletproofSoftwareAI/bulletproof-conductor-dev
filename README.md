@@ -36,6 +36,9 @@ Bulletproof Software plugin. Run these in Claude Code:
 /plugin install conductor-dev@bulletproof
 ```
 
+Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its
+lookup of the kernel's versions then use HTTPS.
+
 `conductor-dev` declares `conductor-kernel` (`^0.2.16`) in the `dependencies` field of
 `.claude-plugin/plugin.json` without naming a marketplace, so Claude Code resolves the kernel
 in the same marketplace conductor-dev came from and installs it automatically (the install
@@ -415,7 +418,7 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
 
 - `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
   code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
-  does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in the report and the tag message; it refuses
+  does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in `gate-result.json` and the tag message (at most 50 files of a list there); it refuses
   when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed.
 - `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
   shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
@@ -431,6 +434,9 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
   `Podfile.lock`, `Package.resolved`, `conan.lock`, `Manifest.toml`.
 - Code Hardener covers a category only when its scan has a known quality level, one scanner of the category succeeded and
   none gave up. One that had nothing to scan does not count against it; one that the profile left out is listed as "not run".
+
+Tested with `semgrep` 1.174.0 and 1.187.0, `gitleaks` 8.18.4, 8.24.0 and 8.30.1, and `trivy` 0.69.1 and 0.77.0. `gitleaks`
+8.16.4 and 8.19.0 do not run with the gate's options.
 
 Known limits: files with a NUL byte, UTF-16 text, commit and tag messages, and tags that point to a file or folder instead
 of a commit are not searched for secrets. `trivy` leaves development packages out, which is listed (or that it is unknown, when
@@ -738,7 +744,7 @@ session start and on every request) that only a development-mode Code Hardener a
 | `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
 | `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
 | `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
-| `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` | 600 s | How long `semgrep` may take for one rule in one file, in whole seconds from 1 up. A rule that takes longer refuses the release. The whole scan stays within `CONDUCTOR_RC_SCAN_TIMEOUT`. |
+| `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` | 600 s | How long `semgrep` may take for one rule in one file, in whole seconds from 1 to 9999999; any other value, 0 included, refuses the tag under `config`. A rule that takes longer refuses the release. The whole scan stays within `CONDUCTOR_RC_SCAN_TIMEOUT`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 

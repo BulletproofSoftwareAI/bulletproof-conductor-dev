@@ -329,7 +329,9 @@ jobs:
           semgrep/bin/pip install --quiet --require-hashes --only-binary=:all: -r "$GITHUB_WORKSPACE/tests/semgrep-requirements.txt"
           ln -s ../semgrep/bin/semgrep ../semgrep/bin/pysemgrep scanners/
           echo "$RUNNER_TEMP/scanners" >> "$GITHUB_PATH"
-      # trivy's database changes daily: one download a day, shared through the cache. No case depends on what is in it.
+      # trivy's database changes daily: one download a day, shared through the cache. One case needs
+      # an entry for lodash 4.17.4; no other case depends on what is in it. A self-hosted runner needs /usr/bin/python3: the
+      # gate gives a scanner only the system's PATH, and the test's stand-in scanners are Python scripts.
       - name: Day of the trivy database
         id: day
         run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
