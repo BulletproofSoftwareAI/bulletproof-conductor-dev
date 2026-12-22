@@ -261,11 +261,11 @@ If ANY check fails: HALT, log in conductor-state.json, remediate before proceedi
 
 Every review loop and every external validation is bounded by conductor-kernel's `scripts/review-budget.py`. It counts rounds per gate in `conductor-state.json` (`review_budget`), decides what happens at the cap, and records every cap hit for the audit trail. Its decision overrides any "retry", "loop back", "re-dispatch until" or "escalate to the operator after N attempts" wording elsewhere in this file and in the dispatcher core. A run must never loop without a cap and must never let a blocking finding pass without a record.
 
-Shell variables do not survive from one Bash tool call to the next, so every command below resolves the script itself, on its first line: `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole. At session start, check the effective caps:
+Shell variables do not survive from one Bash tool call to the next, so the first command below finds the script and prints its path, and you put that path into the others (run the first one again when you no longer know it). It looks at `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole otherwise. At session start, check the effective caps:
 
 ```bash
 RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
-if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
+if [ -f "$RB" ]; then echo "$RB"; python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```
 
 **After every review round** (a critic checkpoint, a CISO review, spec alignment, code review, QA review, the adversarial review's must-fix set), write every finding the reviewer reported, each with the severity the reviewer gave it (never lower one), to a JSON file and record the round. The Gemini remediation loop is not a review round: it keeps its own bound (at most 2 loops, then escalate) and is never recorded here. A finding classified as new scope after the scope freeze is a follow-up and stays out of the file. The script decides what each finding costs: CRITICAL and HIGH findings, and any stop-level one, count for the round; MEDIUM, LOW and INFO findings go to the review backlog (a `BACKLOG: BL-n, ...` line) and are never a reason to re-dispatch. The file's form depends on the round:
@@ -275,7 +275,7 @@ if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE
 - Keep each finding's `id` the same from round to round, and give every finding a `severity` (CRITICAL, HIGH, MEDIUM, LOW or INFO): a missing or unrecognised severity counts as CRITICAL, and `"blocking": false` never takes a CRITICAL out of the round. Mark security findings with `"category": "security"` (or auth, authz, crypto, secrets, injection, supply-chain, privacy).
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 # First write .conductor-cache/round-findings.json with the Write tool: the list form in the first round of
 # the gate, the object form {"findings": [...], "resolved": [ids the reviewer confirms fixed]} in every
 # re-review. Never echo or printf it: finding titles are reviewer text and never become shell source.
@@ -303,7 +303,7 @@ Act on the first output line:
 - **Unattended run:** ask nobody and do not run `answer` (it refuses there): the decision line stands.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 if [ -f "$RB" ]; then
   python3 "$RB" answer --state conductor-state.json --escalation "<ESC-n>" \
     --decision "<accept_open_items | authorize_extra_round | stop_run>" \
@@ -317,7 +317,7 @@ else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py 
 **Review backlog before the Phase-4 exit.** Before writing the Phase-4 exit (before documentation, supply chain and deployment), run `backlog check`. Run it, and the batch, ahead of the Phase-4 sign-off reviews (the PRE-RELEASE critic and the POST-PENTEST review), so they review the batch commit. On `REVIEW-BACKLOG: OPEN` (exit 10), dispatch the producing agent once with every open backlog item as one batch, have its commit reviewed as one review wave, and close each fixed item with `backlog close --state conductor-state.json --id BL-n --resolution fixed --evidence="$(cat <evidence file>)"`, the evidence ("<commit>: <how it was verified>") written to a file under `.conductor-cache/` with the Write tool first. In an attended run the operator may accept an item instead (`--resolution accepted --operator-verbatim="$(cat <words file>)"`). The Phase-4 exit waits until the check prints `REVIEW-BACKLOG: CLEAR`, with one batch per exit: in an attended run the operator accepts what the batch left open or asks for a further batch; in an unattended run what it left open (including what the batch's own review reported) is listed as open items in the final report, like a CARRY_FORWARD, and the exit proceeds with the check's `REASON:` line in the handoff. A finding backlogged after the Phase-4 exit is batched the same way before the last phase exit (Phase 7, before the closeout steps), where `backlog check` runs again, and any sign-off review whose code the fix changed runs again on the fixing commit.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 if [ -f "$RB" ]; then python3 "$RB" backlog check --state conductor-state.json; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```
 
@@ -332,7 +332,7 @@ A `conductor-kernel:gemini-validator` report that carries a `REVIEW-BUDGET:` lin
 **Open-items report.** At Phase 7 closeout, and whenever a run ends early, write `docs/OPEN-ITEMS.md` with the command below (by hand when the tool is unavailable), commit it, and put its open items (or "none") in the final summary.
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="<path>"  # as the first command printed it
 if [ -f "$RB" ]; then python3 "$RB" report --state conductor-state.json > docs/OPEN-ITEMS.md; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```
 
