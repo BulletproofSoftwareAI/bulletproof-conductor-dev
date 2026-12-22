@@ -1005,6 +1005,9 @@ check(gap(doc, "design_rule", "not applied", "no entry"), "no entry and no judge
 spec = importlib.util.spec_from_file_location("build_dossier", SCRIPT)
 script = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(script)
+shown = "\n".join(script.one_line(chr(n)) for n in range(sys.maxunicode + 1))
+check(hashlib.sha256(shown.encode()).hexdigest() == "bf79f98e52eef3565818d41d92db25d0f46c70f503ba5e0550c91809de1b6621",
+      "which characters are shown as [U+...] is as it was, for every character there is")
 script.Run.collect_checks = lambda self: None
 os.environ.update({"BPC_BIN": BPC, **SIGN})
 (TMP / "work").mkdir()

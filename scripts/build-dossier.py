@@ -105,10 +105,15 @@ def read(path: Path, base: Path) -> bytes:
         raise Unreadable(f"cannot be read ({exc.strerror})") from None
 
 
+# What steers a terminal, hides, or turns the text around, by code point: controls, soft hyphen, zero width, direction, surrogates, tags.
+STEERING = {n: f"[U+{n:04X}]" for first, last in (
+    (0x00, 0x1F), (0x7F, 0x9F), (0xAD, 0xAD), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x200F), (0x2028, 0x202E),
+    (0x2060, 0x2069), (0xFEFF, 0xFEFF), (0xD800, 0xDFFF), (0xE0000, 0xE007F)) for n in range(first, last + 1)}
+
+
 def one_line(text: str) -> str:
-    """Foreign text for a terminal: what steers it, hides, or turns the text around is shown as [U+001B]."""
-    return re.sub("[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"
-                  "\U000e0000-\U000e007f]", lambda m: f"[U+{ord(m[0]):04X}]", text)
+    """Foreign text for a terminal: each character of STEERING is shown as [U+001B]."""
+    return text.translate(STEERING)
 
 
 def as_dict(value: Any) -> dict[str, Any]:
