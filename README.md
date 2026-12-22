@@ -414,8 +414,8 @@ gate and its scanners use the operator's `git`, never a program in the project.
 These scanners exit 0 after giving up on a file, so a local scan counts only when its output proves that it is complete:
 
 - `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
-  code. A rule that times out (60 seconds per file) or a skipped file refuses, unless no rule is for the file's language. A
-  file it could only partly parse is listed with the share of unread lines, in the report and the tag message; it refuses
+  code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
+  does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in the report and the tag message; it refuses
   when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed.
 - `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
   shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
@@ -738,6 +738,7 @@ session start and on every request) that only a development-mode Code Hardener a
 | `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
 | `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
 | `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
+| `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` | 600 s | How long `semgrep` may take for one rule in one file, in whole seconds from 1 up. A rule that takes longer refuses the release. The whole scan stays within `CONDUCTOR_RC_SCAN_TIMEOUT`. |
 | `MEMORY_FILE` | `~/.claude/memory/MEMORY.md` | File the `memory_note` hook edits. Must already exist with the Live Notes markers. |
 | `CONDUCTOR_DOC_SYNC_HOOK` | — | Executable invoked with a generated document path after `templates/scaffold-compliance.sh` runs. Unset means no sync. The [Bulletproof docs portal](https://github.com/BulletproofSoftwareAI/bulletproof-docs-portal#with-the-conductor) needs no hook: it reads each project's `docs/` folder directly (point its `DOCS_HOST_ROOT` at the folder your projects sit in); the bulletproofsoftware stack leaves this unset too. |
 

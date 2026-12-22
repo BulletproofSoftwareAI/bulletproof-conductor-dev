@@ -927,16 +927,18 @@ def main() -> int:
         # ---- a time limit that is not a number is a refusal with a result file, not a traceback ----
         p = make_project(env, "badtimeout")
         proc = subprocess.run([sys.executable, str(GATE), "--project", str(p), "--format", "json"],
-                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc"}),
+                              env=env.environ({"CONDUCTOR_RC_TEST_TIMEOUT": "30m", "CONDUCTOR_RC_BPC_TIMEOUT": "abc",
+                                               "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": "0"}),
                               capture_output=True, text=True, timeout=600)
         try:
             res = json.loads(proc.stdout)
         except ValueError:
             res = {}
         detail = json.dumps(res.get("missing"))
-        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT: refused under 'config' naming each, no traceback, no tag",
+        rec("a non-numeric CONDUCTOR_RC_*_TIMEOUT, or 0 (no limit for semgrep): refused under 'config' naming each, no traceback, no tag",
             proc.returncode == 1 and [m.get("item") for m in res.get("missing", [])] == ["config"]
             and "CONDUCTOR_RC_TEST_TIMEOUT='30m'" in detail and "CONDUCTOR_RC_BPC_TIMEOUT='abc'" in detail
+            and "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT='0'" in detail
             and "Traceback" not in proc.stderr and tags(env, p) == [],
             f"rc={proc.returncode} missing={res.get('missing')} stderr={proc.stderr[-300:]!r}")
         written = p / ".conductor" / "rc" / "v1.2.3-rc.1" / "gate-result.json"

@@ -349,8 +349,6 @@ SEVERITY_WORDS = {"CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW", "INFO", "NOTE
 CH_PAGE_SIZE = 5000
 
 CATEGORY_LABEL = {"sast": "SAST", "secrets": "secrets", "dependencies": "dependency"}
-# Seconds semgrep may spend on one rule in one file (its own default is 5): a rule that times out is no complete scan.
-SEMGREP_RULE_TIMEOUT = "60"
 # semgrep's errors for lines that it could not parse, and the percentage that may stay unread when a rule could refuse.
 SEMGREP_PARSE_ERRORS = {"PartialParsing", "Syntax error", "Other syntax error"}
 SEMGREP_MAX_UNREAD = 10
@@ -405,7 +403,9 @@ DEFAULT_TIMEOUT = 1800
 # Time limits (seconds) the operator may set; a value that is not a whole number of seconds is refused.
 TIMEOUT_VARS = {"CONDUCTOR_RC_TEST_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_SCAN_TIMEOUT": DEFAULT_TIMEOUT,
                 "CONDUCTOR_RC_BUILD_TIMEOUT": DEFAULT_TIMEOUT, "CONDUCTOR_RC_BPC_TIMEOUT": 900,
-                "CONDUCTOR_RC_INSTALL_TIMEOUT": DEFAULT_TIMEOUT}
+                "CONDUCTOR_RC_INSTALL_TIMEOUT": DEFAULT_TIMEOUT,
+                # For one semgrep rule in one file (its own default is 5): a rule that times out is no complete scan.
+                "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": 600}
 # Test runners whose end-of-run summary gives the number of tests that passed (runner_passed).
 KNOWN_RUNNERS = "pytest, unittest, jest, vitest, mocha, node --test, TAP, ava, jasmine, rspec, cargo test, go test -v"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2085,9 +2085,10 @@ class Gate:
         cwd, env = self.work, self._scan_env(exe)
         if tool == "semgrep":
             config = os.environ.get("CONDUCTOR_RC_SEMGREP_CONFIG", "p/default")
+            rule_timeout = self.timeouts["CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT"]
             argv = [exe, "scan", "--config", config, "--sarif", "--output", str(sarif),
                     f"--json-output={scan_dir / 'semgrep.json'}", "--metrics", "off", "--verbose",
-                    "--timeout", SEMGREP_RULE_TIMEOUT, "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
+                    "--timeout", str(rule_timeout), "--disable-version-check", "--disable-nosem", "--x-ignore-semgrepignore-files",
                     "--max-target-bytes=0", "."]
         elif tool == "gitleaks":
             # gitleaks reads .gitleaks.toml and .gitleaksignore from the directory it scans, whatever its flags
@@ -2138,7 +2139,8 @@ class Gate:
                 why = "its report holds no run with results"
             elif tool == "semgrep":
                 why, notes = semgrep_unproven(report, read_json(side), self.work, tracked,
-                                              lambda: self._semgrep_may_refuse(exe, config, report, env))
+                                              lambda: self._semgrep_may_refuse(exe, config, report, env), rule_timeout)
+                notes["rule_timeout_seconds"] = rule_timeout
             elif tool == "trivy":
                 why, notes = trivy_unproven(out, tracked, self.work)
             else:
@@ -3408,7 +3410,8 @@ def printable(name: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in name)
 
 
-def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may_refuse: Any) -> tuple[str | None, dict[str, Any]]:
+def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may_refuse: Any,
+                     rule_timeout: int) -> tuple[str | None, dict[str, Any]]:
     """(why semgrep's output does not prove a complete scan, or None; {"partly_read": {file: percent unread}}). Files it
     could not parse are always listed. They refuse only over SEMGREP_MAX_UNREAD percent and when may_refuse() says that
     a rule of the run could itself refuse the release."""
@@ -3432,6 +3435,9 @@ def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may
     for e in side["errors"]:
         kind, path = e.get("type"), e.get("path")
         kind, places = (kind[0], kind[1] if len(kind) > 1 else None) if isinstance(kind, list) and kind else (kind, None)
+        if kind == "Timeout":
+            return (f"rule {e.get('rule_id') or '(not named)'} did not finish within {rule_timeout} seconds in {path or 'no named file'}; "
+                    "split the file, or raise CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT"), {}
         if kind not in SEMGREP_PARSE_ERRORS or not isinstance(path, str) or not path:
             return f"error {str(kind)[:60]!r} in {path or 'no named file'}", {}
         try:

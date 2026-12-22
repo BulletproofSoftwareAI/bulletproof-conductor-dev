@@ -7,7 +7,6 @@ semgrep, gitleaks and trivy exit 0 after giving up on a file. These cases run th
 
 Run: python3 tests/test-scan-proof.py   (exit 0 = all pass)
 """
-import collections
 import hashlib
 import importlib.util
 import json
@@ -36,6 +35,8 @@ if "node_modules" in os.environ["PATH"]:
     sys.exit("a directory of the project is on the scanner's PATH")
 if args[:2] == ["show", "dump-config"]:
     print(say.get("dump", "")); sys.exit(say.get("dump_exit", 0))
+if say.get("rule_timeout") and ["--timeout", say["rule_timeout"]] != args[args.index("--timeout"):][:2]:
+    sys.exit("another rule limit than the gate's")
 for flag in ("--output", "--report-path"):
     if flag in args and say.get("sarif") is not None:
         json.dump(say["sarif"], open(args[args.index(flag) + 1], "w"))
@@ -91,7 +92,7 @@ class Repo:
         gate = object.__new__(g.Gate)
         gate.root = gate.work = self.root
         gate.git_common, gate.checkout_tmp, gate.byproducts, gate.notes = self.root / ".git", work / "own", [], []
-        gate.timeouts = collections.defaultdict(lambda: self.limit)
+        gate.timeouts = {"CONDUCTOR_RC_SCAN_TIMEOUT": self.limit, "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": 77}
         gate.materialised = {p: ("100644", "") for p in self.git("ls-files", "-z").split("\0") if p}
         gate.venv = gate.toolbin = gate.state = gate.state_problem = None
         gate.tool_dirs, gate.missing, gate.suppression_findings, gate._blobs = [], [], [], {}
@@ -201,7 +202,11 @@ def semgrep_cases(base):
                          "an error type that is a list": {"errors": [{"type": [[]], "path": "a.py"}]}, "an error of null": {"errors": [None]},
                          "a skipped file without a name": {"skipped": ["a.py"]}}.items():
         refused(repo, "semgrep", f"a malformed report: {name}", say(**change))
-    refused(repo, "semgrep", "a rule timed out", say(errors=[{"level": "warn", "type": "Timeout", "path": "a.py", "rule_id": "r0"}]), "Timeout", "a.py")
+    refused(repo, "semgrep", "a rule timed out", say(errors=[{"level": "warn", "type": "Timeout", "path": "a.py", "rule_id": "r0"}], rule_timeout="77"),
+            "rule r0 did not finish within 77 seconds in a.py", "raise CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT")
+    r = complete(repo, "semgrep", "the rule limit reaches it", say(rule_timeout="77"))
+    rec("semgrep: the result names the rule limit", r.get("rule_timeout_seconds") == 77, r)
+    rec("semgrep: the rule limit is 600 seconds by default", g.TIMEOUT_VARS["CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT"] == 600)
     refused(repo, "semgrep", "an error type it does not know", say(errors=[{"level": "error", "type": ["New", []], "path": "a.py"}]), "New")
     refused(repo, "semgrep", "an error without a file", say(errors=[{"level": "warn", "type": "Syntax error"}]))
     refused(repo, "semgrep", "a file it may not read", say(skipped=[{"path": "a.py", "reason": "insufficient_permissions"}]), "insufficient_permissions", "a.py")
