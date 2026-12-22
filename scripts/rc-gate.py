@@ -520,6 +520,20 @@ def git(root: Path, *args: str) -> tuple[int | None, str]:
     return rc, out
 
 
+def own_line(command: str) -> str:
+    """A command for the reader, on a line that holds nothing else (see tidy)."""
+    return f"\n    {command}\n"
+
+
+def git_line(root: Path, args: str) -> str:
+    return own_line(f"git -C {shlex.quote(str(root))} {args}")
+
+
+def tidy(text: str) -> str:
+    """`text` without the punctuation that a sentence leaves around a command's own line."""
+    return re.sub(r"(\n    [^\n]+\n)[;,.) ]+", r"\1", text).rstrip()
+
+
 def git_out(root: Path, *args: str) -> str | None:
     """stdout of a git command, without stderr noise, or None on failure."""
     rc, out = git_io(root, *args)
@@ -657,7 +671,7 @@ class Gate:
 
     def miss(self, item: str, detail: str) -> None:
         assert item in ITEMS, item
-        self.missing.append({"item": item, "detail": detail})
+        self.missing.append({"item": item, "detail": tidy(detail)})
 
     # ---------- repository, version, evidence directory ----------
 
@@ -697,8 +711,8 @@ class Gate:
         hidden = [e[2:] for e in flags.split("\0") if len(e) > 2 and (e[0].islower() or e[0] == "S")]
         if hidden:
             self.miss("clean_tree", f"index entries flagged skip-worktree or assume-unchanged hide local edits from "
-                                    f"git status: {shown(hidden)}; clear the flags (git update-index "
-                                    "--no-skip-worktree --no-assume-unchanged <file>) and commit or drop the edits")
+                                    f"git status: {shown(hidden)}; clear the flags and commit or drop the edits:"
+                                    + git_line(self.root, "update-index --no-skip-worktree --no-assume-unchanged <file>"))
         if not self.check_local_git():
             return False
         tree = self._tree()
@@ -721,7 +735,7 @@ class Gate:
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; commit them" + (
                 f". The commit's run is not the one that {states} shows now, if it is there at all: commit the removal of {states}, or "
                 "bring it back; the state file of a new run has to be committed" if states else "") + (
-                f". But do not commit {unstage}, which would void a Code Hardener scan: run `git restore --staged {unstage}`; not staged, "
+                f". But do not commit {unstage}, which would void a Code Hardener scan: run{git_line(self.root, f'restore --staged {unstage}')}Not staged, "
                 "it may differ" if unstage else "") + (
                 f". {no_id} of the commit has no id of its run ({', '.join(RUN_KEYS[:3])}), so nothing shows that the run is the same: "
                 f"commit an `initiated_at` in {no_id} once, and scan again after that" if no_id else ""))
@@ -744,8 +758,8 @@ class Gate:
             return None
         own, common = places.split("\n")[:2]
         script = Path(__file__).resolve().parent / "hardening-checkpoint.py"
-        if not script.is_file():
-            return f"{script} is missing, so stopped checkpoints of the hardening loop cannot be looked for: install the plugin again"
+        if not os.access(script, os.R_OK):
+            return f"{script} is missing or cannot be read, so stopped checkpoints of the hardening loop cannot be looked for: install the plugin again"
         spec = importlib.util.spec_from_file_location("hardening_checkpoint", script)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -759,7 +773,7 @@ class Gate:
         if not found:
             return ""
         return ("a checkpoint of the hardening loop was stopped, or is still at work, so uncommitted files may not be as they were: "
-                f"{shown(found)}. `python3 {shlex.quote(str(script))} {shlex.quote(str(self.root))} --before` says what "
+                f"{shown(found)}. Run" + own_line(f"python3 {shlex.quote(str(script))} {shlex.quote(str(self.root))} --before") + "It says what "
                 "differs, how to get it back and how to go on; it also makes up for an interrupted index step")
 
     def check_local_git(self) -> bool:
@@ -774,7 +788,7 @@ class Gate:
         replaced = refs.split()
         if replaced:
             self.miss("git", f"replace refs swap objects for others ({shown(replaced)}); the gate reads the real "
-                             "objects, but refuses while they exist: delete them (git replace -d <object>)")
+                             "objects, but refuses while they exist: delete them:" + git_line(self.root, "replace -d <object>"))
         self.git_common = (self.root / common.strip()).resolve()
         if (self.git_common / "info" / "grafts").exists():
             self.miss("git", "the repository has an info/grafts file, which rewrites the history git shows; "
@@ -810,7 +824,7 @@ class Gate:
                              "files (a clean filter can hide local edits from git status; a diff textconv hides "
                              "content from the secrets scan of the history): "
                              + "; ".join(f"{k} for {shown(v)}" for k, v in sorted(used.items()))
-                             + "; remove them from .git/config (git config --local --remove-section <section>)")
+                             + "; remove them from .git/config:" + git_line(self.root, "config --local --remove-section <section>"))
         return True
 
     def reachable_ignored(self, path: str) -> bool:
@@ -1472,7 +1486,7 @@ class Gate:
         if conda:
             return [f"the gate runs on the python of a conda environment ({conda}), whose site-packages a fresh "
                     "virtualenv made from it would inherit, so an activated environment of the operator would reach "
-                    "the tests; run `conda deactivate` until no environment is active, or run the gate with a "
+                    "the tests. Until no environment is active, run" + own_line("conda deactivate") + "or run the gate with a "
                     "python3 that is not a conda environment's"]
         name = "python"
         ok, why = self._install_log(name, [base, "-m", "venv", "--system-site-packages", "--without-pip", str(venv)],
@@ -1526,7 +1540,7 @@ class Gate:
             ok, why = self._pip(argv, env)
         elif declared:
             return [f"the project declares dependencies ({shown(declared)}) but commits no lockfile, so the gate "
-                    "cannot install exactly what it pins: commit uv.lock (uv lock), poetry.lock, pylock.toml or "
+                    "cannot install exactly what it pins: commit uv.lock, poetry.lock, pylock.toml or "
                     "requirements files pinning every package with == (ideally with --hash)"]
         else:
             ok, why = True, ""
@@ -1638,8 +1652,7 @@ class Gate:
             if unlocked:
                 return [f"yarn installed {len(unlocked)} package version(s) that yarn.lock does not pin: "
                         f"{', '.join(unlocked[:5])}{' ...' if len(unlocked) > 5 else ''} (Yarn 1's --frozen-lockfile "
-                        "does not check workspaces' package.json against the lock); run yarn install and commit "
-                        "yarn.lock"]
+                        "does not check workspaces' package.json against the lock); commit yarn.lock after" + own_line("yarn install")]
             moved = self._yarn_resolved_drift(modules)
             if moved:
                 return [moved]
@@ -1973,7 +1986,7 @@ class Gate:
             return None
         return (f"yarn installed {len(moved)} dependency source(s) that yarn.lock does not name: "
                 f"{', '.join(moved[:5])}{' ...' if len(moved) > 5 else ''} (Yarn 1's --frozen-lockfile does not check "
-                "workspaces' package.json against the lock); run yarn install and commit yarn.lock")
+                "workspaces' package.json against the lock); commit yarn.lock after" + own_line("yarn install"))
 
     def _run_configured(self) -> dict[str, Any]:
         assert self.out is not None
@@ -2214,7 +2227,7 @@ class Gate:
         """(None, whether CONFIG_FILE has a new version) when every commit after `scanned` up to the tagged one, merges
         included, holds exactly the files of `scanned` except for CONFIG_FILE, a regular file; else (why not, False)."""
         if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
-            return "in a shallow clone git does not show every commit since then: run git fetch --unshallow", False
+            return "in a shallow clone git does not show every commit since then: run" + git_line(self.root, "fetch --unshallow"), False
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scanned) \
                 or git_io(self.root, "merge-base", "--is-ancestor", scanned, self.commit)[0] != 0:
             return "which does not come after it", False
@@ -2325,7 +2338,7 @@ class Gate:
             else:
                 why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout, opts))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
-                    why += "; in a partial clone, run git fetch --refetch --no-filter first"
+                    why += "; in a partial clone, run first" + git_line(self.root, "fetch --refetch --no-filter")
                 if why:
                     why += f" (gitleaks {run([exe, 'version'], own, timeout=60, project=True)[1].strip()[:40]})"
         except OSError as exc:
@@ -2351,7 +2364,7 @@ class Gate:
         info/attributes, grafts, replacements or commit graph: each of those can keep a file or a commit out of what
         gitleaks sees. Nothing is written to the repository. Or why there is none."""
         if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
-            return "the repository is a shallow clone, so older commits are missing: run git fetch --unshallow"
+            return "the repository is a shallow clone, so older commits are missing: run" + git_line(self.root, "fetch --unshallow")
         version = re.search(r"(\d+)\.(\d+)", git_out(self.root, "version") or "")
         if not version or (int(version[1]), int(version[2])) < (2, 31):
             return f"git 2.31 or later is needed to read the history, and this is {version[0] if version else 'unknown'}"
@@ -3619,14 +3632,14 @@ def had_run(root: Path, commit: str) -> tuple[str, list[tuple[str, bytes]], str]
         return UNKNOWN_RUN, [], f"{rel(root, Path(str(exc.filename)))}: {exc.strerror}" if exc.filename else str(exc)
     shallow, why = ask_git(root, "rev-parse", "--is-shallow-repository")
     if not why and shallow == ["true"]:
-        why = "this clone is shallow, so older commits are missing: run git fetch --unshallow"
+        why = "this clone is shallow, so older commits are missing: run" + git_line(root, "fetch --unshallow")
     elif not why and shallow != ["false"]:
         why = "git rev-parse did not say whether this clone is shallow"
     commits: list[str] = []
     if not why:
         commits, why = ask_git(root, "rev-list", "--full-history", commit, "--", STATE_FILE)
         if why:
-            why += "; in a clone made with --filter, git fetch --refetch --no-filter gets the rest"
+            why += "; in a clone made with --filter, this gets the rest:" + git_line(root, "fetch --refetch --no-filter")
     if not why and not all(re.fullmatch(r"[0-9a-f]{40,64}", c) for c in commits):
         why = "git rev-list did not print commits"
     if why:
@@ -3673,8 +3686,8 @@ def read_state(root: Path, commit: str) -> RunState:
     keep = "; keep the `hardening` part of the present one, which names the last scan" if "hardening" in (unnamed or {}) else ""
     return RunState(None, STATE_FILE, (
         f"{absent}, but this project had a Conductor run ({signs[0][0]}), so nothing shows whether its findings are closed. Copy the "
-        "state file from the folder of that run, a backup or an earlier commit, which does not know what was found later "
-        f"(`git log --full-history -- {STATE_FILE}` lists them){keep}. If the run was dropped on purpose, or this project never had one "
+        "state file from the folder of that run, a backup or an earlier commit, which does not know what was found later"
+        f"{keep}. This lists the commits:{git_line(root, f'log --full-history -- {STATE_FILE}')}If the run was dropped on purpose, or this project never had one "
         f"and only a commit has a file of that name, commit {CONFIG_FILE} with the "
         f"exception {key} and the reason; a clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
 
@@ -4135,7 +4148,7 @@ def finish(gate: Gate, status: str) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA, "status": status, "project": str(gate.root), "tag": gate.tag if status == "tagged"
         else None, "candidate_tag": gate.tag, "version": gate.version, "commit": gate.commit,
-        "missing": gate.missing, "checks": gate.checks, "notes": gate.notes, "started_at": gate.started,
+        "missing": gate.missing, "checks": gate.checks, "notes": [tidy(n) for n in gate.notes], "started_at": gate.started,
         "finished_at": now(),
         "evidence_dir": rel(gate.root, gate.out) if gate.out else None,
     }

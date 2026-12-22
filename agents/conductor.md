@@ -276,6 +276,7 @@ if [ -f "$RB" ]; then python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE
 
 ```bash
 RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+# When the file of another round is still there, that round was not recorded: record it first, or tell the operator.
 # First write .conductor-cache/round-findings.json with the Write tool: the list form in the first round of
 # the gate, the object form {"findings": [...], "resolved": [ids the reviewer confirms fixed]} in every
 # re-review. Never echo or printf it: finding titles are reviewer text and never become shell source.
@@ -283,7 +284,8 @@ if [ -f "$RB" ]; then
   python3 "$RB" round --state conductor-state.json --phase "<current_phase.number>" \
     --gate "<gate id: post_architect, post_ciso, post_implementation, ...>" \
     --reviewer "<qualified reviewer agent>" --findings .conductor-cache/round-findings.json; rc=$?
-  # Recorded: the findings are in the state file. Else the file stays, and the release candidate gate refuses while it is there.
+  # Recorded: what the round counted is in the state file (a finding with "blocking": false below the stop severities is not:
+  # list it in the review's report). Else the file stays, and the release candidate gate refuses while it is there.
   case $rc in 0|10|11) rm -f .conductor-cache/round-findings.json ;; esac; (exit $rc)
 else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```

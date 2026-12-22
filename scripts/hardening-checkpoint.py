@@ -356,7 +356,7 @@ class Store:
         return True
 
     def back(self, path, gone=()):
-        """The command that gives the stored file back, under a name that is free."""
+        """The command that gives the stored file back, under a name that is free, and one for its permissions."""
         kind, mode, oid = self.files[path]
         if oid in gone:
             return "What was stored of it is gone: git has cleaned it up"
@@ -368,8 +368,9 @@ class Store:
             number, target = number + 1, os.path.join(above, f"{name}.before{number}")
         read, target = f"git -C {shlex.quote(self.top)} cat-file blob {oid}", shlex.quote(target)
         if kind == "link":  # the shell drops line breaks at the end of a target; the object has them
-            return f'To get it back: ln -s -- "$({read})" {target}'
-        return f"To get it back: (umask 077; set -C; {read} > {target}) && chmod {mode:o} {target}"  # set -C: overwrites nothing
+            return "To get it back:" + own_line(f'ln -s -- "$({read})" {target}')
+        return "To get it back:" + own_line(f"(umask 077; set -C; {read} > {target})") + (  # set -C: overwrites nothing
+            "\nand then, for its permissions:" + own_line(f"chmod {mode:o} {target}") if mode != 0o600 else "")
 
     def differs(self, exempt, new=None):
         """{file: what the operator has to know} of every stored file that is not as it was. new: {file: "mode oid" or None} of a
@@ -387,9 +388,14 @@ class Store:
             found[path] = f"{CHANGED}: {what}. {self.back(path, gone)}"
         for path, old in self.staged.items():
             if index.get(path) not in (old, (new or {}).get(path, old)) and not exempt(path):
-                text = f"what is staged of it {CHANGED}. It was: " + ("nothing" if not old else f"git -C {shlex.quote(self.top)} cat-file blob {old.split()[1]}" if not old.startswith("160000") else f"the commit {old.split()[1]} of a submodule")
-                found[path] = f"{found[path]} . Also, {text}" if path in found else text
+                text = f"what is staged of it {CHANGED}. It was" + (" nothing" if not old else ":" + own_line(f"git -C {shlex.quote(self.top)} cat-file blob {old.split()[1]}") if not old.startswith("160000") else f" the commit {old.split()[1]} of a submodule")
+                found[path] = f"{text}\nAlso, {found[path]}" if path in found else text
         return found
+
+
+def own_line(command):
+    """A command for the operator, on a line that holds nothing else: what is pasted along can change what it does."""
+    return f"\n    {command}"
 
 
 def made_by(top, store, new):
@@ -447,12 +453,12 @@ def stopped(top, folder, root, log, exempt, only=None):
             for number, (path, line) in enumerate(shown.items()):
                 room -= len(path) + len(line)
                 if room < 0 and number and not only:
-                    text.append(f"  and {len(shown) - number} more: git -C {shlex.quote(top)} cat-file commit {saved}")
+                    text.append(f"  and {len(shown) - number} more:" + own_line(f"git -C {shlex.quote(top)} cat-file commit {saved}"))
                     break
                 text.append(f"  {path}: {line}")
         if not only:
-            text.append("No checkpoint starts here before the operator has looked. This is for the operator, never for an agent: when no hook of it is running any more and you have what you need, run\n"
-                        f"  python3 {shlex.quote(os.path.abspath(__file__))} {shlex.quote(root)} --seen {saved}\nIt shows this once more and removes nothing.")
+            text.append("No checkpoint starts here before the operator has looked. This is for the operator, never for an agent: when no hook of it is running any more and you have what you need, run"
+                        + own_line(f"python3 {shlex.quote(os.path.abspath(__file__))} {shlex.quote(root)} --seen {saved}") + "\nIt shows this once more and removes nothing.")
         texts.append("\n".join(text))
     return "\n".join(texts)
 
@@ -613,11 +619,13 @@ class Commit:
                     self.note("indexed", new)
         for path, entry in wanted.items():
             was = staged.get(path)
+            other = was not in (head.get(path), entry)
+            still = (", but git still has it:" + own_line(f"git -C {shlex.quote(self.top)} cat-file blob {was.split()[1]}") if was and was != "conflict" else " (its removal)" if not was else "") if other else ""
             if answer.returncode != 0:
-                out[path] = f"it is committed, but git's index could not be updated and shows it as undone ({words(answer)}): stage this file again before the next commit, which would undo the repair otherwise"
-            elif was not in (head.get(path), entry):
-                self.notes.append({"file": path, "note": "you had staged another version of it; it is no longer staged" + (
-                    f", but git still has it: git -C {shlex.quote(self.top)} cat-file blob {was.split()[1]}" if was and was != "conflict" else " (its removal)" if not was else "")})
+                out[path] = f"it is committed, but git's index could not be updated and shows it as undone ({words(answer)}): stage this file again before the next commit, which would undo the repair otherwise" + (
+                    f". You had staged another version of it, which is then no longer staged{still}" if other else "")
+            elif other:
+                self.notes.append({"file": path, "note": f"you had staged another version of it; it is no longer staged{still}"})
         code, said = self.hook("post-commit", index=self.real_index)
         if code != 0:
             self.notes.append({"file": self.hook_file("post-commit"), "note": f"the hook post-commit ended with {code}: {said}"})
@@ -681,7 +689,7 @@ def commit_fixes(top, folder, log, fixes, message, exempt, before):
             if path not in out and status(top, path).stdout:
                 out[path] = "it is not as in the commit, so it does not count as fixed"
             elif path not in out and path in found:  # a formatter, or somebody who wrote in it just then
-                found[path] += " . The commit has it as it is now"
+                found[path] = f"The commit has it as it is now; {found[path]}"
         for path in changes(top, top) if hooks else ():
             if path not in fixes and path not in state and path not in found and not exempt(path):
                 found[path] = f"{CHANGED}; it had no uncommitted changes before, and it is not in the commit"
@@ -762,12 +770,13 @@ def main():
         sys.exit(say(f"{why}. So nobody can tell whether that worktree is gone and what its stopped checkpoint has left, and none starts here. Make it readable; the list of checkpoints is in order") or 2)
     except EmptyList:
         sys.exit(say(f"the list of checkpoints {log.path} is empty: the first one was stopped before it had begun, or the lines were lost. For the operator, never for an agent: if a "
-                     "checkpoint ever ran here, what it stored of your uncommitted files can still be there as git objects. This lists them: "
-                     f"git -C {shlex.quote(top)} fsck --unreachable | sed -n 's/^unreachable commit //p' | git -C {shlex.quote(top)} log --stdin --no-walk --author='hardening checkpoint' --format='%H %cd'\n"
-                     f"(git -C {shlex.quote(top)} cat-file commit <number> shows the files of one.) When you have what you need, move the list somewhere else") or 2)
+                     "checkpoint ever ran here, what it stored of your uncommitted files can still be there as git objects. This lists them:"
+                     + own_line(f"git -C {shlex.quote(top)} fsck --unreachable | sed -n 's/^unreachable commit //p' | git -C {shlex.quote(top)} log --stdin --no-walk --author='hardening checkpoint' --format='%H %cd'")
+                     + "\nThis shows the files of one:" + own_line(f"git -C {shlex.quote(top)} cat-file commit <number>") + "\nWhen you have what you need, move the list somewhere else") or 2)
     except (OSError, ValueError) as why:
         sys.exit(say(f"the list of checkpoints {log.path} cannot be used: {why}. So nobody can tell whether a checkpoint was stopped, and none starts here. For the operator, never for an "
-                     f"agent: the long numbers in it are git objects with your uncommitted files from before a checkpoint (git -C {shlex.quote(top)} cat-file commit <number> lists them). Look at the last ones, then "
+                     f"agent: the long numbers in it are git objects with your uncommitted files from before a checkpoint. This lists the files of one:"
+                     + own_line(f"git -C {shlex.quote(top)} cat-file commit <number>") + "\nLook at the last ones, then "
                      "repair the list or move it somewhere else") or 2)
     if seen:
         sys.exit(say(f"no stopped checkpoint {seen} blocks this worktree; give the whole hash") or 2)

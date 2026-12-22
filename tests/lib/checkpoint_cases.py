@@ -78,7 +78,9 @@ class Repo:
         return subprocess.run(["git", "-C", kw.pop("cwd", self.dir), *args], check=check, capture_output=True, text=True, env=ENV, **kw).stdout
 
     def note(self):
-        return subprocess.run([sys.executable, SCRIPT, self.target, "--before"], capture_output=True, text=True, env=ENV)
+        answer = subprocess.run([sys.executable, SCRIPT, self.target, "--before"], capture_output=True, text=True, env=ENV)
+        TEXTS.append(answer.stderr)
+        return answer
 
     def hook(self, name, text, folder=None):
         write(os.path.join(folder or self.path(".git/hooks"), name), text if text.startswith("#!") else "#!/bin/sh\n" + text + "\n", 0o755)
@@ -116,6 +118,7 @@ class Repo:
         self.said = json.loads(out) if out.strip() else {}
         self.reasons = {os.path.relpath(f["file"], self.dir): f["reason"] for f in self.said.get("failed", [])}
         self.notes = {os.path.relpath(f["file"], self.dir): f["note"] for f in self.said.get("notes", [])}
+        TEXTS.extend((*self.reasons.values(), *self.notes.values(), self.err))
         return self
 
     def held(self, commit="HEAD"):
@@ -174,17 +177,19 @@ class Repo:
         return True
 
     def back(self, name, text):
-        """Whether the command in `text` gives this file back as it was, when it is pasted into a shell. It overwrites nothing."""
-        command = re.search(r"To get it back: (.*?)( \. (Also, |The commit has it).*)?$", text, re.S)
+        """Whether the commands in `text`, each pasted alone, give this file back as it was. They overwrite nothing."""
+        command = re.search(r"To get it back:\n    (.*)(?:\nand then, for its permissions:\n    (.*))?", text)
         if not command:
             return False
         was, here = self.before[name], self.work()
         for shell in ("/bin/bash", "/bin/sh") + (("/bin/zsh",) if os.path.exists("/bin/zsh") else ()):
             done = subprocess.run([shell, "-c", command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
             again = subprocess.run([shell, "-c", command[1]], cwd=TMP, env=ENV, capture_output=True, text=True)
+            if command[2]:
+                subprocess.run([shell, "-c", command[2]], cwd=TMP, env=ENV, check=True)
             after = self.work()
             new = [k for k in after if k not in here]
-            good = done.returncode == 0 and again.returncode != 0 and len(new) == 1 and after[new[0]] == was and all(after.get(k) == v for k, v in here.items())
+            good = os.stat(TMP).st_mode & 0o700 == 0o700 and done.returncode == 0 and again.returncode != 0 and len(new) == 1 and after[new[0]] == was and all(after.get(k) == v for k, v in here.items())
             for k in new:
                 os.unlink(self.path(k))
             if not good:
@@ -207,16 +212,19 @@ class Repo:
         """The next start is refused: it names the checkpoint, and each of these files with a command that gives it back. It gives
         no command that deletes, and says how the operator goes on."""
         said, saved = answer.stderr, next((line[3] for line in reversed(self.lines()) if line[2] == "started"), "none")
-        told = {name: next((line for line in said.split("\n") if line.startswith(f"  {self.path(name)}: ")), "") for name in names}
+        told = {name: said.partition(f"\n  {self.path(name)}: ")[2] for name in names}
         return answer.returncode == 2 and saved in said and ("can still be running" in said) == hooks and f"--seen {saved}" in said and "never for an agent" in said \
             and not re.search(self.DELETES, said) and all(self.back(name, text) for name, text in told.items())
 
     def see(self, saved=None):
         """What the operator does after a refusal."""
-        return subprocess.run([sys.executable, SCRIPT, self.target, "--seen", saved or self.lines()[-1][3]], capture_output=True, text=True, env=ENV)
+        answer = subprocess.run([sys.executable, SCRIPT, self.target, "--seen", saved or self.lines()[-1][3]], capture_output=True, text=True, env=ENV)
+        TEXTS.extend((answer.stdout, answer.stderr))
+        return answer
 
 
 # For the script's own process: STOP_AT="before git commit-tree 2" kills it there. TYPING, FULL_DISK, NO_LIST: what the name says.
+TEXTS = []  # all that the script has said in these cases
 STEPS = """import os, shutil, signal, subprocess, sys
 at, seen = os.environ.get("STOP_AT", ""), []
 def stop(name):
@@ -488,7 +496,7 @@ def stopped_anywhere():
         with open(r.path(r.LIST), "wb") as fh:
             fh.write(os.fsencode(text))
         answers = [r.note(), r.see(old[0][3])]
-        named = re.search(r"\((git -C .*? cat-file commit )<number>", answers[0].stderr)
+        named = re.search(r"\n    (git -C .*? cat-file commit )<number>\n", answers[0].stderr)
         rec(f"the list has {what}: and the command for its numbers works", named and r.prints(named[1] + old[0][3], '"files"'), answers[0])
         rec(f"the list has {what}: every start is refused with the reason, and the list stays as it is", all(x.returncode == 2 and "cannot be used" in x.stderr and "never for an agent" in x.stderr
             and "Traceback" not in x.stderr and not re.search(r.DELETES, x.stderr) for x in answers) and open(r.path(r.LIST), "rb").read() == os.fsencode(text), answers)
@@ -543,7 +551,7 @@ def stopped_anywhere():
     rec("the folder is back: only that worktree is refused", main.note().returncode == 0 and r.note().returncode == 2)
     main.git("worktree", "remove", "--force", r.dir)
     others = main.note()
-    rec("that worktree is gone: every other one is refused, with the way back to its files", others.returncode == 2 and "which is gone" in others.stderr and "edited.py: To get it back" in others.stderr, others)
+    rec("that worktree is gone: every other one is refused, with the way back to its files", others.returncode == 2 and "which is gone" in others.stderr and "edited.py: To get it back:\n    " in others.stderr, others)
     rec("and goes on when the operator has seen it", main.see().returncode == 0 and main.note().returncode == 0, main.lines())
 
     # Killed before the index step, and then the folder is away: whoever clears it from another worktree has to learn what is left to do.
@@ -579,6 +587,26 @@ def stopped_anywhere():
         rec("git's record of a worktree cannot be read: refused with that reason, and without the advice to move the list away",
             others.returncode == 2 and "record of a worktree" in others.stderr and "move it somewhere else" not in others.stderr, others)
 
+    # Stopped after its commit, and then: git's index is held, or what was stored is gone.
+    for what in ("held", "gone"):
+        r = Repo()
+        child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after git update-ref 1"})
+        child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
+        saved, new = r.lines()[-1][3:5]
+        place = r.path(".git/index.lock") if what == "held" else r.path(f".git/taken-{saved[:8]}")
+        if what == "held":
+            write(place, "")
+            answer = r.note()
+            os.unlink(place)
+            again = r.note()
+            rec("stopped after its commit, and git's index is held: it says what is open, and the next start does it", answer.returncode == 2 and "could not be updated" in answer.stderr
+                and "The next start tries again" in answer.stderr and "git's index now has it" in again.stderr and not r.git("status", "--porcelain", "--", "a.py"), (answer, again))
+        else:
+            os.rename(r.path(f".git/objects/{saved[:2]}/{saved[2:]}"), place)  # as after git's own cleanup; moved
+            answer = r.note()
+            rec("stopped after its commit, and what was stored is gone: it says so, names the commit and what to check", answer.returncode == 2 and "is gone: git has cleaned it up" in answer.stderr
+                and f"It was about to make the commit {new}" in answer.stderr and "what is staged does not undo it" in answer.stderr and new in r.git("log", "--format=%H"), answer)
+
     # So many files that the refusal does not name them all.
     r = Repo()
     for number in range(60):
@@ -587,7 +615,7 @@ def stopped_anywhere():
     r.hook("pre-commit", "kill -9 $PPID; sleep 1")
     child = r.start("a.py", env={"PYTHONPATH": folder, "STOP_AT": "after fsync 2"})
     child.communicate(f"fixed {r.path('a.py')}\n", timeout=60)
-    more = re.search(r"and \d+ more: (.*)", r.note().stderr)
+    more = re.search(r"and \d+ more:\n    (.*)", r.note().stderr)
     rec("more files than fit: the command for the rest works from any folder", more and r.prints(more[1], "mine 59.py"), more)
 
     r = Repo()
@@ -598,9 +626,9 @@ def stopped_anywhere():
     saved, place = r.lines()[-1][3], r.path(".git/conductor-hardening-list")
     write(place, "")
     answer = r.note()
-    command = answer.stderr.partition("lists them: ")[2].split("\n")[0]
+    command = answer.stderr.partition("lists them:\n    ")[2].split("\n")[0]
     found = subprocess.run(["bash", "-c", command], env=ENV, capture_output=True, text=True) if command else None
-    named = re.search(r"\((git -C .*? cat-file commit )<number>", answer.stderr)
+    named = re.search(r"\n    (git -C .*? cat-file commit )<number>\n", answer.stderr)
     rec("an empty list: both commands work from any folder", r.prints(command, saved) and named and r.prints(named[1] + saved, "private.txt"), answer)
     rec("an empty list: refused with advice for an empty one, and its command finds what was stored", answer.returncode == 2 and "Look at the last ones" not in answer.stderr
         and found is not None and found.returncode == 0 and saved in found.stdout and len(found.stdout.split("\n")) == 2, (answer, found))
@@ -608,11 +636,30 @@ def stopped_anywhere():
     rec("and without the empty list the next one starts", r.note().returncode == 0)
 
 
+def alone(texts):
+    """The lines of these texts that hold a command and something else, or two commands of which one can harm."""
+    bad = []
+    for line in {line for text in texts for line in text.split("\n")}:
+        if re.search(r"git -C |\bchmod |\bln -s |cat-file |--seen [0-9a-f]", line):
+            good = re.fullmatch(r"""    (\(umask 077; set -C; git -C .+ cat-file blob [0-9a-f]+ > .+\)|ln -s -- "\$\(git -C .+ cat-file blob [0-9a-f]+\)" .+|chmod [0-7]+ (?:'.+'|\S+)"""
+                                r"""|git -C .+ cat-file (?:blob|commit) (?:[0-9a-f]+|<number>)|git -C .+ fsck .+ --format='%H %cd'|python3 .+ --seen [0-9a-f]+)""", line)
+            if not good or ">" in line and "chmod" in line:
+                bad.append(line[:300])
+    return bad
+
+
 def printed():
     """Every git command that the script prints names its repository: it is pasted anywhere."""
     lines = [line for line in open(SCRIPT, encoding="utf-8").read().split("\n") if not line.strip().startswith(("#", '"""')) and '"""' not in line]
     bare = [line.strip()[:160] for line in lines if re.search(r"\bgit (reset|cat-file|fsck|log -|status -|stash|add|restore|checkout|switch|update-index|gc|worktree|diff|show)\b", line)]
     rec("no printed git command without its repository", not bare, bare)
+    rec(f"every command stands alone on its line, in all {len(TEXTS)} texts of these cases", not alone(TEXTS), alone(TEXTS)[:5])
+    missed = [part for part in ("To get it back:", "for its permissions:", "ln -s", "It was:", "Also, ", "It was nothing", "The commit has it as it is now", "What was stored of it is gone",
+                                "you had removed it", "its permissions were", "it was a symbolic link", "git's index now has it", "The next start tries again", "It was about to make the commit",
+                                "It was making the commit", "At the moment nothing differs", "Not as stored:", "Stored are:", "There was no commit hook", "can still be running", " more:",
+                                "--seen ", "stage this file again", "You had staged another version", "you had staged another version", "record of a worktree", "is empty", "cannot be used",
+                                "blocks this worktree") if not any(part in text for text in TEXTS)]
+    rec("each of the script's messages for the operator was printed in one of these cases", not missed, missed)
 
 
 def stored_in_git():
@@ -762,7 +809,7 @@ def the_index():
     r.note()
     r.run("a.py")
     note = r.notes.get("a.py", "")
-    kept = "what he had staged\n" if note and r.prints(note.split("still has it: ")[-1], "what he had staged\n") else ""
+    kept = "what he had staged\n" if note and r.prints(note.split("still has it:\n    ")[-1], "what he had staged\n") else ""
     rec("another staged version of the repaired file is named, and git still has it", r.rc == 0 and "another version" in note and kept == "what he had staged\n" and r.said["mixed"] == [r.path("a.py")], (r.said, kept))
     rec("the repaired file is not shown as undone", not r.git("status", "--porcelain", "--", "a.py"), r.git("status", "--porcelain"))
     r = Repo()
@@ -925,7 +972,7 @@ def nothing_is_lost():
     r.note()
     r.hook("pre-commit", "mkdir .git/moved; mv one two .git/moved/; exit 1")
     r.run("a.py")
-    targets = [re.search(r"> (\S.*?)\) && chmod", r.notes.get(name, ""))[1] for name in ("one/x.py", "two/x.py")]
+    targets = [re.search(r"> (\S.*?)\)$", r.notes.get(name, ""), re.M)[1] for name in ("one/x.py", "two/x.py")]
     rec("two files with the same name whose folders are gone: each gets its own new name", len(set(targets)) == 2 and all(r.back(name, r.notes[name]) for name in ("one/x.py", "two/x.py")), targets)
     r = Repo()
     write(r.path(".git/conductor-hardening.index.head.lock"), "")
@@ -958,12 +1005,21 @@ def nothing_is_lost():
     r.run("a.py")
     note = r.notes.get("both.py", "")
     rec("a partly staged file that is unstaged while the hooks run: what was staged is named and can be had back",
-        "what is staged of it changed" in note and r.prints(note.split("It was: ")[-1], "both.py: staged\n") and r.work() == r.before, detail(r))
+        "what is staged of it changed" in note and r.prints(note.split("It was:\n    ")[-1].split("\n")[0], "both.py: staged\n") and r.work() == r.before, detail(r))
     r = Repo()
     r.hook("reference-transaction", 'if [ "$1" = committed ] && grep -q refs/heads/main; then echo > .git/index.lock; fi')
     r.run("a.py")
     os.unlink(r.path(".git/index.lock"))
     r.git("add", "a.py")
+    other = Repo()
+    write(other.path("a.py"), "another staged version\n")
+    other.git("add", "a.py")
+    other.note()
+    other.hook("reference-transaction", 'if [ "$1" = committed ] && grep -q refs/heads/main; then echo > .git/index.lock; fi')
+    other.run("a.py")
+    os.unlink(other.path(".git/index.lock"))
+    said = other.reasons.get("a.py", "")
+    rec("the same with another staged version: it is named, and its command gives it", "You had staged another version" in said and other.prints(said.split("still has it:\n    ")[-1].split("\n")[0], "another staged version\n"), said)
     rec("the index cannot be updated after the commit: it says so, and staging the file again helps",
         r.rc == 1 and r.held() == ["a.py"] and "stage this file again" in r.reasons.get("a.py", "") and not r.git("status", "--porcelain", "--", "a.py"), detail(r))
     r = Repo(work=False)
@@ -1101,7 +1157,7 @@ def real_tools():
 
 
 try:
-    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, stopped_anywhere, printed, stored_in_git, real_tools):
+    for part in (what_a_hook_adds, put_aside, the_other_hooks, after_the_commit, the_index, signing, unusual_repositories, nothing_is_lost, stopped_anywhere, stored_in_git, real_tools, printed):
         try:
             part()
         except Exception:  # one broken case must not hide the others

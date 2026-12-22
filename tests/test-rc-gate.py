@@ -311,6 +311,13 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
     return repo
 
 
+PRINTED: set[str] = set()  # every line with a command that the gate has printed in these cases
+COMMAND = re.compile(r"git -C |`git |\bconda deactivate|\b(?:run|after) yarn install|python3 '?/")
+OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --no-filter|restore --staged [\w. -]+|replace -d <object>|log --full-history -- \S+"
+                      r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>)"
+                      r"|conda deactivate|yarn install|python3 .+ --before)")
+
+
 def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
          python: str | None = None) -> tuple[int, dict]:
     (env.fakebin / "control.json").write_text(json.dumps({k: v for k, v in (extra or {}).items()
@@ -322,6 +329,8 @@ def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
         result = json.loads(proc.stdout)
     except ValueError:
         result = {"_stdout": proc.stdout, "_stderr": proc.stderr}
+    for text in [m.get("detail", "") for m in result.get("missing", [])] + result.get("notes", []):
+        PRINTED.update(line for line in text.split("\n") if COMMAND.search(line))
     return proc.returncode, result
 
 
@@ -1135,7 +1144,7 @@ def main() -> int:
                 (p / ".conductor-cache" / name).write_text("[]\n")
             rc, res = gate(env, p)
             rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
-        p = make_project(env, "cachelike", extra={".gitignore": ".conductor-cache/\\n"})
+        p = make_project(env, "cachelike", extra={".gitignore": ".conductor-cache/\n"})
         (p / ".conductor-cache").mkdir()
         (p / ".conductor-cache" / "round-findings.json.py").write_text("")
         expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
@@ -1409,7 +1418,7 @@ def main() -> int:
         (p / "conductor-state.json").unlink()
         expect_refused(env, "a deleted state file", p, "clean_tree", "commit the removal of conductor-state.json, or bring it back", also=("review_budget",))
         git(env, p, "commit", "-qam", "reset")
-        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", "`git log --full-history -- conductor-state.json`")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", " log --full-history -- conductor-state.json\n")
         (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
         expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
         (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
@@ -1514,7 +1523,7 @@ def main() -> int:
             detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
             rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
                 and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them") if not way else True)
-                and (way in detail if way else "git restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
+                and (way in detail if way else "restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
 
         def text(name: str, what: str):
             return lambda p: (p / name).write_text(what)
@@ -1544,7 +1553,7 @@ def main() -> int:
                            ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
                            ("another run and staged", lambda p: (text(A, json.dumps(fine))(p), git(env, p, "add", A)))):
             loose(label, {A: old}, act)
-        unstage = "`git restore --staged conductor-state.json`"
+        unstage = " restore --staged conductor-state.json\n"
         loose("staged only", {A: old}, staged, named="", way=unstage)
         loose("staged and changed again", {A: old}, lambda p: (staged(p), text(A, json.dumps({**old, "note": 2}))(p)), named="", way=unstage)
         loose("staged, then unstaged as the refusal says", {A: old}, lambda p: (staged(p), git(env, p, "restore", "--staged", A)), passes=True)
@@ -1722,7 +1731,7 @@ def main() -> int:
             git(env, src, "clone", "-q", "--no-checkout", f"--filter={how}", src.as_uri(), str(env.base / f"h-{name}"))
             git(env, env.base / f"h-{name}", "remote", "set-url", "origin", "file:///nonexistent")
         had("a clone without blobs, its remote gone", env.base / "h-noblobs")
-        unknown("a clone without trees, its remote gone", "git fetch --refetch --no-filter", env.base / "h-notrees")
+        unknown("a clone without trees, its remote gone", " fetch --refetch --no-filter", env.base / "h-notrees")
         p = lostrun("damaged")
         first = git(env, p, "rev-parse", "HEAD~1").strip()
         (p / ".git/objects" / first[:2] / first[2:]).rename(p / "away")
@@ -1942,7 +1951,7 @@ def main() -> int:
             subprocess.run(["git", "clone", "-q", "--depth", depth, p.as_uri(), str(shallow)], env=env.environ(), check=True)
             expect_refused(env, f"a shallow clone without it (depth {depth})", shallow, "scan_secrets", "shallow", also=("review_budget",))
             got = history(env, shallow)
-            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and "git fetch --unshallow" in got[1] and got[2] == "", str(got))
+            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and " fetch --unshallow" in got[1] and got[2] == "", str(got))
         git(env, shallow, "fetch", "-q", "--unshallow")
         rc, res = gate(env, shallow)
         rec("and with its history the exception counts", rc == 0, f"rc={rc} missing={res.get('missing')}")
@@ -3416,6 +3425,11 @@ def main() -> int:
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        # The gate's own texts, whether these cases have printed them or not.
+        texts = [node.value for node in ast.walk(ast.parse(GATE.read_text(encoding="utf-8"))) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                 and not node.value.lstrip().startswith(("Refuse", "Every", "How many"))]
+        inline = [text[:120] for text in texts if re.search(r"\brun `?(?:git|yarn|conda|uv|npm|pnpm|python3) |\(git [a-z-]+ -|: git (?!is |of )[a-z]+ -", text) and "\n" not in text]
+        rec("no command inside a sentence in the gate's source", not inline, str(inline))
         alone = env.home / "gate-alone"
         alone.mkdir()
         shutil.copy(GATE, alone / "rc-gate.py")
@@ -3752,6 +3766,8 @@ def main() -> int:
                       "`hardening.lastScanId`", "commit nothing more", "scripts/rc-gate.py")
     rec("agents/conductor.md: Phase 7 scans the candidate commit before it runs the gate", good, why)
     rec("agents/conductor.md: Phase 7 does not scan again for an exception", "unless only `.conductor/rc-gate.json` was committed since" in step4, "")
+    rec(f"every command that the gate printed stands alone on its line ({len(PRINTED)} lines)", all(OWN_LINE.fullmatch(line) for line in PRINTED),
+        str([line for line in PRINTED if not OWN_LINE.fullmatch(line)][:5]))
     print(f"\nRESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 
