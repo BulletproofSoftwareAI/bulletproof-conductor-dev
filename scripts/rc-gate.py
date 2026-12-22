@@ -2031,8 +2031,6 @@ class Gate:
                     return {"used": False, "scan_id": scan_id,
                             "reason": f"{CONFIG_FILE} changed after scan {scan_id} and could not be checked for secrets: "
                                       f"gitleaks: {since['exceptions_file']['reason']}"}
-            self.notes.append(f"Code Hardener's scan is of commit {scan_commit[:12]}; it counts because since then only {CONFIG_FILE} "
-                              f"changed{', and gitleaks read every version of that file' if changed else ' or nothing did'}")
         scan_file = scan_dir / "codehardener-scan.json"
         scan_file.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(scan_file)
@@ -2054,6 +2052,9 @@ class Gate:
         nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
         known = scan.get("qualityLevel") in CH_QUALITY_LEVELS
         cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven) and known and not nameless)
+        if scan_commit != self.commit and cats:
+            self.notes.append(f"Code Hardener's scan is of commit {scan_commit[:12]}; it counts because since then only {CONFIG_FILE} "
+                              f"changed{', and gitleaks read every version of that file' if changed else ' or nothing did'}")
         return {"used": True, "scan_id": scan_id, "commit": scan_commit, **since, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
                 "reason": ("it gives the scan no known quality level" if not known
@@ -2108,19 +2109,29 @@ class Gate:
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scanned) \
                 or git_io(self.root, "merge-base", "--is-ancestor", scanned, self.commit)[0] != 0:
             return "which does not come after it", False
+        if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+            return "in a shallow clone git does not show every commit since then: run git fetch --unshallow", False
         changed = False
-        for commit in sorted(self._commits(f"{scanned}..{self.commit}")) or [self.commit]:
-            raw = git_out(self.root, "diff-tree", "-r", "-z", "--raw", "--no-renames", scanned, commit)
+        listing = git_out(self.root, "-c", "core.commitGraph=false", "rev-list", f"{scanned}..{self.commit}")
+        if not (listing or "").strip():
+            return "git could not list the commits since then", False
+        for commit in sorted((listing or "").split()):
+            raw = git_out(self.root, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", "--ignore-submodules=none", scanned, commit)
             if raw is None:
                 return f"git could not compare {commit[:12]} with it", False
             fields = raw.split("\0")[:-1]
             for meta, path in zip(fields[::2], fields[1::2]):
                 if path != CONFIG_FILE:
                     return f"{commit[:12]} has another content of {printable(path)}", False
-                mode = meta.split()[1]
+                _, mode, old, new = meta.split()[:4]
                 if mode not in ("100644", "100755", "000000"):
                     return f"{CONFIG_FILE} is not a regular file in {commit[:12]}", False
-                changed = changed or mode != "000000"
+                if mode == "000000" or new == old:
+                    continue
+                changed = True
+                rc, text = git_io(self.root, "cat-file", "blob", new, errors="surrogateescape")
+                if rc != 0 or "\0" in text or re.search("[\ud800-\udfff]", text):  # gitleaks passes over such a file
+                    return f"{CONFIG_FILE} is not plain UTF-8 text in {commit[:12]}, so gitleaks could not check it for secrets", False
         return None, changed
 
     def _local_scan(self, cat: str, tool: str, scan_dir: Path, since: str | None = None) -> dict[str, Any]:
@@ -2307,6 +2318,7 @@ class Gate:
         unmatched: list[dict[str, str]] = []
         waived: set[int] = set()
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
+        said: set[str] = set()
         for e in exceptions:
             matches = [f for f in found if f["key"] == e["finding"]]
             if not matches:
@@ -2316,10 +2328,13 @@ class Gate:
             elif len(matches) > 1 and (any(f is s for f in matches for s in secrets)
                                        or listed[e["finding"]] != len(matches)):
                 more = listed[e["finding"]] - len(matches)
+                if e["finding"] in said:
+                    continue
+                said.add(e["finding"])
                 self.miss("config", f"exception {e['finding']!r} in {CONFIG_FILE} matches {len(matches)} findings, not "
                                     "one, so it waives none of them; an exception must name exactly one finding"
                                     + ("" if any(f is s for f in matches for s in secrets) else
-                                       f", or list it once for each (it is listed {listed[e['finding']]} times: "
+                                       f", or list it once for each (it is listed {listed[e['finding']]} time{'s' * (listed[e['finding']] > 1)}: "
                                        f"{f'remove {more}' if more > 0 else f'add {-more}'})"))
             else:
                 f = next((f for f in matches if id(f) not in waived), matches[0])
@@ -2605,7 +2620,7 @@ class Gate:
                     "metadata": {"invocationId": build_id(self.state) or str(uuid.uuid4()),
                                  "startedOn": self.started, "finishedOn": now()},
                     "byproducts": [{"name": rel(self.root, p), "digest": {"sha256": sha256_file(p)}}
-                                   for p in self.byproducts if p.is_file()],
+                                   for p in dict.fromkeys(self.byproducts) if p.is_file()],
                 },
             },
         }
@@ -3839,6 +3854,9 @@ def render_text(result: dict[str, Any]) -> str:
             lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
                       "  write the reason into it (an empty one is refused) and commit the file:",
                       ",\n".join("    " + json.dumps(e) for e in entries)]
+            if any(e["finding"].startswith("codehardener:") for e in entries):
+                lines.append(f"  For an entry that starts with codehardener: commit only {CONFIG_FILE}, not the state file, and do not scan again: "
+                             "a new scan gives every finding a new id.")
         if result.get("evidence_dir"):
             lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
     lines += [f"  note: {n}" for n in result.get("notes") or []]

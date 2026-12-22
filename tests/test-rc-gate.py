@@ -662,6 +662,11 @@ def main() -> int:
             p = ch_project("chsince")
             rc, res = gate(env, p, ch_env)
             copied = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
+            text = gate(env, p, ch_env, "--format", "text")[1].get("_stdout", "")
+            rec("Code Hardener: the refusal says to commit only the exceptions file and not to scan again",
+                f"commit only {conf}" in text and "do not scan again" in text, text[-900:])
+            state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
+            (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
             put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
             put(p, {conf: entry("a better reason")})
             put(p, {}, "nothing changed")
@@ -670,6 +675,28 @@ def main() -> int:
                 rc == 1 and [e["finding"] for e in copied] == ["codehardener:h1"] and rc2 == 0
                 and any("only .conductor/rc-gate.json changed" in n for n in res.get("notes") or [])
                 and res["checks"]["scans"]["codehardener"].get("commit") == FakeCodeHardener.commit, f"rc={rc},{rc2} {res.get('missing')} {res.get('notes')}")
+            att = p / "compliance-evidence" / "attestations" / "v1.2.3-rc.1.intoto.jsonl"
+            names = [b["name"] for b in json.loads(base64.b64decode(json.loads(att.read_text())["payload"]))["predicate"]["runDetails"]["byproducts"]] if att.is_file() else []
+            rec("Code Hardener: the provenance names every evidence file once", names and len(names) == len(set(names)), f"{names}")
+            for name, what, data in (("chsinceutf16", "UTF-16", entry().encode("utf-16")), ("chsincenul", "a NUL byte", entry().encode() + b"\0"),
+                                     ("chsincelatin", "a byte that is not UTF-8", entry("caf").encode() + b"\xe9")):
+                p = ch_project(name)
+                (p / conf).parent.mkdir(exist_ok=True)
+                (p / conf).write_bytes(data)
+                git(env, p, "add", "--", conf)
+                git(env, p, "commit", "-qm", "odd")
+                put(p, {conf: entry("one")})
+                put(p, {conf: entry("two")})
+                expect_refused(env, f"after Code Hardener's scan, one version of the exceptions file has {what}", p, "scan_sast",
+                               "not plain UTF-8 text", ch_env, also=("scan_dependencies",))
+            p = ch_project("chsinceunread")
+            put(p, {conf: entry()})
+            pages = FakeCodeHardener.findings
+            FakeCodeHardener.findings = [{"severity": "high", "scanner": "trivy"}]  # without an id: the list cannot be used
+            rc, res = gate(env, p, ch_env)
+            FakeCodeHardener.findings = pages
+            rec("Code Hardener: a scan whose findings cannot be read is not said to count", rc == 1 and not any("it counts because" in n for n in res.get("notes") or [])
+                and any("could not all be read" in m["detail"] for m in res.get("missing", [])), f"{res.get('notes')} {res.get('missing')}")
             p = ch_project("chsinceempty")
             put(p, {}, "nothing changed")
             FakeCodeHardener.findings = []
@@ -2821,13 +2848,20 @@ def main() -> int:
     refusal = rcsec.split("**On refusal", 1)[-1].split("**On success", 1)[0]
     rec("commands/conduct.md: every re-run after a refusal scans the candidate again first",
         "re-running the candidate scan and then the gate" in refusal, "")
+    rec("commands/conduct.md: after a refusal the state file stays uncommitted, and an exception needs no new scan",
+        "leave it uncommitted" in refusal and "commit it" not in refusal and "without a new scan" in refusal, refusal[:900])
+    rec("commands/conduct.md: the candidate scan is left out when only the exceptions file was committed since",
+        "**Leave this scan out**" in cand and "(for a commit of only `.conductor/rc-gate.json`, run the gate)" in cand and ".conductor/rc-gate.json" in cand.split("**Leave this scan out**", 1)[-1].split("\n", 1)[0], "")
     rcsub = conduct.split('### If `$ARGUMENTS` starts with "rc":', 1)[-1].split("\n### ", 1)[0]
+    rec("commands/conduct.md: `/conduct rc` leaves the state file uncommitted after a refusal, and does not scan again for an exception",
+        "after a refusal leave it uncommitted" in rcsub and "unless only `.conductor/rc-gate.json` was committed since" in rcsub, rcsub[:900])
     good, why = order(rcsub, "**Candidate scan**", "scripts/rc-gate.py")
     rec("commands/conduct.md: `/conduct rc` runs the candidate scan before the gate", good, why)
     step4 = phase7.split("4. **Release Candidate Gate", 1)[-1].split("\n5. ", 1)[0]
     good, why = order(step4, "**Candidate scan**", "commit everything still owed", "scan `HEAD`", "wait",
                       "`hardening.lastScanId`", "commit nothing more", "scripts/rc-gate.py")
     rec("agents/conductor.md: Phase 7 scans the candidate commit before it runs the gate", good, why)
+    rec("agents/conductor.md: Phase 7 does not scan again for an exception", "unless only `.conductor/rc-gate.json` was committed since" in step4, "")
     print(f"\nRESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

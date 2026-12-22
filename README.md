@@ -264,7 +264,7 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must
   be a regular file). Without this, an exception for a Code Hardener finding could never be
   used, because committing it moves `HEAD` and a new scan gives every finding a new id.
-  `gitleaks` reads every new version of that file; without `gitleaks` the scan does not count;
+  `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
 - no secrets finding, no open CRITICAL or HIGH finding (from the attached scans and every page of Code

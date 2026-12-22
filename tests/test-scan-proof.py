@@ -503,6 +503,44 @@ def python_case():
         print("SKIP: broken TOML files are not judged before Python 3.11")
 
 
+def since_cases(base):
+    """What the gate finds between Code Hardener's scan and the tagged commit, where the whole gate cannot show it."""
+    conf = g.CONFIG_FILE
+    repo = Repo(base, {"a.txt": "a\n", conf: "{}\n", ".gitmodules": '[submodule "m"]\n\tpath = m\n\turl = ./m\n\tignore = all\n'})
+    repo.git("update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",m")
+    repo.git("commit", "-qm", "module")
+    scanned = repo.git("rev-parse", "HEAD").strip()
+    gate = object.__new__(g.Gate)
+    gate.root = repo.root
+
+    def since():
+        gate.commit = repo.git("rev-parse", "HEAD").strip()
+        return gate._only_exceptions_since(scanned)
+
+    (repo.root / ".git" / "shallow").write_text(scanned + "\n")
+    repo.git("commit", "-q", "--allow-empty", "-m", "nothing")
+    rec("since the scan: in a shallow clone, where commits can be missing, the scan does not count", "shallow" in (since()[0] or ""), since())
+    (repo.root / ".git" / "shallow").unlink()
+    repo.git("update-index", "--chmod=+x", conf)
+    repo.git("commit", "-qm", "mode")
+    rec("since the scan: another file mode of the exceptions file is no new version to read", since() == (None, False), since())
+    (repo.root / conf).write_text('{"exceptions": []}\n')
+    repo.git("add", "--", conf)
+    repo.git("commit", "-qm", "text")
+    rec("since the scan: a new text is one", since() == (None, True), since())
+    real = g.git_out
+    for what, answer in (("fails", None), ("lists nothing", "")):
+        g.git_out = lambda root, *a: answer if "rev-list" in a else real(root, *a)
+        try:
+            why = since()
+        finally:
+            g.git_out = real
+        rec(f"since the scan: when git's list of the commits {what}, the scan does not count", why[0] and "list" in why[0], why)
+    repo.git("update-index", "--cacheinfo", "160000," + "2" * 40 + ",m")
+    repo.git("commit", "-qm", "module moved")
+    rec("since the scan: a submodule that .gitmodules says to ignore counts as changed", since()[0] and "of m" in since()[0], since())
+
+
 def real_cases(base):
     """The installed scanners themselves, each on a healthy project and on one with a gap: what a stand-in prints proves
     nothing about them. CONDUCTOR_TEST_REAL_SCANNERS=1 (CI) makes a missing scanner a failure."""
@@ -729,7 +767,7 @@ tag_cases()
 with tempfile.TemporaryDirectory() as tmp:
     python_case()
     process_cases()
-    for cases in (long_secrets, semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
+    for cases in (since_cases, long_secrets, semgrep_cases, gitleaks_cases, trivy_cases, real_cases):
         cases(tmp)
 print(f"scan-proof: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
