@@ -350,7 +350,7 @@ For agent/service identities:
 For projects governed by the conductor plugin, every change traverses:
 - Tier classification → BRD extraction → architecture spec → spec alignment check → builder readback → CISO review → QA review → adversarial review → completeness validation
 - Each agent dispatch is independently validated by Gemini CLI
-- Phase transitions are programmatically enforced by `hooks/scripts/post-state-write.sh` (cannot be bypassed by LLM)
+- Phase transitions written with Write/Edit are checked by `hooks/scripts/post-state-write.sh`, which reports a block while a required gate is open (a state file written through Bash is not checked)
 
 ---
 

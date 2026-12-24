@@ -253,10 +253,12 @@ jobs:
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
+          cp tests/fixtures/gates/phase2-gates-pass.json "$WORK/conductor-state.json"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh  # puts phase 2 on record
+          grep -q '^2 ' "$WORK/.conductor-cache/conductor_run_phase"
           jq '.current_phase.number = 3 | .verification_status.post_qa = "fail"' \
             tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
-          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
-          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
           set +e
           OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"; RC=$?
           set -e
@@ -268,10 +270,12 @@ jobs:
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
+          cp tests/fixtures/gates/phase2-gates-pass.json "$WORK/conductor-state.json"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh  # puts phase 2 on record
+          grep -q '^2 ' "$WORK/.conductor-cache/conductor_run_phase"
           jq '.current_phase.number = 3' \
             tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
-          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
-          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
           OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"
           echo "out=$OUT"
           if printf '%s' "$OUT" | grep -q '"decision"'; then
@@ -291,6 +295,8 @@ jobs:
         run: python3 tests/test-audit-emitter-retry.py
       - name: The ratchet ignores exactly the audit outbox files, and emitter alerts reach the operator
         run: python3 tests/test-audit-outbox-hook.py
+      - name: Two state files that both name a run are refused by the phase hook, as by the release gate
+        run: python3 tests/test-one-run-hook.py
       - name: The audit destination comes from the operator-owned config, never the state file
         run: python3 tests/test-audit-sink-trust.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it

@@ -125,6 +125,9 @@ check("Only when QA finds the test contradicts the spec, re-dispatch the builder
 
 NEW_FILE = "From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already"
 WHY = "the record is kept per file, so one added test marks every other rule of that file as changed after its failing run"
+OWED = "a `.conductor-cache/round-findings.json` that is still there is a review round that was not recorded, or that ended with a stop"
+RECORD = "record it with `review-budget.py` first and never simply delete it"
+STEP = "If that round is already in `review_budget`, delete the file, because recording it again would use up a round; if it cannot be recorded, stop and tell the operator."
 DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has to say
     ("conductor.md", ""): [
         "in the `findings` of a rule as `<phase>:<gate>:<finding id>`",
@@ -153,7 +156,7 @@ DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has t
         "never delete `.conductor/runs/`",
         "then add every `dropped` finding again",
         "names something to be reviewed that the PRE-RELEASE critic has not seen",
-        "delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself in `.conductor-cache/`",
+        OWED, RECORD, STEP,
         "then run the gate's **Candidate scan**",
     ],
     ("conductor-architect.md", "3.2.1 Interface Level and Security and Failure Modes"): [
@@ -180,15 +183,52 @@ for (name, heading), sentences in DESIGN.items():
 
 with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
     conduct = re.sub(r"\s+", " ", f.read())
-check(NEW_FILE in conduct and WHY in conduct and "in a new test file" in conduct,
-      "conduct.md: a finding's test goes into a new file, with the reason, also for the fix agents")
+check(NEW_FILE in conduct and WHY in conduct,
+      "conduct.md: a finding's test goes into a new file, with the reason")
+check("Each agent receives: the lines `MODE: implement-only` and `PLAN: <file>` (the accepted plan, §2.3), the absolute path `hostFile`" in conduct
+      and "Edit ONLY the file you were given; change, create and delete no other file" in conduct,
+      "conduct.md: a fix agent of the hardening loop gets the accepted plan and edits only its own file")
 
 check("at most two rounds, after each fix running the three commands of Phase 4 step 5b (`agents/conductor.md`), "
       "then re-running the candidate scan and then the gate" in conduct
       and "a changed test they name for review goes to `conductor-kernel:critic` before the gate" in conduct
-      and "delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself" in conduct and "`design` → " in conduct
+      and OWED in conduct and RECORD in conduct and STEP in conduct and "`design` → " in conduct
       and "`*.tampered-*`" in conduct,
       "conduct.md: a fix after a refused release gate is judged by the design gate again, and set-aside records may go")
+
+
+def deletes(text):
+    """The sentences outside code blocks that tell to delete round-findings.json, a file that the release gate accepts, or
+    all of .conductor-cache/. It knows the usual words for it, not every wording."""
+    prose = re.sub(r"\s+", " ", re.sub(r"(?ms)^\s*```.*?^\s*```", " ", text))
+    found = []
+    for sentence in re.split(r"(?<=[.;:])\s", prose):
+        order = re.search(r"\b(?:delete|remove|clear|rm|drop|discard|erase|wipe)\b", sentence, re.I)
+        if order and re.search(r"round-findings|review-budget\.lock|escalation-(?:\*|words|question)"
+                               r"|\b(?:everything|all|every(?: other)? file)\b[^.;:]*\.conductor-cache/", sentence) \
+                and not re.search(r"\bnever (?:(?:simply )?(?:delete|remove)\b|`\.conductor-cache/round-findings\.json`)", sentence, re.I):
+            found.append(sentence.strip())
+    return found
+
+
+OLD = "Then delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself in `.conductor-cache/`, which the gate would refuse."
+check(deletes(OLD) and deletes("first run it; also delete `round-findings.json`")
+      and deletes("Then drop `round-findings.json`, which the gate would refuse.") and deletes("Then delete everything in `.conductor-cache/`.") and not deletes("Record it and never simply delete `round-findings.json`."),
+      "the search for an order to delete an unrecorded review round finds one")
+told = {}
+for folder, _, names in os.walk(ROOT):
+    if any(part in (".git", "node_modules", "tests") for part in os.path.relpath(folder, ROOT).split(os.sep)):
+        continue
+    for name in names:
+        if name.endswith((".md", ".js", ".mjs", ".txt", ".html")) and name != "CHANGELOG.md":  # history, and what to do with an old version's file
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                said = deletes(f.read())
+            if said:
+                told[os.path.relpath(os.path.join(folder, name), ROOT)] = said
+check(not told, "no instruction or document tells to delete an unrecorded review round, or a file the release gate accepts", str(told))
+fixes = next((l for l in conduct.splitlines() if "`clean_tree` → commit" in l), "")
+check("never `.conductor-cache/round-findings.json`" in fixes and "never a `.conductor-audit-outbox.*` file" in fixes,
+      "conduct.md: the fix for clean_tree neither removes an unrecorded review round nor commits audit events")
 DESIGN_FIRST = "`record-run.py design --green`, `record` and `gate --gate pre_release`"
 check(f"When `.conductor/design.json` exists, first commit what is owed and run {DESIGN_FIRST}" in conduct
       and f"When `.conductor/design.json` exists, run {DESIGN_FIRST} on it now" in conduct,

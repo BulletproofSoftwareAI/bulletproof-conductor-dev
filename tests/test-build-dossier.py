@@ -196,7 +196,7 @@ rc, doc = build(p, env={**SIGN, "BPC_BIN": str(TMP / "nobpc")})
 check(rc == 3 and gap(doc, "bpc", "install") and gap(doc, "test_results"), "no bpc: says so, how to get it, and the other gaps", doc)
 old = TMP / "oldbpc"
 old.write_text("#!/bin/sh\necho 'usage: bpc dossier build --key KEY'\n")
-old.chmod(0o755)
+old.chmod(0o700)
 rc, doc = build(p, env={**SIGN, "BPC_BIN": str(old)})
 check(rc == 3 and gap(doc, "bpc", "too old"), "a bpc without these options is named as too old", doc)
 

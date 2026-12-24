@@ -94,6 +94,7 @@ These files are shipped by BOTH `conductor-kernel` and `conductor-dev` and must 
 | `tests/test-gate-contract.py` + `tests/test-gate-contract.sh` | byte-identical |
 | `hooks/scripts/lib/audit_emitter.py` | byte-identical |
 | `hooks/scripts/lib/state-utils.sh` | byte-identical |
+| `hooks/scripts/lib/state_runs.py` | byte-identical |
 | `hooks/scripts/post-state-write.sh` | identical except the `SCHEMA_FILE=` line, which names each repo's own schema (`workflow-state.schema.json` in the kernel, `conductor-state.schema.json` here) |
 
 Procedure:
@@ -112,8 +113,8 @@ Procedure:
 
    A `SKIP:` line means that assertion was NOT made (usually a missing sibling checkout) — treat skips as unverified, not as passes.
 
-**Migration note — in-flight workflows on the legacy vocabulary.** A workflow whose `conductor-state.json` still uses the schema_version 1.0 `verification_status` vocabulary (`extraction_complete`, `specs_complete`, …) will hard-BLOCK its next phase transition at STANDARD/MAJOR/CRITICAL once this hook is deployed: the old keys share no ids with the gate contract, so every gate reads `null` and fails closed. Reproduce with `tests/fixtures/conductor-state.v1.0.json` at a 3 → 4 transition — the block names `builder_readback is null`.
-Recover by completing the gates under the new vocabulary, or — for a one-write override — delete `<state-dir>/.conductor-cache/conductor_last_phase` to force the cold-start path, which skips enforcement for exactly one write and records it as a `COLD START` notice plus a `gate_cold_start` audit event. Prefer finishing a legacy workflow before upgrading: the override leaves one transition unverified.
+**Migration note — in-flight workflows on the legacy vocabulary.** A workflow whose `conductor-state.json` still uses the schema_version 1.0 `verification_status` vocabulary (`extraction_complete`, `specs_complete`, …) will hard-BLOCK its next phase transition at STANDARD/MAJOR/CRITICAL once this hook is deployed: the old keys share no ids with the gate contract, so every gate reads `null` and fails closed. Reproduce with `tests/fixtures/conductor-state.v1.0.json` at a 3 → 4 transition — the block names every gate that is `null`.
+Recover by completing the gates under the new vocabulary. No single gate can be passed by hand: deleting the hook's phase record no longer skips a check. What stays is a lower tier for the whole run. Prefer finishing a legacy workflow before upgrading.
 
 Path resolution: All paths in `plugin.json` and `hooks.json` are relative to the repository root (the directory containing `plugin.json`). At runtime, `${CLAUDE_PLUGIN_ROOT}` expands to this absolute path.
 

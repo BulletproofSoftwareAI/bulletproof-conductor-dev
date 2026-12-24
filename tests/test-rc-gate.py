@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -312,9 +313,11 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
 
 
 PRINTED: set[str] = set()  # every line with a command that the gate has printed in these cases
-COMMAND = re.compile(r"git -C |`git |\bconda deactivate|\b(?:run|after) yarn install|python3 '?/")
+COMMAND = re.compile(r"git -C |`git |\bconda deactivate|\b(?:run|after) yarn install|python3 '?/|record-run\.py'? (?:design|record|gate) -")
 OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --no-filter|restore --staged [\w. -]+|replace -d <object>|log --full-history -- \S+"
-                      r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>)"
+                      r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>|update-index --chmod=\+x <file>)"
+                      r"|python3 (?:'[^'\n]+/scripts/record-run\.py'|[^\s'`]+/scripts/record-run\.py) (?:design --green|record|gate --gate pre_release)"
+                      r" --project (?:'[^'\n]+'|[^\s'`]+)"
                       r"|conda deactivate|yarn install|python3 .+ --before)")
 
 
@@ -1119,9 +1122,10 @@ def main() -> int:
         # The conductor's own cache files, ignored or not, do not block the tag.
         p = make_project(env, "cacheok", extra={".gitignore": ".conductor-cache/\n"})
         (p / ".conductor-cache").mkdir()
-        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase",
+        for name in ("audit-outbox.json", "audit-outbox.lock", "prior_state.json", "conductor_last_phase", "conductor_run_phase",
                      "phase_entered_6"):
             (p / ".conductor-cache" / name).write_text("{}\n")
+        (p / ".conductor-phase-not-saved").write_text("")  # the phase hook's note on a failed save
         rc, res = gate(env, p)
         rec("the conductor's .conductor-cache files do not block the tag",
             rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
@@ -1135,15 +1139,37 @@ def main() -> int:
         # Every file that the instructions, the hooks and the scripts leave in .conductor-cache/ in a normal run: none may stop the release.
         # Not round-findings.json, which goes when the round is recorded (below).
         written = cache_names(ROOT)
-        rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase",
-                                                      "audit-outbox.json", "cold_start_count"} <= set(written), str(written))
+        rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase", "conductor_run_phase",
+                                                      "audit-outbox.json"} <= set(written), str(written))
         for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):
             p = make_project(env, f"cachewritten{n}", extra={".gitignore": ignore})
             (p / ".conductor-cache").mkdir()
-            for name in {*written, "review-budget.lock", "audit-events.jsonl"} - {"round-findings.json"}:  # the last two: conductor-kernel
+            for name in {*written, "review-budget.lock", "audit-events.jsonl", "cold_start_count", "two_runs"} - {"round-findings.json"}:  # the first two added: conductor-kernel; the last two: releases before one run per folder
                 (p / ".conductor-cache" / name).write_text("[]\n")
             rc, res = gate(env, p)
             rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "notsavedlike")
+        (p / ".conductor-phase-not-saved.py").write_text("")
+        expect_stray("a file whose name only begins like the hook's note on a failed save", p, ".conductor-phase-not-saved.py")
+        p = make_project(env, "outboxbeside")
+        (p / ".conductor-audit-outbox.json").write_text("{}\n")
+        expect_stray("the audit queue beside the state file, there only when .conductor-cache/ could not be written", p, ".conductor-audit-outbox.json")
+        # That the emitter takes the queue back and removes the file: tests/test-audit-emitter-retry.py, U2.
+        queue, spill, lock = (".conductor-audit-outbox." + end for end in ("json", "spill-made-up.json", "lock"))
+        for label, names in (("the queue", [queue]), ("a spill file", [spill]), ("the lock alone", [lock]), ("all three beside an uncommitted file", [queue, spill, lock, "notes.txt"])):
+            for f in p.glob(".conductor-audit-outbox.*"):
+                f.unlink()
+            for name in names:
+                (p / name).write_text("{}\n")
+            rc, res = gate(env, p)
+            said = [m["detail"] for m in res.get("missing", [])]
+            held, locks, other = ([s for s in said if words in s] for words in ("do not commit or delete", "holds no events", "commit them"))
+            queues = [n for n in names if n in (queue, spill)]
+            rec(f"audit emitter's files beside the state file, {label}: each gets its own next step, and none is to be committed",
+                rc == 1 and len(said) == len(held) + len(locks) + len(other)
+                and len(held) == bool(queues) and all(n in held[0] and "goes by itself on the next write of the state file" in held[0] and "tell the operator" in held[0] for n in queues)
+                and len(locks) == (lock in names) and all(lock in s for s in locks)
+                and len(other) == ("notes.txt" in names) and all("notes.txt" in s and "outbox" not in s for s in other), str(said))
         p = make_project(env, "cachelike", extra={".gitignore": ".conductor-cache/\n"})
         (p / ".conductor-cache").mkdir()
         (p / ".conductor-cache" / "round-findings.json.py").write_text("")
@@ -1158,6 +1184,8 @@ def main() -> int:
         text = (ROOT / "agents" / "conductor.md").read_text(encoding="utf-8")
         block = next(b for b in re.findall(r"```bash\n(.*?)```", text, re.S) if '"$RB" round' in b)
         kernel = env.home / "stand-in-kernel"
+        rec("conductor.md: the round command takes the path that the first command printed", block.count('RB="<path>"') == 1, block)
+        block = block.replace('RB="<path>"', f"RB={shlex.quote(str(kernel / 'scripts' / 'review-budget.py'))}")
         (kernel / "scripts").mkdir(parents=True)
         sentence = "a review round was not recorded, or the review ended with a stop (.conductor-cache/round-findings.json is there): record it, or delete the file if it was"
         p = make_project(env, "roundfile", extra={".gitignore": ".conductor-cache/\n"})
@@ -1171,7 +1199,8 @@ def main() -> int:
                 script.write_text(f"print('REVIEW-BUDGET: made up'); raise SystemExit({code})\n")
             done = subprocess.run(["bash", "-c", block], cwd=p, env=os.environ | {"CONDUCTOR_KERNEL_ROOT": str(kernel), "CLAUDE_CONFIG_DIR": str(kernel)}, capture_output=True, text=True)
             rec(f"conductor.md: the round ends with {code}: the findings file {'goes' if code in (0, 10, 11) else 'stays'}, and the exit status is passed on",
-                done.returncode == (code or 0) and left.exists() == (code not in (0, 10, 11)) and done.stdout.startswith("REVIEW-BUDGET"), f"{done} {left.exists()}")
+                done.returncode == (2 if code is None else code) and left.exists() == (code not in (0, 10, 11))
+                and ("run the first command again" in done.stderr if code is None else done.stdout.startswith("REVIEW-BUDGET")), f"{done} {left.exists()}")
             if code == 2:
                 expect_stray("a round that was not recorded", p, sentence)
         rc, res = gate(env, p)
@@ -1349,7 +1378,8 @@ def main() -> int:
         p = make_project(env, "redesigned")
         summary(p)
         (p / ".conductor/runs/design-green.json").write_text('{"rules": {"later": 1}}')
-        expect_refused(env, "a design record changed after it was judged", p, "design", "gate --gate pre_release")
+        expect_refused(env, "a design record changed after it was judged", p, "design",
+                       f"/scripts/record-run.py gate --gate pre_release --project {shlex.quote(str(p.resolve()))}\nIt judges the design again")
         # The tagged code is the code the design gate judged, by the kernel's own fingerprint.
         def commit(p: Path, **files: str) -> None:
             for name, body in files.items():
@@ -1373,18 +1403,19 @@ def main() -> int:
             rc == 0 and want in res.get("notes", []) and want in msg.splitlines(), f"rc={rc} notes={res.get('notes')} msg={msg!r}")
         p = make_project(env, "modebit")
         (p / "run.sh").write_text("#!/bin/sh\n")
-        (p / "run.sh").chmod(0o755)
+        (p / "run.sh").chmod(0o700)
         git(env, p, "config", "core.fileMode", "false")
         git(env, p, "add", "-A")
         git(env, p, "commit", "-qm", "a script without its executable bit")
         summary(p, code={**judged_code(p), "fingerprint": "sha256:" + "0" * 64})
         expect_refused(env, "core.fileMode is off, so the kernel may see another executable bit than the commit has", p,
-                       "design", "git update-index --chmod")
+                       "design", f"\n    git -C {shlex.quote(str(p.resolve()))} update-index --chmod=+x <file>\n")
         p = make_project(env, "readmelater")
         summary(p)
         commit(p, readme=README + "\nOne more line.\n")
         expect_refused(env, "a file the kernel counts as code changed after the design was judged", p, "design",
-                       f"with the conductor-kernel at {(plugins / '0.10.0').resolve()}")
+                       "".join(f"\n    python3 {shlex.quote(str((plugins / '0.10.0').resolve() / 'scripts' / 'record-run.py'))} {args} --project {shlex.quote(str(p.resolve()))}\n"
+                                      for args in ("design --green", "record", "gate --gate pre_release")))
         p = make_project(env, "statelater")
         summary(p)
         commit(p, state=(p / "conductor-state.json").read_text() + "\n", log="{}\n")
@@ -1403,7 +1434,7 @@ def main() -> int:
         if real:
             p = make_project(env, "realkernel", extra={"docs/a b \u00e9.md": "x\n", "BRD-tracker.json": "{}\n"})
             (p / "run.sh").write_text("#!/bin/sh\n")
-            (p / "run.sh").chmod(0o755)
+            (p / "run.sh").chmod(0o700)
             (p / "link").symlink_to("app.py")
             git(env, p, "add", "-A")
             git(env, p, "commit", "-qm", "modes")
@@ -1488,7 +1519,7 @@ def main() -> int:
                 expect_refused(env, f"a closed {what}", p, "clean_tree", "could not open directory", also=("design",))
             else:
                 expect_refused(env, f"a closed {what}", p, "design", "cannot be read")
-            (p / what).chmod(0o755)
+            (p / what).chmod(0o700)
         # An entry that is damaged could be this run's own.
         for name, entry in (("text", "x"), ("null", {**applies, "status": None}), ("unknown", {**applies, "status": "applied"}), ("nostatus", {"workflow": applies["workflow"]}),
                             ("noworkflow", {"status": "applies"}), ("numberworkflow", {**applies, "workflow": 7}), ("emptyworkflow", {**applies, "workflow": ""})):
@@ -1518,7 +1549,7 @@ def main() -> int:
         real, own = shutil.which("git", path=env.environ()["PATH"]), env.base / "designgit"
         own.mkdir()
         (own / "git").write_text(f'#!/bin/sh\ncase "$*" in *" cat-file "*design.json*|*" ls-tree "*design.json*) exit 128;; esac\nexec "{real}" "$@"\n')
-        (own / "git").chmod(0o755)
+        (own / "git").chmod(0o700)
         expect_refused(env, "git cannot say whether the commit has a design", make_project(env, "designgitfails", extra=design), "design", "no record",
                        {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
         # Without a state file nothing says which run this is: refused for that alone, and released with a reason.
@@ -1963,8 +1994,9 @@ def main() -> int:
         rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
         for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
-                                   ".conductor/design.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
-                                   ".conductor-cache/review-budget.lock")):
+                                   ".conductor/design.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+                                   ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-cache/phase_entered_6",
+                                   ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json", ".conductor-audit-outbox.json")):
             expect_refused(env, f"no state file, but a trace of a run ({trace})", stateless(f"trace{n}", extra={trace: "{}\n"}),
                            "review_budget", "from the folder of that run")
         p = stateless("neverrun", extra={".conductor/rc-gate.json": "{}\n", ".conductor/checks.json": "{}\n", "BRD-tracker.json": "{}\n",
@@ -2154,7 +2186,9 @@ def main() -> int:
                 q.chmod(0o311)
             elif what == "folder without entry":
                 q.chmod(0o600)
-        cases = [(status, w, a) for w, a in (("missing", no), ("closed file", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", unsure),
+        note = ".conductor-phase-not-saved"  # beside the state file: no folder in front of the name
+        cases = [(note, w, a) for w, a in (("closed file", unsure), ("link to nothing", unsure), ("folder", unsure), ("link to a file", yes), ("empty", yes))]
+        cases += [(status, w, a) for w, a in (("missing", no), ("closed file", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", unsure),
                                              ("pipe", unsure), ("link to a file", yes), ("empty", yes), ("broken", yes))]
         cases += [(d, w, a) for d in (runs, ".conductor", ".conductor-cache", "docs") for w, a in (
             ("closed folder", unsure), ("link to nothing", unsure), ("link to itself", unsure), ("folder", no), ("file", no))]
@@ -2211,7 +2245,8 @@ def main() -> int:
             (p / "conductor-state.json").unlink()  # it was never committed
             put(p / trace, "file")
             (p / trace).parent.chmod(0)
-            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "clean_tree", "could not open directory", also=("review_budget",))
+            expect_refused(env, f"a trace in a folder that cannot be opened ({trace})", p, "clean_tree", "could not open directory",
+                           also=("review_budget", "design") if trace == status else ("review_budget",))
             (p / trace).parent.chmod(0o755)
         for name in ("with", "without") if os.geteuid() else ():
             p = make_project(env, f"closedrun{name}state", extra={".gitignore": ".conductor/\nconductor-state.json\n"})
@@ -3751,7 +3786,7 @@ def main() -> int:
         # The gate's own texts, whether these cases have printed them or not.
         texts = [node.value for node in ast.walk(ast.parse(GATE.read_text(encoding="utf-8"))) if isinstance(node, ast.Constant) and isinstance(node.value, str)
                  and not node.value.lstrip().startswith(("Refuse", "Every", "How many"))]
-        inline = [text[:120] for text in texts if re.search(r"\brun `?(?:git|yarn|conda|uv|npm|pnpm|python3) |\(git [a-z-]+ -|: git (?!is |of )[a-z]+ -", text) and "\n" not in text]
+        inline = [text[:120] for text in texts if re.search(r"\brun `?(?:git|yarn|conda|uv|npm|pnpm|python3|record-run\.py) |`(?:git|record-run\.py) [a-z-]+ -|\(git [a-z-]+ -|: git (?!is |of )[a-z]+ -", text) and "\n" not in text]
         rec("no command inside a sentence in the gate's source", not inline, str(inline))
         alone = env.home / "gate-alone"
         alone.mkdir()

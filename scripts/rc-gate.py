@@ -123,8 +123,9 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
-              ".conductor-cache/review-budget.lock", "docs/OPEN-ITEMS.md")
+              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+              ".conductor-cache/phase_entered_*", ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json",
+              ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-audit-outbox.json", "docs/OPEN-ITEMS.md")
 OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
 STATE_MISSING = "run_state:missing"
 # The three answers to: did this repository ever have a Conductor run? Only NEVER_RUN lets the gate go on without a state file.
@@ -138,10 +139,13 @@ EVIDENCE_ROOT = ".conductor/rc"
 ATTESTATIONS = "compliance-evidence/attestations"
 
 # Paths the clean-tree check ignores: the gate's own output and the files the
-# conductor rewrites while it works (the same set the phase-gate ratchet ignores,
-# plus the two directories this gate writes into). Nothing else under .conductor/
-# is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
-IGNORED_FILES = {*STATE_FILES, "claude_progress.txt", ".conductor/change-log.jsonl"}
+# conductor rewrites while it works: what the phase-gate ratchet ignores, plus the two
+# directories this gate writes into, without the audit emitter's files beside the state
+# file (.conductor-audit-outbox.*). Those are there only when .conductor-cache/ could not
+# be written, and hold events that may not have been sent: refused until somebody has looked.
+# Nothing else under .conductor/ is ignored: an uncommitted .conductor/rc-gate.json would
+# change what the gate checks.
+IGNORED_FILES = {*STATE_FILES, "claude_progress.txt", ".conductor/change-log.jsonl", ".conductor-phase-not-saved"}
 # In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
 # directory as a whole: `bpc report` reads the project's working tree, so any other file there, ignored or
 # not, could change the compliance report. No name below is source code.
@@ -161,8 +165,12 @@ GATE_OUTPUT = re.compile(
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
     r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
-    r"|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
+    r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
+
+# What the audit emitter (hooks/scripts/lib/audit_emitter.py) keeps beside the state file while it cannot write
+# .conductor-cache/ begins with this: its queue, its spill files and its lock. Never "commit them".
+OUTBOX_BESIDE = ".conductor-audit-outbox."
 
 # Findings of a review round on their way into the state file: agents/conductor.md deletes the file once they are recorded.
 ROUND_FINDINGS = ".conductor-cache/round-findings.json"
@@ -750,6 +758,17 @@ class Gate:
         if os.path.lexists(self.root / ROUND_FINDINGS):
             self.miss("clean_tree", f"a review round was not recorded, or the review ended with a stop ({ROUND_FINDINGS} is there): record it, or delete the file if it was")
             dirty, stray = ([p for p in paths if p != ROUND_FINDINGS] for paths in tree)
+        beside = [p for p in dirty if p.startswith(OUTBOX_BESIDE) and os.path.lexists(self.root / p)]
+        dirty = [p for p in dirty if p not in beside]
+        lock = OUTBOX_BESIDE + "lock"
+        queues = [p for p in beside if p != lock]
+        if queues:
+            self.miss("clean_tree", f"the audit emitter left {shown(queues)} beside the state file, which it does when it cannot write .conductor-cache/: "
+                                    "do not commit or delete it, because it can hold events that were not sent. Make .conductor-cache/ writable: the queue then "
+                                    "goes by itself on the next write of the state file with the audit sink switched on. If it stays, tell the operator")
+        if lock in beside:
+            self.miss("clean_tree", f"the audit emitter left {lock} beside the state file, which it does when it cannot write .conductor-cache/: "
+                                    "it holds no events. Make .conductor-cache/ writable, then delete it once no other " + OUTBOX_BESIDE + "* file is there")
         closed = ask_git(self.root, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *IGNORED_DIRS, *BPC_INPUTS)[1]
         if closed:  # for a folder that it cannot open git only warns, and lists none of the files in it
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
@@ -2587,6 +2606,12 @@ class Gate:
             return None
         return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
 
+    def recorder(self, *args: str) -> str:
+        """conductor-kernel's record-run.py with each of `args`, a command per line, for this project from any folder."""
+        script = kernel_script("record-run.py")
+        path = shlex.quote(str(script.resolve())) if script else "<conductor-kernel>/scripts/record-run.py"
+        return "".join(own_line(f"python3 {path} {a} --project {shlex.quote(str(self.root))}") for a in args)
+
     def run_record(self, name: str) -> tuple[bool, Any]:
         """(is this JSON file of the run there, what it holds or None). One that cannot be reached counts as there, so the caller refuses."""
         try:
@@ -2659,7 +2684,7 @@ class Gate:
         """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
         it judged must be the ones here now, and the code it judged must be the commit's."""
         path = self.root / ".conductor" / "runs" / "design-summary.json"
-        again = "run `record-run.py gate --gate pre_release`, which judges the design again and renews the summary"
+        again = "run" + self.recorder("gate --gate pre_release") + "It judges the design again and renews the summary"
         here = "; the records are not in git, so a release is made in the folder of the run, with its state file"
         keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
         run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
@@ -2692,13 +2717,13 @@ class Gate:
         elif released is None:
             self.miss("design", why)
         elif released != judged:
-            modes = ("; core.fileMode is off here, so if this stays, the commit has another executable bit than the file: "
-                     "`git update-index --chmod=+x <file>` (or -x) and commit"
+            modes = (". core.fileMode is off here, so if this stays, the commit has another executable bit than the file: run"
+                     + git_line(self.root, "update-index --chmod=+x <file>") + "(or with --chmod=-x) and commit"
                      if (git_out(self.root, "config", "--type=bool", "core.fileMode") or "").strip() == "false" else "")
             self.miss("design", f"the code changed after the design gate judged it (at commit "
-                                f"{one_line(str(code.get('commit')))[:12]}); on this commit run `record-run.py design "
-                                f"--green`, `record-run.py record` and `record-run.py gate --gate pre_release` again, "
-                                f"with the conductor-kernel at {kernel_script('record-run.py').resolve().parents[1]}{modes}")
+                                f"{one_line(str(code.get('commit')))[:12]}); on this commit run again, in this order"
+                                + self.recorder("design --green", "record", "gate --gate pre_release")
+                                + f"These are the commands of the conductor-kernel that the gate compared the code with{modes}")
         review = data.get("to_review")
         review = [f"design, to be reviewed: {one_line(r)}" for r in review]
         self.notes += review
@@ -3763,14 +3788,14 @@ def run_traces(root: Path) -> list[tuple[str, bytes]]:
     """(name, content) of each of RUN_TRACES that is there; an OSError when that is not certain for all of them."""
     traces = []
     for trace in RUN_TRACES:
-        folder, _, pattern = trace.rpartition("/")
+        folder, slash, pattern = trace.rpartition("/")  # no folder: beside the state file
         listed = look(root, folder) if "*" in pattern else [pattern]
         for name in sorted(n for n in listed if fnmatch.fnmatchcase(n, pattern)) if isinstance(listed, list) else []:
-            data = look(root, f"{folder}/{name}")
+            data = look(root, f"{folder}{slash}{name}")
             if isinstance(data, list) or data is None and "*" in pattern:
-                raise OSError(f"{folder}/{name} is a folder or went away while it was read")
+                raise OSError(f"{folder}{slash}{name} is a folder or went away while it was read")
             if data is not None and (name != "OPEN-ITEMS.md" or OPEN_ITEMS_HEAD in [x.rstrip() for x in data.lstrip(b"\xef\xbb\xbf").splitlines()]):
-                traces.append((f"{folder}/{name}", data))
+                traces.append((f"{folder}{slash}{name}", data))
     return traces
 
 
