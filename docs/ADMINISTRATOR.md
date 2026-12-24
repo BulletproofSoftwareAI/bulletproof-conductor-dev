@@ -4,6 +4,8 @@ This guide covers the operational surface: hooks, state-schema blocks, the audit
 
 ## Hooks (`hooks/hooks.json`)
 
+**When a hook's script is gone** (a plugin update removed the running version in the middle of a session), the hook blocks nothing and prints what was not checked, with the script's name. Restart Claude Code before you go on.
+
 ### `SessionStart` → `session-start.sh`
 Detects an active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent when no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight. 10-second timeout.
 

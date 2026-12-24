@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/session-start.sh",
+            "command": "if [ -f \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/session-start.sh\" ]; then exec bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/session-start.sh; fi; echo '{\"systemMessage\": \"RUN STATUS NOT SHOWN: session-start.sh of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/prd-intake.py hook",
+            "command": "if [ -f \"${CLAUDE_PLUGIN_ROOT}/scripts/prd-intake.py\" ]; then exec python3 \"${CLAUDE_PLUGIN_ROOT}\"/scripts/prd-intake.py hook; fi; echo '{\"systemMessage\": \"PRD NOT CHECKED: prd-intake.py of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 15
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/ask-guard.sh",
+            "command": "if [ -f \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/ask-guard.sh\" ]; then exec bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/ask-guard.sh; fi; echo '{\"systemMessage\": \"QUESTIONS NOT CHECKED: ask-guard.sh of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 10
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/post-state-write.sh",
+            "command": "if [ -f \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/post-state-write.sh\" ]; then exec bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/post-state-write.sh; fi; echo '{\"systemMessage\": \"PHASE GATES NOT CHECKED: post-state-write.sh of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 30
           }
         ]
@@ -51,7 +51,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/change-tracker.sh",
+            "command": "if [ -f \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/change-tracker.sh\" ]; then exec bash \"${CLAUDE_PLUGIN_ROOT}\"/hooks/scripts/change-tracker.sh; fi; echo '{\"systemMessage\": \"CHANGE NOT LOGGED: change-tracker.sh of conductor-dev is gone (the plugin was updated or removed during this session). Restart Claude Code before you go on with a conductor run.\"}'",
             "timeout": 5
           }
         ]

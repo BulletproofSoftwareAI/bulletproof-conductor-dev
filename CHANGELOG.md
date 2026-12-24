@@ -37,6 +37,8 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
 
 ### Fixed
 
+- **A hook whose script is gone no longer blocks a prompt.** When a plugin update removes the running version in the middle of a
+  session, its hook lines still run. Now each one says what was not checked, and asks for a restart of Claude Code.
 - The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
 
 ## 1.6.1 — 2026-12-22
