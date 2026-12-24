@@ -79,7 +79,7 @@ the CI gate described below fails the build.
   `scout.md`, `verifier.md`, `worker.md`) had their declared `tools:` set silently widened by the harness
   — two of the three gained `Write` and `Edit` they never declared — while a file carrying neither key
   (`hookify`'s `conversation-analyzer.md`) was honored exactly. All 19 conductor-dev agent files currently
-  match the exact-honor shape (only `name`, `description`, `model` and `tools`). The
+  match the exact-honor shape (only `name`, `description`, `model`, `autoCompactWindow` and `tools`). The
   mechanism behind the widening is unconfirmed; the correlation is the only evidence available. Because of
   this, `scripts/verify-agent-tools.sh` treats `skills:` or `memory:` on any agent file as a failure by
   default (see below) — this is not a style preference, it is a standing regression control against a
@@ -167,7 +167,7 @@ semantic contract:
    REQ-AIA-083-3 and recommended leaving the pattern as it stands, deferring the question to the
    live-harness-listing operator check under REQ-AIA-083-6 (see the known limitation below).
 
-   No conductor-dev agent uses either form and none of the 101 live grants is affected. If a repository
+   No conductor-dev agent uses either form and none of the 109 live grants is affected. If a repository
    does need one, **widen the pattern rather than adding an exception** — an exception is a denylist
    growing back.
 5. `allowed-tools`, `skills` and `memory` are rejected as **resolved keys**, so they are caught however
@@ -227,13 +227,13 @@ repository and enforced nothing.
 This is an open verification obligation, not a hypothetical one. REQ-AIA-083-6 is `partially_implemented`,
 split into two halves: the *mechanism* half, that a `tools:`-restricted agent is honored exactly by the
 harness, has been observed against an unrelated positive control (an agent declared with two tools was
-listed with exactly those two); the *delivery* half, that these 18 agent files reach the harness with
+listed with exactly those two); the *delivery* half, that these 19 agent files reach the harness with
 their declared restriction intact, has not been observed.
 
 **Operator check:** after installing the plugin, run the harness's agent listing
-and confirm each of the 18 conductor-dev agents shows its declared tool set (not "All tools"), including
-element-by-element confirmation that the 11 `mcp__*`-named grants (`conductor.md`'s 2,
-`conductor-n8n.md`'s 6, and one each on `conductor-database.md`, `conductor-devops.md` and
+and confirm each of the 19 conductor-dev agents shows its declared tool set (not "All tools"), including
+element-by-element confirmation that the 16 `mcp__*`-named grants (`conductor.md`'s 4,
+`conductor-n8n.md`'s 6, and two each on `conductor-database.md`, `conductor-devops.md` and
 `conductor-observability.md`) parse correctly rather than silently invalidating the whole `tools:` list for that
 agent — an unrecognized token in the list should not cause the harness to fall back to its unrestricted
 default. This does not require re-running `verify-agent-tools.sh`; it requires inspecting the live agent
