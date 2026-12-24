@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.6.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.6.1 requires `conductor-kernel` 0.2.17 or a later 0.2.x (declared as a plugin dependency, `^0.2.17`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.7.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.7.0 requires `conductor-kernel` 0.3.0 or a later 0.3.x (declared as a plugin dependency, `^0.3.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -39,7 +39,7 @@ Bulletproof Software plugin. Run these in Claude Code:
 Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its
 lookup of the kernel's versions then use HTTPS.
 
-`conductor-dev` declares `conductor-kernel` (`^0.2.17`) in the `dependencies` field of
+`conductor-dev` declares `conductor-kernel` (`^0.3.0`) in the `dependencies` field of
 `.claude-plugin/plugin.json` without naming a marketplace, so Claude Code resolves the kernel
 in the same marketplace conductor-dev came from and installs it automatically (the install
 reports `+ 1 dependency: conductor-kernel`). You do not need a separate install step for the
@@ -54,8 +54,8 @@ lists both plugins, so the per-repo route also pulls the kernel automatically:
 ```
 
 The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the
-repository name. The `^0.2.17` constraint resolves against `conductor-kernel--v<version>` git
-tags on the kernel repository. If the installed kernel is older than 0.2.17 or outside 0.2.x, Claude Code keeps
+repository name. The `^0.3.0` constraint resolves against `conductor-kernel--v<version>` git
+tags on the kernel repository. If the installed kernel is older than 0.3.0 or outside 0.3.x, Claude Code keeps
 conductor-dev disabled and `claude plugin list` names the mismatch. Pick one route: the
 kernel id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev`
 on the second.
@@ -608,7 +608,7 @@ CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. 
 
 ```
 .claude-plugin/
-  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.2.17
+  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.3.0
   marketplace.json           Marketplace entry (version must match)
 plugin.json                  Loader-ignored descriptor: repo-root marker for the copy checkers + optional services
 commands/
@@ -792,7 +792,7 @@ session start and on every request) that only a development-mode Code Hardener a
 
 ## Companion Tools
 
-- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.2.17 or a later 0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
+- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.3.0 or a later 0.3.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **[BPS.ai Dashboard](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)** (in the Bulletproof suite): its "Current project" panel shows the run in the suite's workspace from its `conductor-state.json` (milestones, current step, task counts, gates, last update), and its Project page adds the open decisions. Outside the suite, read `conductor-state.json` directly: it is plain JSON (kernel skill `dashboard-integration`).
 - **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `memory_recall` / `memory_store` in their `tools:`. Each memory tool is listed under both registration names, `mcp__claude-memory__*` and `mcp__bulletproof-memory__*`, so the agents can call the server whether it is registered in Claude Code as `claude-memory` or as `bulletproof-memory` (the name bulletproof-memory's own README uses). Under any other name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration

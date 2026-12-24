@@ -2,9 +2,9 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.7.0 — 2026-12-24
 
-Needs conductor-kernel 0.3.0 for the design step (its range is raised in the release commit).
+Now requires conductor-kernel 0.3.0 or a later 0.3.x (`^0.3.0`), for the design step. Upgrade both plugins together.
 
 ### Added
 
