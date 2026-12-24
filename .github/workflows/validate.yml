@@ -373,7 +373,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
-          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          ref: 6d39d670de870e618da5b32f397772334334e135
           token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
@@ -409,7 +409,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
-          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          ref: 6d39d670de870e618da5b32f397772334334e135
           token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
@@ -448,7 +448,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
-          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          ref: 6d39d670de870e618da5b32f397772334334e135
           token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
@@ -519,7 +519,7 @@ jobs:
           fi
           echo "pinned kernel revision: ${CONDUCTOR_KERNEL_SHA}"
         env:
-          CONDUCTOR_KERNEL_SHA: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          CONDUCTOR_KERNEL_SHA: 6d39d670de870e618da5b32f397772334334e135
       # The kernel repository is private, and this workflow's own token can read only this repository.
       # The secret is a read-only key for bulletproof-conductor-kernel (Contents: Read-only). Runs that
       # get no repository secrets, such as Dependabot pull requests, fail here with this message.
@@ -536,7 +536,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
-          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          ref: 6d39d670de870e618da5b32f397772334334e135
           token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
           path: .kernel-pinned
           persist-credentials: false
@@ -556,7 +556,7 @@ jobs:
       # all be the same commit, or CI would verify a kernel that installs never get.
       - name: Marketplace kernel pin is the kernel commit CI checks against
         env:
-          CONDUCTOR_KERNEL_SHA: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          CONDUCTOR_KERNEL_SHA: 6d39d670de870e618da5b32f397772334334e135
         run: |
           PINNED="$(jq -r '.plugins[] | select(.name == "conductor-kernel") | .source.sha // empty' .claude-plugin/marketplace.json)"
           REF="$(jq -r '.plugins[] | select(.name == "conductor-kernel") | .source.ref // empty' .claude-plugin/marketplace.json)"
