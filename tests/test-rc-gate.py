@@ -39,6 +39,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -309,6 +311,13 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
     return repo
 
 
+PRINTED: set[str] = set()  # every line with a command that the gate has printed in these cases
+COMMAND = re.compile(r"git -C |`git |\bconda deactivate|\b(?:run|after) yarn install|python3 '?/")
+OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --no-filter|restore --staged [\w. -]+|replace -d <object>|log --full-history -- \S+"
+                      r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>)"
+                      r"|conda deactivate|yarn install|python3 .+ --before)")
+
+
 def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
          python: str | None = None) -> tuple[int, dict]:
     (env.fakebin / "control.json").write_text(json.dumps({k: v for k, v in (extra or {}).items()
@@ -320,7 +329,25 @@ def gate(env: Env, repo: Path, extra: dict[str, str] | None = None, *args: str,
         result = json.loads(proc.stdout)
     except ValueError:
         result = {"_stdout": proc.stdout, "_stderr": proc.stderr}
+    for text in [m.get("detail", "") for m in result.get("missing", [])] + result.get("notes", []):
+        PRINTED.update(line for line in text.split("\n") if COMMAND.search(line))
     return proc.returncode, result
+
+
+def cache_names(root: Path) -> dict[str, str]:
+    """{name: file that has it} of what a plugin's instructions, hooks and scripts write into .conductor-cache/: spelled out, below
+    CACHE_DIR in a shell script, or as a constant of the audit emitter. The gate's own script only knows them, it writes none."""
+    found: dict[str, str] = {}
+    for path in sorted(p for d in ("agents", "commands", "workflows", "hooks", "scripts", "skills", "lib") for p in (root / d).rglob("*")):
+        if path.suffix not in (".md", ".js", ".mjs", ".py", ".sh") or path.name == "rc-gate.py" or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        names = re.findall(r"\.conductor-cache/([A-Za-z0-9][\w.-]*\w)", text) + re.findall(r"CACHE_DIR\}?/([A-Za-z0-9][\w.-]*\w)(?![\w$%{])", text)
+        names += re.findall(r"os\.path\.join\(cache(?:_dir\([^()]*\))?, \"([\w.-]+)\"\)", text) + re.findall(r"\{audit_dir\}/([\w.-]+)", text)
+        if path.name == "audit_emitter.py":
+            names += re.findall(r'^(?:OUTBOX_FILE|LOCK_FILE|SINK_NOTICE_MARKER) = "([^"]+)"', text, re.M)
+        found.update({name: path.relative_to(root).as_posix() for name in names if name not in found})
+    return found
 
 
 def ckey(base: str, flagged: str) -> str:
@@ -536,6 +563,35 @@ def main() -> int:
         dirty = make_project(env, "dirty")
         (dirty / "app.py").write_text("def shorten(url):\n    return url[:8]  # edited\n")
         expect_refused(env, "uncommitted change", dirty, "clean_tree", "app.py")
+        stopped = make_project(env, "stoppedcheckpoint")
+        script = [sys.executable, str(GATE.parent / "hardening-checkpoint.py"), str(stopped)]
+        subprocess.run([*script, "--before"], env=env.environ(), check=True)
+        committed = (stopped / "app.py").read_text()
+        (stopped / "app.py").write_text(committed + "# fixed\n")
+        hook = stopped / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho > .git/at-work\n/bin/sleep 2\n")
+        hook.chmod(0o755)
+        child = subprocess.Popen([*script, "m"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env.environ())
+        child.stdin.write(f"fixed {stopped / 'app.py'}\n".encode())
+        child.stdin.close()
+        for _ in range(300):
+            if (stopped / ".git" / "at-work").exists():
+                break
+            time.sleep(0.1)
+        child.kill()
+        child.wait()
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        (stopped / "app.py").write_text(committed)
+        expect_refused(env, "a checkpoint of the hardening loop that was killed", stopped, "clean_tree", "makes up for an interrupted index step")
+        log = stopped / ".git" / "conductor-hardening-list"
+        whole = log.read_text()
+        log.write_text(whole + "half a li")
+        expect_refused(env, "a list of checkpoints that is damaged", stopped, "clean_tree", "cannot be used")
+        log.write_text(whole)
+        subprocess.run([*script, "--seen", whole.split()[3]], env=env.environ(), check=True, stdout=subprocess.DEVNULL)
+        rc, res = gate(env, stopped)
+        rec("the gate goes on when the operator has seen the stopped checkpoint", rc == 0, f"rc={rc} {res.get('missing')} {res.get('notes')}")
         nogit = env.base / "nogit"
         nogit.mkdir()
         (nogit / "README.md").write_text(README)
@@ -606,6 +662,10 @@ def main() -> int:
                 and all(v == "codehardener scan scan-42" for v in covered.values()),
                 f"rc={rc} missing={res.get('missing')} covered={covered}")
             env.fakes("gitleaks", "trivy", "bpc")
+            rc, res = gate(env, ch_project("chsecreturl"), {"CODEHARDENER_URL": "EXAMPLE-changeme"})
+            rec("a refused CODEHARDENER_URL is named as refused and never printed",
+                "CODEHARDENER_URL is refused" in json.dumps(res) and "EXAMPLE-changeme" not in json.dumps(res),
+                f"rc={rc} codehardener={res.get('checks', {}).get('scans', {}).get('codehardener', {}).get('used')}")
             p = ch_project("chrunning")
             FakeCodeHardener.status = "running"
             expect_refused(env, "Code Hardener scan not completed", p, "scan_sast", "not completed", ch_env)
@@ -1071,6 +1131,66 @@ def main() -> int:
             (p / ".conductor-cache/two_runs").write_text("")
             rc, res = gate(env, p)
             rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+
+        # Every file that the instructions, the hooks and the scripts leave in .conductor-cache/ in a normal run: none may stop the release.
+        # Not round-findings.json, which goes when the round is recorded (below).
+        written = cache_names(ROOT)
+        rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase",
+                                                      "audit-outbox.json", "cold_start_count"} <= set(written), str(written))
+        for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):
+            p = make_project(env, f"cachewritten{n}", extra={".gitignore": ignore})
+            (p / ".conductor-cache").mkdir()
+            for name in {*written, "review-budget.lock", "audit-events.jsonl"} - {"round-findings.json"}:  # the last two: conductor-kernel
+                (p / ".conductor-cache" / name).write_text("[]\n")
+            rc, res = gate(env, p)
+            rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        p = make_project(env, "cachelike", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "round-findings.json.py").write_text("")
+        expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
+        p = make_project(env, "linebreak")
+        (p / "x\n    echo made up").write_text("")
+        rc, res = gate(env, p)
+        said = "\n".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("a line break in a file's name starts no line of its own", rc == 1 and "x?    echo made up" in said and "\n    echo" not in said, said)
+
+        # The command of agents/conductor.md that records a round, with a stand-in for the kernel's script that ends with `code`.
+        text = (ROOT / "agents" / "conductor.md").read_text(encoding="utf-8")
+        block = next(b for b in re.findall(r"```bash\n(.*?)```", text, re.S) if '"$RB" round' in b)
+        kernel = env.home / "stand-in-kernel"
+        (kernel / "scripts").mkdir(parents=True)
+        sentence = "a review round was not recorded, or the review ended with a stop (.conductor-cache/round-findings.json is there): record it, or delete the file if it was"
+        p = make_project(env, "roundfile", extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        left = p / ".conductor-cache" / "round-findings.json"
+        for code in (20, 2, 1, 11, 10, None, 0):
+            left.write_text('[{"id": "CRITICAL-1", "severity": "CRITICAL"}]')
+            script = kernel / "scripts" / "review-budget.py"
+            script.unlink(missing_ok=True)
+            if code is not None:
+                script.write_text(f"print('REVIEW-BUDGET: made up'); raise SystemExit({code})\n")
+            done = subprocess.run(["bash", "-c", block], cwd=p, env=os.environ | {"CONDUCTOR_KERNEL_ROOT": str(kernel), "CLAUDE_CONFIG_DIR": str(kernel)}, capture_output=True, text=True)
+            rec(f"conductor.md: the round ends with {code}: the findings file {'goes' if code in (0, 10, 11) else 'stays'}, and the exit status is passed on",
+                done.returncode == (code or 0) and left.exists() == (code not in (0, 10, 11)) and done.stdout.startswith("REVIEW-BUDGET"), f"{done} {left.exists()}")
+            if code == 2:
+                expect_stray("a round that was not recorded", p, sentence)
+        rc, res = gate(env, p)
+        rec("a round that was recorded with the command of conductor.md does not block the tag", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
+        # What the kernel's script writes for a stop at the cap: the operator has to see the finding, too.
+        stop = {"stopped": {"phase": "2", "gate": "post_architect", "reason": "made up", "finding_ids": ["S-1"]},
+                "open_items": [{"id": "S-1", "severity": "HIGH", "category": "security", "phase": "2", "gate": "post_architect", "round": 2, "status": "blocks_run"}]}
+        p = make_project(env, "roundstop", state={"workflow_id": "made-up", "review_budget": stop}, extra={".gitignore": ".conductor-cache/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "round-findings.json").write_text("[]")
+        rc, res = gate(env, p)
+        said = {m["item"]: m["detail"] for m in res.get("missing", [])}
+        rec("a review that ended with a stop: refused with the finding and with the file", rc == 1 and said.get("clean_tree") == sentence and "S-1" in said.get("review_budget", ""), str(said))
+        p = make_project(env, "roundfileopen", extra={".gitignore": "node_modules/\n"})
+        (p / ".conductor-cache").mkdir()
+        (p / ".conductor-cache" / "round-findings.json").write_text("[]")
+        rc, res = gate(env, p)
+        detail = " ".join(m.get("detail", "") for m in res.get("missing", []))
+        rec("the same when git does not ignore it, and nothing says to commit it", rc == 1 and detail == sentence, f"rc={rc} missing={res.get('missing')}")
 
         # ---- a run that exits 0 counts as passed only when it shows a passing test ----
         for label, name, summary, needle in (
@@ -1620,7 +1740,7 @@ def main() -> int:
         (p / "conductor-state.json").unlink()
         expect_refused(env, "a deleted state file", p, "clean_tree", "commit the removal of conductor-state.json, or bring it back", also=("review_budget",))
         git(env, p, "commit", "-qam", "reset")
-        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", "`git log --full-history -- conductor-state.json`")
+        expect_refused(env, "a state file whose deletion was committed", p, "review_budget", " log --full-history -- conductor-state.json\n")
         (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
         expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
         (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
@@ -1725,7 +1845,7 @@ def main() -> int:
             detail = " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "clean_tree")
             rec(f"uncommitted, {label}: {'passes' if passes else 'refused'}", rc == 0 if passes else rc == 1 and tags(env, p) == []
                 and (f"commit the removal of {named}, or bring it back" in detail if named else detail.endswith("; commit them") if not way else True)
-                and (way in detail if way else "git restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
+                and (way in detail if way else "restore --staged" not in detail and "initiated_at" not in detail), f"rc={rc} missing={res.get('missing')}")
 
         def text(name: str, what: str):
             return lambda p: (p / name).write_text(what)
@@ -1755,7 +1875,7 @@ def main() -> int:
                            ("renamed and staged", lambda p: git(env, p, "mv", A, "kept.json")), ("moved to the other name", lambda p: git(env, p, "mv", A, B)),
                            ("another run and staged", lambda p: (text(A, json.dumps(fine))(p), git(env, p, "add", A)))):
             loose(label, {A: old}, act)
-        unstage = "`git restore --staged conductor-state.json`"
+        unstage = " restore --staged conductor-state.json\n"
         loose("staged only", {A: old}, staged, named="", way=unstage)
         loose("staged and changed again", {A: old}, lambda p: (staged(p), text(A, json.dumps({**old, "note": 2}))(p)), named="", way=unstage)
         loose("staged, then unstaged as the refusal says", {A: old}, lambda p: (staged(p), git(env, p, "restore", "--staged", A)), passes=True)
@@ -1933,7 +2053,7 @@ def main() -> int:
             git(env, src, "clone", "-q", "--no-checkout", f"--filter={how}", src.as_uri(), str(env.base / f"h-{name}"))
             git(env, env.base / f"h-{name}", "remote", "set-url", "origin", "file:///nonexistent")
         had("a clone without blobs, its remote gone", env.base / "h-noblobs")
-        unknown("a clone without trees, its remote gone", "git fetch --refetch --no-filter", env.base / "h-notrees")
+        unknown("a clone without trees, its remote gone", " fetch --refetch --no-filter", env.base / "h-notrees")
         p = lostrun("damaged")
         first = git(env, p, "rev-parse", "HEAD~1").strip()
         (p / ".git/objects" / first[:2] / first[2:]).rename(p / "away")
@@ -2076,12 +2196,13 @@ def main() -> int:
         # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_ids"):
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_ids", "git_line", "own_line"):
                 calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
         plainly = {"RunState", "all", "any", "len", "values", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
                    "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path"}, "read_state": {"look", "had_run", "names_run", "run_ids"}, "names_run": set(), "run_ids": set()}
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path", "git_line"}, "read_state": {"look", "had_run", "names_run", "run_ids", "git_line"}, "names_run": set(), "run_ids": set(),
+                 "git_line": {"own_line", "quote"}, "own_line": set()}  # these two only put a command's text together
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
         # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
@@ -2153,7 +2274,7 @@ def main() -> int:
             subprocess.run(["git", "clone", "-q", "--depth", depth, p.as_uri(), str(shallow)], env=env.environ(), check=True)
             expect_refused(env, f"a shallow clone without it (depth {depth})", shallow, "scan_secrets", "shallow", also=("review_budget",))
             got = history(env, shallow)
-            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and "git fetch --unshallow" in got[1] and got[2] == "", str(got))
+            rec(f"and the refusal names the way out (depth {depth})", got[0] == "could not find out" and " fetch --unshallow" in got[1] and got[2] == "", str(got))
         git(env, shallow, "fetch", "-q", "--unshallow")
         rc, res = gate(env, shallow)
         rec("and with its history the exception counts", rc == 0, f"rc={rc} missing={res.get('missing')}")
@@ -3627,6 +3748,30 @@ def main() -> int:
         spec = importlib.util.spec_from_file_location("rc_gate", GATE)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        # The gate's own texts, whether these cases have printed them or not.
+        texts = [node.value for node in ast.walk(ast.parse(GATE.read_text(encoding="utf-8"))) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                 and not node.value.lstrip().startswith(("Refuse", "Every", "How many"))]
+        inline = [text[:120] for text in texts if re.search(r"\brun `?(?:git|yarn|conda|uv|npm|pnpm|python3) |\(git [a-z-]+ -|: git (?!is |of )[a-z]+ -", text) and "\n" not in text]
+        rec("no command inside a sentence in the gate's source", not inline, str(inline))
+        alone = env.home / "gate-alone"
+        alone.mkdir()
+        shutil.copy(GATE, alone / "rc-gate.py")
+        lone = importlib.util.spec_from_file_location("rc_gate_alone", alone / "rc-gate.py")
+        other = importlib.util.module_from_spec(lone)
+        lone.loader.exec_module(other)
+        try:
+            said = other.Gate.stopped_checkpoints(types.SimpleNamespace(root=ROOT))
+        except OSError as why:
+            said = repr(why)
+        rec("the checkpoint script is missing beside the gate: a reason, no traceback", said.endswith("install the plugin again"), said)
+        # A new file in .conductor-cache/ has to be added to CONDUCTOR_CACHE, too, or it stops every release.
+        for what, root in (("this plugin", ROOT), ("conductor-kernel", os.environ.get("CONDUCTOR_KERNEL_ROOT"))):
+            if not root:
+                print(f"SKIP the names of {what}'s cache files: set CONDUCTOR_KERNEL_ROOT to a kernel checkout")
+                continue
+            names = cache_names(Path(root))
+            unknown = {name: place for name, place in names.items() if not mod.exempt(f".conductor-cache/{name}") and f".conductor-cache/{name}" != mod.ROUND_FINDINGS}
+            rec(f"every file that {what} leaves in .conductor-cache/ is on the gate's list ({len(names)} names)", len(names) > 5 and not unknown, str(unknown))
         cases = {
             "https://user:p@ss@example.invalid/org/r.git?token=abc#x": "https://example.invalid/org/r.git",
             "https://example.invalid/org/r.git?access_token=abc": "https://example.invalid/org/r.git",
@@ -3944,6 +4089,8 @@ def main() -> int:
                       "`hardening.lastScanId`", "commit nothing more", "scripts/rc-gate.py")
     rec("agents/conductor.md: Phase 7 scans the candidate commit before it runs the gate", good, why)
     rec("agents/conductor.md: Phase 7 does not scan again for an exception", "unless only `.conductor/rc-gate.json` was committed since" in step4, "")
+    rec(f"every command that the gate printed stands alone on its line ({len(PRINTED)} lines)", all(OWN_LINE.fullmatch(line) for line in PRINTED),
+        str([line for line in PRINTED if not OWN_LINE.fullmatch(line)][:5]))
     print(f"\nRESULT: {PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

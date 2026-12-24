@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.6.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.6.0 requires `conductor-kernel` 0.2.17 or a later 0.2.x (declared as a plugin dependency, `^0.2.17`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.6.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.6.1 requires `conductor-kernel` 0.2.17 or a later 0.2.x (declared as a plugin dependency, `^0.2.17`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -703,6 +703,18 @@ unreachable — MAJOR blocks, STANDARD blocks with an explicit override, MINOR
 records `hardening.status = "skipped_unavailable"` and continues. The full
 rules live in [`commands/conduct.md`](commands/conduct.md).
 
+Fix agents get only files inside the target repository and outside its `.git` directories. That check protects
+against file names from the scanned repository, not against something that changes the folder at the same
+time: the agents run with your own user rights. `CODEHARDENER_URL` may have only a scheme, host, port and
+path; any other value is refused and not printed. In `/conduct workflow hardening`, the scan's status, score
+and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
+script checks their form and that every open finding is accounted for, but cannot prove that they were copied
+correctly.
+
+A scan counts only when Code Hardener gives it a quality level other than `unknown`. The loops do not check the
+result of each scanner: a scan in which one scanner did nothing, or Code Hardener could not list the files, can
+still have a normal level.
+
 #### The API key the hardening gate needs
 
 Every Code Hardener request the conductor makes goes through
@@ -712,7 +724,7 @@ can reach every one of them; a key without the listed permission gets `403`.
 
 | Route | Used for | Permission |
 |-------|----------|------------|
-| `GET /api/v1/projects` | find the project by name | `projects:read` |
+| `GET /api/v1/projects` | find the project by name and repository | `projects:read` |
 | `POST /api/v1/projects` | create it when missing | `projects:write` |
 | `POST /api/v1/scans` | start a scan | `scans:write` |
 | `GET /api/v1/scans/:id` | poll the scan | `scans:read` |

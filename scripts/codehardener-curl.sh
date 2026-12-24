@@ -5,6 +5,9 @@
 #   codehardener-curl.sh health
 #       Probe the backend: GET <url>/health, then <url>/api/v1/health as a
 #       fallback. Exit 0 and print the path that answered, or exit 1.
+#   codehardener-curl.sh url
+#       Print the base URL. The only way to read it: a URL that is not just
+#       scheme://host[:port][/path] may hold a secret and is refused, unprinted.
 #   codehardener-curl.sh GET  <path>
 #   codehardener-curl.sh POST <path> <json-body>
 #       <path> starts with /api/v1/ (query string allowed). Prints the response
@@ -26,6 +29,7 @@
 #                         production); a one-line warning says so on stderr.
 
 set -euo pipefail
+LC_ALL=C # compare bytes: in a UTF-8 locale a pattern stops at a byte that is no valid text
 
 URL="${CODEHARDENER_URL:-http://localhost:4000}"
 URL="${URL%/}"
@@ -44,10 +48,29 @@ redact() {
     fi
 }
 
-case "$URL" in
-    http://*|https://*) ;;
-    *) die "CODEHARDENER_URL must start with http:// or https://" ;;
-esac
+PLAIN_URL='^https?://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%+:/-]*)?$'
+[[ "$URL" =~ $PLAIN_URL ]] \
+    || die "CODEHARDENER_URL must start with http:// or https:// and have only a host, port and path (no user name, password, query or fragment)"
+
+# The key may be in it percent-encoded, more than once too: each %XX is decoded until nothing changes.
+if [ -n "$KEY" ]; then
+    PLAIN="$URL"
+    while :; do
+        [[ "$PLAIN" != *"$KEY"* ]] || die "CODEHARDENER_URL contains the value of CODEHARDENER_API_KEY"
+        BEFORE="$PLAIN" PLAIN="" REST="$BEFORE"
+        while [[ "$REST" =~ ^([^%]*)%([0-9A-Fa-f][0-9A-Fa-f])(.*)$ ]]; do
+            printf -v CHAR '%b' "\\x${BASH_REMATCH[2]}"
+            PLAIN+="${BASH_REMATCH[1]}$CHAR" REST="${BASH_REMATCH[3]}"
+        done
+        PLAIN+="$REST"
+        [ "$PLAIN" != "$BEFORE" ] || break
+    done
+fi
+
+if [ "$*" = "url" ]; then
+    printf '%s\n' "$URL"
+    exit 0
+fi
 
 if [ "${1:-}" = "health" ]; then
     [ "$#" -eq 1 ] || die "usage: codehardener-curl.sh health"

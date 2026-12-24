@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GIT = r"\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--[\w-]+(?:=\S+)?))*\s+"
 BROAD = re.compile(GIT + r"(?:add\s+(?:\S+\s+)*?(?:-A|--all|-u|--update|\.|:/)(?=[\s`\"';&|)]|$)|commit\s+(?:[^\n`|;&]*?\s)?(?:-[b-zB-Z]*a[a-zA-Z]*|--all)(?=[\s`\"';&|)]|$))")
 # Sentences that forbid it, each in the file that has it.
-FORBIDS = {("workflows/hardening-loop.js", "never `git add -A`/`git add .`"), ("workflows/hardening-loop.js", 'do NOT use "git add -A" or "git add ."')}
+FORBIDS = {("workflows/hardening-loop.js", 'do NOT use "git add -A" or "git add ."')}
 passed = failed = 0
 
 
@@ -66,23 +66,34 @@ with tempfile.TemporaryDirectory() as tmp:
             for file in ("own[1].py", "own1.py", "edited.py"):
                 (repo / file).write_text(f"{file} changed\n")
         git(repo, "add", "staged.py")
+        run = lambda: subprocess.run(["bash", "-c", command.replace("FILE_LIST", str(files)).replace("HOST_PATH", str(repo))], cwd=repo / "sub",
+                                     env={**env, "CLAUDE_PLUGIN_ROOT": str(ROOT)}, capture_output=True, text=True)
         files = Path(tmp) / "list"
-        form = part.split("one line per file, `", 1)[1].split("`", 1)[0]  # as the step writes it
-        rec(f"{what}: the step names the form of a line", form.count("<path from the repository root>") == 1, form)
-        files.write_text("".join(form.replace("<path from the repository root>", file) + "\n" for file in ("own[1].py", "new file.py")))
+        name_of, where = ("<path from the repository root>", "") if first else ("<hostFile>", f"{repo}/")
+        form = part.split("one line per file", 1)[1].split("`", 2)[1]  # as the step writes it
+        rec(f"{what}: the step names the form of a line", form.count(name_of) == 1, form)
+        files.write_text("".join(form.replace(name_of, where + file) + "\n" for file in ("own[1].py", "new file.py")))
         (repo / "sub").mkdir()
-        done = subprocess.run(["bash", "-c", command.replace("FILE_LIST", str(files))], cwd=repo / "sub", env=env, capture_output=True, text=True)
+        if not first:  # its script compares with what it noted before the fix agents
+            for file in ("own[1].py", "new file.py"):
+                (repo / file).rename(repo / f".git/{file}")
+            git(repo, "--literal-pathspecs", "checkout", "-q", "--", "own[1].py")
+            noted = subprocess.run([sys.executable, str(ROOT / "scripts/hardening-checkpoint.py"), str(repo), "--before"], env=env, capture_output=True, text=True)
+            rec(f"{what}: its script notes what was changed before", noted.returncode == 0, noted)
+            for file in ("own[1].py", "new file.py"):
+                (repo / f".git/{file}").rename(repo / file)
+        done = run()
         held = sorted(git(repo, "show", "--name-only", "--format=", "HEAD").split("\n")[:-1]) if done.returncode == 0 else None
         left = git(repo, "status", "--porcelain")
         rec(f"{what}: its commit has the listed files and nothing else, not even what is staged",
             held == ["new file.py", "own[1].py"] and "A  staged.py" in left and "?? private.txt" in left and "own1.py" in left and "edited.py" in left, (done, held, left))
         head = git(repo, "rev-parse", "HEAD") if held else ""
         files.write_text("")
-        done = subprocess.run(["bash", "-c", command.replace("FILE_LIST", str(files))], cwd=repo, env=env, capture_output=True, text=True)
+        done = run()
         rec(f"{what}: with an empty list it commits nothing", bool(head) and done.returncode != 0 and git(repo, "rev-parse", "HEAD") == head, done)
         said = part.split("\n7. **", 1)[0] if not first else part.split("\n3. **", 1)[0]
         rec(f"{what}: the operator's other files are named and left alone", "name every other" in said and "leave them as they are" in said, said[:500])
-        rec(f"{what}: files, never a folder, and no name with a control character", "Files, never a folder" in said and "control character" in said, said[:900])
+        rec(f"{what}: files, never a folder, and no name with a control character", ("Files, never a folder" in said and "control character" in said) if first else "a name with a line break" in said, said[:900])
         rec(f"{what}: naming them is no question, so an unattended run does not wait", "no question: go on at once" in said, said[:500])
 conduct = (ROOT / "commands/conduct.md").read_text(encoding="utf-8")
 rec("the interactive loop tells its fix agents not to commit", "Do not stage or commit anything: the loop does that." in conduct.split("5. **Group findings by file**", 1)[1].split("6. **Git checkpoint**", 1)[0])

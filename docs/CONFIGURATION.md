@@ -29,7 +29,7 @@ and how to create one are in the README, section "Code Hardener".
 
 | Variable | Default | Used by | Purpose |
 |----------|---------|---------|---------|
-| `CODEHARDENER_URL` | unset → `http://localhost:4000` | `hooks/scripts/session-start.sh`, `scripts/codehardener-curl.sh`, `commands/conduct.md`, `workflows/hardening-loop.js` (as `args.codehardenerUrl`) | Base URL of the backend (a stock Code Hardener `docker-compose.yml` publishes it on port 4000); API paths hang off `/api/v1`. Health: `/health`, then `/api/v1/health`. |
+| `CODEHARDENER_URL` | unset → `http://localhost:4000` | `hooks/scripts/session-start.sh`, `scripts/codehardener-curl.sh`, `scripts/codehardener-project.sh`, `commands/conduct.md` | Base URL of the backend (a stock Code Hardener `docker-compose.yml` publishes it on port 4000); API paths hang off `/api/v1`. Health: `/health`, then `/api/v1/health`. |
 | `CODEHARDENER_API_KEY` | unset | `scripts/codehardener-curl.sh`, `hooks/scripts/session-start.sh` (set or not; the value is never read into a message) | Code Hardener API key, sent as `Authorization: ApiKey <key>` with no `X-User-Id`. Required for a production-mode Code Hardener. Passed to curl on stdin, never on its command line; redacted from any output; never written into `args`, state files or reports. |
 | `CODEHARDENER_USER` | `dev@codehardener.local` | `scripts/codehardener-curl.sh`, `workflows/hardening-loop.js` (as `args.codehardenerUser`) | Fallback when `CODEHARDENER_API_KEY` is unset: sent as the `X-User-Id` header, with a warning. Only a development-mode Code Hardener (`CODEHARDENER_DEV_HEADER_AUTH=1`, `NODE_ENV` not `production`) accepts it. |
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | `commands/conduct.md` (hardening workflow args) | The host directory Code Hardener's Docker stack bind-mounts at `/host-code` (Code Hardener's own `LOCAL_CODE_DIR`). A repo at `$CODEHARDENER_CODE_DIR/org/repo` is scanned as `/host-code/org/repo`. |
@@ -47,6 +47,7 @@ a SessionStart hook never blocks a session.
 | `<url>/health` (or `<url>/api/v1/health`) answers and `CODEHARDENER_API_KEY` is set | silent |
 | it answers and `CODEHARDENER_API_KEY` is **not** set | `WARNING:` — the gate will fall back to `X-User-Id`, which only a development-mode Code Hardener accepts |
 | `CODEHARDENER_URL` set and unreachable | `PREFLIGHT:` notice — the gate will block |
+| `CODEHARDENER_URL` with a user name, password, query or fragment | `PREFLIGHT:` notice — the URL is refused and not printed; the gate will block |
 | `CODEHARDENER_URL` **not set**, default `http://localhost:4000` answers | as the first two rows (zero-config local install) |
 | `CODEHARDENER_URL` **not set**, nothing answers | `WARNING:` — "Code Hardener is not configured", names the variable and the override |
 
