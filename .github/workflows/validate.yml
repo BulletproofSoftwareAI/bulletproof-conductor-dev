@@ -309,7 +309,18 @@ jobs:
         run: python3 tests/test-unattended-mode.py
       - name: Review budget state is schema-valid, a stopped gate blocks the phase exit, cap hits are audit events
         run: python3 tests/test-review-budget-state.py
+      # For the case that has the kernel accept the builder's plan template.
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
+          path: .kernel-pinned
+          persist-credentials: false
       - name: The architect, builder and QA prompts carry interface-level architecture and tests as plan (P7)
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
         run: python3 tests/test-tests-as-plan-prompts.py
       - name: The context cap, handoff and no-polling rules are in place (MC-1, MC-2)
         run: python3 tests/test-context-cap.py
