@@ -33,6 +33,22 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
 
 ### Fixed
 
+- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
+
+## 1.6.0 — 2026-12-22
+
+No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`).
+
+### Changed
+
+- **The release candidate gate refuses on open HIGH findings too**, not only on CRITICAL ones: `security-severity` 7.0 or more, severity HIGH, `semgrep`'s ERROR, and Code Hardener's high. An exception in `.conductor/rc-gate.json`, by key and with a reason, works as before. Open items of the review budget still refuse at CRITICAL only: an unresolved HIGH finding of a review round is named in a note, with its id, and does not refuse yet. The refusal prints the missing exception entry of each HIGH finding to copy; its reason is empty and has to be filled in.
+- **The rule "a Code Hardener scan counts only for exactly the commit it scanned" is loosened in one case.** A scan also counts for a later commit when every commit since then changed nothing but `.conductor/rc-gate.json`. Before, an exception for a Code Hardener finding could never be used: committing it moved `HEAD`, and a new scan gives every finding a new id. `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count. After a refusal `commands/conduct.md` leaves `conductor-state.json` uncommitted and starts no new scan for an exception: either would void it.
+- **Every HIGH finding can be excepted.** A complete key may name a path with brackets, such as `app/[id]/page.tsx`, and a key that several findings share (one CVE in two packages of a file) waives them when it is listed once for each. A secret still needs a key of its own.
+- **Files that a scanner could not read in full are named in a note**, in the gate's output and in `gate-result.json`, not only in the tag message.
+- **Version 1.5.0 -> 1.6.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
+
+### Fixed
+
 - **The release candidate gate no longer passes a run whose state file is gone.** Without `conductor-state.json` its review
   budget check found no open finding, so an open one did not stop the tag. Now the gate reads `workflow-state.json` too. When both
   files name a run it refuses until the finished run's file is moved out of the project, and it refuses when one of them cannot
@@ -51,9 +67,27 @@ Needs conductor-kernel 0.3.0 for the design step (its range is raised in the rel
   look for that file in earlier commits, because other tools use the name. The note says both.
 - **The release candidate gate refuses when the only `git` on `PATH` is inside the project or a virtual environment**, instead of
   running that one. It also refuses when git cannot list all ignored files that can reach the compliance report.
+- **The release candidate gate gives its reason when `.conductor` or a folder above the project cannot be opened.** With Python
+  3.13 or older it ended with a traceback; it made no tag then either.
 - **An uncommitted change to a state file passes only as progress of the same run.** The tag is on the commit, so a state file that
-  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change.
-- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
+  was deleted, emptied, moved or replaced by another run's without a commit is refused like any other uncommitted change. The refusal
+  names the way out, also for a change that is staged and for a run without an id.
+- **The loop and the project setup commit only their own files.** The interactive hardening loop and the first commit of a new
+  project took everything that was uncommitted, new files included. Now each names its files, and every other uncommitted file
+  is listed for the operator and left as it is, staged or not. The hardening workflow's commit no longer takes what was already
+  staged. A repaired file that already had changes of the operator is still committed with them; the interactive loop says so
+  before. The fix agents of both loops are told not to commit on their own. The interactive loop and the setup need git 2.25 or
+  later for this.
+- **A CRITICAL finding of a review round counts as open until a later round resolves it.** The gate counted it only once the
+  rounds of its review were used up. Its key is `open_item:<phase>:<gate>:<id>`, as for
+  the other open items from now on, and the refusal prints it. An exception with the short key `open_item:<id>` keeps working
+  while only one finding has that id; when several do, it waives none and the refusal names the whole keys. A note asks to replace a short key that was used, because a
+  later finding with the same id would be waived, too. A whole key may name an id with brackets, `*` or `?`, too. A run whose reviews ended with
+  PASS is not affected: conductor-kernel gives no PASS while a CRITICAL finding is unresolved.
+
+### Known limits
+
+- **The hardening loops can still count a scan that failed as a pass**, as in every release so far: neither loop checks that Code Hardener's scan completed before it reads the score and the findings. A failed scan has no findings, so it can look clean. Check the scan's status in Code Hardener before you rely on such a pass. The release candidate gate is not affected: it accepts only a completed scan of the commit that it tags, or of an earlier one when only `.conductor/rc-gate.json` changed since. The fix is a separate change and follows.
 
 ## 1.5.0 — 2026-12-22
 

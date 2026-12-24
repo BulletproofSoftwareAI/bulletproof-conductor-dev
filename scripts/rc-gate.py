@@ -13,7 +13,7 @@ all of these are present:
   scan_secrets       a secrets scan ran and its results are attached;
   scan_dependencies  a dependency scan ran and its results are attached;
   secret_findings    no secrets finding, unless excepted;
-  critical_findings  no open CRITICAL finding or review item, unless excepted;
+  critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
   review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
   readme             a README with real content;
   api_docs           API docs, when the project is an API;
@@ -45,7 +45,8 @@ which a key held by the operator is not, so the gate never claims L2.
 
 Sources of scan results, in order: Code Hardener, when CODEHARDENER_URL is set
 and conductor-state.json records the hardening loop's scan (hardening.lastScanId), counted
-only when that scan is completed and records the commit being tagged;
+only when that scan is completed and records the commit being tagged, or an earlier one when
+every commit since then changed nothing but .conductor/rc-gate.json (gitleaks then reads that file);
 then, for each category that scan did not cover, the local scanner: semgrep
 (SAST), gitleaks (secrets), trivy (dependencies).
 
@@ -104,6 +105,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -120,7 +122,7 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/workflow_last_phase",
+              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
               ".conductor-cache/review-budget.lock", "docs/OPEN-ITEMS.md")
 OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
 STATE_MISSING = "run_state:missing"
@@ -156,7 +158,7 @@ GATE_OUTPUT = re.compile(
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
-    r"|audit-sink-migration-noticed|(?:conductor|workflow)_last_phase|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
+    r"|audit-sink-migration-noticed|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
 # The tests, scanners and build run in the checkout, with dependencies installed there from the committed
@@ -311,7 +313,7 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
          "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
-# every secrets finding, and every open CRITICAL finding or review item. Each finding has one key, printed in
+# every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
 # the refusal, built from a stable identity of its source:
 #   sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]#<content>  a local scanner's SARIF result: the
 #       rule and the exact position identify it in the tagged tree; <commit> (gitleaks' commitSha) tells copies
@@ -324,14 +326,18 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
-#   open_item:<id>  a review-budget open item in the run's state file.
+#   open_item:<phase>:<gate>:<id>  a review-budget open item in the run's state file, or a CRITICAL finding of a review
+#       round that no later round resolved. The short form open_item:<id> works while only one of them has that id.
 #   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
 #       refusal names the id; a later run has another.
 # An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
-# finding is refused as bad config (it could not waive just one); one that matches none is a note.
+# finding is refused as bad config (it could not waive just one), unless it is no secret and the key is listed once for
+# each of them (one CVE in two packages of one file; the key does not name the package); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
-EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$")
+EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$"
+                           r"|^sarif:[^\n]+#[0-9a-f]{16}$"  # complete, so *, ? and [ are part of a file's name
+                           r"|^open_item:[^:*?\[\]\n]+:[^:*?\[\]\n]+:(?![*?]+$)[^\n]+$")  # complete, too: part of the reviewer's id
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
 # them: gitleaks runs with the gate's own config (gitleaks' default rules without their global allowlist, which
 # skips files such as *.gitleaks.toml, lock files and node_modules/), --ignore-gitleaks-allow and no
@@ -345,12 +351,14 @@ SUPPRESSION_MARKS = {"secrets": re.compile(rb"gitleaks:allow"),
                      "sast": re.compile(rb"\bnosem(?:grep)?\b", re.IGNORECASE)}
 # gitleaks' default config as its binary embeds it (gitleaks_rules_config): it starts with this line.
 GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
-# A SARIF result is CRITICAL when its security-severity (result properties, else its rule's; the CVSS-style
+# A SARIF result is CRITICAL when its security-severity (the higher one of the result's and its rule's; the CVSS-style
 # score GitHub code scanning reads) is 9.0 or more, when a `severity` property or a tag says CRITICAL, or when
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
-# never decides: "error" is not a severity. A SAST or dependency result whose severity none of these states
+# never decides: "error" is not a severity. HIGH is found the same way: a security-severity of 7.0 or more, or the
+# word HIGH, or ERROR, which is semgrep's older word for it. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
-CRITICAL_SECURITY_SEVERITY = 9.0
+SECURITY_SEVERITY = {"CRITICAL": 9.0, "HIGH": 7.0}
+LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH"}
 # The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py;
 # "reopened" and "resolved" since 0.2.16, for an extra round the operator authorized). None of them closes an
 # item by itself: an item is closed only when its gate's per-finding history (review_budget.gates
@@ -723,9 +731,16 @@ class Gate:
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
         if dirty:
             states = " and ".join(p for p in dirty if p in STATE_FILES and not self.same_run(p))
+            index = (git_out(self.root, "diff", "--cached", "--name-only", "--no-renames", "-z") or "").split("\0")
+            unstage = " ".join(p for p in dirty if p in STATE_FILES and p in index and self.same_run(p))
+            no_id = " and ".join(p for p in dirty if p in STATE_FILES and (self.root / p).is_file() and self.run_without_id(p))
             self.miss("clean_tree", f"uncommitted changes would not be in the tagged commit: {shown(dirty)}; commit them" + (
                 f". The commit's run is not the one that {states} shows now, if it is there at all: commit the removal of {states}, or "
-                "bring it back; the state file of a new run has to be committed" if states else ""))
+                "bring it back; the state file of a new run has to be committed" if states else "") + (
+                f". But do not commit {unstage}, which would void a Code Hardener scan: run `git restore --staged {unstage}`; not staged, "
+                "it may differ" if unstage else "") + (
+                f". {no_id} of the commit has no id of its run ({', '.join(RUN_KEYS[:3])}), so nothing shows that the run is the same: "
+                f"commit an `initiated_at` in {no_id} once, and scan again after that" if no_id else ""))
         if stray:
             self.miss("clean_tree", f"ignored files that are not in the tagged commit can still reach the run (bpc "
                                     f"report reads .conductor/ and compliance-evidence/): {shown(stray)}; delete them "
@@ -801,6 +816,15 @@ class Gate:
             return False
         both = here.keys() & there.keys()
         return not why and bool(both) and all(here[k] == there[k] for k in both)
+
+    def run_without_id(self, name: str) -> bool:
+        """Does the commit's state file name a run without any id? Only for the advice in a refusal."""
+        held, why = ask_git(self.root, "cat-file", "blob", f"{self.commit}:{name}")
+        try:
+            state = json.loads("\n".join(held).lstrip("\ufeff"), strict=False)
+        except (ValueError, RecursionError):
+            return False
+        return not why and names_run(state) and not run_ids(state)
 
     def _tree(self) -> tuple[list[str], list[str]] | None:
         """(uncommitted paths, ignored paths) the gate does not accept, or None when git fails."""
@@ -1214,12 +1238,12 @@ class Gate:
     def prepare_evidence_dir(self) -> None:
         name = self.tag or "unversioned"
         base = self.root
-        for part in (".conductor", "rc", name):
-            base = base / part
-            if base.is_symlink():
-                raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
-                            f"directories inside the project")
         try:
+            for part in (".conductor", "rc", name):
+                base = base / part
+                if base.is_symlink():  # in a folder that is closed, this raises up to Python 3.13
+                    raise Usage(f"{rel(self.root, base)} is a symbolic link; the gate writes evidence only to real "
+                                f"directories inside the project")
             if base.is_dir():
                 shutil.rmtree(base)  # this tag's previous, refused attempt: never part of a tag
             base.mkdir(parents=True)
@@ -2044,7 +2068,7 @@ class Gate:
                 covered[cat] = f"codehardener scan {ch['scan_id']}"
             else:
                 why_not[cat].append(f"Code Hardener: {ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
-        local: dict[str, Any] = {}
+        local: dict[str, Any] = {"gitleaks": ch["exceptions_file"]} if ch.get("used") and ch.get("exceptions_file") else {}
         for cat, tool in LOCAL_SCANNER.items():
             if cat in covered:
                 continue
@@ -2091,9 +2115,20 @@ class Gate:
         if not isinstance(scan_commit, str) or not scan_commit:
             return {"used": False, "scan_id": scan_id,
                     "reason": f"scan {scan_id} records no commit, so it cannot be tied to the tagged commit"}
+        since: dict[str, Any] = {}
         if scan_commit != self.commit:
-            return {"used": False, "scan_id": scan_id,
-                    "reason": f"scan {scan_id} is of commit {scan_commit[:40]}, not the tagged commit {self.commit}"}
+            # One exception, so that an exception for one of the scan's findings can be committed at all: a new scan
+            # gives every finding a new id.
+            why, changed = self._only_exceptions_since(scan_commit)
+            if why:
+                return {"used": False, "scan_id": scan_id,
+                        "reason": f"scan {scan_id} is of commit {scan_commit[:40]}, not the tagged commit {self.commit} ({why})"}
+            if changed:
+                since["exceptions_file"] = self._local_scan("secrets", "gitleaks", scan_dir, since=scan_commit)
+                if not since["exceptions_file"]["ran"]:
+                    return {"used": False, "scan_id": scan_id,
+                            "reason": f"{CONFIG_FILE} changed after scan {scan_id} and could not be checked for secrets: "
+                                      f"gitleaks: {since['exceptions_file']['reason']}"}
         scan_file = scan_dir / "codehardener-scan.json"
         scan_file.write_text(json.dumps(scan, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(scan_file)
@@ -2115,7 +2150,10 @@ class Gate:
         nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
         known = scan.get("qualityLevel") in CH_QUALITY_LEVELS
         cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven) and known and not nameless)
-        return {"used": True, "scan_id": scan_id, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
+        if scan_commit != self.commit and cats:
+            self.notes.append(f"Code Hardener's scan is of commit {scan_commit[:12]}; it counts because since then only {CONFIG_FILE} "
+                              f"changed{', and gitleaks read every version of that file' if changed else ' or nothing did'}")
+        return {"used": True, "scan_id": scan_id, "commit": scan_commit, **since, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
                 "reason": ("it gives the scan no known quality level" if not known
                            else "it lists a scanner without a name" if nameless
@@ -2163,7 +2201,39 @@ class Gate:
             return None, f"the pages hold {len(items)} findings ({len(ids)} distinct), not the stated total {total}"
         return items, None
 
-    def _local_scan(self, cat: str, tool: str, scan_dir: Path) -> dict[str, Any]:
+    def _only_exceptions_since(self, scanned: str) -> tuple[str | None, bool]:
+        """(None, whether CONFIG_FILE has a new version) when every commit after `scanned` up to the tagged one, merges
+        included, holds exactly the files of `scanned` except for CONFIG_FILE, a regular file; else (why not, False)."""
+        if (git_out(self.root, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+            return "in a shallow clone git does not show every commit since then: run git fetch --unshallow", False
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", scanned) \
+                or git_io(self.root, "merge-base", "--is-ancestor", scanned, self.commit)[0] != 0:
+            return "which does not come after it", False
+        changed = False
+        listing = git_out(self.root, "-c", "core.commitGraph=false", "rev-list", f"{scanned}..{self.commit}")
+        if not (listing or "").strip():
+            return "git could not list the commits since then", False
+        for commit in sorted((listing or "").split()):
+            raw = git_out(self.root, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", "--ignore-submodules=none", scanned, commit)
+            if raw is None:
+                return f"git could not compare {commit[:12]} with it", False
+            fields = raw.split("\0")[:-1]
+            for meta, path in zip(fields[::2], fields[1::2]):
+                if path != CONFIG_FILE:
+                    return f"{commit[:12]} has another content of {printable(path)}", False
+                _, mode, old, new = meta.split()[:4]
+                if mode not in ("100644", "100755", "000000"):
+                    return f"{CONFIG_FILE} is not a regular file in {commit[:12]}", False
+                if mode == "000000" or new == old:
+                    continue
+                changed = True
+                rc, text = git_io(self.root, "cat-file", "blob", new, errors="surrogateescape")
+                if rc != 0 or "\0" in text or re.search("[\ud800-\udfff]", text):  # gitleaks passes over such a file
+                    return f"{CONFIG_FILE} is not plain UTF-8 text in {commit[:12]}, so gitleaks could not check it for secrets", False
+        return None, changed
+
+    def _local_scan(self, cat: str, tool: str, scan_dir: Path, since: str | None = None) -> dict[str, Any]:
+        """Run a local scanner. `since`: gitleaks reads only CONFIG_FILE, in the commits after that one."""
         exe = self.find_tool(tool, internal=True)
         if exe is None:
             return {"ran": False, "reason": self.tool_missing(tool, "not installed")}
@@ -2199,7 +2269,9 @@ class Gate:
             flags = ["--no-banner", "--no-color", "--redact", "--exit-code", "0", "--report-format", "sarif", "--report-path",
                      str(sarif), "--config", str(own / "gitleaks.toml"), "--ignore-gitleaks-allow",
                      "--gitleaks-ignore-path", str(own / "gitleaks-source")]
-            log_opts = "--log-opts=" + " ".join(GITLEAKS_LOG_OPTS)
+            opts = GITLEAKS_LOG_OPTS if since is None else tuple(o for o in GITLEAKS_LOG_OPTS if o != "--all") + (
+                f"{since}..{self.commit}", "--", CONFIG_FILE)
+            log_opts = "--log-opts=" + " ".join(opts)
             argv = [exe, "git", *flags, log_opts, "."]
         else:
             # Its vulnerability database stays in the operator's cache: the scan's HOME is empty.
@@ -2242,7 +2314,7 @@ class Gate:
                     version = re.search(r"^Version: (\S{1,40})", run([exe, "version"], own, timeout=60, project=True)[1], re.M)
                     why += f" (trivy {version[1] if version else 'of an unknown version'})"
             else:
-                why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout))
+                why = gitleaks_unproven(out, summary["total"], commits_with_text(history, env, timeout, opts))
                 if why and git_out(self.root, "config", "--get-regexp", r"^remote\..*\.promisor$"):
                     why += "; in a partial clone, run git fetch --refetch --no-filter first"
                 if why:
@@ -2287,25 +2359,31 @@ class Gate:
         return d
 
     def _semgrep_may_refuse(self, exe: str, config: str, report: Any, env: dict[str, str]) -> bool:
-        """True when a rule of this run could refuse the release: one is CRITICAL, or the rules cannot be listed. The
-        report does not tell a CRITICAL rule from an ERROR rule, so semgrep prints them, and their number must match."""
+        """True when the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH rule does not count: common
+        rulesets have some, semgrep cannot read many ordinary files in full, and for an unread file there is no exception;
+        it is named in a note. The report does not tell CRITICAL from ERROR, so semgrep prints the rules; their number must match."""
         rules = [x for r in report["runs"] for x in ((r.get("tool") or {}).get("driver") or {}).get("rules") or []]
         rc, dump = run([exe, "show", "dump-config", config], self.work, env=env, timeout=300, project=True)
         severities = re.findall(r"\bseverity = `(\w+)", dump)
         return (rc != 0 or not rules or len(severities) != len(rules) or "Critical" in severities
-                or any(_critical([x.get("properties")]) for x in rules))
+                or any(_level([x.get("properties")]) == "CRITICAL" for x in rules))
 
     # ---------- docs ----------
 
     def check_findings(self) -> None:
-        """Refuse on every secrets finding and every open CRITICAL finding or review item that the tracked
+        """Refuse on every secrets finding, open CRITICAL or HIGH finding and open CRITICAL review item that the tracked
         config does not except, one by one; refuse when the review budget cannot be read or stopped the run.
-        An exception must match exactly one finding: more is a config refusal, none is a note."""
+        An exception must match exactly one finding: more is a config refusal (but see the comment above EXCEPTION_KEY),
+        none is a note."""
         scans = self.checks.get("scans") or {}
         secrets: list[dict[str, Any]] = []
         found: list[dict[str, Any]] = []
         for tool, res in (scans.get("local") or {}).items():
             if res.get("ran"):
+                if partly := res.get("partly_read"):
+                    self.notes.append(f"{tool} could not read all of these files, so a finding in the rest of them is not seen: "
+                                      + shown([f"{printable(p)} ({n}% unread)" for p, n in sorted(partly.items(), key=lambda x: (-x[1], x[0]))])
+                                      + (f"; gate-result.json has them all (checks.scans.local.{tool}.partly_read)" if len(partly) > 10 else ""))
                 side = semgrep_severities(self.root / res["json"]) if res.get("json") else None
                 hits = sarif_findings(self.root / res["report"], tool, side, content=self.flagged_text,
                                       unknown_is_critical=res.get("category") != "secrets")
@@ -2328,51 +2406,94 @@ class Gate:
         elif ch.get("findings_error"):
             self.miss("critical_findings", f"Code Hardener scan {ch.get('scan_id')}: its open findings could not all "
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
-                                           "a secret or CRITICAL")
+                                           "a secret, CRITICAL or HIGH")
         items, problems = review_budget_items(self.state)
+        budget = (self.state or {}).get("review_budget")
+        late = [json.dumps(str(fid)[:80]) for _, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")]
+        if late:
+            self.notes.append(f"{len(late)} unresolved HIGH finding{'s' * (len(late) > 1)} of review rounds in the run's state file: {', '.join(late[:20])}"
+                              + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
+                              "which can also mean that nobody recorded the fix. Look at them before you release")
         found += items + self.suppression_findings
         lost = {"key": self.state_missing, "critical": False}
         if self.state_missing:
             found.append(lost)
         critical = [f for f in found if f["critical"]]
+        high = [f for f in found if f.get("high") and not any(f is s for s in secrets)]  # a secret is refused as one
         exceptions = self.config.get("exceptions") or []
         applied: list[dict[str, str]] = []
         unmatched: list[dict[str, str]] = []
         waived: set[int] = set()
+        listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
+        said: set[str] = set()
         for e in exceptions:
-            matches = [f for f in found if f["key"] == e["finding"]]
-            if not matches:
+            matches = [f for f in found if f["key"] == e["finding"]] or [f for f in found if f.get("short") == e["finding"]]
+            if len(matches) > 1 and matches[0]["key"] != e["finding"]:
+                if e["finding"] not in said:
+                    self.miss("config", f"exception {printable(e['finding'])!r} in {CONFIG_FILE} can mean {len(matches)} findings, so it waives none of them. "
+                                        f"Use the whole key of the one you mean: {shown(sorted({f['key'] for f in matches}))}")
+                said.add(e["finding"])
+            elif not matches:
                 unmatched.append(e)
                 lost_run = self.state_problem and e["finding"].startswith(STATE_MISSING)  # may be right for a clone with other records
                 self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not "
                                   "applied" + ("" if lost_run else " (remove it)"))
-            elif len(matches) > 1:
+            elif len(matches) > 1 and (any(f is s for f in matches for s in secrets)
+                                       or listed[e["finding"]] != len(matches)):
+                more = listed[e["finding"]] - len(matches)
+                if e["finding"] in said:
+                    continue
+                said.add(e["finding"])
                 self.miss("config", f"exception {e['finding']!r} in {CONFIG_FILE} matches {len(matches)} findings, not "
-                                    "one, so it waives none of them; an exception must name exactly one finding")
+                                    "one, so it waives none of them; an exception must name exactly one finding"
+                                    + ("" if any(f is s for f in matches for s in secrets) else
+                                       f", or list it once for each (it is listed {listed[e['finding']]} time{'s' * (listed[e['finding']] > 1)}: "
+                                       f"{f'remove {more}' if more > 0 else f'add {-more}'})"))
             else:
-                f = matches[0]
+                f = next((f for f in matches if id(f) not in waived), matches[0])
                 waived.add(id(f))
-                kinds = ",".join(k for k, group in (("critical", critical), ("secret", secrets), ("missing state", [lost]),
+                if f["key"] != e["finding"]:
+                    self.notes.append(f"exception {printable(e['finding'])!r} in {CONFIG_FILE} was used for {printable(f['key'])}. A later finding with the same id "
+                                      "would be waived, too: replace the short key with the whole one")
+                kinds = ",".join(k for k, group in (("critical", critical), ("high", high), ("secret", secrets), ("missing state", [lost]),
                                                     ("suppression", self.suppression_findings))
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
 
         def label(f: dict[str, Any]) -> str:
-            return f["key"] + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
+            return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
                 + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
 
         left_secrets = [label(f) for f in secrets if id(f) not in waived]
-        left_critical = sorted({label(f) for f in critical if id(f) not in waived})
-        self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched}
-        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical)}
+        left_critical = [x + (f" (x{n})" if n > 1 else "") for group in (critical, high)
+                         for x, n in sorted(Counter(label(f) for f in group if id(f) not in waived).items())]
+        # The entries that are still missing for each HIGH finding: a shared key is listed once for every finding that has
+        # it. The reason is empty, and an empty reason is refused.
+        keys = sorted({f["key"] for f in high if id(f) not in waived})
+        entries = [{"finding": k, "reason": ""} for k in keys if EXCEPTION_KEY.match(k)
+                   for _ in range(sum(f["key"] == k for f in found) - listed.get(k, 0))]
+        unnamed = [printable(k) for k in sorted({f["key"] for f in critical + high if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
+        rounds = any(f["key"].startswith("open_item:") and id(f) not in waived for f in critical)
+        self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched, **({"to_copy": entries} if entries else {})}
+        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical), "high": len(high)}
+        def same_scan(findings: list[dict[str, Any]]) -> str:
+            return (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do not scan again: "
+                    "a new scan gives every finding a new id"
+                    if any(f["key"].startswith("codehardener:") and id(f) not in waived for f in findings) else "")
+
         if left_secrets:
             self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
                                          f"secret (and rotate it), or list the key with a reason under exceptions "
-                                         f"in {CONFIG_FILE}")
+                                         f"in {CONFIG_FILE}" + same_scan(secrets))
         if left_critical:
-            self.miss("critical_findings", f"{len(left_critical)} open CRITICAL finding(s): {shown(left_critical)}; "
+            open_ones = sum(id(f) not in waived for f in critical + high)
+            self.miss("critical_findings", f"{open_ones} open CRITICAL or HIGH finding(s): {shown(left_critical)}; "
                                            f"fix them, or list each key with a reason under exceptions in "
-                                           f"{CONFIG_FILE}")
+                                           f"{CONFIG_FILE}"
+                                           + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
+                                           + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
+                                           + ("; a fixed open_item: finding stays open until a later round of that review lists its id under \"resolved\"" if rounds else "")
+                                           + same_scan(critical + high))
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
         if problems:
@@ -2742,7 +2863,7 @@ class Gate:
                     "metadata": {"invocationId": build_id(self.state) or str(uuid.uuid4()),
                                  "startedOn": self.started, "finishedOn": now()},
                     "byproducts": [{"name": rel(self.root, p), "digest": {"sha256": sha256_file(p)}}
-                                   for p in self.byproducts if p.is_file()],
+                                   for p in dict.fromkeys(self.byproducts) if p.is_file()],
                 },
             },
         }
@@ -3397,27 +3518,28 @@ def runner_passed(output: str) -> tuple[int | None, str | None]:
     return min(n for n, _ in found), "+".join(r for _, r in found)
 
 
-def _critical(props: list[Any]) -> bool:
+def _level(props: list[Any]) -> str:
+    """CRITICAL, HIGH or "" (neither is stated); the highest that any of the properties states."""
+    found = set()
     for p in props:
         if not isinstance(p, dict):
             continue
         try:
-            if float(p.get("security-severity")) >= CRITICAL_SECURITY_SEVERITY:
-                return True
+            found |= {k for k, least in SECURITY_SEVERITY.items() if float(p.get("security-severity")) >= least}
         except (TypeError, ValueError):
             pass
-        if str(p.get("severity", "")).upper() == "CRITICAL":
-            return True
-        if any(str(t).upper() == "CRITICAL" for t in p.get("tags") or [] if isinstance(p.get("tags"), list)):
-            return True
-    return False
+        except OverflowError:  # a number without end
+            found.add("CRITICAL")
+        tags = p["tags"] if isinstance(p.get("tags"), list) else []
+        found |= {LEVEL_OF_WORD.get(str(w).strip().upper(), "") for w in [p.get("severity", ""), *tags]}
+    return next((k for k in SECURITY_SEVERITY if k in found), "")
 
 
 def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] | None = None,
                    content: Any = None,
                    unknown_is_critical: bool = True) -> list[dict[str, Any]]:
-    """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL and whether its
-    severity was unknown (see CRITICAL_SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
+    """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL or HIGH and whether its
+    severity was unknown (see SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
     tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit[, most])` returns the flagged source
     lines, for the key's content hash and for "text", the hash of all of them; without it, or when it has none, the result's snippet, else its message, is
     hashed."""
@@ -3458,13 +3580,13 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
             whole = content(uri, start, end, commit, sys.maxsize) if content is not None else None
             key += "#" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
             props = [res.get("properties"), rule.get("properties")]
-            critical = _critical(props)
-            known = critical or _severity_stated(props)
+            level = _level(props)
+            known = level or _severity_stated(props)
             stated = (side or {}).get((rule_id, uri, int(line) if isinstance(line, int) else 0))
             if stated:
-                known, critical = True, critical or stated == "CRITICAL"
+                known, level = True, _level([{"severity": level}, {"severity": stated}])
             unknown = not known and unknown_is_critical
-            out.append({"key": key, "critical": critical or unknown, "unknown": unknown,
+            out.append({"key": key, "critical": level == "CRITICAL" or unknown, "high": level == "HIGH", "unknown": unknown,
                         "text": hashlib.sha256(whole.encode("utf-8", "surrogateescape")).hexdigest() if whole is not None else None})
     return out
 
@@ -3487,7 +3609,7 @@ def _severity_stated(props: list[Any]) -> bool:
 
 
 def semgrep_severities(path: Path) -> dict[tuple[str, str, int], str]:
-    """(check_id, path, start line) -> extra.severity from semgrep's JSON output; CRITICAL wins a tie."""
+    """(check_id, path, start line) -> extra.severity from semgrep's JSON output; the highest wins a tie."""
     data = read_json(path) if path.is_file() else None
     out: dict[tuple[str, str, int], str] = {}
     for r in (data.get("results") if isinstance(data, dict) and isinstance(data.get("results"), list) else []):
@@ -3495,13 +3617,13 @@ def semgrep_severities(path: Path) -> dict[tuple[str, str, int], str]:
             continue
         k = (str(r.get("check_id")), str(r.get("path")), int((r.get("start") or {}).get("line") or 0))
         sev = str((r.get("extra") or {}).get("severity") or "").strip().upper()
-        if sev and out.get(k) != "CRITICAL":
-            out[k] = sev
+        if sev:
+            out[k] = _level([{"severity": sev}, {"severity": out.get(k, "")}]) or sev
     return out
 
 
 def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
-    """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL by its severity, or when the
+    """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL or HIGH by its severity, CRITICAL when the
     severity is missing or not a severity word; a secrets finding when its scanner is a secrets scanner. A
     finding without an id is refused before this (Gate._codehardener_findings)."""
     out = []
@@ -3510,7 +3632,7 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
             sev = str(f.get("severity") or "").strip().upper()
             unknown = sev not in SEVERITY_WORDS
             out.append({"key": f"codehardener:{f['id']}", "critical": sev == "CRITICAL" or unknown,
-                        "unknown": unknown, "status": str(f.get("status") or "open")[:40],
+                        "high": LEVEL_OF_WORD.get(sev) == "HIGH", "unknown": unknown, "status": str(f.get("status") or "open")[:40],
                         "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
     return out
 
@@ -3670,13 +3792,16 @@ def read_state(root: Path, commit: str) -> RunState:
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
     """The review budget's open items (review_budget in the state file, written by conductor-kernel
     scripts/review-budget.py; its cap_hits name the same items by finding_ids) as findings keyed
-    open_item:<id>, plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
+    open_item:<phase>:<gate>:<id> (open_item:<id> for an item without a gate), plus the problems that refuse on their own: a review_budget, gates, open_items or cap_hits
     of the wrong type, an item without id or severity, a status the review budget never writes, a stopped run,
     an item that blocks the run. Severity is stripped and case-folded; a value outside REVIEW_SEVERITIES counts
     as CRITICAL. An item is closed, and dropped, only when its gate's per-finding history
     (gates["<phase>:<gate>"].findings) has entries with its id and severity and every one is resolved, which
     is how the review budget records a later round listing the id under "resolved". No state file, or none of
-    these keys, is no problem."""
+    these keys, is no problem.
+    The review budget makes a finding an open item only when a gate's rounds are used up. So every CRITICAL entry of
+    a gate's history that is not resolved counts as an open item, too, once when open_items has it already. An item
+    without a gate stands for that entry only when one gate has the id: one exception must not waive several findings."""
     if not state or state.get("review_budget") is None:
         return [], []
     rb = state["review_budget"]
@@ -3700,6 +3825,7 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         why = stopped.get("reason") if isinstance(stopped, dict) else stopped
         problems.append(f"the review budget stopped the run: {str(why)[:300]}")
     out = []
+    counted: list[tuple[Any, ...]] = []  # (gate or None, id) of the CRITICAL items in out; an id can be of any type
     claimed: dict[tuple[Any, ...], int] = {}
     for i, it in enumerate(items):
         if not isinstance(it, dict) or it.get("id") in (None, "") or "severity" not in it:
@@ -3735,8 +3861,32 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
                             "later review round lists its id under \"resolved\"")
         if it.get("blocks_run") is True or status == "blocks_run":
             problems.append(f"open item {it['id']} ({sev}) blocks the run")
-        out.append({"key": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+        name = f"{it['phase']}:{it['gate']}" if "phase" in it and "gate" in it else None
+        out.append({"key": f"open_item:{name}:{it['id']}" if name else f"open_item:{it['id']}", "short": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+        if sev == "CRITICAL":
+            counted.append((name, it["id"]))
+    unresolved = unresolved_findings(gates, "CRITICAL")
+    for name, fid in unresolved:
+        if fid in (None, ""):
+            problems.append(f"review_budget.gates[{json.dumps(name[:80])}] has an unresolved CRITICAL finding without an id")
+        elif (name, fid) not in counted and ((None, fid) not in counted or len({g for g, i in unresolved if i == fid}) > 1):
+            out.append({"key": f"open_item:{name}:{fid}", "short": f"open_item:{fid}", "critical": True})
+            counted.append((name, fid))
     return out, problems
+
+
+def unresolved_findings(gates: Any, severity: str) -> list[tuple[str, Any]]:
+    """(gate, id) of the findings of review rounds with this severity that no later round has resolved. A severity outside
+    REVIEW_SEVERITIES counts as CRITICAL. gates: review_budget.gates; one that review_budget_items refuses gives none."""
+    found = []
+    for name, g in gates.items() if isinstance(gates, dict) else ():
+        entries = g.get("findings", []) if isinstance(g, dict) else []
+        for e in entries if isinstance(entries, list) else ():
+            if isinstance(e, dict) and e.get("resolved") is not True:
+                sev = str(e.get("severity", "")).strip().upper()
+                if (sev if sev in REVIEW_SEVERITIES else "CRITICAL") == severity:
+                    found.append((str(name), e.get("id")))
+    return found
 
 
 def summarise_counts(counts: dict[str, int]) -> str:
@@ -3793,7 +3943,7 @@ def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may
                      rule_timeout: int) -> tuple[str | None, dict[str, Any]]:
     """(why semgrep's output does not prove a complete scan, or None; {"partly_read": {file: percent unread}}). Files it
     could not parse are always listed. They refuse only over SEMGREP_MAX_UNREAD percent and when may_refuse() says that
-    a rule of the run could itself refuse the release."""
+    the ruleset has a CRITICAL rule, or that its rules cannot be listed."""
     paths = side["paths"]
     if not all(isinstance(x, list) for x in (paths["scanned"], paths["skipped"], side["errors"], side["results"])):
         return "its JSON report does not list what it scanned, skipped and found", {}
@@ -3835,7 +3985,7 @@ def semgrep_unproven(report: Any, side: Any, root: Path, tracked: list[str], may
     over = {p: n for p, n in share.items() if n > SEMGREP_MAX_UNREAD}
     if over and may_refuse():
         return "it could not read " + shown([f"{p} ({n}% of its lines)" for p, n in over.items()]) \
-            + ", and a rule of this run could refuse the release", {"partly_read": share}
+            + ", and the ruleset has a CRITICAL rule, or its rules cannot be listed", {"partly_read": share}
     return None, {"partly_read": share}
 
 
@@ -3881,13 +4031,13 @@ def broken(path: Path, kind: str) -> bool:
     return False
 
 
-def commits_with_text(history: Path, env: dict[str, str], timeout: int) -> int | None:
-    """How many commits hold text that gitleaks reads: a text hunk in a file that the commit does not delete. None when
+def commits_with_text(history: Path, env: dict[str, str], timeout: int, opts: tuple[str, ...] = GITLEAKS_LOG_OPTS) -> int | None:
+    """How many commits (of git log's `opts`) hold text that gitleaks reads: a text hunk in a file that the commit does not delete. None when
     git fails or takes longer than `timeout` seconds. (A line of a file starts with "+" or "-" here, so none is taken for
     one of git's own.) Neither sees a file with a NUL byte, for which git shows no text, or the words in UTF-16 text."""
     env = {**{k: v for k, v in os.environ.items() if k in PROJECT_ENV}, **PROJECT_HOME, **GIT_SAFE, **env}
     found, commit, deleted = set(), b"", False
-    with subprocess.Popen([GIT, "log", "-p", "-U0", "--format=%x00%H", *GITLEAKS_LOG_OPTS], cwd=str(history.parent), env=env,
+    with subprocess.Popen([GIT, "log", "-p", "-U0", "--format=%x00%H", *opts], cwd=str(history.parent), env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         assert proc.stdout is not None
         clock = threading.Timer(timeout, proc.kill)
@@ -4142,6 +4292,10 @@ def render_text(result: dict[str, Any]) -> str:
         what = f"release candidate {result['candidate_tag']}" if result.get("candidate_tag") else "release candidate"
         lines = [f"REFUSED: {what} not tagged. Missing ({len(result['missing'])}):"]
         lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
+        if entries := (result["checks"].get("exceptions") or {}).get("to_copy"):
+            lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
+                      "  write the reason into it (an empty one is refused) and commit the file:",
+                      ",\n".join("    " + json.dumps(e) for e in entries)]
         if result.get("evidence_dir"):
             lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
     lines += [f"  note: {n}" for n in result.get("notes") or []]
@@ -4156,8 +4310,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--format", choices=("text", "json"), default="text")
     args = ap.parse_args(argv)
     root = Path(args.project).resolve()
-    if not root.is_dir():
-        print(f"rc-gate: {args.project} is not a directory", file=sys.stderr)
+    if not os.path.isdir(root):  # Path.is_dir raises up to Python 3.13 when a folder above it is closed
+        print(f"rc-gate: {args.project} is not a directory, or it cannot be opened", file=sys.stderr)
         return 2
     if args.version and not SEMVER.match(args.version.lstrip("v")):
         print(f"rc-gate: --version must be X.Y.Z, not {args.version!r}", file=sys.stderr)
