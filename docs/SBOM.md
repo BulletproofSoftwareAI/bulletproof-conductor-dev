@@ -54,7 +54,7 @@ The GitHub Actions validation workflow (`.github/workflows/validate.yml`) pulls 
 | `actions/cache` | v4 | MIT | keep the trivy database for a day |
 | `gitleaks` (CLI, release tarball, SHA-256 pinned) | 8.30.1 | MIT | secret scanning |
 | `trivy` (CLI, release tarball, SHA-256 pinned) | 0.77.0 | Apache-2.0 | release candidate gate tests |
-| `semgrep` (PyPI, with its 66 dependencies hash-pinned in `tests/semgrep-requirements.txt`) | 1.187.0 | LGPL-2.1-or-later | release candidate gate tests |
+| `semgrep` (PyPI, with its 66 dependencies hash-pinned in `tests/semgrep-requirements.txt`) | 1.189.0 | LGPL-2.1-or-later | release candidate gate tests |
 | `jsonschema`, `check-jsonschema` | latest (pip); `jsonschema` 4.23.0 in the release candidate gate job | MIT | schema validation |
 | `pytest` | 8.3.5 | MIT | release candidate gate tests |
 | `coverage` | 7.6.12 | Apache-2.0 | release candidate gate tests |
