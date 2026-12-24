@@ -35,7 +35,7 @@ User → /conduct new "<request>"
    BRD-tracker.json      ←── requirement tracking (project root)
 ```
 
-- **conductor-dev supplies** the 18 dev agents + the dispatcher, the `/conduct` slash command, the `domains/dev/tracker.yaml` BRD-location record (not read by any code), the `conductor-state.schema.json` product schema, and the SessionStart / PostToolUse hooks.
+- **conductor-dev supplies** the 18 dev agents + the dispatcher, the `/conduct` slash command, the `domains/dev/tracker.yaml` BRD-location record (not read by any code), the `conductor-state.schema.json` product schema, and the SessionStart / UserPromptSubmit / PreToolUse / PostToolUse hooks.
 - **conductor-kernel supplies** tier classification, dispatch/validation/gate-enforcement/state-persistence semantics, 19 kernel agents (`critic`, `ciso`, `gemini-validator`, `completeness-validator`, and 15 others), and 14 skills. conductor-dev references them as `conductor-kernel:<name>`.
 
 ## Tier classification
@@ -77,10 +77,13 @@ Two loop-shaped phases run as `Workflow`-tool scripts under `workflows/`: `harde
 
 - [INSTALL.md](INSTALL.md) — installation and dependency setup
 - [HOW-TO-USE.md](HOW-TO-USE.md) — the `/conduct` command surface, end to end
+- [CONFIGURATION.md](CONFIGURATION.md) — environment variables and optional services
+- [UNATTENDED.md](UNATTENDED.md) — runs with nobody at the keyboard
 - [ADMINISTRATOR.md](ADMINISTRATOR.md) — hooks, audit sink, state schema operations, validation
 - [SBOM.md](SBOM.md) — dependency inventory (zero runtime deps)
 - [scan/scan-report.md](scan/scan-report.md) — independent security scan of 2026-07-24 (83 files, 0 critical / 0 high; not re-run since)
 - [AUDIT-SINK-CONFIG.md](AUDIT-SINK-CONFIG.md) — external SIEM configuration
+- [agent-tool-declarations.md](agent-tool-declarations.md) — the tools each agent may use, and the gate that checks them
 
 ---
 

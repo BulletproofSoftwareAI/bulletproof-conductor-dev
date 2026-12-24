@@ -20,6 +20,9 @@ Everything runs through the `/conduct` slash command. The Conductor owns `conduc
 # Validate completeness before release (BRD gap check + gate review)
 /conduct validate
 
+# Release candidate gate: tag the current commit vX.Y.Z-rc.N, or list what is missing
+/conduct rc
+
 # Reset — deletes conductor-state.json. IRREVERSIBLE.
 /conduct reset
 ```
