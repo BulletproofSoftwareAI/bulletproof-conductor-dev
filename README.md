@@ -202,6 +202,9 @@ Detects active `conductor-state.json` and writes a status summary to `conductor-
 ### `UserPromptSubmit`
 Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. Every other prompt passes through unchanged.
 
+### `PreToolUse` (AskUserQuestion)
+`ask-guard.sh` refuses the question in an unattended conductor workflow and points the agent at the ask-point table in [`docs/UNATTENDED.md`](docs/UNATTENDED.md). Outside a workflow, and in interactive runs, questions pass through. It fails open.
+
 ### `PostToolUse` (Write/Edit)
 On every write to `conductor-state.json`:
 
@@ -458,7 +461,7 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
 - Code Hardener covers a category only when its scan has a known quality level, one scanner of the category succeeded and
   none gave up. One that had nothing to scan does not count against it; one that the profile left out is listed as "not run".
 
-Tested with `semgrep` 1.174.0 and 1.187.0, `gitleaks` 8.18.4, 8.24.0 and 8.30.1, and `trivy` 0.69.1 and 0.77.0. `gitleaks`
+Tested with `semgrep` 1.174.0, 1.187.0 and 1.189.0, `gitleaks` 8.18.4, 8.24.0 and 8.30.1, and `trivy` 0.69.1 and 0.77.0. `gitleaks`
 8.16.4 and 8.19.0 do not run with the gate's options.
 
 Known limits: files with a NUL byte, UTF-16 text, commit and tag messages, and tags that point to a file or folder instead
@@ -598,7 +601,7 @@ Run `tests/validate-plugin.sh` to verify locally before commits:
 - Plugin manifest sanity
 - Unit suites: quoted-secret redaction, the Code Hardener preflight and API-key requests, the agy wrapper, and the agent `tools:` gate
 
-CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. Its jobs are per-check equivalents: shellcheck, schema validity, agent frontmatter, the agent `tools:` gate, gitleaks, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, and the gate-contract suite.
+CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. Its jobs are per-check equivalents: shellcheck, schema validity, agent frontmatter, the agent `tools:` gate, gitleaks, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, the release candidate gate suite, and the gate-contract suite.
 
 ## Architecture
 
@@ -614,6 +617,7 @@ hooks/
   hooks.json                 Hook trigger manifest
   scripts/
     session-start.sh         SessionStart hook
+    ask-guard.sh             PreToolUse hook (AskUserQuestion): no questions in an unattended workflow
     post-state-write.sh      PostToolUse hook (validate + enforce phase gates)
     change-tracker.sh        PostToolUse hook (Write/Edit/NotebookEdit): append-only change log
     memory-note.sh           Live Notes editor (add/replace/remove)
@@ -623,31 +627,32 @@ schemas/
 domains/dev/
   tracker.yaml               Records the BRD tracker path convention (no code reads it)
 agent-cards/                 10 dev-agent JSON identity manifests (agent_id: conductor-dev:<name>, e.g. conductor-dev:conductor-qa)
-scripts/                     gemini-review.sh (agy wrapper), verify-agent-tools.sh, ingest helpers, maintainer copy/gate-contract checkers
+scripts/                     prd-intake.py (also the UserPromptSubmit hook), rc-gate.py (release candidate gate), run-mode.sh, intent-intake.py, Code Hardener and hardening-loop helpers, gemini-review.sh (agy wrapper), verify-agent-tools.sh, ingest helpers, maintainer copy/gate-contract checkers
 workflows/                   hardening-loop.js, adversarial-review.js (Workflow-tool scripts)
 templates/                   Compliance-overview template and scaffolder
 tests/
   validate-plugin.sh         Local CI mirror
 .github/workflows/
-  validate.yml               CI: shellcheck, schema, agent frontmatter + tools gate, secrets, hook tests, agy wrapper, gate contract
-docs/                        Operator guides (install, use, administration, configuration, audit sink, SBOM, agent tools) and the security scan
+  validate.yml               CI: shellcheck, schema, agent frontmatter + tools gate, secrets, hook tests, release candidate gate, agy wrapper, gate contract
+docs/                        Operator guides (install, use, administration, configuration, unattended runs, audit sink, SBOM, agent tools) and the security scan
 ```
 
 ## Place in the Bulletproof suite
 
 [bulletproofsoftware](https://github.com/BulletproofSoftwareAI/bulletproofsoftware) runs
 the Bulletproof tools as one Docker Compose stack.
-[Bulletproof suite v1.0.0](https://github.com/BulletproofSoftwareAI/bulletproofsoftware/releases/tag/v1.0.0),
-released 2026-11-28, records:
+Bulletproof suite v1.0.7 (in preparation; the latest published release is
+[v1.0.6](https://github.com/BulletproofSoftwareAI/bulletproofsoftware/releases/tag/v1.0.6))
+records:
 
-- **Pinned release.** `components.lock` pins this repo at tag `conductor-dev--v1.2.10`, commit
-  `df1b2fa157129a0c7db7f86ace20acf3d949289e`, for the `workspace` image.
+- **Pinned release.** `components.lock` pins this repo at tag `conductor-dev--v1.6.1`, commit
+  `6a4b92633253a0d9479ab0dfee56bc650cddf9cc`, for the `workspace` image.
 - **What goes into the image.** `build/components/conductor-dev.files` lists the paths copied in:
   the plugin as Claude Code loads it, with its README, `CLAUDE.md`, changelog, `SECURITY.md`,
   licence files and the documents in `docs/`. `tests/`, `media/`, `docs/media/` and
   `.github/` are left out.
 - **How it is installed there.** In the workspace container, `bp-claude-plugins` installs
-  the six suite plugins from the image's own `bulletproof` marketplace, with no network,
+  the seven suite plugins from the image's own `bulletproof` marketplace, with no network,
   `conductor-kernel` first because conductor-dev depends on it. The managed settings
   allow no other marketplace (`strictKnownMarketplaces`).
 

@@ -77,7 +77,7 @@ No code reads this file: the change-tracker hook hardcodes `BRD-tracker.json` at
 
 ## Validation and CI
 
-Run `tests/validate-plugin.sh` locally before commits. Its registry-consistency and skill-reference checks always report SKIP here (the registry and the skills live in conductor-kernel). `.github/workflows/validate.yml` runs per-check equivalents in CI, not the script itself: shellcheck, JSON schema validity + state validation, agent frontmatter, the agent `tools:` gate, gitleaks secret scan, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, and the gate-contract suite.
+Run `tests/validate-plugin.sh` locally before commits. Its registry-consistency and skill-reference checks always report SKIP here (the registry and the skills live in conductor-kernel). `.github/workflows/validate.yml` runs per-check equivalents in CI, not the script itself: shellcheck, JSON schema validity + state validation, agent frontmatter, the agent `tools:` gate, gitleaks secret scan, hook runtime tests (block/allow, injection, audit-send retry), the agy wrapper and preflight suites, the release candidate gate suite, and the gate-contract suite.
 
 ## Security posture
 

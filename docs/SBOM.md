@@ -7,7 +7,7 @@
 - **19 agent definitions** (`agents/*.md`) — Markdown with YAML frontmatter
 - **1 slash command** (`commands/conduct.md`)
 - **Bash hooks** (`hooks/scripts/*.sh`) plus shared libraries
-- **Standard-library-only Python helpers** (`hooks/scripts/lib/*.py`, `scripts/lib/*.py`, `templates/conductor-prefill.py`); the state-write hook additionally uses `jsonschema` when it happens to be installed
+- **Standard-library-only Python helpers** (`hooks/scripts/lib/*.py`, `scripts/*.py`, `scripts/lib/*.py`, `templates/conductor-prefill.py`); the state-write hook additionally uses `jsonschema` when it happens to be installed
 - **Dependency-free JavaScript workflow scripts** (`workflows/*.js`, run via the Claude Code `Workflow` tool)
 - **JSON schemas** (`schemas/*.json`) and YAML/JSON reference data
 
@@ -19,12 +19,14 @@ There is **no `package.json`, `requirements.txt`, or `pyproject.toml`** in this 
 
 ### Python (standard library only)
 
-Every Python helper imports only from the CPython standard library:
+Every Python helper imports only from the CPython standard library. The main modules:
 
 | Module | Used by | Purpose |
 |--------|---------|---------|
 | `json`, `os`, `sys`, `re` | all helpers | parsing, IO, path handling |
-| `hashlib`, `hmac` | `audit_emitter.py` | audit-event integrity / signing |
+| `hashlib` | `audit_emitter.py`, `prd-intake.py`, `rc-gate.py`, `hardening-checkpoint.py` | checksums |
+| `hmac` | `audit_emitter.py` | audit-event signing |
+| `subprocess` | `audit_emitter.py`, `prd-intake.py`, `rc-gate.py`, `hardening-checkpoint.py`, `conductor-prefill.py` | running `git` and other host tools |
 | `socket` | `audit_emitter.py` | syslog transport |
 | `logging`, `logging.handlers` | `audit_emitter.py` | syslog handler |
 | `urllib.request`, `urllib.error` | `audit_emitter.py` | HTTP audit-sink transport |
@@ -52,14 +54,16 @@ The GitHub Actions validation workflow (`.github/workflows/validate.yml`) pulls 
 | `actions/cache` | v4 | MIT | keep the trivy database for a day |
 | `gitleaks` (CLI, release tarball, SHA-256 pinned) | 8.30.1 | MIT | secret scanning |
 | `trivy` (CLI, release tarball, SHA-256 pinned) | 0.77.0 | Apache-2.0 | release candidate gate tests |
-| `semgrep` (PyPI, with its 66 dependencies hash-pinned in `tests/semgrep-requirements.txt`) | 1.187.0 | LGPL-2.1-or-later | release candidate gate tests |
-| `jsonschema`, `check-jsonschema` | latest (pip) | MIT | schema validation |
+| `semgrep` (PyPI, with its 66 dependencies hash-pinned in `tests/semgrep-requirements.txt`) | 1.189.0 | LGPL-2.1-or-later | release candidate gate tests |
+| `jsonschema`, `check-jsonschema` | latest (pip); `jsonschema` 4.23.0 in the release candidate gate job | MIT | schema validation |
+| `pytest` | 8.3.5 | MIT | release candidate gate tests |
+| `coverage` | 7.6.12 | Apache-2.0 | release candidate gate tests |
 | `pyyaml` | latest (pip) | MIT | frontmatter parsing |
 | `shellcheck` | ubuntu-provided | GPL-3.0 | shell linting |
 
 ## Base images
 
-**None.** This repository ships no `Dockerfile` and no container image. It is installed by symlinking (or marketplace-installing) the plugin directory into the Claude Code plugins path.
+**None.** This repository ships no `Dockerfile` and no container image. It is installed from a Claude Code plugin marketplace, or loaded from a checkout with `claude --plugin-dir` (see [INSTALL.md](INSTALL.md)).
 
 ## Verification
 

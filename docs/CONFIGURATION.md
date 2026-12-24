@@ -17,8 +17,9 @@ Code's environment. Two ways to set one:
 
 - **Per shell:** `export CODEHARDENER_URL=...` before starting `claude`.
 
-[`config.example`](../config.example) lists every variable with a placeholder
-value. Copy what you need; leave the rest unset.
+[`config.example`](../config.example) lists the common variables with a placeholder
+value. Copy what you need; leave the rest unset. `BPC_BIN` and the `CONDUCTOR_RC_*`
+variables are in the README, [Other environment variables](../README.md#other-environment-variables).
 
 ## Code Hardener (optional service)
 

@@ -320,7 +320,7 @@ jobs:
         run: pip install --quiet pytest==8.3.5 coverage==7.6.12 jsonschema==4.23.0
       # The three scanners themselves, for the cases that run them: pinned releases, checked against their SHA-256.
       # semgrep starts pysemgrep from PATH, so both are linked; the rest of its environment stays off PATH.
-      - name: Install semgrep 1.187.0, gitleaks 8.30.1 and trivy 0.77.0
+      - name: Install semgrep 1.189.0, gitleaks 8.30.1 and trivy 0.77.0
         run: |
           set -euo pipefail
           case "$(uname -m)" in
