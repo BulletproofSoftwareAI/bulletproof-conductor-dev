@@ -645,8 +645,8 @@ records:
   `6a4b92633253a0d9479ab0dfee56bc650cddf9cc`, for the `workspace` image.
 - **What goes into the image.** `build/components/conductor-dev.files` lists the paths copied in:
   the plugin as Claude Code loads it, with its README, `CLAUDE.md`, changelog, `SECURITY.md`,
-  licence files and most of `docs/`. `tests/`, `media/`, `docs/media/`, `.github/` and
-  `docs/UNATTENDED.md` are left out.
+  licence files and the documents in `docs/`. `tests/`, `media/`, `docs/media/` and
+  `.github/` are left out.
 - **How it is installed there.** In the workspace container, `bp-claude-plugins` installs
   the seven suite plugins from the image's own `bulletproof` marketplace, with no network,
   `conductor-kernel` first because conductor-dev depends on it. The managed settings
