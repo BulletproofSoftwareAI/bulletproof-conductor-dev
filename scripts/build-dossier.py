@@ -585,7 +585,10 @@ class Run:
         self.workflows = [v for k in WORKFLOW_KEYS if (v := parsed(state).get(k)) and isinstance(v, str)] or [""]
         self.must_fixes = must_fixes(parsed(state))
         for m in self.must_fixes:
-            if m["status"] == "open":
+            if m.get("reason"):
+                self.gap("must_fix", f"{json.dumps(m['id'])} ({m['severity']}) counts as open: {m['reason']}",
+                         "a person looks at the reviews of its gate in conductor-state.json")
+            elif m["status"] == "open":
                 self.gap("must_fix", f"{json.dumps(m['id'])} ({m['severity']}) is still open, so the release stays refused", "fix it, then record a "
                          "closing review of its gate (conductor-kernel scripts/review-budget.py round --closing), then /conduct rc")
         if self.must_fixes:
@@ -617,57 +620,29 @@ class Run:
 
 def must_fixes(state: dict[str, Any]) -> list[dict[str, Any]]:
     """The findings that blocked the release while the run went on (conductor-kernel docs/UNATTENDED.md): open, or closed
-    by which review and on which commit. The kernel knows a finding by its gate, its full id (id_digest) and its severity,
-    and an open must-fix by the status blocks_run; another finding with the same id is none. An item that is called
-    resolved without a review that says so is open, and so is a must-fix whose item has a status the kernel never gives it."""
+    by which review and on which commit. The kernel marks such an item for good (was_must_fix) and records which entry of
+    its gate's history closed it (closed_by_entry). A marked item is open unless that entry says so. A state without the
+    mark, of an earlier build or edited, cannot say which item it was: all with an id that a cap hit names are open."""
     budget, out = as_dict(state.get("review_budget")), {}
-    items, config = [*map(as_dict, as_list(budget.get("open_items")))], as_dict(budget.get("config"))
-    blocking = ["CRITICAL", "HIGH", *as_list(config.get("stop_severities")), *as_list(config.get("security_stop_severities"))]
-    hits = [h for h in map(as_dict, as_list(budget.get("cap_hits"))) if h.get("action") in ("repair_round", "must_fix")]
-    named = {f"{h.get('phase')}:{h.get('gate')}:{i}" for h in hits for i in as_list(h.get("finding_ids"))}
-
-    def key(entry: dict[str, Any]) -> tuple[str, str]:
-        return str(entry.get("id_digest") or entry.get("id")), str(entry.get("severity"))
-
-    def full(item: dict[str, Any]) -> str:
-        return f"{item.get('phase')}:{item.get('gate')}:{item.get('id')}"
-
-    known = {full(i) for i in items if i.get("status") in ("blocks_run", "resolved")}
-    after: dict[tuple[str, ...], int] = {}  # where the review that closed the finding's previous item stands
-    for item in items:
-        name, status, closer = full(item), item.get("status"), None
-        gate = as_dict(as_dict(budget.get("gates")).get(f"{item.get('phase')}:{item.get('gate')}"))
-        this = (name, *key(item))
-        if status == "resolved":
-            history, made = [as_dict(h) for h in as_list(gate.get("history"))], str(item.get("recorded_at"))
-            at = closing(item.get("id"), made, gate.get("repair_round"), history, after.get(this, 0))
-            closer = None if at is None else history[at]
-            after[this] = after.get(this, 0) if at is None else at
-            could = item.get("severity") in blocking or any(e.get("stop_level") is True and key(e) == key(item)
-                                                            for e in map(as_dict, as_list(gate.get("findings"))))
-            if name not in named or not could or closer and not any(
-                    f"{h.get('phase')}:{h.get('gate')}:{item.get('id')}" == name and item.get("id") in as_list(h.get("finding_ids"))
-                    and made <= str(h.get("at")) <= str(closer.get("at")) for h in hits):
-                continue  # an ordinary finding, closed
-        elif name not in named and (budget.get("stopped") or status != "blocks_run") or status != "blocks_run" and name in known:
+    named = {f"{h.get('phase')}:{h.get('gate')}:{i}" for h in map(as_dict, as_list(budget.get("cap_hits")))
+             if h.get("action") in ("repair_round", "must_fix") for i in as_list(h.get("finding_ids"))}
+    items = [(f"{i.get('phase')}:{i.get('gate')}:{i.get('id')}", i) for i in map(as_dict, as_list(budget.get("open_items")))]
+    marked = {name for name, i in items if i.get("was_must_fix") is True}
+    for name, item in items:
+        mark, blocks = item.get("was_must_fix") is True, item.get("status") == "blocks_run"
+        this = (name, str(item.get("id_digest")), str(item.get("severity")))
+        if not (mark or name in named - marked or blocks and (name in named or not budget.get("stopped"))) \
+                or as_dict(out.get(this)).get("status") == "open":
             continue
-        if closer and as_dict(out.get(this)).get("status") == "open":
-            continue
-        by = None if closer is None else f"closing review {closer['closing']}" if "closing" in closer else f"review round {closer.get('round')}"
-        out[this] = {"id": name[:200], "severity": str(item.get("severity"))[:20], "status": "closed" if closer else "open",
-                     "closed_by": by, "commit": str(closer["commit"])[:64] if closer and closer.get("commit") else None}
+        history = as_list(as_dict(as_dict(budget.get("gates")).get(name[:-len(str(item.get("id"))) - 1])).get("history"))
+        n = item.get("closed_by_entry") if mark and item.get("status") == "resolved" else None
+        h = as_dict(history[n - 1]) if type(n) is int and 0 < n <= len(history) else {}
+        closed = item.get("id") in as_list(h.get("resolved")) and not h.get("over_cap")
+        by = f"closing review {h['closing']}" if "closing" in h else f"review round {h.get('round')}"
+        out[this] = {"id": name[:200], "severity": this[2][:20], "status": "closed" if closed else "open",
+                     "closed_by": by if closed else None, "commit": str(h["commit"])[:64] if closed and h.get("commit") else None,
+                     **({} if closed or blocks else {"reason": "no review confirms that it was closed"})}
     return list(out.values())
-
-
-def closing(finding: Any, made: str, repair: Any, history: list[dict[str, Any]], start: int) -> int | None:
-    """Which entry of a gate's history closed the item `made` at that time: the first review after the one that reported
-    it that lists its id as resolved. A review past the cap that is no closing review closes nothing. The times are whole
-    seconds, so `start` (the review that closed the item before it) and the repair round settle what they leave open."""
-    reported = [n for n, h in enumerate(history) if n >= start and finding in as_list(h.get("ids")) and str(h.get("at")) <= made
-                and (n + 1 == len(history) or made <= str(history[n + 1].get("at")))]
-    first = next((n for n in reported if history[n].get("round") == repair), reported[0] if reported else len(history))
-    return next((n for n in range(first + 1, len(history)) if finding in as_list(history[n].get("resolved"))
-                 and not history[n].get("over_cap")), None)
 
 
 # ---------- bpc ----------
@@ -894,7 +869,7 @@ def render(result: dict[str, Any]) -> str:
                   *(f"  - {q['id']}: {q['has']}. Next: {q['next']}" for q in result["requirements"])]
     if result.get("must_fixes"):
         lines += ["Findings that blocked the release until a review closed them:", *(
-            f"  - {json.dumps(m['id'])} ({m['severity']}): " + ("open" if m["status"] == "open" else
+            f"  - {json.dumps(m['id'])} ({m['severity']}): " + (", ".join(filter(None, ("open", m.get("reason")))) if m["status"] == "open" else
             f"closed by {m['closed_by']}, commit {m['commit'][:12] if m['commit'] else 'not recorded'}") for m in result["must_fixes"])]
     lines.append(f"Missing ({len(result['gaps'])}):" if result["gaps"] else "Nothing is missing.")
     seen = Counter()

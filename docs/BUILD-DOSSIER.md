@@ -101,7 +101,8 @@ an exit code or a result. The dossier proves what the tag names, not that nobody
 
 A must-fix, a security finding that blocked the release while an unattended run went on, is listed as open or closed, with
 the review that closed it and its commit (`must_fixes`; `must-fixes.json` in the dossier). Only a closing review records a
-commit. An open one is a gap.
+commit. An open one is a gap. One that no review confirms as closed counts as open, also in a state that an earlier build
+of the kernel wrote.
 
 ## What stays out, and what goes in
 
