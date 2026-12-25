@@ -1386,9 +1386,19 @@
           "validator": {
             "type": "string",
             "enum": [
-              "gemini-cli"
+              "gemini-cli",
+              "agy",
+              "claude"
             ],
-            "description": "Validation engine used"
+            "description": "The program that validated: agy (Google's Gemini; gemini-cli in older records) or claude (a separate Claude process)"
+          },
+          "validator_model": {
+            "type": "string",
+            "description": "The model as the reviewer reported it; agy reports none"
+          },
+          "independence": {
+            "type": "string",
+            "description": "What the reviewer has in common with the builder. For claude: same model family as the builder"
           },
           "verdict": {
             "type": "string",
@@ -1398,7 +1408,7 @@
               "PARTIAL",
               "ERROR"
             ],
-            "description": "Validation verdict from Gemini"
+            "description": "Validation verdict from the reviewer"
           },
           "completion_pct": {
             "type": "integer",

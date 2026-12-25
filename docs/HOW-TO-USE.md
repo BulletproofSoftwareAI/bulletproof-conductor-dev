@@ -122,7 +122,7 @@ Any other free text is treated as a directive for the current workflow, for exam
 
 ## Reading the audit trail
 
-- **`conductor-state.json`** — the live workflow record: tier, phase, gates, NHI registry, handoff history, Gemini verdicts, cost, intent block.
+- **`conductor-state.json`** — the live workflow record: tier, phase, gates, NHI registry, handoff history, validation verdicts with the reviewer's name, cost, intent block.
 - **`BRD-tracker.json`** — every requirement from extraction through completion.
 - **`.conductor/change-log.jsonl`** — append-only JSONL of every Write/Edit/NotebookEdit (path, sha256 at git HEAD and after the edit, lines changed, trigger classification, BRD-ref), written by the `change-tracker` hook with secret redaction. The hook runs in every project you edit, with or without an active workflow.
 

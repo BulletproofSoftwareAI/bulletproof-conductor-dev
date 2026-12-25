@@ -108,6 +108,16 @@ def main():
 
     # Gemini validation stats
     gv_stats = state.get("gemini_validation_stats", {})
+    reviewers = {}
+    for v in state.get("gemini_validations") or []:
+        if isinstance(v, dict):
+            who = str(v.get("validator") or "(not recorded)")
+            if v.get("validator_model"):
+                who += f", {v['validator_model']}"
+            if who.startswith("claude"):
+                who += ", same model family as the builder"
+            who = " ".join(who.replace("|", "/").split())[:200]
+            reviewers[who] = reviewers.get(who, 0) + 1
 
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
@@ -167,15 +177,16 @@ def main():
 
 **Summary:** {len(gates_passed)} passed, {len(gates_advisory)} advisory, {len(gates_failed)} failed, {len([k for k,v in vs.items() if v == 'pending'])} pending.
 
-### A.3 Independent Validation (Gemini) Statistics
+### A.3 Independent Validation Statistics
 
 | Metric | Value |
 |--------|-------|
+| Reviewer | {'; '.join(f'{who}: {n}' for who, n in reviewers.items()) or '(not recorded)'} |
 | Total validations run | {gv_stats.get('total_validations', 0)} |
 | Pass | {gv_stats.get('pass_count', 0)} |
 | Fail | {gv_stats.get('fail_count', 0)} |
 | Partial | {gv_stats.get('partial_count', 0)} |
-| Error (Gemini unavailable) | {gv_stats.get('error_count', 0)} |
+| Error (no verdict) | {gv_stats.get('error_count', 0)} |
 | Re-dispatches triggered | {gv_stats.get('re_dispatches_triggered', 0)} |
 | Escalations to operator | {gv_stats.get('escalations_triggered', 0)} |
 | Average completion % | {gv_stats.get('avg_completion_pct', 'N/A')} |

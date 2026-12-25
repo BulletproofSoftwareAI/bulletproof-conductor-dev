@@ -74,6 +74,8 @@ Every `/conduct new` and `/conduct resume` decides the run mode before any other
 
 Start every dispatch prompt in unattended mode with `RUN_MODE: unattended. Nobody can answer questions: use the unattended rules in your instructions and list every assumption you make.` As a backstop, the `PreToolUse` hook `hooks/scripts/ask-guard.sh` refuses AskUserQuestion in an unattended workflow.
 
+**The final report names who validated.** Attended or not: say which program and model did the independent validations (`gemini_validations[]`: `validator`, `validator_model`, `independence`). For `claude`, say "same model family as the builder". Never call such a validation a Gemini validation.
+
 **Final report and sign-off.** An unattended run always ends with a report that lists, for human sign-off: a derived intent block (`intent.derived == true`, with its `derived_from` sections and `derived_fields`), every entry in `run_mode.decisions`, and `run_mode.stopped` when set. This sign-off comes after the work; it is the only human step the run expects.
 
 ---

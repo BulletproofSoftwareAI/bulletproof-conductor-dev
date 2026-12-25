@@ -2497,6 +2497,7 @@ class Gate:
             self.notes.append(f"{len(late)} unresolved HIGH finding{'s' * (len(late) > 1)} of review rounds in the run's state file: {', '.join(late[:20])}"
                               + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
                               "which can also mean that nobody recorded the fix. Look at them before you release")
+        self.note_reviewers()
         found += items + self.suppression_findings
         lost = {"key": self.state_missing, "critical": False}
         if self.state_missing:
@@ -2658,6 +2659,20 @@ class Gate:
             self.miss("design", f"no record of what the design gate judged in this run, although it judges this run; {again}")
         else:
             self.notes.append("design: no record of what a design gate judged in this run")
+
+    def note_reviewers(self) -> None:
+        """Name who did the run's independent validations. What a model wrote into the state is a statement, not a check."""
+        entries = (self.state or {}).get("gemini_validations")
+        who: dict[str, int] = {}
+        for v in entries if isinstance(entries, list) else []:
+            if isinstance(v, dict):
+                name = str(v.get("validator") or "a reviewer that is not recorded")[:40]
+                name += f" ({str(v['validator_model'])[:80]})" if v.get("validator_model") else ""
+                name += ", same model family as the builder" if name.startswith("claude") else ""
+                who[name] = who.get(name, 0) + 1
+        if who:
+            self.notes.append("independent validations, as the run's state file records them: "
+                              + "; ".join(f"{n} by {name}" for name, n in list(who.items())[:10]))
 
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which
