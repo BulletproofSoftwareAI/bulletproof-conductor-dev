@@ -8,6 +8,12 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 - **A build with personal data shows its evidence beside the GDPR.** The architect may name the GDPR entries that a design rule's test gives evidence for, the post-architect critic checks each pair, and the dossier of the finished run (`scripts/build-dossier.py`) adds the table of every law the requirements cite. An agent proposes the references, and the dossier says so until a person confirms them. This needs conductor-kernel 0.6.0, which marks the references, and the next release of bulletproof-compliance, which has `bpc laws`: the conductor checks for both, and without either the run cites nothing. The table is evidence, not a legal opinion.
 
+### Changed
+
+- **The hardening loop passes when no real finding is open, not at score 1000.** `scripts/hardening-verdict.py` now decides, for `/conduct`, the workflow script and the release gate. An open critical, high or medium finding in the project's files stops the build. A false alarm of a scanner known for them needs a written reason, which an agent may propose and a person confirms before the release. A finding about the whole repository, such as a missing licence, does not stop the build but blocks the release. The score is only shown.
+- **The release gate refuses open medium findings of Code Hardener, findings about the whole repository and reasons that nobody confirmed** (`hardening_findings`). It also refuses when the recorded scan does not count and the state file has no passed verdict for it.
+- **A resumed run that stopped in the hardening loop says at once what is missing**, without an agent or a new scan, when the code did not change.
+
 ## 1.9.0 — 2026-12-25
 
 Now requires conductor-kernel 0.5.0 or a later 0.5.x (`^0.5.0`), for the repair round. Upgrade both plugins together.

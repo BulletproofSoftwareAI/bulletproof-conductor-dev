@@ -10,6 +10,8 @@
 // scenario.agentFails, no fixes for those in scenario.noFix,
 // only a report of instruction-like text for those in scenario.instructionOnly), ratchet:iterN (scenario.checkpoint, or a commit without
 // anything left out).
+// A scan without a `verdict` gets one that passes only when it lists no finding: such a case is about the workflow's own checks.
+// reasons:iterN answers scenario.reasons.
 // The scenario is read from a file so that hostile strings in it never pass
 // through a shell command line.
 import fs from 'node:fs';
@@ -31,8 +33,12 @@ const agent = async (prompt, opts) => {
   const scan = /^scan:iter(\d+)$/.exec(opts.label);
   if (scan) {
     const given = (scenario.scans || [])[Number(scan[1]) - 1];
-    return given === undefined ? { scanId: 'clean', status: 'completed', score: 1000, qualityLevel: 'excellent', findings: scenario.clean } : given;
+    const answer = given === undefined ? { scanId: 'clean', status: 'completed', score: 1000, qualityLevel: 'excellent', findings: scenario.clean } : given;
+    const got = (answer && answer.findings) || {};
+    const listed = [got.fix, got.outside].some((l) => Array.isArray(l) && l.length > 0) || got.notShown > 0;
+    return answer && answer.verdict === undefined ? { ...answer, verdict: { result: listed ? 'open' : 'pass', scanId: answer.scanId } } : answer;
   }
+  if (opts.label.startsWith('reasons:')) return scenario.reasons === undefined ? null : scenario.reasons;
   if (opts.label.startsWith('fix:')) {
     const file = opts.label.slice(4);
     asked += 1;

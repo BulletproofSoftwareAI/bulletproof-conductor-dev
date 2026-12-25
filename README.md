@@ -158,7 +158,7 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 | TRIVIAL   | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
 | MINOR     | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD  | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
-| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
+| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop until no real finding is open, dual-AI adversarial review |
 
 Auto-escalation (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook; no hook reads the field): any task touching the `intent.hard_limits[]` should go to STANDARD minimum.
 
@@ -283,6 +283,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
   file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
+- no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
+  reason that an agent proposed for a false alarm is listed and refused until a person confirms it
+  ([the hardening rule](#what-the-hardening-loop-lets-through));
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
   ([docs/UNATTENDED.md](docs/UNATTENDED.md#a-security-finding-that-stays-open));
@@ -717,6 +720,33 @@ path; any other value is refused and not printed. In `/conduct workflow hardenin
 and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
 script checks their form and that every open finding is accounted for, but cannot prove that they were copied
 correctly.
+
+#### What the hardening loop lets through
+
+`scripts/hardening-verdict.py` decides, for both loops and for the release gate. No agent decides, and the score is
+shown but is no pass mark. The rule covers findings of critical, high, medium or unknown severity:
+
+| Finding | Build | Release |
+|---------|-------|---------|
+| In a file of the project | stops until fixed, or excepted by a person | the same |
+| From `deepeval`, `keploy`, `threatmodel`, `typos` or `selenium-gen`, which often raise false alarms | stops until fixed or a reason is written down; an agent may propose it | stops until a person confirms the reason |
+| About the whole repository, without a file | goes on | stops until fixed, or excepted by a person |
+
+A scan that failed, is of other code or whose findings do not add up to the stated total is never a pass.
+
+One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
+another file, needs a new reason. Reasons are in the project's `.conductor/rc-gate.json`: `proposed_exceptions` from an
+agent, `exceptions` from a person. To confirm the proposed ones, run this in a terminal and commit that file:
+
+```bash
+python3 <plugin>/scripts/hardening-verdict.py confirm <project>
+```
+
+It refuses to run without a terminal and records your name. It cannot stop a program that edits the file directly,
+so look at the file's history before a release.
+
+When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
+once what is missing, without an agent or a new scan.
 
 A scan counts only when Code Hardener gives it a quality level other than `unknown`. The loops do not check the
 result of each scanner: a scan in which one scanner did nothing, or Code Hardener could not list the files, can

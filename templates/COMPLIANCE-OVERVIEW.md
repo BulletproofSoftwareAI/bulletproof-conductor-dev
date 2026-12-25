@@ -702,7 +702,7 @@ For projects orchestrated by the conductor plugin, the following artifacts const
 | Requirements traceability | `BRD-tracker.json` | Every requirement from extraction → spec → implementation → test → complete |
 | Architecture decisions | `docs/architecture/` | Specifications and ADRs |
 | Adversarial review | `docs/adversarial-review-{date}.md` | Multi-model consensus review with debate transcripts |
-| Hardening report | `docs/hardening-report-{date}.md` | Code Hardener final score 1000 + zero open findings |
+| Hardening report | `docs/hardening-report-{date}.md` | Code Hardener: no critical, high or medium finding open in the project's files (`hardening-verdict.py` says `pass`); the score is shown for information |
 | Completeness validation | `completeness-report-{timestamp}.json` | Final gate verifying every artifact is present and functional |
 | Workflow retrospective | `docs/retrospective-{date}.md` | Lessons learned, process improvement candidates |
 

@@ -419,7 +419,7 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     level: str | None = "good"
     status = "completed"
     commit: str | None = None
-    findings: list[dict] = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+    findings: list[dict] = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
     page_cap = 50          # the most findings one page returns, whatever limit asks
     total_override: int | None = None
 
@@ -453,6 +453,70 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
+    """What the hardening loop leaves to the release: medium findings, findings about the whole repository, proposed reasons."""
+    conf = ".conductor/rc-gate.json"
+    row = {"title": "OpenSSF Scorecard: License (0/10)", "scanner": "scorecard", "ruleId": "SCORECARD-LICENSE", "filePath": "", "status": "open"}
+    licence = [{**row, "id": "w1", "severity": "medium"}]
+    threats = [{"id": f"t{i}", "severity": "medium", "title": "Missing limits", "scanner": "threatmodel", "ruleId": "DOS", "filePath": f"tests/t{i}.py"}
+               for i in range(56)]
+
+    def group(name: str, findings: list[dict]) -> str:
+        FakeCodeHardener.findings = findings
+        rc, res = gate(env, ch_project(name), ch_env)
+        detail = {m["item"]: m["detail"] for m in res.get("missing") or []}
+        rec(f"an open group of findings is refused ({name})", rc == 1 and list(detail) == ["hardening_findings"], f"rc={rc} {detail}")
+        return (re.findall(r"codehardener-group:[^ ]+", detail.get("hardening_findings", "")) or ["none"])[0]
+
+    def settings(p: Path, **data) -> None:
+        old = json.loads((p / conf).read_text()) if (p / conf).is_file() else {}
+        (p / conf).parent.mkdir(exist_ok=True)
+        (p / conf).write_text(json.dumps({**old, **data}))
+        git(env, p, "add", "--", conf)
+        git(env, p, "commit", "-q", "-m", "settings")
+
+    env.fakes(*ALL_FAKES)
+    whole, noisy = group("hmwhole", licence), group("hmnoisy", threats)
+    group("hmfile", [{"id": "m1", "severity": "medium", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py"}])
+    FakeCodeHardener.findings = licence + threats
+    p = ch_project("hmproposed")
+    settings(p, proposed_exceptions=[{"finding": k, "reason": "a demo reason"} for k in (whole, noisy)])
+    expect_refused(env, "reasons that an agent proposed and nobody confirmed", p, "hardening_findings",
+                   "2 proposed reason(s) that no person has confirmed", ch_env)
+    settings(p, proposed_exceptions=[], exceptions=[{"finding": k, "reason": "a demo reason"} for k in (whole, noisy)])
+    expect_refused(env, "exceptions for groups without the person's name", p, "config", "confirmed_by", ch_env, also=("hardening_findings",))
+    settings(p, exceptions=[{"finding": k, "reason": "a demo reason", "confirmed_by": "A. Person"} for k in (whole, noisy)])
+    rc, res = gate(env, p, ch_env)
+    applied = {a["finding"]: a.get("confirmed_by") for a in (res.get("checks") or {}).get("exceptions", {}).get("applied", [])}
+    rec("reasons that a person confirmed waive exactly their groups, 57 findings", rc == 0 and applied == {whole: "A. Person", noisy: "A. Person"},
+        f"rc={rc} {res.get('missing')} {applied}")
+    confirmed = [{"finding": noisy, "reason": "a demo reason", "confirmed_by": "A. Person"}]
+    FakeCodeHardener.findings = [*threats, {**threats[0], "id": "t99", "filePath": "app.py"}]
+    p = ch_project("hmmore")
+    settings(p, exceptions=confirmed)
+    expect_refused(env, "one finding more than the person confirmed", p, "hardening_findings", "57 open MEDIUM", ch_env)
+    FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "title": "key", "scanner": "gitleaks", "ruleId": "k", "filePath": "app.py"}]
+    p = ch_project("hmsecret")
+    digest = hashlib.sha256(json.dumps([["app.py", "key"]]).encode()).hexdigest()[:16]
+    settings(p, exceptions=[{"finding": f"codehardener-group:gitleaks:k:medium:1#{digest}", "reason": "x", "confirmed_by": "A. Person"}])
+    expect_refused(env, "a group exception for a secret", p, "secret_findings", "codehardener:s1", ch_env)
+
+    # Without a scan that counts, the verdict that the loop recorded says what is open.
+    def recorded(name: str, verdict: dict | None) -> Path:
+        hardening = {"status": "completed", "lastScanId": "scan-42", **({"verdict": verdict} if verdict else {})}
+        return make_project(env, name, state={"hardening": hardening})
+
+    left = {"result": "pass", "scanId": "scan-42", "repository": [{"key": whole, "severity": "medium", "title": "no licence"}], "proposed": []}
+    p = recorded("hmoffline", left)
+    expect_refused(env, "an open finding about the repository, Code Hardener not reachable", p, "hardening_findings", "no licence")
+    settings(p, exceptions=[{"finding": whole, "reason": "a demo reason", "confirmed_by": "A. Person"}])
+    rc, res = gate(env, p)
+    rec("the same, confirmed by a person", rc == 0, f"rc={rc} {res.get('missing')}")
+    for label, verdict in (("no verdict", None), ("a verdict that is open", {**left, "repository": [], "result": "open"}),
+                           ("a verdict about another scan", {**left, "repository": [], "scanId": "scan-1"})):
+        expect_refused(env, f"a recorded scan with {label}", recorded("hm" + label.replace(" ", ""), verdict), "hardening_findings", "does not say that it passed")
 
 
 def main() -> int:
@@ -646,7 +710,7 @@ def main() -> int:
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCodeHardener)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         ch_env = {"CODEHARDENER_URL": f"http://127.0.0.1:{server.server_address[1]}"}
-        hard = {"hardening": {"status": "completed", "lastScanId": "scan-42"}}
+        hard = {"hardening": {"status": "completed", "lastScanId": "scan-42", "verdict": {"result": "pass", "scanId": "scan-42"}}}
 
         def ch_project(name: str, extra: dict[str, str] | None = None) -> Path:
             """A project whose HEAD is the commit the fake Code Hardener scan records."""
@@ -730,7 +794,7 @@ def main() -> int:
             rec("the one that the profile left out is named in the report", res["checks"]["scans"]["codehardener"].get("not_run") == ["bandit"],
                 res["checks"]["scans"]["codehardener"])
             FakeCodeHardener.scanners = full
-            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "medium", "scanner": "trivy"} for i in range(55)] \
+            FakeCodeHardener.findings = [{"id": f"h{i}", "severity": "low", "scanner": "trivy"} for i in range(55)] \
                 + [{"id": "s1", "severity": "high", "scanner": "gitleaks"}]  # refused as a secret only, not as a HIGH finding too
             expect_refused(env, "a Code Hardener secrets finding on page 2 (50 per page)", ch_project("chpaged"),
                            "secret_findings", "codehardener:s1", ch_env)
@@ -854,7 +918,7 @@ def main() -> int:
             FakeCodeHardener.commit = head
             expect_refused(env, "Code Hardener's scan of a commit that is not in the history", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
             FakeCodeHardener.scanners = before_since
-            FakeCodeHardener.findings = [{"id": f"m{i}", "severity": "medium", "scanner": "trivy"} for i in range(56)]
+            FakeCodeHardener.findings = [{"id": f"m{i}", "severity": "low", "scanner": "trivy"} for i in range(56)]
             FakeCodeHardener.total_override = 60
             env.fakes(*ALL_FAKES)  # its scan is then not used: the local scanners cover the categories
             expect_refused(env, "Code Hardener pages that do not add up to the stated total", ch_project("chshort"),
@@ -876,9 +940,10 @@ def main() -> int:
                 FakeCodeHardener.findings = [finding]
                 env.fakes(*(ALL_FAKES if local else ("bpc",)))
                 expect_refused(env, label, ch_project(name), "critical_findings", needle, ch_env)
+            hardening_cases(env, ch_project, ch_env)
             # A committed suppression Code Hardener's scanners may honour: its scan does not count for that
             # category unless the suppression is excepted (the local scanner, which honours none, is missing here).
-            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
             env.fakes("semgrep", "trivy", "bpc")
             allow = {"tool.py": "VALUE = 'fixture'  # gitleaks:allow\n"}
             expect_refused(env, "a committed gitleaks:allow with only Code Hardener scanning secrets",
@@ -891,7 +956,7 @@ def main() -> int:
                 rc == 0 and res.get("checks", {}).get("scans", {}).get("covered", {}).get("secrets")
                 == "codehardener scan scan-42" and [(a.get("finding"), a.get("kinds")) for a in applied]
                 == [("suppression:tool.py:1", "suppression")], f"rc={rc} missing={res.get('missing')} {applied}")
-            FakeCodeHardener.findings = [{"id": "f1", "severity": "medium", "title": "demo", "scanner": "opengrep"}]
+            FakeCodeHardener.findings = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
             env.fakes("gitleaks", "trivy", "bpc")
             expect_refused(env, "Code Hardener set but no scan recorded", make_project(env, "chnoscan"), "scan_sast",
                            "hardening.lastScanId", ch_env)
