@@ -2,6 +2,23 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.8.0 — 2026-12-25
+
+Now requires conductor-kernel 0.4.0 or a later 0.4.x (`^0.4.0`), for the token cap. Upgrade both plugins together.
+
+**A run now has a token cap by default** (a STANDARD run 120M tokens). At the cap the run saves its state and pauses; it is not failed, and no gate is skipped. `--token-cap 200M` sets another cap, `--token-cap none` turns it off, and `/conduct resume --token-cap <n>` goes on with a paused run.
+
+### Added
+
+- **Tokens: an estimate before the run, one question on STANDARD and MAJOR, a count per phase in the final report, and a cap at which the run pauses** (`--token-cap 60M`, conductor-kernel `docs/TOKEN-BUDGET.md`). The conductor no longer guesses tokens or money.
+- **Upgrading:** `cost_tracking.budget_limit_usd` no longer stops a run, because it compared guessed money. The field is still read into the audit event; set `--token-cap` or `CONDUCTOR_TOKEN_CAP` instead.
+- `scripts/rc-gate.py` refuses a run that is paused at its token cap (`token_cap`).
+- The audit event `workflow.tier_classified` (add it to `events_to_emit` to get it).
+
+### Fixed
+
+- `templates/conductor-prefill.py` no longer reports zero tokens and $0.00 for a run nobody counted.
+
 ## 1.7.0 — 2026-12-24
 
 Now requires conductor-kernel 0.3.0 or a later 0.3.x (`^0.3.0`), for the design step. Upgrade both plugins together.

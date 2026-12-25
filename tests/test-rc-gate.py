@@ -1137,14 +1137,15 @@ def main() -> int:
             rec(f"nor does its mark for two runs, {'not ' if n else ''}ignored by git", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
 
         # Every file that the instructions, the hooks and the scripts leave in .conductor-cache/ in a normal run: none may stop the release.
-        # Not round-findings.json, which goes when the round is recorded (below).
+        # Not round-findings.json, which goes when the round is recorded (below), and not the note of a run paused at its
+        # token cap: that run is not finished, so the note must stop the release (item token_cap, tested below).
         written = cache_names(ROOT)
         rec("the names of the cache files are found", {"round-findings.json", "escalation-words.txt", "escalation-question.txt", "backlog-evidence.txt", "conductor_last_phase", "conductor_run_phase",
                                                       "audit-outbox.json"} <= set(written), str(written))
         for n, ignore in enumerate((".conductor-cache/\n", "node_modules/\n")):
             p = make_project(env, f"cachewritten{n}", extra={".gitignore": ignore})
             (p / ".conductor-cache").mkdir()
-            for name in {*written, "review-budget.lock", "audit-events.jsonl", "cold_start_count", "two_runs"} - {"round-findings.json"}:  # the first two added: conductor-kernel; the last two: releases before one run per folder
+            for name in {*written, "review-budget.lock", "audit-events.jsonl", "cold_start_count", "two_runs"} - {"round-findings.json", "TOKEN-CAP-PAUSED.txt"}:  # the first two added: conductor-kernel; the last two: releases before one run per folder
                 (p / ".conductor-cache" / name).write_text("[]\n")
             rc, res = gate(env, p)
             rec(f"what a run with a review round leaves there does not block the tag ({'not ' if n else ''}ignored by git)", rc == 0 and res.get("tag") == "v1.2.3-rc.1", f"rc={rc} missing={res.get('missing')}")
@@ -2346,6 +2347,14 @@ def main() -> int:
         expect_refused(env, "that exception does not cover a state file that is there", p, "review_budget", "not a readable JSON object")
         p = make_project(env, "exceptedblocked", extra=config, state=blocked)
         expect_refused(env, "nor an open finding", p, "review_budget", "open item Y (HIGH) blocks the run")
+        p = make_project(env, "tokenpaused")
+        (p / ".conductor-cache").mkdir(exist_ok=True)
+        note = p / ".conductor-cache" / "TOKEN-CAP-PAUSED.txt"
+        note.write_text("PAUSED at the token cap, not finished and not failed.")
+        expect_refused(env, "a run paused at its token cap (not finished)", p, "token_cap", "paused at its token cap")
+        note.unlink()
+        rc, res = gate(env, p)
+        rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})

@@ -2,7 +2,7 @@
 
 ## What this is
 
-`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.3.0`, i.e. 0.3.0 or a later 0.3.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
+`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.4.0`, i.e. 0.4.0 or a later 0.4.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
 
 The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that a hook checks**, not only instructions. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
 
@@ -14,7 +14,7 @@ Agentic development workflows tend to fail in predictable ways: an agent claims 
 - **Independent verification** — agent self-reporting is not trusted; the kernel's `gemini-validator` runs after every dispatch.
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate.
 - **Audit trail by construction** — NHI (non-human identity) tracking, handoff history, gate decisions and Gemini verdicts are recorded in state and optionally sent to an external SIEM. (Prohibited-behavior detection is not implemented; its audit event is reserved.)
-- **Cost tracking** — spend and a `budget_exceeded` flag are recorded and reported as a `cost_threshold` audit event. The budget ceiling is an orchestrator instruction: no hook halts the workflow.
+- **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap (`--token-cap 60M`) at which the run saves its state and pauses. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`.
 
 ## How the pieces fit
 

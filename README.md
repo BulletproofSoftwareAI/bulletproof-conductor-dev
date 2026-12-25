@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.7.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.7.0 requires `conductor-kernel` 0.3.0 or a later 0.3.x (declared as a plugin dependency, `^0.3.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.8.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.8.0 requires `conductor-kernel` 0.4.0 or a later 0.4.x (declared as a plugin dependency, `^0.4.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -18,7 +18,7 @@ Key design properties:
 - **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent Gemini validator (`conductor-kernel:gemini-validator`) after every agent dispatch. This is an orchestrator instruction, not a hook
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate
 - **Audit trail by construction** — NHI tracking, handoff history, gate decisions and Gemini verdicts are recorded in `conductor-state.json` and optionally sent to an external SIEM. No code detects prohibited behaviour yet: the `prohibited_behavior` audit event is reserved and never emitted
-- **Cost tracking** — token use and estimated cost are recorded per dispatch in `conductor-state.json`; the budget ceiling is an orchestrator instruction in `commands/conduct.md`, not a hook-enforced limit
+- **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap at which conductor-kernel's hook makes the run save its state and pause. The cap is on by default (a STANDARD run 120M tokens); `--token-cap 60M` at the end of the command sets another one, `--token-cap none` turns it off, and `/conduct resume --token-cap <n>` goes on with a paused run. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`
 - **Intent engineering** — objectives, trade-offs, delegation boundaries, hard limits, and prohibited behaviors live in the `intent` block as instructions to the orchestrator. There is no kill switch and no hook reads `intent.prohibited_behaviors[]`; an agent whose NHI status becomes `killed` is only reported, as a `kill_switch` audit event
 
 ## Installation
@@ -39,7 +39,7 @@ Bulletproof Software plugin. Run these in Claude Code:
 Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its
 lookup of the kernel's versions then use HTTPS.
 
-`conductor-dev` declares `conductor-kernel` (`^0.3.0`) in the `dependencies` field of
+`conductor-dev` declares `conductor-kernel` (`^0.4.0`) in the `dependencies` field of
 `.claude-plugin/plugin.json` without naming a marketplace, so Claude Code resolves the kernel
 in the same marketplace conductor-dev came from and installs it automatically (the install
 reports `+ 1 dependency: conductor-kernel`). You do not need a separate install step for the
@@ -54,8 +54,8 @@ lists both plugins, so the per-repo route also pulls the kernel automatically:
 ```
 
 The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the
-repository name. The `^0.3.0` constraint resolves against `conductor-kernel--v<version>` git
-tags on the kernel repository. If the installed kernel is older than 0.3.0 or outside 0.3.x, Claude Code keeps
+repository name. The `^0.4.0` constraint resolves against `conductor-kernel--v<version>` git
+tags on the kernel repository. If the installed kernel is older than 0.4.0 or outside 0.4.x, Claude Code keeps
 conductor-dev disabled and `claude plugin list` names the mismatch. Pick one route: the
 kernel id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev`
 on the second.
@@ -539,7 +539,7 @@ Covers:
 - Verification gates — the 15 gates of `schemas/gate-contract.json` (11 under `verification_status`, plus `spec_alignment`, `builder_readback`, `hardening` and `adversarialReview`), with pass/fail/pending/advisory/skipped states
 - Audit sink — external SIEM destination + emit count
 - Secrets policy — vault enforcement, allowed credential sources, violation count
-- Cost tracking — budget cap, total tokens in/out, estimated cost, exceeded flag
+- Cost tracking — kept so that older state files stay valid; the conductor writes no token or money figures here since 1.8.0 (`token-budget.py report` counts them)
 - Intent block — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors
 - Recovery state (PRD 12) — last_recovery, MTTR per category, health snapshot, recovery_history
 - Event routing (PRD 13) — events emitted/routed/failed, DLQ count, throughput by category
@@ -608,7 +608,7 @@ CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. 
 
 ```
 .claude-plugin/
-  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.3.0
+  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.4.0
   marketplace.json           Marketplace entry (version must match)
 plugin.json                  Loader-ignored descriptor: repo-root marker for the copy checkers + optional services
 commands/
@@ -791,7 +791,7 @@ session start and on every request) that only a development-mode Code Hardener a
 
 ## Companion Tools
 
-- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.3.0 or a later 0.3.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
+- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.4.0 or a later 0.4.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **[BPS.ai Dashboard](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)** (in the Bulletproof suite): its "Current project" panel shows the run in the suite's workspace from its `conductor-state.json` (milestones, current step, task counts, gates, last update), and its Project page adds the open decisions. Outside the suite, read `conductor-state.json` directly: it is plain JSON (kernel skill `dashboard-integration`).
 - **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `memory_recall` / `memory_store` in their `tools:`. Each memory tool is listed under both registration names, `mcp__claude-memory__*` and `mcp__bulletproof-memory__*`, so the agents can call the server whether it is registered in Claude Code as `claude-memory` or as `bulletproof-memory` (the name bulletproof-memory's own README uses). Under any other name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration

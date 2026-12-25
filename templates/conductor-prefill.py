@@ -109,9 +109,6 @@ def main():
     # Gemini validation stats
     gv_stats = state.get("gemini_validation_stats", {})
 
-    # Cost tracking
-    cost = state.get("cost_tracking", {})
-
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
     reqs_by_status = {}
@@ -200,15 +197,9 @@ def main():
 
 **PQC readiness:** {pqc_status}
 
-### A.7 Cost Tracking
+### A.7 Tokens
 
-| Field | Value |
-|-------|-------|
-| Budget limit (USD) | {cost.get('budget_limit_usd', 'not set')} |
-| Total input tokens | {cost.get('total_tokens_input', 0):,} |
-| Total output tokens | {cost.get('total_tokens_output', 0):,} |
-| Estimated cost (USD) | ${cost.get('estimated_cost_usd', 0):.2f} |
-| Budget exceeded | {cost.get('budget_exceeded', False)} |
+Not in the state file. `scripts/token-budget.py report` of conductor-kernel prints the tokens per phase; attach its output here.
 
 ### A.8 Self-Healing Recovery Activity
 

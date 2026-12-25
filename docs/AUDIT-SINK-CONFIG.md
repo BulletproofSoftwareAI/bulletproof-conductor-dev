@@ -138,6 +138,7 @@ Conductor emits audit events to an external SIEM (Wazuh, Splunk, syslog, file, H
 | `escalation` | error | new entry appended to `failed_tasks[]` |
 | `prohibited_behavior` | critical | reserved — emitted by future kill-switch logic |
 | `cost_threshold` | warning | `cost_tracking.budget_exceeded` flips false→true |
+| `workflow.tier_classified` | info | `tier` is set or changes; the payload has the tier, score, rationale, signals and override as the state records them |
 | `recovery_attempt` | notice | new `recovery.recovery_history[]` entry |
 | `recovery_success` | notice | recovery event with `outcome: success` |
 | `recovery_exhausted` | error | recovery event with `outcome: escalated` |

@@ -40,7 +40,7 @@ A JSON Schema (Draft 2020-12) — the **product schema** every Write/Edit of `co
 - **Verification gates** — the 15 gates of `schemas/gate-contract.json` (11 under `verification_status`, plus `spec_alignment`, `builder_readback`, `hardening` and `adversarialReview`), with `pass` / `fail` / `pending` / `advisory` / `skipped` states.
 - **Audit sink** — external SIEM destination + emit count (see below).
 - **Secrets policy** — vault enforcement, allowed credential sources, violation count.
-- **Cost tracking** — budget cap, total tokens in/out, estimated cost, exceeded flag. Recorded and reported (a `cost_threshold` audit event when the flag flips); nothing halts the workflow, the budget is an orchestrator instruction.
+- **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap (`--token-cap 60M`) at which the run saves its state and pauses. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`.
 - **Run mode** — `run_mode`: interactive or unattended, the signal that decided it, every ask point an unattended run resolved on its own (`decisions`) and a hard stop (`stopped`). See [UNATTENDED.md](UNATTENDED.md).
 - **Intent block** — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors; when an unattended run derived it from the PRD, also `users`, `derived: true`, `derived_from`, `derived_fields` and `sign_off_required`. Orchestrator instructions only: no hook reads `prohibited_behaviors` and there is no kill switch.
 - **Recovery state** — last_recovery, MTTR per category, health snapshot, recovery_history.

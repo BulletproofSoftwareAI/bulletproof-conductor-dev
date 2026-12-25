@@ -49,7 +49,7 @@ Out of scope:
 - Vulnerabilities in Claude Code itself (report to Anthropic)
 - Vulnerabilities in third-party tools the plugin invokes (`agy`, `git`, `jq`, gitleaks, etc.)
 - Social engineering of plugin users
-- DoS via resource exhaustion of LLM provider (`cost_tracking` records spend for review; it does not enforce a cap)
+- DoS via resource exhaustion of LLM provider (conductor-kernel's token cap saves tokens; it is not a security control)
 
 ## Trust Model
 
@@ -69,7 +69,7 @@ The plugin **does** defend against, with the limits stated:
 
 **Not implemented** (orchestrator instructions or reserved fields only; no hook or script enforces them):
 
-- Budget enforcement. `cost_tracking` records spend and a `budget_exceeded` flag, and the emitter reports a `cost_threshold` event when that flag flips; nothing halts the workflow.
+- Budget enforcement. conductor-kernel's token cap pauses a run to save the user's tokens (`docs/TOKEN-BUDGET.md` there); it is not a security control, and an agent that can run shell commands could edit its record. The older `cost_tracking.budget_exceeded` flag still gives a `cost_threshold` event; nothing sets it.
 - Prohibited-behavior detection and a kill switch. No code reads `intent.prohibited_behaviors[]`. The `prohibited_behavior` audit event is reserved and never emitted; `kill_switch` is only reported when an agent's NHI status becomes `killed`.
 
 ## Security Properties of the Plugin Itself

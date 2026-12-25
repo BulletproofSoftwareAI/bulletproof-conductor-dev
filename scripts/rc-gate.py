@@ -15,6 +15,7 @@ all of these are present:
   secret_findings    no secrets finding, unless excepted;
   critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
   review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
+  token_cap          the run is not paused at its token cap;
   readme             a README with real content;
   api_docs           API docs, when the project is an API;
   compliance_report  `bpc report` (bulletproof-compliance) produced its report.
@@ -164,6 +165,7 @@ GATE_OUTPUT = re.compile(
 # (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
+    r"|TOKEN-CAP-PAUSED\.txt"
     r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
     r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
@@ -324,7 +326,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
@@ -2483,6 +2485,9 @@ class Gate:
             self.miss("critical_findings", f"Code Hardener scan {ch.get('scan_id')}: its open findings could not all "
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
                                            "a secret, CRITICAL or HIGH")
+        if os.path.lexists(self.root / ".conductor-cache" / "TOKEN-CAP-PAUSED.txt"):  # conductor-kernel's token cap
+            self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
+                                   "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)
         budget = (self.state or {}).get("review_budget")
         late = [json.dumps(str(fid)[:80]) for _, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")]
