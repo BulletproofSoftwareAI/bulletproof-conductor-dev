@@ -89,7 +89,7 @@
       "anchor": "Every review loop and every external validation is bounded by conductor-kernel's",
       "asks": "Nothing: it names the old escalate-to-the-operator wording only to override it with the review budget.",
       "unattended": "not_an_ask",
-      "behaviour": "The review budget decides (PASS, REVISE, CARRY_FORWARD or STOP) in every run mode and waits on nobody. A step out of review rounds carries its findings forward as open items, or stops the run for a CRITICAL or security-critical one."
+      "behaviour": "The review budget decides (PASS, REVISE, CARRY_FORWARD or STOP) in every run mode and waits on nobody. A step out of review rounds carries its findings forward as open items, or stops the run for a CRITICAL or security-critical one. Before Phase 3 an unattended run gives a security-critical one that is not CRITICAL a repair round instead; still open, it blocks the release, not the run."
     },
     {
       "id": "intent-missing",
@@ -519,7 +519,7 @@
       "anchor": "- **Attended run:** ask the operator with AskUserQuestion: the `ESCALATE:` text as the question",
       "asks": "The operator's answer to a review-budget escalation at a gate's cap (accept the open items, authorize one more round, or stop).",
       "unattended": "default",
-      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items (unless a phase exit needs the reviewer's passing verdict, where the run ends) and STOP ends the run."
+      "behaviour": "Ask nobody and do not run review-budget.py answer (it refuses in an unattended run): the decision line stands, CARRY_FORWARD continues with the findings as open items (unless a phase exit needs the reviewer's passing verdict, where the run ends) and STOP ends the run. Before Phase 3 a stop-level finding that is not CRITICAL gets one repair round first; still open, it is a must-fix: the run goes on and the release stays refused until a closing review confirms the fix."
     },
     {
       "id": "conduct-budget-verdict-exit",
@@ -535,7 +535,7 @@
       "anchor": "**Escalation (P1).**",
       "asks": "The operator's answer to a review-budget escalation (accept the open items, authorize one more round, or stop).",
       "unattended": "default",
-      "behaviour": "Ask nobody: the review-budget decision line stands (CARRY_FORWARD continues with the findings as open items unless a phase exit needs the reviewer's passing verdict, where the run ends; STOP ends the run), and review-budget.py answer refuses."
+      "behaviour": "Ask nobody: the review-budget decision line stands (CARRY_FORWARD continues with the findings as open items unless a phase exit needs the reviewer's passing verdict, where the run ends; STOP ends the run), and review-budget.py answer refuses. Before Phase 3 a stop-level finding that is not CRITICAL gets one repair round first; still open, it blocks the release, not the run, until a closing review confirms the fix."
     },
     {
       "id": "conduct-review-backlog-acceptance",

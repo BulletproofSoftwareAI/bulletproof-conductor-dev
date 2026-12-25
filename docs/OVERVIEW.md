@@ -2,7 +2,7 @@
 
 ## What this is
 
-`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.4.0`, i.e. 0.4.0 or a later 0.4.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
+`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.5.0`, i.e. 0.5.0 or a later 0.5.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
 
 The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that a hook checks**, not only instructions. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
 

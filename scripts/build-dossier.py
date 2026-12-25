@@ -215,6 +215,7 @@ class Run:
         self.listed: dict[str, str] = {}  # the files the tagged manifest lists, with their hashes
         self.fingerprint: str | None = None
         self.workflows: list[str] = []
+        self.must_fixes: list[dict[str, Any]] = []
         self.settled: set[str] = set()  # the result files that were used, or left out with a stated reason
         self.open_rules: dict[str, str] = {}  # requirement: a design rule for it that did not plainly pass and is left out
 
@@ -582,6 +583,14 @@ class Run:
             raise Stop(f"the release gate's copy of conductor-state.json {exc}", RESTORE + "; a release gate that keeps no "
                        "copy is too old for a dossier") from None
         self.workflows = [v for k in WORKFLOW_KEYS if (v := parsed(state).get(k)) and isinstance(v, str)] or [""]
+        self.must_fixes = must_fixes(parsed(state))
+        for m in self.must_fixes:
+            if m["status"] == "open":
+                self.gap("must_fix", f"{m['id']} ({m['severity']}) is still open, so the release stays refused", "fix it, then record a "
+                         "closing review of its gate (conductor-kernel scripts/review-budget.py round --closing), then /conduct rc")
+        if self.must_fixes:
+            self.add("--attach", "must-fixes.json", json.dumps({"format": "conductor-dev.must-fixes/v1",
+                                                                "must_fixes": self.must_fixes}, indent=1).encode())
         asked = json.loads(released)
         nameless = [str(n) for n, q in enumerate(asked["requirements"] if isinstance(asked, dict) else asked, 1) if not q.get("id")]
         if nameless:
@@ -604,6 +613,28 @@ class Run:
             self.gap("requirements", f"BRD-tracker.json changed since the released commit ({', '.join(changed)}); the "
                                      "dossier shows it as released")
         return folder
+
+
+def must_fixes(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """The findings that blocked the release while the run went on (conductor-kernel docs/UNATTENDED.md): open, or closed
+    by which review and on which commit. A closing review records its commit, an ordinary round does not. An item that
+    is called resolved without a review that says so is open."""
+    budget, out = as_dict(state.get("review_budget")), {}
+    named = {f"{h.get('phase')}:{h.get('gate')}:{i}" for h in map(as_dict, as_list(budget.get("cap_hits")))
+             if h.get("action") in ("repair_round", "must_fix") for i in as_list(h.get("finding_ids"))}
+    for item in map(as_dict, as_list(budget.get("open_items"))):
+        gate = f"{item.get('phase')}:{item.get('gate')}"
+        name = f"{gate}:{item.get('id')}"
+        if name not in named and (budget.get("stopped") or item.get("status") != "blocks_run") \
+                or as_dict(out.get(name)).get("status") == "open":
+            continue
+        reviews = [h for h in map(as_dict, as_list(as_dict(as_dict(budget.get("gates")).get(gate)).get("history")))
+                   if item.get("id") in as_list(h.get("resolved"))]
+        last = reviews[-1] if reviews and item.get("status") == "resolved" else None
+        by = None if last is None else f"closing review {last['closing']}" if "closing" in last else f"review round {last.get('round')}"
+        out[name] = {"id": name[:200], "severity": str(item.get("severity"))[:20], "status": "closed" if last else "open",
+                     "closed_by": by, "commit": str(last["commit"])[:64] if last and last.get("commit") else None}
+    return list(out.values())
 
 
 # ---------- bpc ----------
@@ -794,7 +825,7 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         run.gap("release_evidence", f"{why}; nothing was built", todo[0] if todo else "/conduct rc")
         if not run.bound and run.release is None:
             result["headline"] = "NOT A DOSSIER, nothing is signed."
-    result["commit"] = run.commit
+    result["commit"], result["must_fixes"] = run.commit, run.must_fixes
     if folder:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
         for r in model["requirements"]:
@@ -828,6 +859,10 @@ def render(result: dict[str, Any]) -> str:
     if result.get("requirements"):
         lines += ["What each requirement has, and what to do next:",
                   *(f"  - {q['id']}: {q['has']}. Next: {q['next']}" for q in result["requirements"])]
+    if result.get("must_fixes"):
+        lines += ["Findings that blocked the release until a review closed them:", *(
+            f"  - {m['id']} ({m['severity']}): " + ("open" if m["status"] == "open" else
+            f"closed by {m['closed_by']}, commit {m['commit'][:12] if m['commit'] else 'not recorded'}") for m in result["must_fixes"])]
     lines.append(f"Missing ({len(result['gaps'])}):" if result["gaps"] else "Nothing is missing.")
     seen = Counter()
     for g in result["gaps"]:
