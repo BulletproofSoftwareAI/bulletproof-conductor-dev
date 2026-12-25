@@ -11,6 +11,7 @@ Now requires conductor-kernel 0.4.0 or a later 0.4.x (`^0.4.0`), for the token c
 ### Added
 
 - **Tokens: an estimate before the run, one question on STANDARD and MAJOR, a count per phase in the final report, and a cap at which the run pauses** (`--token-cap 60M`, conductor-kernel `docs/TOKEN-BUDGET.md`). The conductor no longer guesses tokens or money.
+- **Upgrading:** `cost_tracking.budget_limit_usd` no longer stops a run, because it compared guessed money. The field is still read into the audit event; set `--token-cap` or `CONDUCTOR_TOKEN_CAP` instead.
 - `scripts/rc-gate.py` refuses a run that is paused at its token cap (`token_cap`).
 
 ### Fixed
