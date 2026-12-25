@@ -3673,6 +3673,22 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("an item the authorized round resolved (status 'resolved' and a resolved history) is closed: tagged",
             rc == 0, f"rc={rc} missing={res.get('missing')}")
+        # A must-fix (kernel 0.5.0): the run went on, the release waits for a closing review. States of the real kernel script.
+        def budget(name: str) -> dict:
+            return json.loads((ROOT / "tests/fixtures/review-budget" / f"kernel-{name}.json").read_text())["review_budget"]
+        must = "open item S-1 (HIGH) blocks the run"
+        waive = {".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": "open_item:2:post_ciso:S-1", "reason": "later"}]})}
+        for name, extra in (("0.5.0-repair-round", {}), ("0.5.0-must-fix", {}), ("0.5.0-must-fix", waive)):
+            p = make_project(env, f"rb{name}{len(extra)}", state={"review_budget": budget(name)}, extra=extra)
+            expect_refused(env, f"a must-fix ({name}{', with an exception' if extra else ''})", p, "review_budget", must)
+        said = json.loads((p / "conductor-state.json").read_text())["review_budget"]
+        for f in said["gates"]["2:post_ciso"]["findings"]:
+            f.update(resolved=True, resolved_round=3)
+        p = make_project(env, "rbmustfixhistory", state={"review_budget": said})
+        expect_refused(env, "an open must-fix whose gate history is all resolved", p, "review_budget", "round --closing")
+        for name in ("0.5.0-closed", "0.5.0-third-review", "0.4.0-resolved"):
+            rc, res = gate(env, make_project(env, f"rb{name}", state={"review_budget": budget(name)}))
+            rec(f"a finding that a review closed ({name}): tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
         # The same finding reported again after that round: the resolved item stays closed (its round's history
         # entry says so) and the recurrence is a new open item of its own.
         p = make_project(env, "rbrecurred", state={"review_budget": {

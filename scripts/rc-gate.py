@@ -379,7 +379,7 @@ LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH"}
 # "reopened" and "resolved" since 0.2.16, for an extra round the operator authorized). None of them closes an
 # item by itself: an item is closed only when its gate's per-finding history (review_budget.gates
 # ["<phase>:<gate>"].findings) lists it resolved, and a "resolved" status without that history is refused, as is
-# any other status.
+# any other status. Since 0.5.0 blocks_run is also a must-fix of a run that went on: a closing review turns it into "resolved".
 OPEN_ITEM_STATUSES = ("open", "blocks_run", "reopened")
 KNOWN_OPEN_ITEM_STATUSES = OPEN_ITEM_STATUSES + ("resolved",)
 # The review budget's severities (conductor-kernel scripts/review-budget.py); any other value counts as CRITICAL.
@@ -2490,7 +2490,9 @@ class Gate:
                                    "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)
         budget = (self.state or {}).get("review_budget")
-        late = [json.dumps(str(fid)[:80]) for _, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")]
+        refused = [i["key"] for i in items if i.get("blocks")]  # these do refuse, so the note below leaves them out
+        late = [json.dumps(str(fid)[:80]) for name, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")
+                if f"open_item:{name}:{fid}" not in refused]
         if late:
             self.notes.append(f"{len(late)} unresolved HIGH finding{'s' * (len(late) > 1)} of review rounds in the run's state file: {', '.join(late[:20])}"
                               + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
@@ -3884,7 +3886,8 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
     an item that blocks the run. Severity is stripped and case-folded; a value outside REVIEW_SEVERITIES counts
     as CRITICAL. An item is closed, and dropped, only when its gate's per-finding history
     (gates["<phase>:<gate>"].findings) has entries with its id and severity and every one is resolved, which
-    is how the review budget records a later round listing the id under "resolved". No state file, or none of
+    is how the review budget records a later round listing the id under "resolved"; an item with status blocks_run is
+    open whatever that history says. No state file, or none of
     these keys, is no problem.
     The review budget makes a finding an open item only when a gate's rounds are used up. So every CRITICAL entry of
     a gate's history that is not resolved counts as an open item, too, once when open_items has it already. An item
@@ -3927,7 +3930,9 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
         sev = sev if sev in REVIEW_SEVERITIES else "CRITICAL"
         history = [e for e in (gates.get(f"{it.get('phase')}:{it.get('gate')}") or {}).get("findings", [])
                    if e.get("id") == it["id"] and str(e.get("severity", "")).strip().upper() == sev]
-        if history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
+        # The review budget turns an item that blocks into "resolved" when it closes it, so a history that says resolved
+        # beside the status blocks_run closes nothing.
+        if status != "blocks_run" and history and all(e.get("resolved") is True for e in history) and status in KNOWN_OPEN_ITEM_STATUSES:
             continue
         rround = it.get("resolved_round")
         if (status == "resolved" and isinstance(rround, int) and not isinstance(rround, bool)
@@ -3946,10 +3951,16 @@ def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, An
             problems.append(f"open item {str(it['id'])[:80]} has status 'resolved', but its gate's findings history "
                             "does not list it resolved in the same round (once per item); an item is closed only when a "
                             "later review round lists its id under \"resolved\"")
-        if it.get("blocks_run") is True or status == "blocks_run":
-            problems.append(f"open item {it['id']} ({sev}) blocks the run")
+        blocks = it.get("blocks_run") is True or status == "blocks_run"
+        if blocks:
+            # A gate that had its repair round (kernel 0.5.0): the run went on, and only a closing review closes the item.
+            closable = not stopped and "repair_round" in (gates.get(f"{it.get('phase')}:{it.get('gate')}") or {})
+            problems.append(f"open item {it['id']} ({sev}) blocks the run" + (
+                "; fix it, then the reviewer of its gate confirms the fix in a closing review (conductor-kernel scripts/review-budget.py "
+                f"round --closing --phase {printable(str(it.get('phase')))} --gate {printable(str(it.get('gate')))}); no exception waives it" if closable else ""))
         name = f"{it['phase']}:{it['gate']}" if "phase" in it and "gate" in it else None
-        out.append({"key": f"open_item:{name}:{it['id']}" if name else f"open_item:{it['id']}", "short": f"open_item:{it['id']}", "critical": sev == "CRITICAL"})
+        out.append({"key": f"open_item:{name}:{it['id']}" if name else f"open_item:{it['id']}", "short": f"open_item:{it['id']}", "critical": sev == "CRITICAL",
+                    **({"blocks": True} if blocks else {})})
         if sev == "CRITICAL":
             counted.append((name, it["id"]))
     unresolved = unresolved_findings(gates, "CRITICAL")

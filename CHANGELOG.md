@@ -2,6 +2,26 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.0 — 2026-12-25
+
+Now requires conductor-kernel 0.5.0 or a later 0.5.x (`^0.5.0`), for the repair round. Upgrade both plugins together.
+
+**An unattended run no longer ends at a HIGH security finding before the code.** Before Phase 3 the review gate gets one repair round. If the finding is still open, the run builds the app and the release stays refused until a closing review confirms the fix. A CRITICAL still stops the run, and attended runs do not change.
+
+### Added
+
+- **The closing review in Phase 4**, before the design gate runs on the final commit: `agents/conductor.md`, REVIEW BUDGET, "Repair round and must-fix".
+- **The proof dossier lists these findings**, open or closed, with the review that closed them and its commit (`must_fixes`, and `must-fixes.json` in the signed dossier). An open one is a gap.
+- The state schema knows the gate status `repaired`, `repair_round`, `closing_rounds` and the cap hits `repair_round` and `must_fix`.
+
+### Changed
+
+- `scripts/rc-gate.py` says what to do about such a finding: fix it, then the closing review. No exception waives it.
+
+### Fixed
+
+- `scripts/rc-gate.py` let an open item with status `blocks_run` pass when its gate's history called the finding resolved. Such an item is now always refused.
+
 ## 1.8.0 — 2026-12-25
 
 Now requires conductor-kernel 0.4.0 or a later 0.4.x (`^0.4.0`), for the token cap. Upgrade both plugins together.

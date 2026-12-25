@@ -24,9 +24,11 @@ and the conductor prose that act on those decisions. The cases:
      still exit 124 ending in REVIEW-BUDGET: STOP, and per-finding history, severity_raw and detected_by validate.
   6. With the same checkout, the review_budget block of schemas/conductor-state.schema.json equals
      the kernel's workflow-state schema apart from descriptions.
+  7. A must-fix (kernel 0.5.0) refuses the release until a closing review, a state of 0.4.0 reads as before, and
+     the phase-gate hook lets the run go on: with recorded states and, given a checkout, with the live script.
 
 Usage: python3 tests/test-review-budget-state.py      Exit 0 = all pass.
-With REVIEW_BUDGET_REQUIRE_KERNEL=1 (CI, next to the pinned kernel) cases 5 and 6 fail instead of
+With REVIEW_BUDGET_REQUIRE_KERNEL=1 (CI, next to the pinned kernel) cases 5, 6 and 7 fail instead of
 skipping when they cannot run.
 """
 
@@ -392,6 +394,111 @@ else:
         dblock = json.load(f)["properties"].get("review_budget")
     (ok if kblock is not None and _nodesc(kblock) == _nodesc(dblock) else bad)(
         "schema: review_budget equals the kernel's workflow-state schema apart from descriptions")
+
+# 7. Must-fixes: the run goes on, the release waits for a closing review --------------------
+def must(cond, msg, detail=""):
+    (ok(msg) if cond else bad(msg, str(detail)[:900]))
+
+
+spec = importlib.util.spec_from_file_location("rc_gate", os.path.join(ROOT, "scripts", "rc-gate.py"))
+rc_gate = importlib.util.module_from_spec(spec)
+sys.modules["rc_gate"] = rc_gate
+spec.loader.exec_module(rc_gate)
+
+
+def release(state):
+    """What the release gate makes of the review budget: (keys of the open items, problems)."""
+    items, problems = rc_gate.review_budget_items(state)
+    return [i["key"] for i in items], problems
+
+
+def recorded(name):
+    """A state the real kernel script of that version wrote (tests/fixtures/review-budget)."""
+    with open(os.path.join(ROOT, "tests", "fixtures", "review-budget", f"kernel-{name}.json")) as fh:
+        return json.load(fh)
+
+
+KEY = "open_item:2:post_ciso:S-1"
+for name in ("0.5.0-repair-round", "0.5.0-must-fix"):
+    keys, problems = release(recorded(name))
+    must(keys == [KEY] and len(problems) == 1, f"release: {name} is refused for its must-fix", (keys, problems))
+    must("fix it" in str(problems) and "round --closing --phase 2 --gate post_ciso" in str(problems),
+         f"release: {name}: the refusal says what to do", problems)
+    forged = recorded(name)
+    for entry in forged["review_budget"]["gates"]["2:post_ciso"]["findings"]:
+        entry.update(resolved=True, resolved_round=3)
+    keys, problems = release(forged)
+    must(keys == [KEY] and len(problems) == 1, f"release: {name} with a history that is all resolved is refused too", (keys, problems))
+for name in ("0.5.0-closed", "0.5.0-third-review", "0.4.0-resolved"):
+    must(release(recorded(name)) == ([], []), f"release: {name} passes", release(recorded(name)))
+must(release(recorded("0.4.0-carried")) == (["open_item:2:post_architect:D-1"], []),
+     "release: a HIGH design finding that 0.4.0 carried forward is no refusal, as before", release(recorded("0.4.0-carried")))
+keys, problems = release(recorded("0.4.0-stopped"))
+must(keys == [KEY] and len(problems) == 2 and "stopped the run" in problems[0]
+     and problems[1] == "open item S-1 (HIGH) blocks the run", "release: a run that 0.4.0 stopped is refused, as before", problems)
+# The note on HIGH findings that do not refuse leaves out the must-fix, which does.
+with tempfile.TemporaryDirectory(prefix="rb-note.") as d:
+    noted = recorded("0.5.0-must-fix")
+    noted["review_budget"]["gates"]["2:post_ciso"]["findings"].append(
+        {"id": "D-1", "severity": "HIGH", "category": "design", "title": "No paging", "round": 3, "resolved": False})
+    for rel, text in (("conductor-state.json", json.dumps(noted)), ("README.md", "# x\n")):
+        with open(os.path.join(d, rel), "w") as fh:
+            fh.write(text)
+    for args in (["init", "-q"], ["add", "conductor-state.json", "README.md"], ["commit", "-qm", "x"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+                       cwd=d, check=True, capture_output=True)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rc-gate.py"), "--project", d, "--format", "json"],
+                       capture_output=True, text=True, timeout=120)
+    notes = [n for n in json.loads(r.stdout or "{}").get("notes", []) if "unresolved HIGH" in n]
+    must(len(notes) == 1 and notes[0].startswith("1 unresolved HIGH") and "D-1" in notes[0] and "S-1" not in notes[0],
+         "release: the note on HIGH findings that do not refuse leaves out the must-fix", (notes, r.stderr))
+if jsonschema is not None:
+    with open(SCHEMA) as f:
+        block = {"properties": {"review_budget": json.load(f)["properties"]["review_budget"]}}
+    for name in sorted(os.listdir(os.path.join(ROOT, "tests", "fixtures", "review-budget"))):
+        name = name[len("kernel-"):-len(".json")]
+        errors = [e.message for e in jsonschema.Draft7Validator(block).iter_errors(recorded(name))]
+        must(not errors, f"schema: the review_budget of {name} is valid", errors)
+if shutil.which("jq") is not None:
+    live = fixture_state("advisory_pass_with_findings", recorded("0.5.0-must-fix")["review_budget"])
+    live["run_mode"] = {"mode": "unattended", "source": "--unattended"}
+    rc, out = run_hook(live)
+    must(rc == 0 and "schema validation failed" not in out,
+         "hook: a must-fix with advisory_pass_with_findings lets the unattended run go on", f"rc={rc} {out}")
+
+# The same with the kernel checkout, live: what it writes now is what the fixtures say.
+if not rb or not os.path.isfile(rb):
+    kernel_skip("must-fix with the real review-budget.py: set CONDUCTOR_KERNEL_ROOT")
+else:
+    d = tempfile.mkdtemp(prefix="rb-must.")
+    TMP.append(d)
+    sp, fp = os.path.join(d, "conductor-state.json"), os.path.join(d, "f.json")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CONDUCTOR_") or k == "CONDUCTOR_KERNEL_ROOT"}
+    env["CONDUCTOR_AUDIT_SUBSTRATE_CONFIG"] = os.path.join(d, "none.json")
+
+    def review(content, *more, gate="post_ciso"):
+        with open(fp, "w") as fh:
+            json.dump(content, fh)
+        r = subprocess.run([sys.executable, rb, "round", "--state", sp, "--phase", "2", "--gate", gate, "--reviewer",
+                            "conductor-kernel:ciso", "--findings", fp, *more], capture_output=True, text=True, env=env, timeout=60)
+        with open(sp) as fh:
+            return r.returncode, json.load(fh)
+
+    sec, done = [{"id": "S-1", "severity": "HIGH", "category": "security", "title": "x"}], {"findings": [], "resolved": ["S-1"]}
+    with open(sp, "w") as f:
+        json.dump({"project_name": "fixture", "tier": "STANDARD", "run_mode": {"mode": "unattended", "source": "--unattended"},
+                   "current_phase": {"number": 2, "name": "Architecture"}}, f)
+    codes = [review(sec)[0] for _ in range(3)]
+    rc, state = review(done)
+    must(codes == [10, 10, 11] and rc == 2 and len(release(state)[1]) == 1,
+         "real kernel: an ordinary round does not close a must-fix, and the release stays refused", (codes, rc, release(state)))
+    state["current_phase"] = {"number": 4, "name": "Final"}
+    with open(sp, "w") as f:
+        json.dump(state, f)
+    rc, state = review(sec, "--closing")
+    must(rc == 10 and len(release(state)[1]) == 1, "real kernel: a closing review that still finds it keeps the release refused", (rc, release(state)))
+    rc, state = review(done, "--closing")
+    must(rc == 0 and release(state) == ([], []), "real kernel: after the closing review that confirms the fix the release passes", (rc, release(state)))
 
 for d in TMP:
     shutil.rmtree(d, ignore_errors=True)

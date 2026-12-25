@@ -6,14 +6,18 @@ Runs the real `bpc` (BPC_BIN, else PATH) and the real kernel recorder (CONDUCTOR
 skips; with DOSSIER_REQUIRE_TOOLS=1 a skip is a failure. Keys are throwaway, made in the test's own folder.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,7 +76,7 @@ def seal(p):
     git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
 
 
-def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None):
+def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None):
     """A finished run: a committed project, what before_gate(p) records (checks and rules run before the gate),
     and the release gate's evidence as rc-gate.py leaves it."""
     p = TMP / name
@@ -89,6 +93,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
         before_gate(p)
     state = {"project_name": name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD",
              "governance": {"audit_session_id": "build-1"}}
+    if budget:
+        state["review_budget"] = budget
     if gate:
         out = p / RC
         for tool in ("semgrep", "gitleaks", "trivy"):
@@ -246,6 +252,172 @@ git(p, "commit", "-q", "--allow-empty", "-m", "later")
 git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", message)  # the manifest line is still right, the commit is not
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "is not on the commit the release gate tagged"), "a moved tag with its own message stops it", doc)
+
+# 4b. The must-fixes of the reviews, open or closed, by which review and on which commit. States of the real kernel script.
+def budget(name):
+    return json.loads((ROOT / "tests/fixtures/review-budget" / f"kernel-{name}.json").read_text())["review_budget"]
+
+
+MUST = {"id": "2:post_ciso:S-1", "severity": "HIGH"}
+closed_on = budget("0.5.0-closed")["gates"]["2:post_ciso"]["history"][-1]["commit"]
+for name, want in (("0.5.0-closed", {**MUST, "status": "closed", "closed_by": "closing review 1", "commit": closed_on}),
+                   ("0.5.0-third-review", {**MUST, "status": "closed", "closed_by": "review round 3", "commit": None})):
+    p = project(f"must-{name}", junit=FULL, budget=budget(name))
+    rc, doc = build(p, env=SIGN)
+    check(doc.get("must_fixes") == [want] and not gap(doc, "must_fix"), f"a closed must-fix is listed with its review ({name})", doc)
+    kept = [json.loads(f.read_text()).get("must_fixes") for f in (p / doc["dossier"]).rglob("*must-fixes.json")]
+    check(rc == 0 and kept == [[want]],
+          f"and it stands in the signed dossier ({name})", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(TMP / "must-0.5.0-closed"), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(f'  - "2:post_ciso:S-1" (HIGH): closed by closing review 1, commit {closed_on[:12]}' in text, "a closed must-fix in the text", text)
+p = project("must-open", tagged=False, junit=FULL, budget=budget("0.5.0-must-fix"))
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and doc.get("must_fixes") == [{**MUST, "status": "open", "closed_by": None, "commit": None}]
+      and gap(doc, "must_fix", "2:post_ciso:S-1", "round --closing"), "an open must-fix is listed and is a gap", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check('  - "2:post_ciso:S-1" (HIGH): open' in text, "an open must-fix in the text", text)
+# The review that closed it is the first one that says so after it was last reported: a later one that repeats it closes nothing.
+for name, review, says in (("closed-relisted", 3, "an ordinary re-review lists it again"),
+                           ("closed-by-first", 3, "closing review 2 lists it again"),
+                           ("closed-again", 5, "it came back and was closed again")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][review]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    got = [m for m in doc.get("must_fixes", []) if m["id"] == MUST["id"]]
+    check(rc == 0 and got == [{**MUST, "status": "closed", "closed_by": f"closing review {entry['closing']}", "commit": entry["commit"]}],
+          f"the review that closed a must-fix, when {says}", doc)
+# The kernel knows a finding by its id and its severity: another one with the same id is not the must-fix, open or closed.
+for name, says in (("closed-as-medium", "the closing review reports the rest as MEDIUM"), ("closed-as-low", "the closing review reports the rest as LOW"),
+                   ("closed-id-reused", "a later design finding has its id")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][3]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    check(rc == 0 and not gap(doc, "must_fix")
+          and doc.get("must_fixes") == [{**MUST, "status": "closed", "closed_by": "closing review 1", "commit": entry["commit"]}],
+          f"a closed must-fix stays closed when {says}", doc)
+# The kernel says which review closed an item; ids that come back as another kind of finding do not change that.
+for name, says in (("closed-reclassified", "the third review resolved a design finding with its id"),
+                   ("closed-late", "an ordinary review made a design finding a must-fix")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][-1]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    check(rc == 0 and entry["closing"] == 1 and doc.get("must_fixes") == [
+        {**MUST, "status": "closed", "closed_by": "review round 3", "commit": None},
+        {"id": "2:post_ciso:S-2", "severity": "HIGH", "status": "closed", "closed_by": "closing review 1", "commit": entry["commit"]}],
+          f"the review that closed a must-fix, when {says}", doc)
+
+
+def loaded(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def compare(seeds):
+    """Random reviews at two gates through the kernel's own script, several within a second: after each one, the
+    must-fixes of the dossier against the items the kernel holds. Returns (states with one, closed ones, differences)."""
+    kernel = loaded("review_budget", Path(KERNEL) / "scripts/review-budget.py")
+    clock = iter(range(10**9))
+    kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock) // 20))
+    kernel._head_commit = lambda _state: f"{next(clock):040x}"
+    kernel.run_emitter = lambda *_a, **_k: None
+    path, given = TMP / "sequence.json", TMP / "sequence-findings.json"
+    states, closed, wrong = 0, 0, []
+    for seed in seeds:
+        rnd = random.Random(seed)
+        put(path, {"project_name": "x", "tier": "STANDARD", "workflow_id": "w", "run_mode": {"mode": "unattended", "source": "--unattended"},
+                   "current_phase": {"number": 2, "name": "Architecture"}})
+        blocked, closer = set(), {}
+        for step in range(20):
+            if step == 7:
+                put(path, {**json.loads(path.read_text()), "current_phase": {"number": 4, "name": "Final"}})
+            gate = rnd.choice(("post_ciso", "post_architect"))
+            put(given, {"findings": [{"id": rnd.choice(("S-1", "S-2")), "severity": rnd.choice(("HIGH", "HIGH", "HIGH", "MEDIUM", "LOW")),
+                                      "category": rnd.choice(("security", "design")), "security": rnd.random() < 0.2}
+                                     for _ in range(rnd.choice((0, 1, 1, 2, 3)) if step > 6 else 2)],
+                        "resolved": [i for i in ("S-1", "S-2") if rnd.random() < (0.5 if step > 6 else 0.3)]})
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    kernel.main(["round", "--state", str(path), "--phase", "2", "--gate", gate, "--reviewer",
+                                 "conductor-kernel:" + rnd.choice(("ciso", "critic")), "--findings", str(given),
+                                 *(["--closing"] if step > 6 and rnd.random() < 0.6 else [])])
+                except SystemExit:
+                    pass
+            state = json.loads(path.read_text())
+            now = state.get("review_budget") or {}
+            if now.get("stopped"):
+                break
+            want = {}
+            for n, i in enumerate(now.get("open_items", [])):
+                key = (f"{i['phase']}:{i['gate']}:{i['id']}", i["severity"])
+                if i["status"] == "blocks_run":
+                    blocked.add(n)
+                    want[key] = ("open", None, None)
+                elif n in blocked:
+                    if n not in closer:
+                        last = now["gates"][f"{i['phase']}:{i['gate']}"]["history"][-1]
+                        closer[n] = ("closed", f"closing review {last['closing']}" if "closing" in last else f"review round {last['round']}",
+                                     last.get("commit"))
+                    want[key] = closer[n]
+            got = [((m["id"], m["severity"]), (m["status"], m["closed_by"], m["commit"])) for m in dossier.must_fixes(state)]
+            states, closed = states + bool(want), closed + sum(v[0] == "closed" for v in want.values())
+            if len(got) != len(want) or dict(got) != want:
+                wrong.append((seed, step, got, want))
+    return states, closed, wrong
+
+
+dossier = loaded("build_dossier", SCRIPT)
+UNSURE = "no review confirms that it was closed"
+
+
+def item(**values):
+    return lambda b: b["open_items"][0].update(values)
+
+
+def without(*names):
+    return lambda b: [b["open_items"][0].pop(k, None) for k in names]
+
+
+for name, change, says in (
+        *(("closed", item(closed_by_entry=v), f"the entry that closed it is given as {v!r}") for v in (0, -1, 5, "4", 4.0, True, None, [4])),
+        ("closed", item(closed_by_entry=3), "the entry reports it"),
+        ("closed", without("closed_by_entry"), "no entry is given"),
+        ("closed-relisted", item(closed_by_entry=5), "the entry is a review past the cap"),
+        ("closed", item(status="open"), "its status is open"),
+        ("closed", item(was_must_fix="yes"), "its mark is no mark"),
+        ("closed", without("was_must_fix"), "its mark is gone"),
+        ("closed", without("was_must_fix", "closed_by_entry"), "an earlier build wrote the state"),
+        ("closed", lambda b: b["gates"].clear(), "its gate is gone")):
+    said = budget(f"0.5.0-{name}")
+    change(said)
+    got = dossier.must_fixes({"review_budget": said})
+    check(got == [{**MUST, "status": "open", "closed_by": None, "commit": None, "reason": UNSURE}], f"open: {says}", got)
+said = budget("0.5.0-closed")
+without("was_must_fix")(said)
+p = project("must-unsure", junit=FULL, budget=said)
+rc, doc = build(p, env=SIGN)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(rc == 1 and gap(doc, "must_fix", UNSURE) and f'  - "2:post_ciso:S-1" (HIGH): open, {UNSURE}' in text, "and the gap and the text say why", text)
+
+if '"closed_by_entry"' in (Path(KERNEL) / "scripts/review-budget.py").read_text():
+    states, closed, wrong = compare(range(int(os.environ.get("DOSSIER_SEQUENCES", "40"))))
+    check(states > 100 and closed > 50 and not wrong, "over random reviews the dossier's must-fixes are the kernel's, each with the review that closed it",
+          f"{states} states, {closed} closed, {len(wrong)} differ: {wrong[:1]}")
+else:
+    print("SKIP: random reviews: this kernel does not record which review closed a must-fix (0.5.0 does)")
+    if os.environ.get("DOSSIER_REQUIRE_TOOLS") == "1":
+        check(False, "random reviews against the kernel (DOSSIER_REQUIRE_TOOLS=1)")
+# A finding id is a reviewer's text: quoted, it cannot pass for the words of the dossier.
+p = project("must-imitating", tagged=False, junit=FULL, budget=budget("0.5.0-imitating-id"))
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+name = '"2:post_ciso:S-1 (HIGH): closed by closing review 1, commit 0123456789ab"'
+check(f"  - {name} (HIGH): open" in text and f"must_fix: {name} (HIGH) is still open" in text and text.count("0123456789ab") == 2,
+      "an id that imitates a closed must-fix is quoted in the list and in the gap", text)
+said = budget("0.5.0-closed")
+said["gates"]["2:post_ciso"]["history"][-1]["resolved"] = []
+rc, doc = build(project("must-claimed", junit=FULL, budget=said), env=SIGN)
+check([m["status"] for m in doc.get("must_fixes", [])] == ["open"] and gap(doc, "must_fix"), "called resolved, and no review says so: open", doc)
+for name in ("0.4.0-stopped", "0.4.0-resolved", "0.4.0-carried"):
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(name)), env=SIGN)
+    check(rc == 0 and doc.get("must_fixes") == [], f"a state of kernel 0.4.0 has no must-fix ({name})", doc)
 
 # 5. Recorded checks count only for the released code; their log stays out.
 PRINTS = {"lint": {"argv": [sys.executable, "-c", f"print('{LOG_TEXT}')"]}, "type": {"argv": ["true"]}}

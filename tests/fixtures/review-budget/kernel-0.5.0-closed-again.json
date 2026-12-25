@@ -1,0 +1,271 @@
+{
+  "project_name": "fixture",
+  "tier": "STANDARD",
+  "workflow_id": "made-up",
+  "run_mode": {
+    "mode": "unattended",
+    "source": "--unattended"
+  },
+  "current_phase": {
+    "number": 4,
+    "name": "Final"
+  },
+  "review_budget": {
+    "gates": {
+      "2:post_ciso": {
+        "phase": "2",
+        "gate": "post_ciso",
+        "rounds_used": 3,
+        "status": "repaired",
+        "history": [
+          {
+            "round": 1,
+            "at": "2026-12-25T15:11:23Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1"
+            ]
+          },
+          {
+            "round": 2,
+            "at": "2026-12-25T15:11:23Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1"
+            ]
+          },
+          {
+            "round": 3,
+            "at": "2026-12-25T15:11:24Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1"
+            ]
+          },
+          {
+            "round": 3,
+            "at": "2026-12-25T15:11:24Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 0,
+            "ids": [],
+            "closing": 1,
+            "commit": "532d7715ccf15247722fe6925882c303cd5eb005",
+            "resolved": [
+              "S-1"
+            ]
+          },
+          {
+            "round": 3,
+            "at": "2026-12-25T15:11:24Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1"
+            ],
+            "over_cap": true,
+            "over_cap_attempt": 1
+          },
+          {
+            "round": 3,
+            "at": "2026-12-25T15:11:25Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 0,
+            "ids": [],
+            "closing": 2,
+            "commit": "50f2d5988d3744508bdf266eb5eb32d38d8a1e79",
+            "resolved": [
+              "S-1"
+            ]
+          }
+        ],
+        "max_rounds": 3,
+        "findings": [
+          {
+            "id": "S-1",
+            "id_digest": "6636c92bc73cb2bdd44c42271f3f3c71e6ed9eec4fc4c35e7f05ae1342b8056d",
+            "severity": "HIGH",
+            "category": "security",
+            "title": "Any user can read every order",
+            "source": "",
+            "security": false,
+            "stop_level": true,
+            "round": 1,
+            "resolved": true,
+            "resolved_round": 3
+          },
+          {
+            "id": "S-1",
+            "id_digest": "6636c92bc73cb2bdd44c42271f3f3c71e6ed9eec4fc4c35e7f05ae1342b8056d",
+            "severity": "HIGH",
+            "category": "security",
+            "title": "Any user can read every order",
+            "source": "",
+            "security": false,
+            "stop_level": true,
+            "round": 3,
+            "resolved": true,
+            "resolved_round": 3
+          }
+        ],
+        "repair_round": 2,
+        "closing_rounds": 2,
+        "over_cap_attempts": 1
+      }
+    },
+    "open_items": [
+      {
+        "id": "S-1",
+        "id_digest": "6636c92bc73cb2bdd44c42271f3f3c71e6ed9eec4fc4c35e7f05ae1342b8056d",
+        "severity": "HIGH",
+        "category": "security",
+        "title": "Any user can read every order",
+        "source": "",
+        "security": false,
+        "phase": "2",
+        "gate": "post_ciso",
+        "round": 3,
+        "reviewer": "conductor-kernel:ciso",
+        "recorded_at": "2026-12-25T15:11:23Z",
+        "status": "resolved",
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 4
+      },
+      {
+        "id": "S-1",
+        "id_digest": "6636c92bc73cb2bdd44c42271f3f3c71e6ed9eec4fc4c35e7f05ae1342b8056d",
+        "severity": "HIGH",
+        "category": "security",
+        "title": "Any user can read every order",
+        "source": "",
+        "security": false,
+        "phase": "2",
+        "gate": "post_ciso",
+        "round": 3,
+        "reviewer": "conductor-kernel:ciso",
+        "recorded_at": "2026-12-25T15:11:24Z",
+        "status": "resolved",
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 6
+      }
+    ],
+    "cap_hits": [
+      {
+        "at": "2026-12-25T15:11:23Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "limit": 2,
+        "used": 2,
+        "action": "repair_round",
+        "finding_ids": [
+          "S-1"
+        ],
+        "reason": "review cap of 2 rounds reached at gate 2:post_ciso; the unattended run gets one repair round for S-1 (HIGH security): fix them and run review round 3"
+      },
+      {
+        "at": "2026-12-25T15:11:24Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "limit": 3,
+        "used": 3,
+        "action": "must_fix",
+        "finding_ids": [
+          "S-1"
+        ],
+        "reason": "1 must-fix finding(s) still open at gate 2:post_ciso: S-1 (HIGH security); the run goes on; the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix"
+      },
+      {
+        "at": "2026-12-25T15:11:24Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "limit": 3,
+        "used": 3,
+        "action": "must_fix",
+        "finding_ids": [
+          "S-1"
+        ],
+        "reason": "after the cap (review attempt 1 past it): 1 must-fix finding(s) still open at gate 2:post_ciso: S-1 (HIGH security); the run goes on; the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix"
+      }
+    ],
+    "escalations": [
+      {
+        "id": "ESC-1",
+        "at": "2026-12-25T15:11:24Z",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "trigger": "cap_reached",
+        "decision": "CARRY_FORWARD",
+        "rounds_used": 3,
+        "max_rounds": 3,
+        "finding_ids": [
+          "S-1"
+        ],
+        "question": "Review gate 2:post_ciso is at its cap of 3 rounds with 1 blocking finding(s) left (S-1). No extra round can be authorized for it. Accept them as open items and continue, or stop the run? For a must-fix among them, the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix.",
+        "options": [
+          "accept_open_items",
+          "stop_run"
+        ],
+        "status": "superseded"
+      },
+      {
+        "id": "ESC-2",
+        "at": "2026-12-25T15:11:24Z",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "trigger": "over_cap_review",
+        "decision": "CARRY_FORWARD",
+        "rounds_used": 3,
+        "max_rounds": 3,
+        "finding_ids": [
+          "S-1"
+        ],
+        "question": "Review gate 2:post_ciso is at its cap of 3 rounds with 1 blocking finding(s) left (S-1). No extra round can be authorized for it. Accept them as open items and continue, or stop the run? For a must-fix among them, the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix.",
+        "options": [
+          "accept_open_items",
+          "stop_run"
+        ],
+        "status": "pending"
+      }
+    ],
+    "authorizations": [],
+    "backlog": [],
+    "stopped": null,
+    "config": {
+      "max_review_rounds": 2,
+      "max_review_rounds_by_phase": {
+        "3": 3,
+        "3.5": 3,
+        "4": 3
+      },
+      "validation_budget_seconds": 300,
+      "stop_severities": [
+        "CRITICAL"
+      ],
+      "security_stop_severities": [
+        "CRITICAL",
+        "HIGH"
+      ],
+      "max_authorized_extra_rounds": 1,
+      "max_closing_rounds_per_gate": 2,
+      "max_closing_rounds_per_run": 6,
+      "backlog_severities": [
+        "MEDIUM",
+        "LOW",
+        "INFO"
+      ]
+    }
+  },
+  "last_updated": "2026-12-25T15:11:25Z"
+}
