@@ -155,7 +155,7 @@ _TAG_NAME = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-rc\.[1-9]\d*"
 # The files this gate writes: the provenance, and the evidence of a run in .conductor/rc/<tag>/.
 GATE_OUTPUT = re.compile(
     rf"^(?:{re.escape(ATTESTATIONS)}/{_TAG_NAME}\.intoto\.jsonl"
-    rf"|{re.escape(EVIDENCE_ROOT)}/(?:{_TAG_NAME}|unversioned)/(?:gate-result\.json|rc-manifest\.json|\.coverage"
+    rf"|{re.escape(EVIDENCE_ROOT)}/(?:{_TAG_NAME}|unversioned)/(?:gate-result\.json|rc-manifest\.json|\.coverage(?:-gate)?"
     r"|tests-(?:python|node|configured)\.log|install-(?:python|node)\.log|coverage-python\.json"
     r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
     rf"|provenance-signing-key\.pub\.pem|scans/semgrep\.json|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
@@ -210,12 +210,29 @@ def live(p):
 # Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
 # their dependencies) are imported, so no project file can stand in for them; then the import roots go first.
 # `coverage run -m pytest` puts the project directory first, as `python -m pytest` does.
+# A project whose own pytest settings measure coverage (pytest-cov) starts a second coverage.py in this process. It
+# displaces the gate's: what the gate's data then holds (a few lines of conftest.py) is no figure of the tests, so
+# that file goes, and _run_python reads the project's data in COVERAGE_FILE. A test that measures something itself
+# (PYTEST_CURRENT_TEST is set) or that uses another data file changes nothing.
 PY_BOOT = PY_PRELUDE + """\
 sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd()) and p not in R and not live(p)]
 import coverage, pytest
 sys.path[:0] = R
 from coverage.cmdline import main
-sys.exit(main(sys.argv[1:]))
+own = [a.partition('=')[2] for a in sys.argv[2:3] if a.startswith('--data-file=')]
+shared, start, displaced = os.environ.get('COVERAGE_FILE'), coverage.Coverage.start, []
+def watched(self):
+    if self.get_option('run:data_file') == shared and not os.environ.get('PYTEST_CURRENT_TEST'):
+        displaced.append(True)
+    return start(self)
+if own and sys.argv[1] == 'run':
+    coverage.Coverage.start = watched
+try:
+    code = main(sys.argv[1:])
+finally:
+    if displaced and os.path.exists(own[0]):
+        os.unlink(own[0])
+sys.exit(code)
 """
 # Where each named module resolves, as the tests would import it (sys.path as PY_BOOT leaves it, with the
 # checkout first): {name: {"locs": [origin and package directories], "ns": namespace package}}, locs [] when it
@@ -1719,7 +1736,7 @@ class Gate:
         res: dict[str, Any] = {"suite": "python", "runner": "pytest under coverage.py",
                                "python": "the fresh virtualenv's python"}
         pyenv = self.python_env(drop_live=True)
-        rc, _ = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True,
+        rc, shown = run([py, "-B", "-c", PY_BOOT, "--version"], self.work, timeout=120, project=True,
                     env={**NO_BYTECODE, **pyenv})
         if rc != 0:
             res.update(passed=False, detail=f"pytest and coverage are not importable by {res['python']}; install "
@@ -1730,9 +1747,17 @@ class Gate:
             res.update(passed=False, detail=problem)
             return res
         log = self.out / "tests-python.log"
-        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
+        # The gate's coverage data goes to a file of its own (an option since coverage.py 6.3), apart from what the
+        # project's own coverage settings save to COVERAGE_FILE. PY_BOOT removes it when those displaced the gate's.
+        shared, own = self.out / ".coverage", self.out / ".coverage-gate"
+        for data in (shared, own):
+            data.unlink(missing_ok=True)
+        m = re.search(r"\bversion (\d+)\.(\d+)", shown)
+        separate = bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 3)
+        to_own = [f"--data-file={own}"] if separate else []
+        env = {"COVERAGE_FILE": str(shared), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", *to_own, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                         f"--junitxml={self.junit_env()['CONDUCTOR_JUNIT_DIR']}/pytest.xml"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
@@ -1753,13 +1778,18 @@ class Gate:
         if rc not in (0, 1):
             return res
         cov_json = self.out / "coverage-python.json"
-        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.work, env=env, timeout=300,
-                        project=True)
+        cov_json.unlink(missing_ok=True)
+        measured_by = "the gate"
+        if separate and not own.is_file():
+            to_own, measured_by = [], "the project's own coverage settings"
+        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", *to_own, "-o", str(cov_json)], self.work, env=env,
+                        timeout=300, project=True)
         pct = coverage_percent(cov_json) if cov_json.is_file() else None
         if pct is None:
             res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {cout.strip()[-200:]}"
         else:
             res["coverage_percent"] = pct
+            res["coverage_measured_by"] = measured_by
             res["coverage_report"] = rel(self.root, cov_json)
             self.byproducts.append(cov_json)
         return res

@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- `scripts/rc-gate.py` recorded a wrong coverage figure, or none, for a Python project whose own pytest settings already measure coverage (`--cov` in `addopts`). The figure could be 0%, or too high. It now records the project's figure and says in `gate-result.json` who measured it (`coverage_measured_by`). A minimum in the project's settings (`--cov-fail-under`) still fails the test run. Needs coverage.py 6.3 or later in the project's environment.
+
 ## 1.9.0 — 2026-12-25
 
 Now requires conductor-kernel 0.5.0 or a later 0.5.x (`^0.5.0`), for the repair round. Upgrade both plugins together.

@@ -278,6 +278,43 @@ def git(env: Env, repo: Path, *args: str) -> str:
                           stderr=subprocess.PIPE, text=True).stdout
 
 
+# What pytest-cov does when a project's own pytest settings use --cov: erase, start before the tests, save after.
+OWN_COV = """import coverage
+
+own = coverage.Coverage(source=["app"])
+
+
+def pytest_configure(config):
+    own.erase()
+    own.start()
+
+
+def pytest_sessionfinish(session):
+    own.stop()
+    own.save()
+"""
+# 4 of 6 statements run. The gate's displaced measurement would say 75%, all of it from conftest.py.
+OWN_APP = ("def shorten(url):\n    return url[:8]\n\n\ndef unused():\n    return 1\n\n\n"
+           "def unused_too():\n    return 2\n")
+# A test that runs a small program of its own under coverage.py.
+SIDE_COV = """import subprocess
+import sys
+
+
+def test_side(tmp_path):
+    (tmp_path / "side.py").write_text("x = 1\\n")
+    subprocess.run([sys.executable, "-m", "coverage", "run", str(tmp_path / "side.py")], check=True)
+
+
+def test_side_in_this_process():
+    import coverage
+    side = coverage.Coverage()
+    side.start()
+    side.stop()
+    side.save()
+"""
+
+
 def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
                  tests: bool = True, readme: str | None = README, api_doc: bool = True,
                  state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
@@ -557,6 +594,31 @@ def main() -> int:
             "coverage", "names no coverage_report")
         expect_refused(env, "coverage below min_coverage", make_project(env, "lowcov", extra={
             ".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})}), "coverage", "below min_coverage")
+        # A project whose own pytest settings measure coverage (pytest-cov): a second coverage.py starts in the
+        # gate's run, displaces the gate's measurement and saves to COVERAGE_FILE. OWN_COV does what pytest-cov does.
+        p = make_project(env, "owncov", extra={"conftest.py": OWN_COV, "app.py": OWN_APP})
+        rc, res = gate(env, p)
+        suite = (res.get("checks", {}).get("tests") or [{}])[0]
+        rec("a project that measures its own coverage: its figure is recorded",
+            rc == 0 and suite.get("coverage_percent") == 66.67
+            and suite.get("coverage_measured_by") == "the project's own coverage settings",
+            f"rc={rc} missing={res.get('missing')} suite={suite}")
+        rc, res = gate(env, p)
+        rec("... and the files of that run do not dirty the tree", rc == 0 and res.get("tag") == "v1.2.3-rc.2",
+            f"rc={rc} missing={res.get('missing')}")
+        expect_refused(env, "a project's own coverage below min_coverage", make_project(env, "owncovlow", extra={
+            "conftest.py": OWN_COV, "app.py": OWN_APP, ".conductor/rc-gate.json": json.dumps({"min_coverage": 70})}),
+            "coverage", "66.67% is below min_coverage")
+        # The project's own minimum still fails its test run: the gate does not switch pytest-cov off.
+        expect_refused(env, "a project's own coverage minimum that is not reached", make_project(
+            env, "owncovmin", extra={"conftest.py": OWN_COV + "    session.exitstatus = 1\n"}), "tests", "pytest exit 1")
+        # Data that a test leaves in COVERAGE_FILE is not the figure.
+        p = make_project(env, "sidecov", extra={"tests/test_side.py": SIDE_COV})
+        rc, res = gate(env, p)
+        suite = (res.get("checks", {}).get("tests") or [{}])[0]
+        rec("coverage data of a program that a test starts does not replace the gate's figure",
+            rc == 0 and suite.get("coverage_measured_by") == "the gate" and 75.0 < suite.get("coverage_percent", 0) < 100.0,
+            f"rc={rc} missing={res.get('missing')} suite={suite}")
         expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
         expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
                        "characters of text")
