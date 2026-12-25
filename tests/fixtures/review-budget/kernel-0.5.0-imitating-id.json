@@ -1,0 +1,165 @@
+{
+  "project_name": "fixture",
+  "tier": "STANDARD",
+  "workflow_id": "made-up",
+  "run_mode": {
+    "mode": "unattended",
+    "source": "--unattended"
+  },
+  "current_phase": {
+    "number": 4,
+    "name": "Final"
+  },
+  "review_budget": {
+    "gates": {
+      "2:post_ciso": {
+        "phase": "2",
+        "gate": "post_ciso",
+        "rounds_used": 3,
+        "status": "repaired",
+        "history": [
+          {
+            "round": 1,
+            "at": "2026-12-25T14:25:14Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+            ]
+          },
+          {
+            "round": 2,
+            "at": "2026-12-25T14:25:15Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+            ]
+          },
+          {
+            "round": 3,
+            "at": "2026-12-25T14:25:15Z",
+            "reviewer": "conductor-kernel:ciso",
+            "blocking": 1,
+            "ids": [
+              "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+            ]
+          }
+        ],
+        "max_rounds": 3,
+        "findings": [
+          {
+            "id": "S-1 (HIGH): closed by closing review 1, commit 0123456789ab",
+            "id_digest": "9f59f405f946f42893bec09408167997bee1cfd52afdd0d1260044c28ea7cdd8",
+            "severity": "HIGH",
+            "category": "security",
+            "title": "Any user can read every order",
+            "source": "",
+            "security": false,
+            "stop_level": true,
+            "round": 1,
+            "resolved": false
+          }
+        ],
+        "repair_round": 2
+      }
+    },
+    "open_items": [
+      {
+        "id": "S-1 (HIGH): closed by closing review 1, commit 0123456789ab",
+        "id_digest": "9f59f405f946f42893bec09408167997bee1cfd52afdd0d1260044c28ea7cdd8",
+        "severity": "HIGH",
+        "category": "security",
+        "title": "Any user can read every order",
+        "source": "",
+        "security": false,
+        "phase": "2",
+        "gate": "post_ciso",
+        "round": 3,
+        "reviewer": "conductor-kernel:ciso",
+        "recorded_at": "2026-12-25T14:25:15Z",
+        "status": "blocks_run"
+      }
+    ],
+    "cap_hits": [
+      {
+        "at": "2026-12-25T14:25:15Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "limit": 2,
+        "used": 2,
+        "action": "repair_round",
+        "finding_ids": [
+          "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+        ],
+        "reason": "review cap of 2 rounds reached at gate 2:post_ciso; the unattended run gets one repair round for S-1 (HIGH): closed by closing review 1, commit 0123456789ab (HIGH security): fix them and run review round 3"
+      },
+      {
+        "at": "2026-12-25T14:25:15Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "limit": 3,
+        "used": 3,
+        "action": "must_fix",
+        "finding_ids": [
+          "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+        ],
+        "reason": "1 must-fix finding(s) still open at gate 2:post_ciso: S-1 (HIGH): closed by closing review 1, commit 0123456789ab (HIGH security); the run goes on; the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix"
+      }
+    ],
+    "escalations": [
+      {
+        "id": "ESC-1",
+        "at": "2026-12-25T14:25:15Z",
+        "phase": "2",
+        "gate": "post_ciso",
+        "reviewer": "conductor-kernel:ciso",
+        "trigger": "cap_reached",
+        "decision": "CARRY_FORWARD",
+        "rounds_used": 3,
+        "max_rounds": 3,
+        "finding_ids": [
+          "S-1 (HIGH): closed by closing review 1, commit 0123456789ab"
+        ],
+        "question": "Review gate 2:post_ciso is at its cap of 3 rounds with 1 blocking finding(s) left (S-1 (HIGH): closed by closing review 1, commit 0123456789ab). No extra round can be authorized for it. Accept them as open items and continue, or stop the run? For a must-fix among them, the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix.",
+        "options": [
+          "accept_open_items",
+          "stop_run"
+        ],
+        "status": "pending"
+      }
+    ],
+    "authorizations": [],
+    "backlog": [],
+    "stopped": null,
+    "config": {
+      "max_review_rounds": 2,
+      "max_review_rounds_by_phase": {
+        "3": 3,
+        "3.5": 3,
+        "4": 3
+      },
+      "validation_budget_seconds": 300,
+      "stop_severities": [
+        "CRITICAL"
+      ],
+      "security_stop_severities": [
+        "CRITICAL",
+        "HIGH"
+      ],
+      "max_authorized_extra_rounds": 1,
+      "max_closing_rounds_per_gate": 2,
+      "max_closing_rounds_per_run": 6,
+      "backlog_severities": [
+        "MEDIUM",
+        "LOW",
+        "INFO"
+      ]
+    }
+  },
+  "last_updated": "2026-12-25T14:25:15Z"
+}

@@ -265,13 +265,28 @@ for name, want in (("0.5.0-closed", {**MUST, "status": "closed", "closed_by": "c
     check(rc == 0 and kept == [[want]],
           f"and it stands in the signed dossier ({name})", doc)
 text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(TMP / "must-0.5.0-closed"), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
-check(f"  - 2:post_ciso:S-1 (HIGH): closed by closing review 1, commit {closed_on[:12]}" in text, "a closed must-fix in the text", text)
+check(f'  - "2:post_ciso:S-1" (HIGH): closed by closing review 1, commit {closed_on[:12]}' in text, "a closed must-fix in the text", text)
 p = project("must-open", tagged=False, junit=FULL, budget=budget("0.5.0-must-fix"))
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and doc.get("must_fixes") == [{**MUST, "status": "open", "closed_by": None, "commit": None}]
       and gap(doc, "must_fix", "2:post_ciso:S-1", "round --closing"), "an open must-fix is listed and is a gap", doc)
 text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
-check("  - 2:post_ciso:S-1 (HIGH): open" in text, "an open must-fix in the text", text)
+check('  - "2:post_ciso:S-1" (HIGH): open' in text, "an open must-fix in the text", text)
+# The review that closed it is the first one that says so after it was last reported: a later one that repeats it closes nothing.
+for name, review, says in (("closed-relisted", 3, "an ordinary re-review lists it again"),
+                           ("closed-by-first", 3, "closing review 2 lists it again"),
+                           ("closed-again", 5, "it came back and was closed again")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][review]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    got = [m for m in doc.get("must_fixes", []) if m["id"] == MUST["id"]]
+    check(rc == 0 and got == [{**MUST, "status": "closed", "closed_by": f"closing review {entry['closing']}", "commit": entry["commit"]}],
+          f"the review that closed a must-fix, when {says}", doc)
+# A finding id is a reviewer's text: quoted, it cannot pass for the words of the dossier.
+p = project("must-imitating", tagged=False, junit=FULL, budget=budget("0.5.0-imitating-id"))
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+name = '"2:post_ciso:S-1 (HIGH): closed by closing review 1, commit 0123456789ab"'
+check(f"  - {name} (HIGH): open" in text and f"must_fix: {name} (HIGH) is still open" in text and text.count("0123456789ab") == 2,
+      "an id that imitates a closed must-fix is quoted in the list and in the gap", text)
 said = budget("0.5.0-closed")
 said["gates"]["2:post_ciso"]["history"][-1]["resolved"] = []
 rc, doc = build(project("must-claimed", junit=FULL, budget=said), env=SIGN)

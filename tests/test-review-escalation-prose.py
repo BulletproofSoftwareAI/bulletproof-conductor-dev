@@ -94,8 +94,16 @@ for sentence, what in (
          "a must-fix gets a failing test before Phase 3"),
         ("add `--closing` and give the gate's original `--phase` and `--gate`", "the closing review names the gate's own phase"),
         ("At most 2 closing reviews per gate and 6 per run", "the closing reviews are bounded"),
+        ("the builder fixes what is open, once, then one more closing review of the new commit", "a closing review is repeated after one fix"),
+        ("name it as `<phase>:<gate>:<finding id>` in the `findings` of a rule whose test is in a new test file, and run "
+         "`record-run.py design --red`: the test has to fail before the fix", "a new HIGH of a closing review gets its failing test before the fix"),
+        ("Do not review this gate again (but a must-fix gets its closing review, below) unless the operator",
+         "the closing review is the exception to the cap"),
         ("the run ends with the release refused", "a must-fix that stays open ends the run as refused")):
     check(sentence in text, f"prose: {what}")
+with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
+    check("A new HIGH security finding of a closing review gets its rule and its failing test (`design --red`) before the builder fixes it"
+          in re.sub(r"\s+", " ", f.read()), "prose: commands/conduct.md: the same failing test comes before the fix")
 check("printf '%s\\n' '<FINDINGS_JSON>'" not in text and "'<FINDINGS_JSON>'" not in text,
       "prose: no reviewer text is pasted into a shell command")
 

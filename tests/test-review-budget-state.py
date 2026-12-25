@@ -436,6 +436,22 @@ must(release(recorded("0.4.0-carried")) == (["open_item:2:post_architect:D-1"], 
 keys, problems = release(recorded("0.4.0-stopped"))
 must(keys == [KEY] and len(problems) == 2 and "stopped the run" in problems[0]
      and problems[1] == "open item S-1 (HIGH) blocks the run", "release: a run that 0.4.0 stopped is refused, as before", problems)
+# The note on HIGH findings that do not refuse leaves out the must-fix, which does.
+with tempfile.TemporaryDirectory(prefix="rb-note.") as d:
+    noted = recorded("0.5.0-must-fix")
+    noted["review_budget"]["gates"]["2:post_ciso"]["findings"].append(
+        {"id": "D-1", "severity": "HIGH", "category": "design", "title": "No paging", "round": 3, "resolved": False})
+    for rel, text in (("conductor-state.json", json.dumps(noted)), ("README.md", "# x\n")):
+        with open(os.path.join(d, rel), "w") as fh:
+            fh.write(text)
+    for args in (["init", "-q"], ["add", "conductor-state.json", "README.md"], ["commit", "-qm", "x"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+                       cwd=d, check=True, capture_output=True)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "rc-gate.py"), "--project", d, "--format", "json"],
+                       capture_output=True, text=True, timeout=120)
+    notes = [n for n in json.loads(r.stdout or "{}").get("notes", []) if "unresolved HIGH" in n]
+    must(len(notes) == 1 and notes[0].startswith("1 unresolved HIGH") and "D-1" in notes[0] and "S-1" not in notes[0],
+         "release: the note on HIGH findings that do not refuse leaves out the must-fix", (notes, r.stderr))
 if jsonschema is not None:
     with open(SCHEMA) as f:
         block = {"properties": {"review_budget": json.load(f)["properties"]["review_budget"]}}
