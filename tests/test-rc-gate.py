@@ -455,6 +455,11 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def scanned(scan: str) -> str:
+    """A state file with nothing but a scan that the hardening loop's rule let pass."""
+    return json.dumps({"hardening": {"lastScanId": scan, "verdict": {"result": "pass", "scanId": scan}}})
+
+
 def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     """What the hardening loop leaves to the release: medium findings, findings about the whole repository, proposed reasons."""
     conf = ".conductor/rc-gate.json"
@@ -1843,7 +1848,7 @@ def main() -> int:
         expect_refused(env, "a deleted state file", p, "clean_tree", "commit the removal of conductor-state.json, or bring it back", also=("review_budget",))
         git(env, p, "commit", "-qam", "reset")
         expect_refused(env, "a state file whose deletion was committed", p, "review_budget", " log --full-history -- conductor-state.json\n")
-        (p / "conductor-state.json").write_text('{"hardening": {"lastScanId": "scan-2"}}')
+        (p / "conductor-state.json").write_text(scanned("scan-2"))
         expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
         (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
         rc, res = gate(env, p)
@@ -1894,7 +1899,7 @@ def main() -> int:
         excepted(env, p)
         rc, res = gate(env, p)
         rec("and the exception releases it, with a note that no budget was checked", rc == 0, f"rc={rc} missing={res.get('missing')}")
-        for n, loose in enumerate((only, '{"hardening": {"lastScanId": "scan-1"}}\n')):
+        for n, loose in enumerate((only, scanned("scan-1") + "\n")):
             p = stateless(f"patchloose{n}")
             (p / "conductor-state.json").write_text(loose)
             rc, res = gate(env, p)
@@ -2021,7 +2026,7 @@ def main() -> int:
         (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR"}))
         expect_refused(env, "a new run that is not committed", p, "clean_tree", "commit the removal of")
         git(env, p, "commit", "-qam", "the new run")
-        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR", "hardening": {"lastScanId": "scan-9"}}))
+        (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR", **json.loads(scanned("scan-9"))}))
         rc, res = gate(env, p)
         rec("and once it is committed, its uncommitted scan id passes", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "twobroken", extra={"workflow-state.json": "{"})
