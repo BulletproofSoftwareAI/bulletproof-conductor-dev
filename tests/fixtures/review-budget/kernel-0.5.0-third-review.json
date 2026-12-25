@@ -20,7 +20,7 @@
         "history": [
           {
             "round": 1,
-            "at": "2026-12-25T13:04:02Z",
+            "at": "2026-12-25T15:11:19Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -29,7 +29,7 @@
           },
           {
             "round": 2,
-            "at": "2026-12-25T13:04:02Z",
+            "at": "2026-12-25T15:11:19Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -38,7 +38,7 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T13:04:02Z",
+            "at": "2026-12-25T15:11:19Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 0,
             "ids": [],
@@ -79,14 +79,16 @@
         "gate": "post_ciso",
         "round": 2,
         "reviewer": "conductor-kernel:ciso",
-        "recorded_at": "2026-12-25T13:04:02Z",
+        "recorded_at": "2026-12-25T15:11:19Z",
         "status": "resolved",
-        "resolved_round": 3
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 3
       }
     ],
     "cap_hits": [
       {
-        "at": "2026-12-25T13:04:02Z",
+        "at": "2026-12-25T15:11:19Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -129,5 +131,5 @@
       ]
     }
   },
-  "last_updated": "2026-12-25T13:04:02Z"
+  "last_updated": "2026-12-25T15:11:19Z"
 }

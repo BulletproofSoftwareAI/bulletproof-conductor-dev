@@ -20,7 +20,7 @@
         "history": [
           {
             "round": 1,
-            "at": "2026-12-25T14:25:14Z",
+            "at": "2026-12-25T15:11:25Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -29,7 +29,7 @@
           },
           {
             "round": 2,
-            "at": "2026-12-25T14:25:15Z",
+            "at": "2026-12-25T15:11:25Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -38,7 +38,7 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T14:25:15Z",
+            "at": "2026-12-25T15:11:25Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -77,13 +77,14 @@
         "gate": "post_ciso",
         "round": 3,
         "reviewer": "conductor-kernel:ciso",
-        "recorded_at": "2026-12-25T14:25:15Z",
-        "status": "blocks_run"
+        "recorded_at": "2026-12-25T15:11:25Z",
+        "status": "blocks_run",
+        "was_must_fix": true
       }
     ],
     "cap_hits": [
       {
-        "at": "2026-12-25T14:25:15Z",
+        "at": "2026-12-25T15:11:25Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -97,7 +98,7 @@
         "reason": "review cap of 2 rounds reached at gate 2:post_ciso; the unattended run gets one repair round for S-1 (HIGH): closed by closing review 1, commit 0123456789ab (HIGH security): fix them and run review round 3"
       },
       {
-        "at": "2026-12-25T14:25:15Z",
+        "at": "2026-12-25T15:11:25Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -114,7 +115,7 @@
     "escalations": [
       {
         "id": "ESC-1",
-        "at": "2026-12-25T14:25:15Z",
+        "at": "2026-12-25T15:11:25Z",
         "phase": "2",
         "gate": "post_ciso",
         "reviewer": "conductor-kernel:ciso",
@@ -161,5 +162,5 @@
       ]
     }
   },
-  "last_updated": "2026-12-25T14:25:15Z"
+  "last_updated": "2026-12-25T15:11:25Z"
 }

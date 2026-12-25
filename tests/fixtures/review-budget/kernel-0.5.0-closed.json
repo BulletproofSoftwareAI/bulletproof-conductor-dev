@@ -20,7 +20,7 @@
         "history": [
           {
             "round": 1,
-            "at": "2026-12-25T13:04:03Z",
+            "at": "2026-12-25T15:11:19Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -29,7 +29,7 @@
           },
           {
             "round": 2,
-            "at": "2026-12-25T13:04:03Z",
+            "at": "2026-12-25T15:11:19Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -38,7 +38,7 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T13:04:03Z",
+            "at": "2026-12-25T15:11:20Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
@@ -47,12 +47,12 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T13:04:04Z",
+            "at": "2026-12-25T15:11:20Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 0,
             "ids": [],
             "closing": 1,
-            "commit": "1be959850b37b0db8775f89e0e3745067fa870b2",
+            "commit": "f078c81dfc2a224ca8f9a2c26a2e89730f5d50b2",
             "resolved": [
               "S-1"
             ]
@@ -91,14 +91,16 @@
         "gate": "post_ciso",
         "round": 3,
         "reviewer": "conductor-kernel:ciso",
-        "recorded_at": "2026-12-25T13:04:03Z",
+        "recorded_at": "2026-12-25T15:11:19Z",
         "status": "resolved",
-        "resolved_round": 3
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 4
       }
     ],
     "cap_hits": [
       {
-        "at": "2026-12-25T13:04:03Z",
+        "at": "2026-12-25T15:11:19Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -112,7 +114,7 @@
         "reason": "review cap of 2 rounds reached at gate 2:post_ciso; the unattended run gets one repair round for S-1 (HIGH security): fix them and run review round 3"
       },
       {
-        "at": "2026-12-25T13:04:03Z",
+        "at": "2026-12-25T15:11:20Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -129,7 +131,7 @@
     "escalations": [
       {
         "id": "ESC-1",
-        "at": "2026-12-25T13:04:03Z",
+        "at": "2026-12-25T15:11:20Z",
         "phase": "2",
         "gate": "post_ciso",
         "reviewer": "conductor-kernel:ciso",
@@ -176,5 +178,5 @@
       ]
     }
   },
-  "last_updated": "2026-12-25T13:04:04Z"
+  "last_updated": "2026-12-25T15:11:20Z"
 }

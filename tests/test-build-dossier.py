@@ -293,6 +293,15 @@ for name, says in (("closed-as-medium", "the closing review reports the rest as 
     check(rc == 0 and not gap(doc, "must_fix")
           and doc.get("must_fixes") == [{**MUST, "status": "closed", "closed_by": "closing review 1", "commit": entry["commit"]}],
           f"a closed must-fix stays closed when {says}", doc)
+# The kernel says which review closed an item; ids that come back as another kind of finding do not change that.
+for name, says in (("closed-reclassified", "the third review resolved a design finding with its id"),
+                   ("closed-late", "an ordinary review made a design finding a must-fix")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][-1]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    check(rc == 0 and entry["closing"] == 1 and doc.get("must_fixes") == [
+        {**MUST, "status": "closed", "closed_by": "review round 3", "commit": None},
+        {"id": "2:post_ciso:S-2", "severity": "HIGH", "status": "closed", "closed_by": "closing review 1", "commit": entry["commit"]}],
+          f"the review that closed a must-fix, when {says}", doc)
 
 
 def loaded(name, path):
@@ -303,11 +312,11 @@ def loaded(name, path):
 
 
 def compare(seeds):
-    """Random reviews at two gates through the kernel's own script, with a clock that moves on: after each one, the
+    """Random reviews at two gates through the kernel's own script, several within a second: after each one, the
     must-fixes of the dossier against the items the kernel holds. Returns (states with one, closed ones, differences)."""
-    kernel, dossier = loaded("review_budget", Path(KERNEL) / "scripts/review-budget.py"), loaded("build_dossier", SCRIPT)
+    kernel = loaded("review_budget", Path(KERNEL) / "scripts/review-budget.py")
     clock = iter(range(10**9))
-    kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock)))
+    kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock) // 20))
     kernel._head_commit = lambda _state: f"{next(clock):040x}"
     kernel.run_emitter = lambda *_a, **_k: None
     path, given = TMP / "sequence.json", TMP / "sequence-findings.json"
@@ -324,7 +333,7 @@ def compare(seeds):
             put(given, {"findings": [{"id": rnd.choice(("S-1", "S-2")), "severity": rnd.choice(("HIGH", "HIGH", "HIGH", "MEDIUM", "LOW")),
                                       "category": rnd.choice(("security", "design")), "security": rnd.random() < 0.2}
                                      for _ in range(rnd.choice((0, 1, 1, 2, 3)) if step > 6 else 2)],
-                        "resolved": [i for i in ("S-1", "S-2") if rnd.random() < (0.5 if step > 6 else 0.1)]})
+                        "resolved": [i for i in ("S-1", "S-2") if rnd.random() < (0.5 if step > 6 else 0.3)]})
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     kernel.main(["round", "--state", str(path), "--phase", "2", "--gate", gate, "--reviewer",
@@ -355,12 +364,45 @@ def compare(seeds):
     return states, closed, wrong
 
 
-if "--closing" in (Path(KERNEL) / "scripts/review-budget.py").read_text():
+dossier = loaded("build_dossier", SCRIPT)
+UNSURE = "no review confirms that it was closed"
+
+
+def item(**values):
+    return lambda b: b["open_items"][0].update(values)
+
+
+def without(*names):
+    return lambda b: [b["open_items"][0].pop(k, None) for k in names]
+
+
+for name, change, says in (
+        *(("closed", item(closed_by_entry=v), f"the entry that closed it is given as {v!r}") for v in (0, -1, 5, "4", 4.0, True, None, [4])),
+        ("closed", item(closed_by_entry=3), "the entry reports it"),
+        ("closed", without("closed_by_entry"), "no entry is given"),
+        ("closed-relisted", item(closed_by_entry=5), "the entry is a review past the cap"),
+        ("closed", item(status="open"), "its status is open"),
+        ("closed", item(was_must_fix="yes"), "its mark is no mark"),
+        ("closed", without("was_must_fix"), "its mark is gone"),
+        ("closed", without("was_must_fix", "closed_by_entry"), "an earlier build wrote the state"),
+        ("closed", lambda b: b["gates"].clear(), "its gate is gone")):
+    said = budget(f"0.5.0-{name}")
+    change(said)
+    got = dossier.must_fixes({"review_budget": said})
+    check(got == [{**MUST, "status": "open", "closed_by": None, "commit": None, "reason": UNSURE}], f"open: {says}", got)
+said = budget("0.5.0-closed")
+without("was_must_fix")(said)
+p = project("must-unsure", junit=FULL, budget=said)
+rc, doc = build(p, env=SIGN)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(rc == 1 and gap(doc, "must_fix", UNSURE) and f'  - "2:post_ciso:S-1" (HIGH): open, {UNSURE}' in text, "and the gap and the text say why", text)
+
+if '"closed_by_entry"' in (Path(KERNEL) / "scripts/review-budget.py").read_text():
     states, closed, wrong = compare(range(int(os.environ.get("DOSSIER_SEQUENCES", "40"))))
     check(states > 100 and closed > 50 and not wrong, "over random reviews the dossier's must-fixes are the kernel's, each with the review that closed it",
           f"{states} states, {closed} closed, {len(wrong)} differ: {wrong[:1]}")
 else:
-    print("SKIP: random reviews: this kernel has no closing review (0.5.0 has)")
+    print("SKIP: random reviews: this kernel does not record which review closed a must-fix (0.5.0 does)")
     if os.environ.get("DOSSIER_REQUIRE_TOOLS") == "1":
         check(False, "random reviews against the kernel (DOSSIER_REQUIRE_TOOLS=1)")
 # A finding id is a reviewer's text: quoted, it cannot pass for the words of the dossier.

@@ -20,7 +20,7 @@
         "history": [
           {
             "round": 1,
-            "at": "2026-12-25T14:25:11Z",
+            "at": "2026-12-25T15:11:22Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 2,
             "ids": [
@@ -30,7 +30,7 @@
           },
           {
             "round": 2,
-            "at": "2026-12-25T14:25:12Z",
+            "at": "2026-12-25T15:11:22Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 2,
             "ids": [
@@ -40,7 +40,7 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T14:25:12Z",
+            "at": "2026-12-25T15:11:22Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 2,
             "ids": [
@@ -50,26 +50,26 @@
           },
           {
             "round": 3,
-            "at": "2026-12-25T14:25:12Z",
+            "at": "2026-12-25T15:11:23Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 1,
             "ids": [
               "S-2"
             ],
             "closing": 1,
-            "commit": "56c464408ef0c698db40d518c2424f87a6dfea55",
+            "commit": "bd4661db20af26080264bb59e0db6b149026e816",
             "resolved": [
               "S-1"
             ]
           },
           {
             "round": 3,
-            "at": "2026-12-25T14:25:13Z",
+            "at": "2026-12-25T15:11:23Z",
             "reviewer": "conductor-kernel:ciso",
             "blocking": 0,
             "ids": [],
             "closing": 2,
-            "commit": "c48cba333d949259661be637d5ec5e9b6a58e8fe",
+            "commit": "6131dccb8413e0cee1d4988249e6e1ec3c742e93",
             "resolved": [
               "S-1",
               "S-2"
@@ -122,9 +122,11 @@
         "gate": "post_ciso",
         "round": 3,
         "reviewer": "conductor-kernel:ciso",
-        "recorded_at": "2026-12-25T14:25:12Z",
+        "recorded_at": "2026-12-25T15:11:22Z",
         "status": "resolved",
-        "resolved_round": 3
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 4
       },
       {
         "id": "S-2",
@@ -138,14 +140,16 @@
         "gate": "post_ciso",
         "round": 3,
         "reviewer": "conductor-kernel:ciso",
-        "recorded_at": "2026-12-25T14:25:12Z",
+        "recorded_at": "2026-12-25T15:11:22Z",
         "status": "resolved",
-        "resolved_round": 3
+        "was_must_fix": true,
+        "resolved_round": 3,
+        "closed_by_entry": 5
       }
     ],
     "cap_hits": [
       {
-        "at": "2026-12-25T14:25:12Z",
+        "at": "2026-12-25T15:11:22Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -160,7 +164,7 @@
         "reason": "review cap of 2 rounds reached at gate 2:post_ciso; the unattended run gets one repair round for S-1 (HIGH security), S-2 (HIGH security): fix them and run review round 3"
       },
       {
-        "at": "2026-12-25T14:25:12Z",
+        "at": "2026-12-25T15:11:22Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -175,7 +179,7 @@
         "reason": "2 must-fix finding(s) still open at gate 2:post_ciso: S-1 (HIGH security), S-2 (HIGH security); the run goes on; the release stays blocked until a closing review (round --closing, from Phase 3 on) confirms the fix"
       },
       {
-        "at": "2026-12-25T14:25:12Z",
+        "at": "2026-12-25T15:11:23Z",
         "kind": "review_rounds",
         "phase": "2",
         "gate": "post_ciso",
@@ -192,7 +196,7 @@
     "escalations": [
       {
         "id": "ESC-1",
-        "at": "2026-12-25T14:25:12Z",
+        "at": "2026-12-25T15:11:22Z",
         "phase": "2",
         "gate": "post_ciso",
         "reviewer": "conductor-kernel:ciso",
@@ -240,5 +244,5 @@
       ]
     }
   },
-  "last_updated": "2026-12-25T14:25:13Z"
+  "last_updated": "2026-12-25T15:11:23Z"
 }
