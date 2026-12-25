@@ -660,7 +660,7 @@ MAJOR:    Same as STANDARD but ALL critic gates blocking.
 
 <!-- END_CANONICAL -->
 
-**Tests that close a finding (§2.9).** From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already: the record is kept per file, so one added test marks every other rule of that file as changed after its failing run, and a reviewer then has to look at all of them. The finding's own rule names the new file, so `design --red` and `design --green` record it.
+**Tests that close a finding (§2.9).** From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already: the record is kept per file, so one added test marks every other rule of that file as changed after its failing run, and a reviewer then has to look at all of them. The finding's own rule names the new file, so `design --red` and `design --green` record it. A new HIGH security finding of a closing review gets its rule and its failing test (`design --red`) before the builder fixes it: without that failing run the design gate refuses the final commit.
 
 ---
 

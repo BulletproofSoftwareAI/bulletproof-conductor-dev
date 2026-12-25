@@ -586,7 +586,7 @@ class Run:
         self.must_fixes = must_fixes(parsed(state))
         for m in self.must_fixes:
             if m["status"] == "open":
-                self.gap("must_fix", f"{m['id']} ({m['severity']}) is still open, so the release stays refused", "fix it, then record a "
+                self.gap("must_fix", f"{json.dumps(m['id'])} ({m['severity']}) is still open, so the release stays refused", "fix it, then record a "
                          "closing review of its gate (conductor-kernel scripts/review-budget.py round --closing), then /conduct rc")
         if self.must_fixes:
             self.add("--attach", "must-fixes.json", json.dumps({"format": "conductor-dev.must-fixes/v1",
@@ -617,8 +617,9 @@ class Run:
 
 def must_fixes(state: dict[str, Any]) -> list[dict[str, Any]]:
     """The findings that blocked the release while the run went on (conductor-kernel docs/UNATTENDED.md): open, or closed
-    by which review and on which commit. A closing review records its commit, an ordinary round does not. An item that
-    is called resolved without a review that says so is open."""
+    by which review and on which commit: the first one that lists it as resolved after the last one that reported it, since
+    a later one can only repeat that. A closing review records its commit, an ordinary round does not. An item that is
+    called resolved without a review that says so is open."""
     budget, out = as_dict(state.get("review_budget")), {}
     named = {f"{h.get('phase')}:{h.get('gate')}:{i}" for h in map(as_dict, as_list(budget.get("cap_hits")))
              if h.get("action") in ("repair_round", "must_fix") for i in as_list(h.get("finding_ids"))}
@@ -628,12 +629,15 @@ def must_fixes(state: dict[str, Any]) -> list[dict[str, Any]]:
         if name not in named and (budget.get("stopped") or item.get("status") != "blocks_run") \
                 or as_dict(out.get(name)).get("status") == "open":
             continue
-        reviews = [h for h in map(as_dict, as_list(as_dict(as_dict(budget.get("gates")).get(gate)).get("history")))
-                   if item.get("id") in as_list(h.get("resolved"))]
-        last = reviews[-1] if reviews and item.get("status") == "resolved" else None
-        by = None if last is None else f"closing review {last['closing']}" if "closing" in last else f"review round {last.get('round')}"
-        out[name] = {"id": name[:200], "severity": str(item.get("severity"))[:20], "status": "closed" if last else "open",
-                     "closed_by": by, "commit": str(last["commit"])[:64] if last and last.get("commit") else None}
+        closer = None
+        for h in map(as_dict, as_list(as_dict(as_dict(budget.get("gates")).get(gate)).get("history"))):
+            if item.get("id") in as_list(h.get("ids")):
+                closer = None
+            elif closer is None and item.get("status") == "resolved" and item.get("id") in as_list(h.get("resolved")):
+                closer = h
+        by = None if closer is None else f"closing review {closer['closing']}" if "closing" in closer else f"review round {closer.get('round')}"
+        out[name] = {"id": name[:200], "severity": str(item.get("severity"))[:20], "status": "closed" if closer else "open",
+                     "closed_by": by, "commit": str(closer["commit"])[:64] if closer and closer.get("commit") else None}
     return list(out.values())
 
 
@@ -861,7 +865,7 @@ def render(result: dict[str, Any]) -> str:
                   *(f"  - {q['id']}: {q['has']}. Next: {q['next']}" for q in result["requirements"])]
     if result.get("must_fixes"):
         lines += ["Findings that blocked the release until a review closed them:", *(
-            f"  - {m['id']} ({m['severity']}): " + ("open" if m["status"] == "open" else
+            f"  - {json.dumps(m['id'])} ({m['severity']}): " + ("open" if m["status"] == "open" else
             f"closed by {m['closed_by']}, commit {m['commit'][:12] if m['commit'] else 'not recorded'}") for m in result["must_fixes"])]
     lines.append(f"Missing ({len(result['gaps'])}):" if result["gaps"] else "Nothing is missing.")
     seen = Counter()
