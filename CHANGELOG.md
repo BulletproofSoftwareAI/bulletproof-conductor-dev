@@ -2,6 +2,45 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.7.0 — 2026-12-24
+
+Now requires conductor-kernel 0.3.0 or a later 0.3.x (`^0.3.0`), for the design step. Upgrade both plugins together.
+
+### Added
+
+- **The release candidate gate records what a proof dossier needs.** Test runs get a folder for JUnit XML (`CONDUCTOR_JUNIT_DIR`), and
+  the gate's own pytest run writes there. `rc-manifest.json` also lists these files, the recorded runs in `.conductor/runs/` and a copy
+  of the run's state with this release's outcome. Recorded runs no longer make the working tree count as changed.
+- **The gate refuses when a file that the design gate judged has changed since** (item `design`), and the tag message names each finding
+  the operator dropped. It also refuses when `.conductor/runs/design-summary.json` is absent although the design gate
+  judges the run: `design-status.json` says so, or the commit holds `.conductor/design.json` and tier and domain are
+  judged. In every other run the result and the tag message say `design: no record`.
+- **The gate refuses code that the design gate has not judged** (item `design`). It compares the kernel's code fingerprint of
+  the commit with the one in `design-summary.json`, and needs the kernel for that (`CONDUCTOR_KERNEL_ROOT`, else the installed
+  one). What the design gate named for review, such as a test changed after its failing run, is in the result and the tag message.
+- `scripts/build-dossier.py`: the proof dossier of a tagged release candidate from what the run recorded, by script,
+  with every gap named (`docs/BUILD-DOSSIER.md`). Needs `bpc` with `bpc dossier build --fingerprint`. New variables:
+  `BPC_DOSSIER_KEY` and `BPC_DOSSIER_PUBLIC_KEY`. A dossier needs a release tagged by the gate of
+  this version; an older or refused release gets only a list per requirement.
+
+### Changed
+
+- **Breaking: one run per folder.** When `conductor-state.json` and `workflow-state.json` both name a run, the phase hook blocks every write of either, as the kernel does from 0.3.0 on and the release gate from 1.6.0 on. The way out: move the state file of the finished run out of the project and commit that; when both go on, finish one first and keep the other's file outside the project until then. `hooks/scripts/lib/state_runs.py` is the same file in both plugins.
+- **Breaking: the last phase on record counts only for the run it belongs to, and without one a write is judged from phase 1.** As in the kernel's 0.3.0, whose changelog says what you see and what to do: the first state write of a run that is under way during the update is judged so, once, and a run of tier MINOR or TRIVIAL writes its state once in phase 1. Deleting the record no longer skips a check, and nothing replaces that; the next writes can then still declare a lower tier or an earlier phase. The record is now `.conductor-cache/conductor_run_phase`. After a failed save the hook leaves `.conductor-phase-not-saved` beside the state file; the release gate does not count it as uncommitted. The audit event `gate_cold_start` is no longer sent.
+- **The release gate knows more traces of a lost run:** `.conductor-phase-not-saved`, the audit queue and its snapshot, and the marks of the phases entered. When only one of these is left and no state file names a run, it refuses instead of tagging. For audit events that wait beside the state file it says how they get sent, and no longer asks to commit them.
+- The documents no longer say that a phase gate cannot be passed over: the hook sees only `Write` and `Edit`, after the write has landed. The kernel's `docs/ADMINISTRATOR.md` lists its limits.
+- **CI starts every test script in `tests/`.** Two new jobs run the ones no workflow started, with the pinned kernel and `bpc`. `tests/test-ci-starts-every-test.py` fails when a script is started by no workflow and is not listed with a reason.
+- **One design step for security, privacy and acceptance, before the code.** Needs the kernel's design gate (kernel `docs/DESIGN-GATE.md`, not in 0.2.17). The CISO review returns its rules, the architect writes them with its own to `.conductor/design.json`, QA writes one test each and records them failing, and the kernel's hook refuses a state write into Phase 3 before that (what this does not close: that document's last section). This takes the place of a threat register, a rule list per spec and a test-plan document.
+- **The builder's plan is the readback.** A `MODE: plan-only` dispatch writes a plan file, the conductor accepts it, and the implementing dispatch names it (`PLAN: <file>`). The plan file replaces the JSON plan and its second, presented form; confidence, alternatives, approval gates and open questions stay in it.
+- A closed review finding names the test that failed before the fix (`commands/conduct.md` §2.9). In Phase 3 that test goes into a new test file, because the kernel's record is per file.
+- `agents/conductor.md` holds the command that finds the kernel's `review-budget.py` once instead of five times; the other four use the path it prints.
+
+### Fixed
+
+- **A hook whose script is gone no longer blocks a prompt.** When a plugin update removes the running version in the middle of a
+  session, its hook lines still run. Now each one says what was not checked, and asks for a restart of Claude Code.
+- The state schema's `events_to_emit` and `docs/AUDIT-SINK-CONFIG.md` list `optional_phase_skipped`, `review_cap_hit` and `review_cap_stop`, which the hook and the emitter already sent; listing one raised a schema warning.
+
 ## 1.6.1 — 2026-12-22
 
 No dependency change; still requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`).

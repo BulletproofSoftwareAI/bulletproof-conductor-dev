@@ -14,9 +14,12 @@ failure.
 Usage: python3 tests/test-tests-as-plan-prompts.py      Exit 0 = all pass.
 """
 
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENTS = os.environ.get("AGENTS_DIR") or os.path.join(ROOT, "agents")
@@ -119,6 +122,144 @@ conductor = re.sub(r"\s+", " ", read("conductor.md"))
 check("Only when QA finds the test contradicts the spec, re-dispatch the builder naming the approved change;" in conductor
       and "never weakened to pass" in conductor,
       "conductor.md: a TEST CHANGE REQUESTED is decided by QA against the spec, never by weakening the test")
+
+NEW_FILE = "From the start of Phase 3 a test that closes a finding goes into a new test file, never into one that a rule names already"
+WHY = "the record is kept per file, so one added test marks every other rule of that file as changed after its failing run"
+OWED = "a `.conductor-cache/round-findings.json` that is still there is a review round that was not recorded, or that ended with a stop"
+RECORD = "record it with `review-budget.py` first and never simply delete it"
+STEP = "If that round is already in `review_budget`, delete the file, because recording it again would use up a round; if it cannot be recorded, stop and tell the operator."
+DESIGN = {  # the design gate (kernel docs/DESIGN-GATE.md): what each step has to say
+    ("conductor.md", ""): [
+        "in the `findings` of a rule as `<phase>:<gate>:<finding id>`",
+        "treat its NOTE about closed findings that no rule names as a refusal",
+        "Only you drop a finding, never a builder",
+        "evidence that starts with `dropped:`",
+        "as dropped, never as fixed",
+        "In an unattended run ask nobody: the gate stays unsatisfied, the finding is listed as open and the run ends at that exit",
+    ],
+    ("conductor.md", "Phase 0.5: Brownfield Analysis"): ["Launch `conductor-builder` with `MODE: plan-only`"],
+    ("conductor.md", "Phase 2: Architecture & Specification"): [
+        "it writes `.conductor/design.json`; give it the full path of the kernel's `docs/DESIGN-GATE.md`",
+        "one test per rule, then `record-run.py design --red`",
+        "name every finding closed in Phases 1 and 2 in a rule",
+    ],
+    ("conductor.md", "Phase 3: Implementation Loop"): [
+        "Launch `conductor-builder` with `MODE: plan-only` (every tier but TRIVIAL), read the plan, `record-run.py accept-plan`",
+        "(`MODE: implement-only`, `PLAN: <file>`; TRIVIAL: `MODE: plan-and-implement`, no plan)",
+        "after `design --green` and `record`",
+    ],
+    ("conductor.md", "Phase 4: Final BRD Verification"): [
+        "`record-run.py design --green`, `record` and `gate --gate pre_release`; give the critic the whole output",
+    ],
+    ("conductor.md", "Phase 7: Final Validation, Compliance, and Closeout"): [
+        "First commit everything still owed, then run the three commands of Phase 4 step 5b again on the final commit",
+        "never delete `.conductor/runs/`",
+        "then add every `dropped` finding again",
+        "names something to be reviewed that the PRE-RELEASE critic has not seen",
+        OWED, RECORD, STEP,
+        "then run the gate's **Candidate scan**",
+    ],
+    ("conductor-architect.md", "3.2.1 Interface Level and Security and Failure Modes"): [
+        "as a rule in `.conductor/design.json`", "`\"format\": \"bulletproof.design.v1\"`", "under `none`",
+    ],
+    ("conductor-qa.md", "2. Test Planning & Strategy"): [
+        "Then run `record-run.py design --red` until it reports no refusal and no NOTE about closed findings",
+        NEW_FILE,
+    ],
+    ("conductor-builder.md", "TESTS AS PLAN (implement-only and plan-and-implement)"): [
+        "When `.conductor/design.json` exists:",
+        "run `record-run.py design --red` before the code and `design --green` after it",
+        "Rules of specs outside your dispatch may still fail: report them. Yours must pass.",
+        "Never drop a finding yourself",
+        NEW_FILE, WHY,
+        "Change an existing test only when it is wrong itself",
+        "a test file that no rule names is covered only by the declared checks",
+    ],
+}
+texts["conductor.md"] = read("conductor.md")
+for (name, heading), sentences in DESIGN.items():
+    gone = missing(section(texts[name], heading) if heading else re.sub(r"\s+", " ", texts[name]), sentences)
+    check(not gone, f"{name}: '{heading or 'anywhere'}' carries the design gate's steps", f"missing: {gone}")
+
+with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
+    conduct = re.sub(r"\s+", " ", f.read())
+check(NEW_FILE in conduct and WHY in conduct,
+      "conduct.md: a finding's test goes into a new file, with the reason")
+check("Each agent receives: the lines `MODE: implement-only` and `PLAN: <file>` (the accepted plan, §2.3), the absolute path `hostFile`" in conduct
+      and "Edit ONLY the file you were given; change, create and delete no other file" in conduct,
+      "conduct.md: a fix agent of the hardening loop gets the accepted plan and edits only its own file")
+
+check("at most two rounds, after each fix running the three commands of Phase 4 step 5b (`agents/conductor.md`), "
+      "then re-running the candidate scan and then the gate" in conduct
+      and "a changed test they name for review goes to `conductor-kernel:critic` before the gate" in conduct
+      and OWED in conduct and RECORD in conduct and STEP in conduct and "`design` → " in conduct
+      and "`*.tampered-*`" in conduct,
+      "conduct.md: a fix after a refused release gate is judged by the design gate again, and set-aside records may go")
+
+
+def deletes(text):
+    """The sentences outside code blocks that tell to delete round-findings.json, a file that the release gate accepts, or
+    all of .conductor-cache/. It knows the usual words for it, not every wording."""
+    prose = re.sub(r"\s+", " ", re.sub(r"(?ms)^\s*```.*?^\s*```", " ", text))
+    found = []
+    for sentence in re.split(r"(?<=[.;:])\s", prose):
+        order = re.search(r"\b(?:delete|remove|clear|rm|drop|discard|erase|wipe)\b", sentence, re.I)
+        if order and re.search(r"round-findings|review-budget\.lock|escalation-(?:\*|words|question)"
+                               r"|\b(?:everything|all|every(?: other)? file)\b[^.;:]*\.conductor-cache/", sentence) \
+                and not re.search(r"\bnever (?:(?:simply )?(?:delete|remove)\b|`\.conductor-cache/round-findings\.json`)", sentence, re.I):
+            found.append(sentence.strip())
+    return found
+
+
+OLD = "Then delete `review-budget.lock`, `round-findings.json`, `escalation-*.txt` and every other file you wrote yourself in `.conductor-cache/`, which the gate would refuse."
+check(deletes(OLD) and deletes("first run it; also delete `round-findings.json`")
+      and deletes("Then drop `round-findings.json`, which the gate would refuse.") and deletes("Then delete everything in `.conductor-cache/`.") and not deletes("Record it and never simply delete `round-findings.json`."),
+      "the search for an order to delete an unrecorded review round finds one")
+told = {}
+for folder, _, names in os.walk(ROOT):
+    if any(part in (".git", "node_modules", "tests") for part in os.path.relpath(folder, ROOT).split(os.sep)):
+        continue
+    for name in names:
+        if name.endswith((".md", ".js", ".mjs", ".txt", ".html")) and name != "CHANGELOG.md":  # history, and what to do with an old version's file
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                said = deletes(f.read())
+            if said:
+                told[os.path.relpath(os.path.join(folder, name), ROOT)] = said
+check(not told, "no instruction or document tells to delete an unrecorded review round, or a file the release gate accepts", str(told))
+fixes = next((l for l in conduct.splitlines() if "`clean_tree` → commit" in l), "")
+check("never `.conductor-cache/round-findings.json`" in fixes and "never a `.conductor-audit-outbox.*` file" in fixes,
+      "conduct.md: the fix for clean_tree neither removes an unrecorded review round nor commits audit events")
+DESIGN_FIRST = "`record-run.py design --green`, `record` and `gate --gate pre_release`"
+check(f"When `.conductor/design.json` exists, first commit what is owed and run {DESIGN_FIRST}" in conduct
+      and f"When `.conductor/design.json` exists, run {DESIGN_FIRST} on it now" in conduct,
+      "conduct.md: the design gate judges the candidate commit before it is scanned and tagged, also in `/conduct rc`")
+rows = [re.split(r"\s*\|\s*", l)[1:5] for l in texts["conductor-builder.md"].splitlines()
+        if re.match(r"\| (TRIVIAL|MINOR) \|", l)]
+check(rows == [["TRIVIAL", "plan-and-implement", "plan-and-implement", "plan-only"],
+               ["MINOR", "plan-only then implement", "plan-only then implement", "plan-only"]],
+      "conductor-builder.md: only TRIVIAL plans and implements in one pass, as the conductor dispatches it", str(rows))
+
+# The plan file the builder is told to write is one the kernel accepts.
+kernel = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
+recorder = os.path.join(kernel, "scripts", "record-run.py")
+pin = next(d["version"] for d in json.load(open(os.path.join(ROOT, ".claude-plugin", "plugin.json"),
+                                                encoding="utf-8"))["dependencies"] if d["name"] == "conductor-kernel")
+template = re.search(r"^```markdown\n(# Plan: .*?)^```$", texts["conductor-builder.md"], re.M | re.S)
+if not (kernel and os.path.isfile(recorder) and "accept-plan" in open(recorder, encoding="utf-8").read()):
+    # a kernel before 0.3.0 has no design gate; with a pin on one that has it, this may not be skipped
+    check(re.match(r"\^0\.2\.", pin), f"builder plan: NOT RUN, no kernel with accept-plan (allowed only while the pin is ^0.2.x, it is {pin})")
+else:
+    with tempfile.TemporaryDirectory() as d:
+        plan = template.group(1).replace("[Anything unclear, or none]", "none") if template else ""
+        for path, content in (("plan.md", plan), ("bad.md", plan.replace("## Questions", "## Open points")),
+                              ("conductor-state.json", json.dumps({"tier": "STANDARD", "initiated_at": "x", "current_phase": {"number": 3}}))):
+            with open(os.path.join(d, path), "w", encoding="utf-8") as f:
+                f.write(content)
+        codes = [subprocess.run([sys.executable, recorder, "accept-plan", "--project", d, "--plan", n],
+                                capture_output=True, text=True) for n in ("plan.md", "bad.md")]
+        check(codes[0].returncode == 0 and codes[1].returncode != 0,
+              "builder plan: the kernel accepts the template, and not without its Questions heading",
+              str([(c.returncode, c.stdout[-200:], c.stderr[-200:]) for c in codes]))
 
 # Self-checks: weakening one obligation must fail exactly the case that holds it.
 baseline = {msg: ok for msg, ok, _ in run_cases(texts)}

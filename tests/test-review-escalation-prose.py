@@ -117,13 +117,25 @@ else:
         env["CONDUCTOR_KERNEL_ROOT"] = KERNEL
         env["CONDUCTOR_AUDIT_SUBSTRATE_CONFIG"] = os.path.join(d, "no-audit-config.json")
         def run(block, **fill):
-            cmd = block
+            cmd = block.replace('RB="<path>"', f'RB="{rb_path}"')
             if block == round_cmd:  # written anew for each round: the command deletes it once the round is recorded
                 with open(ff, "w") as f:
                     json.dump(found, f)
             for k, v in fill.items():
                 cmd = cmd.replace(k, v)
             return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=d, timeout=60)
+
+        # The first command finds the script and prints its path; the others are given that path.
+        rb_path = "<path>"
+        rb_path = run(next((b for b in blocks if '"$RB" config' in b), "")).stdout.split("\n")[0]
+        check(rb_path == os.path.join(KERNEL, "scripts", "review-budget.py"),
+              "commands: the first command prints the path the others use", rb_path)
+
+        later = [b for b in blocks if 'RB="<path>"' in b]
+        ends = [subprocess.run(["bash", "-c", b], capture_output=True, text=True, env=env, cwd=d, timeout=60) for b in later]
+        check(len(later) == 4 and all(e.returncode == 2 and "run the first command again" in e.stderr for e in ends),
+              "commands: a path that was not filled in stops, and does not read as a missing kernel",
+              str([(e.returncode, e.stdout, e.stderr) for e in ends]))
 
         # The findings file as the Write tool leaves it, with reviewer text a shell would run.
         cache = os.path.join(d, ".conductor-cache")

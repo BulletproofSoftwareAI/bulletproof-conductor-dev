@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.6.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.6.1 requires `conductor-kernel` 0.2.17 or a later 0.2.x (declared as a plugin dependency, `^0.2.17`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.7.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.7.0 requires `conductor-kernel` 0.3.0 or a later 0.3.x (declared as a plugin dependency, `^0.3.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -10,7 +10,7 @@ Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, 
 
 ## What It Does
 
-The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then routes the work through a phase pipeline with verification gates that are programmatically enforced — not advisory. State persists in `conductor-state.json` (checked against this plugin's `schemas/conductor-state.schema.json` on every Write/Edit; a schema failure is reported as a warning, while a phase-gate violation is reported as a block) and every requirement is tracked from extraction through completion in `BRD-tracker.json` at the project root. That path is what the hooks assume; `domains/dev/tracker.yaml` records the same convention, but no hook or skill reads it, so editing it changes nothing.
+The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then routes the work through a phase pipeline with verification gates that are checked by a hook, not only asked for in instructions. State persists in `conductor-state.json` (checked against this plugin's `schemas/conductor-state.schema.json` on every Write/Edit; a schema failure is reported as a warning, while a phase-gate violation is reported as a block) and every requirement is tracked from extraction through completion in `BRD-tracker.json` at the project root. That path is what the hooks assume; `domains/dev/tracker.yaml` records the same convention, but no hook or skill reads it, so editing it changes nothing.
 
 Key design properties:
 
@@ -39,7 +39,7 @@ Bulletproof Software plugin. Run these in Claude Code:
 Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its
 lookup of the kernel's versions then use HTTPS.
 
-`conductor-dev` declares `conductor-kernel` (`^0.2.17`) in the `dependencies` field of
+`conductor-dev` declares `conductor-kernel` (`^0.3.0`) in the `dependencies` field of
 `.claude-plugin/plugin.json` without naming a marketplace, so Claude Code resolves the kernel
 in the same marketplace conductor-dev came from and installs it automatically (the install
 reports `+ 1 dependency: conductor-kernel`). You do not need a separate install step for the
@@ -54,8 +54,8 @@ lists both plugins, so the per-repo route also pulls the kernel automatically:
 ```
 
 The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the
-repository name. The `^0.2.17` constraint resolves against `conductor-kernel--v<version>` git
-tags on the kernel repository. If the installed kernel is older than 0.2.17 or outside 0.2.x, Claude Code keeps
+repository name. The `^0.3.0` constraint resolves against `conductor-kernel--v<version>` git
+tags on the kernel repository. If the installed kernel is older than 0.3.0 or outside 0.3.x, Claude Code keeps
 conductor-dev disabled and `claude plugin list` names the mismatch. Pick one route: the
 kernel id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev`
 on the second.
@@ -156,7 +156,7 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 | Tier      | Score   | Workflow profile |
 |-----------|---------|------------------|
 | TRIVIAL   | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
-| MINOR     | 1.6–2.3 | analyze → builder(plan) → spec-alignment → builder(readback + implement) → ciso(advisory) → critic(advisory) → verify |
+| MINOR     | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD  | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
 | MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
 
@@ -206,14 +206,15 @@ Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-de
 `ask-guard.sh` refuses the question in an unattended conductor workflow and points the agent at the ask-point table in [`docs/UNATTENDED.md`](docs/UNATTENDED.md). Outside a workflow, and in interactive runs, questions pass through. It fails open.
 
 ### `PostToolUse` (Write/Edit)
-On every write to `conductor-state.json`:
+On every write to `conductor-state.json` or `workflow-state.json`:
 
-1. Validates the file against `schemas/conductor-state.schema.json` (Draft 2020-12) with `jsonschema` when it is installed, otherwise with a jq required-field check. This is a warning only: a schema failure or malformed JSON never blocks
-2. **Phase gate enforcement** — for STANDARD/MAJOR/CRITICAL tiers, reports a block if a forward phase transition occurred without every required gate satisfying `schemas/gate-contract.json`. This is a PostToolUse hook, so the write has already landed: the hook prints `{"decision":"block","reason":...}` on stdout and the reason on stderr, exits 2, and keeps its phase cache at the previous phase, so every later state write re-blocks until the gates pass. MINOR/TRIVIAL get advisory warnings only
-3. **Git ratcheting** — for STANDARD/MAJOR/CRITICAL tiers, reports a block on a phase transition when the state directory has uncommitted changes (the state files, `.conductor-cache/`, `.conductor/change-log.jsonl` and the audit outbox fallback files `.conductor-audit-outbox.json`, `.conductor-audit-outbox.lock`, `.conductor-audit-outbox.spill-<32 hex>.json`, their `<name>.<8 chars>.tmp` temp files and `<name>.corrupt-<time>-<pid>` copies are excluded; each excluded name is compared whole, as a file, so a directory of that name or any other name with that prefix is not; a rename or copy is judged by its source as well, so moving a tracked file onto an excluded name still blocks)
-4. **Fail-open on hook errors** — never breaks legitimate writes due to internal hook bugs
+1. Validates the file against `schemas/conductor-state.schema.json` (Draft 2020-12) with `jsonschema` when it is installed, otherwise with a jq required-field check. This is a warning only: a schema failure or broken JSON does not block. A state that names a run and that other tools can read but `jq` cannot (a cut emoji, a very deep nesting) does
+2. **Phase gate enforcement** — for STANDARD/MAJOR/CRITICAL tiers, reports a block if a forward phase transition occurred without every required gate satisfying `schemas/gate-contract.json`. This is a PostToolUse hook, so the write has already landed: the hook prints `{"decision":"block","reason":...}` on stdout and the reason on stderr, exits 2, and keeps its phase cache at the previous phase, so every later state write re-blocks until the gates pass. MINOR/TRIVIAL get advisory warnings. Without a phase on record, a write after phase 1 is asked for the gates of STANDARD at these tiers too; write the state once in phase 1, then in its phase. A phase number outside 0 to 8 is blocked at every tier. The exceptions are `-0` and a number written as text with a sign or an exponent, such as `"-1"` or `"1e1"`: that write passes, and the hook says GATES NOT ENFORCED
+3. **Git ratcheting** — for STANDARD/MAJOR/CRITICAL tiers, reports a block on a phase transition when the state directory has uncommitted changes (the state files, `.conductor-cache/`, `.conductor-phase-not-saved`, `.conductor/change-log.jsonl` and the audit outbox fallback files `.conductor-audit-outbox.json`, `.conductor-audit-outbox.lock`, `.conductor-audit-outbox.spill-<32 hex>.json`, their `<name>.<8 chars>.tmp` temp files and `<name>.corrupt-<time>-<pid>` copies are excluded; each excluded name is compared whole, as a file, so a directory of that name or any other name with that prefix is not; a rename or copy is judged by its source as well, so moving a tracked file onto an excluded name still blocks)
+4. **One run per folder** — while `conductor-state.json` and `workflow-state.json` both name a run, every write of either is blocked at every tier ([docs/ADMINISTRATOR.md](docs/ADMINISTRATOR.md)). Without Python the hook cannot tell: it says `NOT CHECKED` and goes on
+5. **Fail-open on most hook errors** — an internal error lets the write pass. The exception: when the phase cannot be saved, the hook says so and puts the empty file `.conductor-phase-not-saved` beside the state file (the next save removes it; do not commit it), and where it can neither do that nor delete the older record, it blocks the write
 
-This makes a skipped gate visible to the model on every state write. It is not a hard barrier: the hook matches `Write|Edit` only, so a state file written through Bash is never gated, and deleting `.conductor-cache/conductor_last_phase` skips enforcement for one transition (reported as `COLD START` and a `gate_cold_start` audit event).
+This makes a skipped gate visible to the model on every state write. It is not a hard barrier: the hook matches `Write|Edit` only, so a state file written through Bash is never gated. Deleting `.conductor-cache/conductor_run_phase` skips no gate by itself, but the next writes can then declare a lower tier or an earlier phase. Without `jq` no gate is checked (a warning says so), and when the hook is stopped at its time limit nothing is judged or said. The kernel's `docs/ADMINISTRATOR.md` lists the limits.
 
 ## Hermes-inspired enhancements (E1–E6)
 
@@ -415,7 +416,10 @@ an `info/grafts` file, and filter or diff-textconv drivers in the repository's o
 that apply to tracked files. It also refuses index entries flagged skip-worktree or
 assume-unchanged, which hide local edits from `git status`. It also refuses uncommitted changes; only a state file may differ, when it is new, or when it is not staged and still names the run of the committed one. To compare state files, to look for an earlier run and to list ignored files, the gate ignores git settings from the environment (`GIT_*`, also `GIT_CONFIG_*`): put a setting that git needs there, such as `safe.directory`, into a git config file. An ignored file of the working tree is refused only where it
 can still reach the run: in `.conductor/` and `compliance-evidence/` (which `bpc report` reads)
-other than the files the gate writes. Other ignored files (`.env`, `.venv/`, `node_modules/`,
+other than the files the gate writes and the kernel's records in `.conductor/runs/`, by name. It refuses
+when the code or the design records the kernel's design gate judged have changed since (what that gate named
+for review, such as a test changed after its failing run, is in the notes and the tag message), or when a run it judges has no record of
+that (`design`). Other ignored files (`.env`, `.venv/`, `node_modules/`,
 `__pycache__/`, `.pytest_cache/`, `.idea/`, `*.egg-info/`) cannot reach the checkout and are
 accepted. It checks the tree again after the tests and the build,
 and refuses if they changed a tracked file or left a file it does not accept, in the project or in
@@ -604,7 +608,7 @@ CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. 
 
 ```
 .claude-plugin/
-  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.2.17
+  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.3.0
   marketplace.json           Marketplace entry (version must match)
 plugin.json                  Loader-ignored descriptor: repo-root marker for the copy checkers + optional services
 commands/
@@ -778,7 +782,8 @@ session start and on every request) that only a development-mode Code Hardener a
 |----------|---------|---------|
 | `CONDUCTOR_KERNEL_ROOT` | — | Absolute path to the installed `conductor-kernel` plugin directory. Required by `/conduct refresh-skill-index`, `skill publish`, `promote-skill` and `promote-skill-patch` and by the code-mode dispatch path, which run kernel scripts from `$CONDUCTOR_KERNEL_ROOT/scripts/`; they stop with an error naming the variable when it is unset. |
 | `CONDUCTOR_RC_SIGNING_KEY` | — | Path to an Ed25519 or ECDSA private key (PEM). When set, the release-candidate gate signs its provenance with it and publishes the public half beside the evidence; a key it cannot use refuses the tag. `CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE` unlocks an encrypted key. Unset means unsigned provenance. |
-| `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report. |
+| `BPC_BIN` | `bpc` on `PATH` | The `bpc` executable the release-candidate gate runs for the compliance report, and `scripts/build-dossier.py` for the proof dossier. |
+| `BPC_DOSSIER_KEY`, `BPC_DOSSIER_PUBLIC_KEY` | — | The Ed25519 key file that `scripts/build-dossier.py` signs the proof dossier with, and its public key, both from `bpc dossier keygen`. Unset means a dossier marked UNSIGNED. A dossier needs a release tagged by a gate that records its test results, runs and state in the manifest; an older or refused release gets none. Build it in the folder in which the release was made and keep `.conductor/rc/<tag>/` and `.conductor/runs/`: the second is usually not in git, so a fresh clone is not enough. See [docs/BUILD-DOSSIER.md](docs/BUILD-DOSSIER.md). |
 | `CONDUCTOR_RC_SEMGREP_CONFIG` | `p/default` | The semgrep ruleset the release-candidate gate's SAST scan uses when Code Hardener does not cover SAST. |
 | `CONDUCTOR_RC_TEST_TIMEOUT`, `CONDUCTOR_RC_SCAN_TIMEOUT`, `CONDUCTOR_RC_BUILD_TIMEOUT`, `CONDUCTOR_RC_BPC_TIMEOUT` | 1800, 1800, 1800, 900 s | Time limits for the gate's test run, each scanner, the optional build and `bpc report`, in whole seconds. Any other value refuses the tag under `config`. |
 | `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` | 600 s | How long `semgrep` may take for one rule in one file, in whole seconds from 1 to 9999999; any other value, 0 included, refuses the tag under `config`. A rule that takes longer refuses the release. The whole scan stays within `CONDUCTOR_RC_SCAN_TIMEOUT`. |
@@ -787,7 +792,7 @@ session start and on every request) that only a development-mode Code Hardener a
 
 ## Companion Tools
 
-- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.2.17 or a later 0.2.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
+- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.3.0 or a later 0.3.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **[BPS.ai Dashboard](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)** (in the Bulletproof suite): its "Current project" panel shows the run in the suite's workspace from its `conductor-state.json` (milestones, current step, task counts, gates, last update), and its Project page adds the open decisions. Outside the suite, read `conductor-state.json` directly: it is plain JSON (kernel skill `dashboard-integration`).
 - **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `memory_recall` / `memory_store` in their `tools:`. Each memory tool is listed under both registration names, `mcp__claude-memory__*` and `mcp__bulletproof-memory__*`, so the agents can call the server whether it is registered in Claude Code as `claude-memory` or as `bulletproof-memory` (the name bulletproof-memory's own README uses). Under any other name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration

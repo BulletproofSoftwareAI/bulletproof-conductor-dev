@@ -253,10 +253,12 @@ jobs:
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
+          cp tests/fixtures/gates/phase2-gates-pass.json "$WORK/conductor-state.json"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh  # puts phase 2 on record
+          grep -q '^2 ' "$WORK/.conductor-cache/conductor_run_phase"
           jq '.current_phase.number = 3 | .verification_status.post_qa = "fail"' \
             tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
-          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
-          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
           set +e
           OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"; RC=$?
           set -e
@@ -268,10 +270,12 @@ jobs:
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
+          cp tests/fixtures/gates/phase2-gates-pass.json "$WORK/conductor-state.json"
+          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
+          echo "$INPUT" | bash hooks/scripts/post-state-write.sh  # puts phase 2 on record
+          grep -q '^2 ' "$WORK/.conductor-cache/conductor_run_phase"
           jq '.current_phase.number = 3' \
             tests/fixtures/gates/phase2-gates-pass.json > "$WORK/conductor-state.json"
-          mkdir -p "$WORK/.conductor-cache" && echo 2 > "$WORK/.conductor-cache/conductor_last_phase"
-          INPUT="{\"tool_input\":{\"file_path\":\"$WORK/conductor-state.json\"}}"
           OUT="$(echo "$INPUT" | bash hooks/scripts/post-state-write.sh)"
           echo "out=$OUT"
           if printf '%s' "$OUT" | grep -q '"decision"'; then
@@ -291,6 +295,10 @@ jobs:
         run: python3 tests/test-audit-emitter-retry.py
       - name: The ratchet ignores exactly the audit outbox files, and emitter alerts reach the operator
         run: python3 tests/test-audit-outbox-hook.py
+      - name: Two state files that both name a run are refused by the phase hook, as by the release gate
+        run: python3 tests/test-one-run-hook.py
+      - name: A hook whose script is gone blocks nothing and says what was not checked
+        run: python3 tests/test-hooks-missing-scripts.py
       - name: The audit destination comes from the operator-owned config, never the state file
         run: python3 tests/test-audit-sink-trust.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
@@ -301,7 +309,18 @@ jobs:
         run: python3 tests/test-unattended-mode.py
       - name: Review budget state is schema-valid, a stopped gate blocks the phase exit, cap hits are audit events
         run: python3 tests/test-review-budget-state.py
+      # For the case that has the kernel accept the builder's plan template.
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
+          path: .kernel-pinned
+          persist-credentials: false
       - name: The architect, builder and QA prompts carry interface-level architecture and tests as plan (P7)
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
         run: python3 tests/test-tests-as-plan-prompts.py
       - name: The context cap, handoff and no-polling rules are in place (MC-1, MC-2)
         run: python3 tests/test-context-cap.py
@@ -362,8 +381,109 @@ jobs:
         env:
           CONDUCTOR_TEST_REAL_SCANNERS: '1'
         run: python3 tests/test-scan-proof.py
+      # For the case that compares the gate's code fingerprint with the kernel's own.
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
+          path: .kernel-pinned
+          persist-credentials: false
       - name: Fixture projects are tagged when complete and refused, by item, when not
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
         run: python3 tests/test-rc-gate.py
+
+  other-tests:
+    name: Tests of the hooks, scripts and schemas, and that CI starts every test
+    runs-on: ${{ vars.BP_RUNNER_LINUX || 'ubuntu-latest' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      # Without one of these a test below skips cases or fails, so a missing one fails the job here.
+      - name: Install jq, sqlite3, jsonschema and PyYAML
+        run: |
+          set -euo pipefail
+          for tool in jq sqlite3; do
+            command -v "$tool" >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y "$tool"; }
+          done
+          pip install --quiet jsonschema==4.23.0 pyyaml
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
+          path: .kernel-pinned
+          persist-credentials: false
+      - name: Every script in tests/ is started by a workflow
+        run: python3 tests/test-ci-starts-every-test.py
+      - name: The state schema lists every event the hooks send
+        run: python3 tests/test-schema-sink.py
+      - name: Secrets are redacted before anything is sent
+        run: python3 tests/test-sanitize.py
+      - name: Audit emitter
+        run: bash tests/test-audit-emitter.sh
+      - name: Hermes hooks
+        run: bash tests/test-hermes-hooks.sh
+      - name: The least-privilege gate for agent tools refuses what it must
+        run: bash tests/test-verify-agent-tools.sh
+      - name: Workflow scripts
+        run: bash tests/test-workflow-scripts.sh
+      - name: The pinned kernel's schema accepts a state of version 1.0
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
+        run: python3 tests/test_req_cdv_006_backward_compat.py
+
+  build-dossier:
+    name: Proof dossier (real kernel recorder, real bpc)
+    runs-on: ${{ vars.BP_RUNNER_LINUX || 'ubuntu-latest' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Check out pinned conductor-kernel
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-conductor-kernel
+          ref: ${{ vars.CONDUCTOR_KERNEL_SHA }}
+          token: ${{ secrets.CONDUCTOR_KERNEL_READ_TOKEN }}
+          path: .kernel-pinned
+          persist-credentials: false
+      - name: Check out pinned bulletproof-compliance (bpc)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: BulletproofSoftwareAI/bulletproof-compliance
+          ref: b55a44408e5f761578b701559adb7b30a1df3991
+          path: .bpc-pinned
+          persist-credentials: false
+      - name: Install bpc and pytest
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/bpc"
+          "$RUNNER_TEMP/bpc/bin/pip" install --quiet cryptography==50.0.2 ./.bpc-pinned
+          pip install --quiet pytest==8.3.5
+      # DOSSIER_REQUIRE_TOOLS makes a skip a failure.
+      - name: The dossier of a finished run names every gap
+        env:
+          CONDUCTOR_KERNEL_ROOT: ${{ github.workspace }}/.kernel-pinned
+          DOSSIER_REQUIRE_TOOLS: "1"
+        run: BPC_BIN="$RUNNER_TEMP/bpc/bin/bpc" python3 tests/test-build-dossier.py
 
   gemini-review:
     name: Gemini (agy) leg is opt-in and never auto-approves tools

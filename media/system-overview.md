@@ -46,7 +46,7 @@ Workflows are initiated via the `/conduct` slash command. Upon receiving a promp
 | Tier | Score Range | Pipeline & Verification Profile |
 | :--- | :--- | :--- |
 | **TRIVIAL** | 1.0 – 1.5 | `analyze` -> `builder(plan-and-implement)` -> `verify`. Bypasses heavy gates. |
-| **MINOR** | 1.6 – 2.3 | `analyze` -> `builder(plan)` -> `spec-alignment` -> `builder(readback + implement)` -> `ciso(advisory)` -> `critic(advisory)` -> `verify`. Advisory evaluation. |
+| **MINOR** | 1.6 – 2.3 | `analyze` -> `builder(plan = readback)` -> `spec-alignment` -> `builder(implement)` -> `ciso(advisory)` -> `critic(advisory)` -> `verify`. Advisory evaluation. |
 | **STANDARD** | 2.4 – 3.2 | Full Phase 0–7 pipeline. Advisory critic gates; **blocking** PRE-RELEASE, POST-PENTEST, COMPLETENESS, supply-chain, and adversarial review gates. |
 | **MAJOR** | 3.3 – 4.0 | Full Phase 0–7 pipeline. **All** critic gates blocking; Code Hardener loop mandatory to score 1000; dual-AI adversarial review required. |
 
@@ -56,8 +56,8 @@ Workflows are initiated via the `/conduct` slash command. Upon receiving a promp
 
 #### Programmatic Phase-Gate Enforcement
 Phase enforcement is programmatic rather than advisory for STANDARD, MAJOR, and CRITICAL workflows:
-*   The `PostToolUse` hook (`hooks/scripts/post-state-write.sh`) intercepts every modification to `conductor-state.json`.
-*   If a forward phase transition occurs without satisfying all 15 verification gates outlined in `schemas/gate-contract.json`, the hook exits with status code `2`, outputs `{"decision":"block"}` on `stdout`, and prints the specific failure reason to `stderr`.
+*   The `PostToolUse` hook (`hooks/scripts/post-state-write.sh`) checks every `Write` or `Edit` of `conductor-state.json`, after it has landed. A state file written through `Bash` is not checked.
+*   If a forward phase transition occurs without the gates that `schemas/gate-contract.json` requires for it, the hook exits with status code `2`, outputs `{"decision":"block"}` on `stdout`, and prints the specific failure reason to `stderr`.
 *   The hook holds its phase cache at the prior phase, causing every subsequent state write to re-block until the missing gates pass.
 
 #### Least-Privilege Agent Tool Grants (REQ-AIA-083)
@@ -67,7 +67,7 @@ Every agent frontmatter explicitly lists its allowed tools under the `tools:` ke
 *   **Strict Frontmatter Validation**: Decorative or non-enforced keys such as `allowed-tools:`, `skills:`, or `memory:` are prohibited in agent files, as harness evaluation revealed these keys can trigger silent tool-grant widening.
 
 #### Git Ratcheting
-During phase transitions in STANDARD, MAJOR, and CRITICAL tiers, the hook checks git status. If uncommitted changes exist outside of authorized state paths (`conductor-state.json`, `.conductor-cache/`, `.conductor/change-log.jsonl`, and fallback audit outbox files), the phase transition blocks. Renames and file moves (`git mv`) are evaluated against both source and destination paths to prevent staging untracked changes onto excluded paths.
+During phase transitions in STANDARD, MAJOR, and CRITICAL tiers, the hook checks git status. If uncommitted changes exist outside of authorized state paths (`conductor-state.json`, `workflow-state.json`, `.conductor-cache/`, `.conductor-phase-not-saved`, `.conductor/change-log.jsonl`, and fallback audit outbox files), the phase transition blocks. Renames and file moves (`git mv`) are evaluated against both source and destination paths to prevent staging untracked changes onto excluded paths.
 
 #### Independent Gemini Verification
 Agent self-reporting is untrusted. Following agent dispatches, the orchestrator invokes `conductor-kernel:gemini-validator` to perform secondary verification of outputs and code artifacts.
@@ -192,8 +192,8 @@ Version 1.2.10 (released 2026-11-14 in Bulletproof suite v1.0.0) addresses secur
 
 ## Important Quotes with Context
 
-### 1. On Non-Advisory Gate Enforcement
-> *"The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then routes the work through a phase pipeline with verification gates that are programmatically enforced — not advisory. State persists in conductor-state.json ... and a phase-gate violation is reported as a block."*
+### 1. On Gate Enforcement
+> *"The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then routes the work through a phase pipeline with verification gates that are checked by a hook, not only asked for in instructions. State persists in conductor-state.json ... and a phase-gate violation is reported as a block."*
 > — **Source**: `bulletproof-conductor-dev__README.md`
 
 * Context: Explains the fundamental governance distinction of `conductor-dev`. Unlike frameworks where agents self-report completion, phase transitions in STANDARD and MAJOR tiers are intercepted by `post-state-write.sh`. If required evidence gates are missing, the write triggers an exit status `2` block that prevents further phase progression.

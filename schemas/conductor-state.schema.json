@@ -2151,7 +2151,10 @@
               "domain_initiator_mismatch",
               "phase_unparseable",
               "tier_reclassified",
-              "phase_rollback"
+              "phase_rollback",
+              "optional_phase_skipped",
+              "review_cap_hit",
+              "review_cap_stop"
             ]
           }
         },
@@ -3483,7 +3486,7 @@
         "manifest_sha256": {"type": ["string", "null"]},
         "missing": {
           "type": "array",
-          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
         },
         "checked_at": {"type": ["string", "null"]}
       },

@@ -123,8 +123,9 @@ STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel rea
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
-              ".conductor-cache/review-budget.lock", "docs/OPEN-ITEMS.md")
+              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+              ".conductor-cache/phase_entered_*", ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json",
+              ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-audit-outbox.json", "docs/OPEN-ITEMS.md")
 OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
 STATE_MISSING = "run_state:missing"
 # The three answers to: did this repository ever have a Conductor run? Only NEVER_RUN lets the gate go on without a state file.
@@ -138,10 +139,13 @@ EVIDENCE_ROOT = ".conductor/rc"
 ATTESTATIONS = "compliance-evidence/attestations"
 
 # Paths the clean-tree check ignores: the gate's own output and the files the
-# conductor rewrites while it works (the same set the phase-gate ratchet ignores,
-# plus the two directories this gate writes into). Nothing else under .conductor/
-# is ignored: an uncommitted .conductor/rc-gate.json would change what the gate checks.
-IGNORED_FILES = {*STATE_FILES, "claude_progress.txt", ".conductor/change-log.jsonl"}
+# conductor rewrites while it works: what the phase-gate ratchet ignores, plus the two
+# directories this gate writes into, without the audit emitter's files beside the state
+# file (.conductor-audit-outbox.*). Those are there only when .conductor-cache/ could not
+# be written, and hold events that may not have been sent: refused until somebody has looked.
+# Nothing else under .conductor/ is ignored: an uncommitted .conductor/rc-gate.json would
+# change what the gate checks.
+IGNORED_FILES = {*STATE_FILES, "claude_progress.txt", ".conductor/change-log.jsonl", ".conductor-phase-not-saved"}
 # In these directories only the files named by GATE_OUTPUT and CONDUCTOR_CACHE are ignored, never the
 # directory as a whole: `bpc report` reads the project's working tree, so any other file there, ignored or
 # not, could change the compliance report. No name below is source code.
@@ -154,15 +158,19 @@ GATE_OUTPUT = re.compile(
     r"|tests-(?:python|node|configured)\.log|install-(?:python|node)\.log|coverage-python\.json"
     r"|coverage-(?:node|configured)(?:\.(?:json|info|lcov|xml|txt))?|build\.log|compliance-report\.(?:json|md|log)"
     rf"|provenance-signing-key\.pub\.pem|scans/semgrep\.json|[A-Za-z0-9._-]+-{_TAG_NAME}\.src\.tar|artifacts/[A-Za-z0-9._+-]+"
-    r"|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
+    r"|conductor-state\.json|junit/[A-Za-z0-9._-]+\.xml|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms, and what a review round leaves there
 # (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
     r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
-    r"|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
+    r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
+
+# What the audit emitter (hooks/scripts/lib/audit_emitter.py) keeps beside the state file while it cannot write
+# .conductor-cache/ begins with this: its queue, its spill files and its lock. Never "commit them".
+OUTBOX_BESIDE = ".conductor-audit-outbox."
 
 # Findings of a review round on their way into the state file: agents/conductor.md deletes the file once they are recorded.
 ROUND_FINDINGS = ".conductor-cache/round-findings.json"
@@ -316,7 +324,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
@@ -579,10 +587,29 @@ def rel(root: Path, path: Path) -> str:
         return str(path)
 
 
+# What conductor-kernel's record-run.py keeps in .conductor/runs/ (its .gitignore hides the folder from git).
+NON_DEV_DOMAINS = ("soc", "clue", "clue-soc")  # conductor-kernel's gate-contract.json, known_non_dev_domains
+RECORDED_RUNS = re.compile(r"^\.conductor/runs/(?:\.gitignore|design\.lock|[a-z][a-z0-9_-]{0,31}\.(?:json|out)|design-[0-9a-f]{16}\.out)$")
+
+
+def kernel_script(name: str) -> Path | None:
+    """scripts/<name> of the kernel CONDUCTOR_KERNEL_ROOT names, else of the installed one: a local copy first, then the
+    newest version in the plugin cache (the order of the conductor's prompts)."""
+    if root := os.environ.get("CONDUCTOR_KERNEL_ROOT"):
+        return Path(root) / "scripts" / name
+    plugins = Path(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")) / "plugins"
+
+    def version(path: Path) -> list[int]:
+        return [int(n) for n in re.match(r"[0-9.]*", path.parents[1].name).group().split(".") if n]
+    cached = sorted(plugins.glob(f"cache/*/conductor-kernel/*/scripts/{name}"), key=version, reverse=True)
+    return next((p for p in (plugins / "local" / "conductor-kernel" / "scripts" / name, *cached) if p.is_file()), None)
+
+
 def exempt(path: str) -> bool:
     """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
     conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
-    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path))
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path)
+                                         or RECORDED_RUNS.match(path))
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -609,6 +636,12 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
+
+
+def one_line(value: Any) -> str:
+    """Foreign text for one line of a message: printable characters only, at most 200."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+    return text if len(text) <= 200 else text[:199] + "…"
 
 
 def shown(paths: list[str]) -> str:
@@ -725,6 +758,17 @@ class Gate:
         if os.path.lexists(self.root / ROUND_FINDINGS):
             self.miss("clean_tree", f"a review round was not recorded, or the review ended with a stop ({ROUND_FINDINGS} is there): record it, or delete the file if it was")
             dirty, stray = ([p for p in paths if p != ROUND_FINDINGS] for paths in tree)
+        beside = [p for p in dirty if p.startswith(OUTBOX_BESIDE) and os.path.lexists(self.root / p)]
+        dirty = [p for p in dirty if p not in beside]
+        lock = OUTBOX_BESIDE + "lock"
+        queues = [p for p in beside if p != lock]
+        if queues:
+            self.miss("clean_tree", f"the audit emitter left {shown(queues)} beside the state file, which it does when it cannot write .conductor-cache/: "
+                                    "do not commit or delete it, because it can hold events that were not sent. Make .conductor-cache/ writable: the queue then "
+                                    "goes by itself on the next write of the state file with the audit sink switched on. If it stays, tell the operator")
+        if lock in beside:
+            self.miss("clean_tree", f"the audit emitter left {lock} beside the state file, which it does when it cannot write .conductor-cache/: "
+                                    "it holds no events. Make .conductor-cache/ writable, then delete it once no other " + OUTBOX_BESIDE + "* file is there")
         closed = ask_git(self.root, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *IGNORED_DIRS, *BPC_INPUTS)[1]
         if closed:  # for a folder that it cannot open git only warns, and lists none of the files in it
             self.miss("clean_tree", f"the ignored files cannot all be listed: {closed}; a folder that is named there has to be readable")
@@ -1660,6 +1704,13 @@ class Gate:
         info["node"] = {"package_manager": manager, "command": " ".join([manager] + argv[1:])}
         return []
 
+    def junit_env(self) -> dict[str, str]:
+        """Where a test runner leaves JUnit XML for the proof dossier; jest-junit reads its own variable."""
+        assert self.out is not None
+        folder = self.out / "junit"
+        folder.mkdir(exist_ok=True)
+        return {"CONDUCTOR_JUNIT_DIR": str(folder), "JEST_JUNIT_OUTPUT_DIR": str(folder)}
+
     def _run_python(self) -> dict[str, Any]:
         assert self.out is not None
         py = self._python()
@@ -1679,7 +1730,8 @@ class Gate:
         log = self.out / "tests-python.log"
         env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider"], self.work,
+        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        f"--junitxml={self.junit_env()['CONDUCTOR_JUNIT_DIR']}/pytest.xml"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
         res["log"] = rel(self.root, log)
@@ -1828,7 +1880,7 @@ class Gate:
         before = {c: report_mtime(self.work, c) for c in cands}
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([exe, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE, **self.cache_env()},
+        rc, out = run([exe, "test"], self.work, log=log, env={"CI": "true", **NO_BYTECODE, **self.cache_env(), **self.junit_env()},
                       timeout=timeout, project=True)
         self.expected_outputs.append("coverage/")  # where the gate looks for its coverage report
         self.byproducts.append(log)
@@ -1999,7 +2051,7 @@ class Gate:
         before = report_mtime(self.work, report) if report else None
         start = time.time()
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        env = {**NO_BYTECODE, **self.cache_env()}
+        env = {**NO_BYTECODE, **self.cache_env(), **self.junit_env()}
         problem = self.command_origin_problem(argv[0], res) or active_env_reference(argv)
         if problem:
             res.update(passed=False, detail=problem)
@@ -2553,6 +2605,131 @@ class Gate:
         if lines is None or start > len(lines):
             return None
         return "\n".join(x.rstrip() for x in lines[start - 1:min(max(end, start), start + most - 1)]).strip()
+
+    def recorder(self, *args: str) -> str:
+        """conductor-kernel's record-run.py with each of `args`, a command per line, for this project from any folder."""
+        script = kernel_script("record-run.py")
+        path = shlex.quote(str(script.resolve())) if script else "<conductor-kernel>/scripts/record-run.py"
+        return "".join(own_line(f"python3 {path} {a} --project {shlex.quote(str(self.root))}") for a in args)
+
+    def run_record(self, name: str) -> tuple[bool, Any]:
+        """(is this JSON file of the run there, what it holds or None). One that cannot be reached counts as there, so the caller refuses."""
+        try:
+            data = look(self.root, name)
+            return data is not None, json.loads(data) if isinstance(data, bytes) and inside(self.root, self.root / name) else None
+        except (OSError, ValueError, RecursionError):
+            return True, None
+
+    def no_design_record(self, run_ids: list[str], again: str) -> None:
+        """This run has no record of what the design gate judged. Refused when it must have one: design-status.json says
+        that the gate judges this run ("applies", which the kernel keeps whatever tier or domain a later write names), or
+        the tagged commit holds .conductor/design.json and the gate judges runs of this tier and domain. A run that was
+        already past the design when the kernel got that gate ("older") has none. Without a state the review budget
+        check has refused already, or the run was dropped on purpose. Otherwise only noted."""
+        state = self.state or {}
+        governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
+        tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+        domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
+        there, seen = self.run_record(".conductor/runs/design-status.json")
+        flows = seen.get("workflows") if isinstance(seen, dict) else None
+        self.checks["design"] = {"record": False}
+        if there and not (isinstance(flows, dict) and all(  # a damaged entry could be this run's
+                isinstance(w, dict) and isinstance(w.get("workflow"), str) and w["workflow"] and w.get("status") in ("applies", "seen", "older")
+                for w in flows.values())):
+            self.miss("design", "design-status.json cannot be read, so nothing says whether the design gate judges this run; restore "
+                                f"that file, or remove it if no run was ever judged here, then {again}")
+            return
+        flows = list(flows.values()) if there else []
+        said = {w["status"] for w in flows if w["workflow"] in run_ids}
+        if self.state is not None and run_ids == [""] and any(w.get("status") == "applies" for w in flows):
+            self.miss("design", f"{self.state_file} names no run, and design-status.json names one that the design gate judges; put this "
+                                f"run's workflow_id or initiated_at back into it, then {again}")
+            return
+        due = "applies" in said or "older" not in said and tier not in ("MINOR", "TRIVIAL") and domain not in NON_DEV_DOMAINS \
+            and git_out(self.root, "ls-tree", str(self.commit), "--", ".conductor/design.json") != ""  # None, git failed: due
+        if self.state is not None and due:
+            self.miss("design", f"no record of what the design gate judged in this run, although it judges this run; {again}")
+        else:
+            self.notes.append("design: no record of what a design gate judged in this run")
+
+    def released_code(self) -> tuple[str | None, str]:
+        """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which
+        paths are not code is asked of the kernel itself, so that no second list can differ from its own."""
+        script = kernel_script("record-run.py")
+        if script is None or not script.is_file():
+            return None, ("no conductor-kernel found to compare the code with; set CONDUCTOR_KERNEL_ROOT to the installed "
+                          "conductor-kernel")
+        written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec = importlib.util.spec_from_file_location("conductor_kernel_record_run", script)
+            kernel = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(kernel)
+            rc, out = git_io(self.root, "ls-tree", "-r", "-z", str(self.commit), errors="surrogateescape")
+            if rc != 0:
+                return None, "git cannot list the files of the commit"
+            tree = {}
+            for meta, _, path in (item.partition("\t") for item in out.split("\0") if item):
+                mode, _, oid = meta.split(" ")
+                if not kernel._excluded(path):
+                    tree[path] = f"{mode} {oid}"
+        except (Exception, SystemExit) as exc:
+            return None, one_line(f"the conductor-kernel at {script.parents[1]} cannot be used to compare the code "
+                                  f"({type(exc).__name__}: {exc}); it must be the one that judged the design")
+        finally:
+            sys.dont_write_bytecode = written
+        text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in sorted(tree.items()))
+        return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), ""
+
+    def check_design(self) -> None:
+        """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
+        it judged must be the ones here now, and the code it judged must be the commit's."""
+        path = self.root / ".conductor" / "runs" / "design-summary.json"
+        again = "run" + self.recorder("gate --gate pre_release") + "It judges the design again and renews the summary"
+        here = "; the records are not in git, so a release is made in the folder of the run, with its state file"
+        keys = ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+        run_ids = [v for k in keys if isinstance(v := (self.state or {}).get(k), str) and v] or [""]
+        there, data = self.run_record(rel(self.root, path))
+        if not there:
+            self.no_design_record(run_ids, again + here)
+            return
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("files", "dropped_by_operator", "to_review")) \
+                or not data["files"] or not all(
+                isinstance(d, dict) and isinstance(d.get("finding"), str) and d["finding"].strip() for d in data["dropped_by_operator"]):
+            self.miss("design", f"{rel(self.root, path)} cannot be read; {again}")
+            return
+        if data.get("workflow") not in run_ids:
+            self.notes.append(f"{rel(self.root, path)} is of another workflow; not used")
+            self.no_design_record(run_ids, again + here)
+            return
+        changed = []
+        for f in data["files"]:
+            name = str(f.get("path")) if isinstance(f, dict) else "an entry without a path"
+            p = self.root / name
+            if not (isinstance(f, dict) and inside(self.root, p) and p.is_file() and sha256_file(p) == f.get("sha256")):
+                changed.append(one_line(name))
+        code = data.get("code") if isinstance(data.get("code"), dict) else {}
+        judged = code.get("fingerprint")
+        released, why = self.released_code() if isinstance(judged, str) else (None, "")
+        if changed:
+            self.miss("design", f"not the files the design gate judged: {shown(changed)}; {again}")
+        elif not isinstance(judged, str):
+            self.miss("design", f"{rel(self.root, path)} does not name the code the design gate judged; {again}")
+        elif released is None:
+            self.miss("design", why)
+        elif released != judged:
+            modes = (". core.fileMode is off here, so if this stays, the commit has another executable bit than the file: run"
+                     + git_line(self.root, "update-index --chmod=+x <file>") + "(or with --chmod=-x) and commit"
+                     if (git_out(self.root, "config", "--type=bool", "core.fileMode") or "").strip() == "false" else "")
+            self.miss("design", f"the code changed after the design gate judged it (at commit "
+                                f"{one_line(str(code.get('commit')))[:12]}); on this commit run again, in this order"
+                                + self.recorder("design --green", "record", "gate --gate pre_release")
+                                + f"These are the commands of the conductor-kernel that the gate compared the code with{modes}")
+        review = data.get("to_review")
+        review = [f"design, to be reviewed: {one_line(r)}" for r in review]
+        self.notes += review
+        self.checks["design"] = {"to_review": review, "dropped_by_operator": [
+            {k: one_line(d[k]) if d.get(k) not in (None, "") else None for k in ("finding", "words", "at")}
+            for d in data["dropped_by_operator"]]}
 
     def check_docs(self) -> None:
         readme = next((self.work / n for n in README_NAMES
@@ -3611,14 +3788,14 @@ def run_traces(root: Path) -> list[tuple[str, bytes]]:
     """(name, content) of each of RUN_TRACES that is there; an OSError when that is not certain for all of them."""
     traces = []
     for trace in RUN_TRACES:
-        folder, _, pattern = trace.rpartition("/")
+        folder, slash, pattern = trace.rpartition("/")  # no folder: beside the state file
         listed = look(root, folder) if "*" in pattern else [pattern]
         for name in sorted(n for n in listed if fnmatch.fnmatchcase(n, pattern)) if isinstance(listed, list) else []:
-            data = look(root, f"{folder}/{name}")
+            data = look(root, f"{folder}{slash}{name}")
             if isinstance(data, list) or data is None and "*" in pattern:
-                raise OSError(f"{folder}/{name} is a folder or went away while it was read")
+                raise OSError(f"{folder}{slash}{name} is a folder or went away while it was read")
             if data is not None and (name != "OPEN-ITEMS.md" or OPEN_ITEMS_HEAD in [x.rstrip() for x in data.lstrip(b"\xef\xbb\xbf").splitlines()]):
-                traces.append((f"{folder}/{name}", data))
+                traces.append((f"{folder}{slash}{name}", data))
     return traces
 
 
@@ -4032,9 +4209,11 @@ def execute(gate: Gate) -> dict[str, Any]:
     if not gate.read_timeouts():
         return finish(gate, "refused")
     gate.check_tests()
+    gate.byproducts += sorted(p for p in (gate.out or gate.root).glob("junit/*.xml") if p.is_file() and not p.is_symlink())
     gate.check_scans()
     gate.check_findings()
     gate.check_docs()
+    gate.check_design()
     gate.recheck_tree("test run and scans")
     bpc = gate.check_bpc_available()
     if gate.missing:
@@ -4101,7 +4280,16 @@ def slsa_level_note(keyid: str | None) -> str:
 def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
     assert gate.out is not None
     files = []
-    for p in [*gate.artifacts, *gate.byproducts, att]:
+    # For the proof dossier (scripts/build-dossier.py): the run's state as it is now, since the conductor rewrites it
+    # after the release, with this release's outcome in place of an earlier attempt's; and the recorded runs.
+    copy = gate.out / STATE_FILE
+    if inside(gate.root, copy):
+        copy.unlink(missing_ok=True)  # of an attempt that made no tag
+        state = {**(gate.state or {}), "release_candidate": {
+            "status": "tagged", "tag": gate.tag, "candidate_tag": gate.tag, "commit": gate.commit, "missing": []}}
+        write_new(gate.root, copy, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+    runs = [p for p in sorted((gate.root / ".conductor" / "runs").glob("*.json")) if inside(gate.root, p)]
+    for p in [*gate.artifacts, *gate.byproducts, att, copy, *runs]:
         if p.is_file() and rel(gate.root, p) not in {f["path"] for f in files}:
             files.append({"path": rel(gate.root, p), "sha256": sha256_file(p), "bytes": p.stat().st_size})
     doc = {"schema": MANIFEST_SCHEMA, "tag": gate.tag, "version": gate.version, "commit": gate.commit,
@@ -4142,6 +4330,12 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
                  f"{'signed' if prov.get('signed') else 'unsigned'}, SLSA Build L1")
     for e in (gate.checks.get("exceptions") or {}).get("applied") or []:
         lines.append(f"exception ({e['kinds']}): {e['finding']}: {e['reason']}")
+    if (gate.checks.get("design") or {}).get("record") is False:
+        lines.append("design: no record")
+    lines += (gate.checks.get("design") or {}).get("to_review") or []
+    for d in (gate.checks.get("design") or {}).get("dropped_by_operator") or []:
+        words = "(words not recorded)" if d["words"] is None else f'"{d["words"]}"'
+        lines.append(f"dropped by the operator: {d['finding']} {words} {d['at'] or '(time not recorded)'}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
     return "\n".join(lines) + "\n"
 

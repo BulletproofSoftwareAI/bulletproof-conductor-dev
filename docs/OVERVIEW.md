@@ -2,15 +2,15 @@
 
 ## What this is
 
-`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.2.17`, i.e. 0.2.17 or a later 0.2.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
+`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.3.0`, i.e. 0.3.0 or a later 0.3.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
 
-The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that are programmatically enforced** — not advisory. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
+The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that a hook checks**, not only instructions. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
 
 ## Why it exists
 
-Agentic development workflows tend to fail in predictable ways: an agent claims a task is done when it is not, a phase gets skipped "to go faster", a requirement quietly falls off the list, or an agent racks up unbounded cost. conductor-dev is built to make those failures structurally impossible for the tiers that demand it:
+Agentic development workflows tend to fail in predictable ways: an agent claims a task is done when it is not, a phase gets skipped "to go faster", a requirement quietly falls off the list, or an agent racks up unbounded cost. conductor-dev is built to catch those failures and, for the tiers that demand it, to report a block:
 
-- **Strict sequencing** — a `PostToolUse` hook checks every Write/Edit of `conductor-state.json` that advances a phase (STANDARD/MAJOR/CRITICAL tiers). The write has already landed, so the hook reports a block (exit 2, reason on stderr) and holds its phase cache, and every later state write re-blocks until the required gates pass. A state file written through Bash is not gated, and clearing `.conductor-cache` skips one transition (reported as `COLD START`).
+- **Strict sequencing** — a `PostToolUse` hook checks every Write/Edit of `conductor-state.json` that advances a phase (STANDARD/MAJOR/CRITICAL tiers). The write has already landed, so the hook reports a block (exit 2, reason on stderr) and holds its phase cache, and every later state write re-blocks until the required gates pass. A state file written through Bash is not gated; clearing `.conductor-cache` skips no gate by itself, but the next writes can then declare a lower tier or an earlier phase. The kernel's `docs/ADMINISTRATOR.md` lists the limits.
 - **Independent verification** — agent self-reporting is not trusted; the kernel's `gemini-validator` runs after every dispatch.
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate.
 - **Audit trail by construction** — NHI (non-human identity) tracking, handoff history, gate decisions and Gemini verdicts are recorded in state and optionally sent to an external SIEM. (Prohibited-behavior detection is not implemented; its audit event is reserved.)
@@ -45,7 +45,7 @@ Five-signal weighted matrix: `scope` 0.25 + `type` 0.20 + `risk` 0.20 + `ambigui
 | Tier | Score | Workflow profile |
 |------|-------|------------------|
 | TRIVIAL | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
-| MINOR | 1.6–2.3 | analyze → builder(plan) → spec-alignment → builder(readback + implement) → ciso(advisory) → critic(advisory) → verify |
+| MINOR | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
 | MAJOR | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
 
