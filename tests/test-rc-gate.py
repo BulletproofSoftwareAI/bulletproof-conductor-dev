@@ -1175,6 +1175,11 @@ def main() -> int:
         (p / ".conductor-cache").mkdir()
         (p / ".conductor-cache" / "round-findings.json.py").write_text("")
         expect_stray("a file there whose name only begins like one of them", p, ".conductor-cache/round-findings.json.py")
+        for name in ("gdpr-2016-679.txt.py", "gdpr-2016-680.txt", "gdpr-2016-679xtxt"):
+            p = make_project(env, "lawlist" + name)
+            (p / ".conductor-cache").mkdir()
+            (p / ".conductor-cache" / name).write_text("")
+            expect_stray(f"a file there named nearly like the list of law entries, {name}", p, f".conductor-cache/{name}")
         p = make_project(env, "linebreak")
         (p / "x\n    echo made up").write_text("")
         rc, res = gate(env, p)

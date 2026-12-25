@@ -261,6 +261,94 @@ else:
               "builder plan: the kernel accepts the template, and not without its Questions heading",
               str([(c.returncode, c.stdout[-200:], c.stderr[-200:]) for c in codes]))
 
+# References to a law: only with a kernel that marks them as proposed by an agent, checked by a command that runs.
+LAWS = {
+    ("conductor.md", "Phase 2: Architecture & Specification"): [
+        "If the app will hold personal data, first run the command under **Law list** below",
+        "on `NO LAW LIST` say that there is none, and nothing is cited",
+        "If a rule in `.conductor/design.json` has `legal_refs`, run the **Law list** command again",
+        "On `NO LAW LIST` have the architect take every `legal_refs` out of the rules before step 9",
+        "No agent writes `legal_refs` or `legal_refs_proposed` into `BRD-tracker.json`",
+    ],
+    ("conductor-architect.md", "3.2.1 Interface Level and Security and Failure Modes"): [
+        "Write references only into `.conductor/design.json`, never into `BRD-tracker.json`: `record-run.py design --red` copies them there and marks them as proposed.",
+        "If your dispatch gives no such list, cite nothing and say so in the spec.",
+    ],
+}
+for (name, heading), sentences in LAWS.items():
+    gone = missing(section(texts[name], heading), sentences)
+    check(not gone, f"{name}: law references go through the design rules and their mark", f"missing: {gone}")
+check("commits `BRD-tracker.json` and runs `/conduct rc` again, because the dossier uses the tracker of the released commit" in conduct
+      and "with a conductor-kernel that does not mark the references (before 0.6.0), nothing is cited" in conduct
+      and "No agent writes either list into `BRD-tracker.json`" in conduct,
+      "conduct.md: who marks a law reference, and what a confirmation takes")
+
+block = re.search(r"^\*\*Law list\.\*\*[^\n]*\n+```bash\n(.*?)^```$", texts["conductor.md"], re.M | re.S)
+LIST = ".conductor-cache/gdpr-2016-679.txt"
+ENTRY = "gdpr-2016-679:Art.17.1  Erasure\n"
+
+
+def law_list(where, script, bpc):
+    """(what the command prints, the list it leaves or None), begun with a list of an earlier run in place."""
+    path = os.path.join(where, LIST)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("an earlier list\n")
+    command = block.group(1).replace('RB="<path>"', f'RB="{script}"') if block else "exit 9"
+    env = {k: v for k, v in os.environ.items() if k not in ("SHELLOPTS", "POSIXLY_CORRECT")}
+    said = subprocess.run(["bash", "-c", command], cwd=where, env={**env, "BPC_BIN": bpc}, capture_output=True, text=True).stdout
+    if not os.path.exists(path):
+        return said, None
+    with open(path, encoding="utf-8") as f:
+        return said, f.read()
+
+
+with tempfile.TemporaryDirectory() as d:
+    def put(name, text):
+        path = os.path.join(d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+        return path
+
+    good = put("bpc", f'#!/bin/sh\n[ "$*" = "laws gdpr-2016-679" ] && echo "{ENTRY.strip()}"\n')
+    put("new kernel/record-run.py", 'item["legal_refs_proposed"] = told\n')
+    put("record-run.py", 'item["legal_refs_proposed"] = told\n')  # the project's own file of that name says nothing
+    put("old/record-run.py", 'item["legal_refs"] = have\n')
+    for folder in ("new kernel", "old", "none"):
+        put(f"{folder}/review-budget.py", "")
+    new, old, none = (os.path.join(d, k, "review-budget.py") for k in ("new kernel", "old", "none"))
+    said, kept = law_list(d, new, good)
+    check(said.startswith("LAW LIST: ") and kept == ENTRY,
+          "law list: a kernel that marks references and a bpc with laws give the list", f"{said!r} {kept!r}")
+    for why, script, bpc in (("a kernel that does not mark references", old, good), ("no record-run.py", none, good), ("no known kernel", "", good),
+                             ("no bpc", new, os.path.join(d, "no-bpc")),
+                             ("a bpc without laws", new, put("bpc-old", "#!/bin/sh\necho usage\nexit 2\n")),
+                             ("a bpc that prints nothing", new, put("bpc-mute", "#!/bin/sh\nexit 0\n"))):
+        said, kept = law_list(d, script, bpc)
+        check(said.startswith("NO LAW LIST: ") and kept is None, f"law list: none with {why}, not even an earlier one", f"{said!r} {kept!r}")
+    if kernel and os.path.isfile(recorder):  # what the command concludes about the real kernel is what that kernel does
+        put("run/conductor-state.json", "{}")
+        put("run/BRD-tracker.json", '{"requirements": [{"id": "R-1"}]}')
+        put("run/tests/t.py", "def test_x():\n    assert False\n")
+        put("run/fail.py", """import sys
+open(sys.argv[1], "w").write('<testsuite><testcase file="tests/t.py" classname="tests.t" name="test_x"><failure message="m"/></testcase></testsuite>')
+sys.exit(1)
+""")
+        put("run/.conductor/design.json", json.dumps({
+            "format": "bulletproof.design.v1", "none": {"security": "none", "privacy": "none"},
+            "rules": [{"id": "P-1", "kind": "acceptance", "rule": "r", "requirements": ["R-1"], "legal_refs": ["law:1"], "file": "tests/t.py", "test": "test_x"}],
+            "run": {"argv": [sys.executable, "fail.py", "{junit}", "{files}"]}}))
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "t"]):
+            subprocess.run(["git", *args], cwd=os.path.join(d, "run"), check=True)
+        ran = subprocess.run([sys.executable, recorder, "design", "--red", "--project", os.path.join(d, "run")], capture_output=True, text=True)
+        with open(os.path.join(d, "run", "BRD-tracker.json"), encoding="utf-8") as f:
+            row = json.load(f)["requirements"][0]
+        said, _ = law_list(d, os.path.join(kernel, "scripts", "review-budget.py"), good)
+        check(row.get("legal_refs") == ["law:1"] and said.startswith("LAW LIST: " if row.get("legal_refs_proposed") == ["law:1"] else "NO LAW LIST: "),
+              "law list: given exactly when the real kernel marks the references it copies", f"{said!r} {row} {(ran.stdout + ran.stderr)[-400:]}")
+
 # Self-checks: weakening one obligation must fail exactly the case that holds it.
 baseline = {msg: ok for msg, ok, _ in run_cases(texts)}
 for name, old, new, case in (

@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **A build with personal data shows its evidence beside the GDPR.** The architect may name the GDPR entries that a design rule's test gives evidence for, the post-architect critic checks each pair, and the dossier of the finished run (`scripts/build-dossier.py`) adds the table of every law the requirements cite. An agent proposes the references, and the dossier says so until a person confirms them. This needs conductor-kernel 0.6.0, which marks the references, and the next release of bulletproof-compliance, which has `bpc laws`: the conductor checks for both, and without either the run cites nothing. The table is evidence, not a legal opinion.
+
 ## 1.9.0 — 2026-12-25
 
 Now requires conductor-kernel 0.5.0 or a later 0.5.x (`^0.5.0`), for the repair round. Upgrade both plugins together.

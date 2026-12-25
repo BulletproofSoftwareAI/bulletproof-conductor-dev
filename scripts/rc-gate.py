@@ -162,11 +162,12 @@ GATE_OUTPUT = re.compile(
     r"|conductor-state\.json|junit/[A-Za-z0-9._-]+\.xml|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms, and what a review round leaves there
-# (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
+# (agents/conductor.md, the kernel's review-budget.py and its audit events), and its list of law entries. bpc does not read this
+# folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
     r"|TOKEN-CAP-PAUSED\.txt"
-    r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
+    r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|gdpr-2016-679\.txt|review-budget\.lock|audit-events\.jsonl"
     r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 

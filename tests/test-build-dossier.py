@@ -174,6 +174,34 @@ before = md.read_text()
 md.write_text(before.replace("| Not proven |", "| Proven |", 1))
 check(md.read_text() != before and sh(TMP, BPC, "dossier", "verify", str(victim), "--anchor", PUB).returncode == 1, "a tampered dossier is refused")
 
+# 1a. A law that a requirement cites gets its table, and only then.
+check("laws" not in model(p, doc), "no requirement cites a law: the dossier has no table of one")
+law = "gdpr-2016-679"
+cites = {"requirements": [{"id": "FR-1", "description": "thing 1", "legal_refs": [f"{law}:Art.17.1", f"{law}:Art.5.1.c"]},
+                          {"id": "FR-2", "description": "thing 2", "legal_refs": [f"{law}:Art.17.1"]},
+                          {"id": "FR-3", "description": "thing 3"}]}
+p = project("cites", tracker=cites)
+rc, doc = build(p, env=SIGN)
+laws = model(p, doc).get("laws", []) if doc.get("dossier") else []
+check([x["id"] for x in laws] == [law] and any(r["entry"] == "Art.17.1" and len(r["requirements"]) == 2
+      for r in laws[0]["entries"]), "a cited law is shown once, with the requirements that cite each entry", doc)
+cites["requirements"][0]["legal_refs"] = [f"{law}:Art.17.99"]
+rc, doc = build(project("cites-nothing", tracker=cites), env=SIGN)
+check(rc == 3 and gap(doc, "bpc", "Art.17.99"), "a reference to no entry stops the dossier and is named", doc)
+cites["requirements"][0]["legal_refs"] = ["--unsigned:x", 7, "no-colon"]
+rc, doc = build(project("cites-junk", tracker=cites), env=SIGN)
+check(rc == 3 and gap(doc, "bpc"), "references that are no references are refused, and never read as an option", doc)
+for n, (what, ref) in enumerate((("a NUL", "a\0b:x"), ("half a surrogate pair", "\ud800:x"), ("a name longer than a command line may be", "x" * 2_000_000 + ":x"))):
+    cites["requirements"][0]["legal_refs"] = [ref]
+    for tagged in (True, False):
+        rc, doc = build(project(f"cites-odd{n}-{tagged}", tracker=cites, tagged=tagged), env=SIGN)
+        check(rc == 3 and gap(doc, "bpc", "FR-1"), f"{what} in the name of a law is refused by name, no crash (tagged: {tagged})", doc)
+cites["requirements"][0]["legal_refs"] = [f"{law}:Art.17.1"]
+p = project("cites-list", tracker=cites["requirements"])
+rc, doc = build(p, env=SIGN)
+check(bool(doc.get("dossier")) and [x["id"] for x in model(p, doc).get("laws", [])] == [law],
+      "a tracker that is a plain list of requirements gets the table, too", doc)
+
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
 p = project("unsigned")
 rc, doc = build(p)

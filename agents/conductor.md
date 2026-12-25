@@ -728,12 +728,23 @@ Before ending ANY conductor session:
 
 ### Phase 2: Architecture & Specification
 
-6. **Architecture Planning** - Launch `conductor-architect` agent with those rules; it writes `.conductor/design.json`; give it the full path of the kernel's `docs/DESIGN-GATE.md`
+6. **Architecture Planning** - Launch `conductor-architect` agent with those rules; it writes `.conductor/design.json`; give it the full path of the kernel's `docs/DESIGN-GATE.md`. If the app will hold personal data, first run the command under **Law list** below and give it the path it prints, too; on `NO LAW LIST` say that there is none, and nothing is cited (`commands/conduct.md`, "References to a law are proposals")
 6a. **Parallel Architecture Tasks** - API Design (`conductor-api-design`) + Database Design (`conductor-database`)
 7. **SPEC COMPLETENESS VERIFICATION (BLOCKING GATE)**
-8. **CRITIC CHECKPOINT: POST-ARCHITECT** - Launch `conductor-kernel:critic`
+8. **CRITIC CHECKPOINT: POST-ARCHITECT** - Launch `conductor-kernel:critic`. If a rule in `.conductor/design.json` has `legal_refs`, run the **Law list** command again. On `NO LAW LIST` have the architect take every `legal_refs` out of the rules before step 9, because this kernel would copy them without the mark that an agent proposed them, or nothing can check them. Otherwise run `bpc laws --check --path <project>` and have the architect correct what it refuses, then ask the critic in the same dispatch to check each rule and entry as a pair against `.conductor-cache/gdpr-2016-679.txt`, the "Evidence cannot show" part included. Every pair it does not confirm is taken out before step 9
 9. **Test Planning** - Launch `conductor-qa`: one test per rule, then `record-run.py design --red` (§2.9; it lies beside `review-budget.py`: give QA and builders its full path)
 10. **CRITIC CHECKPOINT: POST-QA** - Launch `conductor-kernel:critic`. Then name every finding closed in Phases 1 and 2 in a rule and record `design --red` again (REVIEW BUDGET, "Closed findings and the design gate"). Name every open must-fix in a rule, too, before you record it ("Repair round and must-fix")
+
+**Law list.** An agent may cite a law only when the installed kernel marks what an agent proposed (`legal_refs_proposed`, from conductor-kernel 0.6.0) and `bpc` has the list. No agent writes `legal_refs` or `legal_refs_proposed` into `BRD-tracker.json`: they go into the rules of `.conductor/design.json`, and `record-run.py design --red` copies and marks them. This command, run in the project folder, decides:
+
+```bash
+RB="<path>"  # as the first command under REVIEW BUDGET printed it
+L=.conductor-cache/gdpr-2016-679.txt; mkdir -p .conductor-cache; rm -f "$L"
+if [ ! -f "$RB" ]; then echo "NO LAW LIST: no known conductor-kernel"; echo "no script at $RB: run the first command again" >&2; exit 2
+elif ! grep -q '"legal_refs_proposed"' "$(dirname "$RB")/record-run.py" 2>/dev/null; then echo "NO LAW LIST: this conductor-kernel does not mark proposed references"
+elif "${BPC_BIN:-bpc}" laws gdpr-2016-679 > "$L" 2>/dev/null && [ -s "$L" ]; then echo "LAW LIST: $PWD/$L"
+else rm -f "$L"; echo "NO LAW LIST: no bpc with \`laws\`"; fi
+```
 
 ### Phase 2.5: Visual Design (for UI-heavy projects)
 

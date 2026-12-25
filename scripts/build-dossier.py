@@ -53,6 +53,7 @@ from typing import Any
 OUT_ROOT = ".conductor-dossier"
 RUNS = ".conductor/runs"
 EVIDENCE_DIR = re.compile(r"\.conductor/rc/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+LAW = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_BYTES = 64 * 1024 * 1024
 # What a JUnit file keeps in the dossier, by element: its attributes. A property is kept only when it names a commit.
@@ -692,10 +693,20 @@ def find_bpc(run: Run) -> str | None:
     return bpc
 
 
+def cited_laws(project: Path) -> list[str]:
+    """The laws the requirements cite in legal_refs, for the command line of bpc. A name that no law can have is left out
+    here only: bpc reads the same tracker and refuses a reference to no entry by name."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    refs = [ref for q in as_list(data.get("requirements") if isinstance(data, dict) else data) for ref in as_list(as_dict(q).get("legal_refs"))]
+    laws = {ref.partition(":")[0] for ref in refs if isinstance(ref, str) and ":" in ref}
+    return sorted(law for law in laws if LAW.fullmatch(law))[:100]  # far more than there are, and short enough for any command line
+
+
 def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: Path) -> bool:
     rc, text = call(bpc, "dossier", "build", "--path", str(project), "--out", str(out), "--commit", run.commit,
                     *(["--fingerprint", run.fingerprint] if run.fingerprint else []),
-                    *(["--key", keys[0]] if keys else ["--unsigned"]), *run.args)
+                    *(["--key", keys[0]] if keys else ["--unsigned"]),
+                    *(f"--framework={law}" for law in cited_laws(project)), *run.args)
     if rc != 0:
         run.gap("bpc", f"bpc dossier build refused: {' '.join(text.split())[:600]}")
     return rc == 0
