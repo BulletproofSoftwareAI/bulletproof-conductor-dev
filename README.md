@@ -18,7 +18,7 @@ Key design properties:
 - **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent Gemini validator (`conductor-kernel:gemini-validator`) after every agent dispatch. This is an orchestrator instruction, not a hook
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate
 - **Audit trail by construction** — NHI tracking, handoff history, gate decisions and Gemini verdicts are recorded in `conductor-state.json` and optionally sent to an external SIEM. No code detects prohibited behaviour yet: the `prohibited_behavior` audit event is reserved and never emitted
-- **Cost tracking** — token use and estimated cost are recorded per dispatch in `conductor-state.json`; the budget ceiling is an orchestrator instruction in `commands/conduct.md`, not a hook-enforced limit
+- **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap at which conductor-kernel's hook makes the run save its state and pause. The cap is on by default (a STANDARD run 120M tokens); `--token-cap 60M` at the end of the command sets another one, `--token-cap none` turns it off, and `/conduct resume --token-cap <n>` goes on with a paused run. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`
 - **Intent engineering** — objectives, trade-offs, delegation boundaries, hard limits, and prohibited behaviors live in the `intent` block as instructions to the orchestrator. There is no kill switch and no hook reads `intent.prohibited_behaviors[]`; an agent whose NHI status becomes `killed` is only reported, as a `kill_switch` audit event
 
 ## Installation
@@ -539,7 +539,7 @@ Covers:
 - Verification gates — the 15 gates of `schemas/gate-contract.json` (11 under `verification_status`, plus `spec_alignment`, `builder_readback`, `hardening` and `adversarialReview`), with pass/fail/pending/advisory/skipped states
 - Audit sink — external SIEM destination + emit count
 - Secrets policy — vault enforcement, allowed credential sources, violation count
-- Cost tracking — budget cap, total tokens in/out, estimated cost, exceeded flag
+- Cost tracking — kept so that older state files stay valid; the conductor writes no token or money figures here since 1.8.0 (`token-budget.py report` counts them)
 - Intent block — objectives, trade-offs, delegation_boundaries, hard_limits, prohibited_behaviors
 - Recovery state (PRD 12) — last_recovery, MTTR per category, health snapshot, recovery_history
 - Event routing (PRD 13) — events emitted/routed/failed, DLQ count, throughput by category

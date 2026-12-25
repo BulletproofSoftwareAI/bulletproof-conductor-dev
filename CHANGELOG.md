@@ -13,6 +13,7 @@ Now requires conductor-kernel 0.4.0 or a later 0.4.x (`^0.4.0`), for the token c
 - **Tokens: an estimate before the run, one question on STANDARD and MAJOR, a count per phase in the final report, and a cap at which the run pauses** (`--token-cap 60M`, conductor-kernel `docs/TOKEN-BUDGET.md`). The conductor no longer guesses tokens or money.
 - **Upgrading:** `cost_tracking.budget_limit_usd` no longer stops a run, because it compared guessed money. The field is still read into the audit event; set `--token-cap` or `CONDUCTOR_TOKEN_CAP` instead.
 - `scripts/rc-gate.py` refuses a run that is paused at its token cap (`token_cap`).
+- The audit event `workflow.tier_classified` (add it to `events_to_emit` to get it).
 
 ### Fixed
 
@@ -141,7 +142,6 @@ Requires conductor-kernel 0.2.17 or a later 0.2.x (`^0.2.17`): it adds `scripts/
 
 - All 19 agents set `autoCompactWindow: 150000`; a builder gets one spec and, when another builder follows, leaves a handoff file (MC-2). Models are unchanged. **Start the conductor with `claude --autocompact 150k`** (`docs/UNATTENDED.md`); `/conductor-dev:conduct` says so at the start, because a plugin cannot set it.
 - `commands/conduct.md`: the canonical block is synced with the kernel (§2.10, §5).
-- The audit event `workflow.tier_classified` (add it to `events_to_emit` to get it).
 - `agents/conductor.md`: a low context level no longer ends the run. The conductor saves its state and goes on through the compaction, as the kernel's context-management skill says.
 - `agents/conductor-builder.md`, `agents/conductor.md`: a spec that an interrupted builder left at `implementing` can be taken again, and the conductor sets a `blocked` spec back to `spec_created` when the cause is gone. Before, no builder could take either, so the run could not end.
 - **Version 1.4.2 -> 1.5.0** in `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `docs/conductor-dev.cyclonedx.json`, README, CLAUDE.md and `docs/INSTALL.md`.
