@@ -6,14 +6,18 @@ Runs the real `bpc` (BPC_BIN, else PATH) and the real kernel recorder (CONDUCTOR
 skips; with DOSSIER_REQUIRE_TOOLS=1 a skip is a failure. Keys are throwaway, made in the test's own folder.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -281,6 +285,84 @@ for name, review, says in (("closed-relisted", 3, "an ordinary re-review lists i
     got = [m for m in doc.get("must_fixes", []) if m["id"] == MUST["id"]]
     check(rc == 0 and got == [{**MUST, "status": "closed", "closed_by": f"closing review {entry['closing']}", "commit": entry["commit"]}],
           f"the review that closed a must-fix, when {says}", doc)
+# The kernel knows a finding by its id and its severity: another one with the same id is not the must-fix, open or closed.
+for name, says in (("closed-as-medium", "the closing review reports the rest as MEDIUM"), ("closed-as-low", "the closing review reports the rest as LOW"),
+                   ("closed-id-reused", "a later design finding has its id")):
+    entry = budget(f"0.5.0-{name}")["gates"]["2:post_ciso"]["history"][3]
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(f"0.5.0-{name}")), env=SIGN)
+    check(rc == 0 and not gap(doc, "must_fix")
+          and doc.get("must_fixes") == [{**MUST, "status": "closed", "closed_by": "closing review 1", "commit": entry["commit"]}],
+          f"a closed must-fix stays closed when {says}", doc)
+
+
+def loaded(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def compare(seeds):
+    """Random reviews at two gates through the kernel's own script, with a clock that moves on: after each one, the
+    must-fixes of the dossier against the items the kernel holds. Returns (states with one, closed ones, differences)."""
+    kernel, dossier = loaded("review_budget", Path(KERNEL) / "scripts/review-budget.py"), loaded("build_dossier", SCRIPT)
+    clock = iter(range(10**9))
+    kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock)))
+    kernel._head_commit = lambda _state: f"{next(clock):040x}"
+    kernel.run_emitter = lambda *_a, **_k: None
+    path, given = TMP / "sequence.json", TMP / "sequence-findings.json"
+    states, closed, wrong = 0, 0, []
+    for seed in seeds:
+        rnd = random.Random(seed)
+        put(path, {"project_name": "x", "tier": "STANDARD", "workflow_id": "w", "run_mode": {"mode": "unattended", "source": "--unattended"},
+                   "current_phase": {"number": 2, "name": "Architecture"}})
+        blocked, closer = set(), {}
+        for step in range(20):
+            if step == 7:
+                put(path, {**json.loads(path.read_text()), "current_phase": {"number": 4, "name": "Final"}})
+            gate = rnd.choice(("post_ciso", "post_architect"))
+            put(given, {"findings": [{"id": rnd.choice(("S-1", "S-2")), "severity": rnd.choice(("HIGH", "HIGH", "HIGH", "MEDIUM", "LOW")),
+                                      "category": rnd.choice(("security", "design")), "security": rnd.random() < 0.2}
+                                     for _ in range(rnd.choice((0, 1, 1, 2, 3)) if step > 6 else 2)],
+                        "resolved": [i for i in ("S-1", "S-2") if rnd.random() < (0.5 if step > 6 else 0.1)]})
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    kernel.main(["round", "--state", str(path), "--phase", "2", "--gate", gate, "--reviewer",
+                                 "conductor-kernel:" + rnd.choice(("ciso", "critic")), "--findings", str(given),
+                                 *(["--closing"] if step > 6 and rnd.random() < 0.6 else [])])
+                except SystemExit:
+                    pass
+            state = json.loads(path.read_text())
+            now = state.get("review_budget") or {}
+            if now.get("stopped"):
+                break
+            want = {}
+            for n, i in enumerate(now.get("open_items", [])):
+                key = (f"{i['phase']}:{i['gate']}:{i['id']}", i["severity"])
+                if i["status"] == "blocks_run":
+                    blocked.add(n)
+                    want[key] = ("open", None, None)
+                elif n in blocked:
+                    if n not in closer:
+                        last = now["gates"][f"{i['phase']}:{i['gate']}"]["history"][-1]
+                        closer[n] = ("closed", f"closing review {last['closing']}" if "closing" in last else f"review round {last['round']}",
+                                     last.get("commit"))
+                    want[key] = closer[n]
+            got = [((m["id"], m["severity"]), (m["status"], m["closed_by"], m["commit"])) for m in dossier.must_fixes(state)]
+            states, closed = states + bool(want), closed + sum(v[0] == "closed" for v in want.values())
+            if len(got) != len(want) or dict(got) != want:
+                wrong.append((seed, step, got, want))
+    return states, closed, wrong
+
+
+if "--closing" in (Path(KERNEL) / "scripts/review-budget.py").read_text():
+    states, closed, wrong = compare(range(int(os.environ.get("DOSSIER_SEQUENCES", "40"))))
+    check(states > 100 and closed > 50 and not wrong, "over random reviews the dossier's must-fixes are the kernel's, each with the review that closed it",
+          f"{states} states, {closed} closed, {len(wrong)} differ: {wrong[:1]}")
+else:
+    print("SKIP: random reviews: this kernel has no closing review (0.5.0 has)")
+    if os.environ.get("DOSSIER_REQUIRE_TOOLS") == "1":
+        check(False, "random reviews against the kernel (DOSSIER_REQUIRE_TOOLS=1)")
 # A finding id is a reviewer's text: quoted, it cannot pass for the words of the dossier.
 p = project("must-imitating", tagged=False, junit=FULL, budget=budget("0.5.0-imitating-id"))
 text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
