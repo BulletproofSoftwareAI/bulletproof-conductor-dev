@@ -1,0 +1,140 @@
+{
+  "project_name": "fixture",
+  "tier": "STANDARD",
+  "workflow_id": "made-up",
+  "run_mode": {
+    "mode": "unattended",
+    "source": "--unattended"
+  },
+  "current_phase": {
+    "number": 2,
+    "name": "Architecture"
+  },
+  "review_budget": {
+    "gates": {
+      "2:post_architect": {
+        "phase": "2",
+        "gate": "post_architect",
+        "rounds_used": 2,
+        "status": "carried_forward",
+        "history": [
+          {
+            "round": 1,
+            "at": "2026-12-25T13:03:58Z",
+            "reviewer": "conductor-kernel:critic",
+            "blocking": 1,
+            "ids": [
+              "D-1"
+            ]
+          },
+          {
+            "round": 2,
+            "at": "2026-12-25T13:03:59Z",
+            "reviewer": "conductor-kernel:critic",
+            "blocking": 1,
+            "ids": [
+              "D-1"
+            ]
+          }
+        ],
+        "max_rounds": 2,
+        "findings": [
+          {
+            "id": "D-1",
+            "id_digest": "76fbdb37586f6865fc2e177ebf1594d01f16dee7d986c727c0e6f04163c15cad",
+            "severity": "HIGH",
+            "category": "design",
+            "title": "No paging",
+            "source": "",
+            "security": false,
+            "stop_level": false,
+            "round": 1,
+            "resolved": false
+          }
+        ]
+      }
+    },
+    "open_items": [
+      {
+        "id": "D-1",
+        "id_digest": "76fbdb37586f6865fc2e177ebf1594d01f16dee7d986c727c0e6f04163c15cad",
+        "severity": "HIGH",
+        "category": "design",
+        "title": "No paging",
+        "source": "",
+        "security": false,
+        "phase": "2",
+        "gate": "post_architect",
+        "round": 2,
+        "reviewer": "conductor-kernel:critic",
+        "recorded_at": "2026-12-25T13:03:59Z",
+        "status": "open"
+      }
+    ],
+    "cap_hits": [
+      {
+        "at": "2026-12-25T13:03:59Z",
+        "kind": "review_rounds",
+        "phase": "2",
+        "gate": "post_architect",
+        "reviewer": "conductor-kernel:critic",
+        "limit": 2,
+        "used": 2,
+        "action": "carry_forward",
+        "finding_ids": [
+          "D-1"
+        ],
+        "reason": "review cap of 2 rounds reached at gate 2:post_architect; 1 blocking finding(s) carried forward as open items for the final report"
+      }
+    ],
+    "escalations": [
+      {
+        "id": "ESC-1",
+        "at": "2026-12-25T13:03:59Z",
+        "phase": "2",
+        "gate": "post_architect",
+        "reviewer": "conductor-kernel:critic",
+        "trigger": "cap_reached",
+        "decision": "CARRY_FORWARD",
+        "rounds_used": 2,
+        "max_rounds": 2,
+        "finding_ids": [
+          "D-1"
+        ],
+        "question": "Review gate 2:post_architect is at its cap of 2 rounds with 1 blocking finding(s) left (D-1). Accept them as open items and continue, authorize exactly one more review round, or stop the run?",
+        "options": [
+          "accept_open_items",
+          "authorize_extra_round",
+          "stop_run"
+        ],
+        "status": "pending"
+      }
+    ],
+    "authorizations": [],
+    "backlog": [],
+    "stopped": null,
+    "config": {
+      "max_review_rounds": 2,
+      "max_review_rounds_by_phase": {
+        "3": 3,
+        "3.5": 3,
+        "4": 3
+      },
+      "validation_budget_seconds": 300,
+      "stop_severities": [
+        "CRITICAL"
+      ],
+      "security_stop_severities": [
+        "CRITICAL",
+        "HIGH"
+      ],
+      "max_authorized_extra_rounds": 1,
+      "backlog_severities": [
+        "MEDIUM",
+        "LOW",
+        "INFO"
+      ]
+    }
+  },
+  "last_updated": "2026-12-25T13:03:59Z"
+}

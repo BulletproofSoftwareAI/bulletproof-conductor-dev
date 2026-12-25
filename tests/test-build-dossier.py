@@ -72,7 +72,7 @@ def seal(p):
     git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
 
 
-def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None):
+def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None):
     """A finished run: a committed project, what before_gate(p) records (checks and rules run before the gate),
     and the release gate's evidence as rc-gate.py leaves it."""
     p = TMP / name
@@ -89,6 +89,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
         before_gate(p)
     state = {"project_name": name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD",
              "governance": {"audit_session_id": "build-1"}}
+    if budget:
+        state["review_budget"] = budget
     if gate:
         out = p / RC
         for tool in ("semgrep", "gitleaks", "trivy"):
@@ -246,6 +248,37 @@ git(p, "commit", "-q", "--allow-empty", "-m", "later")
 git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", message)  # the manifest line is still right, the commit is not
 rc, doc = build(p, env=SIGN)
 check(rc == 3 and gap(doc, "release_evidence", "is not on the commit the release gate tagged"), "a moved tag with its own message stops it", doc)
+
+# 4b. The must-fixes of the reviews, open or closed, by which review and on which commit. States of the real kernel script.
+def budget(name):
+    return json.loads((ROOT / "tests/fixtures/review-budget" / f"kernel-{name}.json").read_text())["review_budget"]
+
+
+MUST = {"id": "2:post_ciso:S-1", "severity": "HIGH"}
+closed_on = budget("0.5.0-closed")["gates"]["2:post_ciso"]["history"][-1]["commit"]
+for name, want in (("0.5.0-closed", {**MUST, "status": "closed", "closed_by": "closing review 1", "commit": closed_on}),
+                   ("0.5.0-third-review", {**MUST, "status": "closed", "closed_by": "review round 3", "commit": None})):
+    p = project(f"must-{name}", junit=FULL, budget=budget(name))
+    rc, doc = build(p, env=SIGN)
+    check(doc.get("must_fixes") == [want] and not gap(doc, "must_fix"), f"a closed must-fix is listed with its review ({name})", doc)
+    kept = [json.loads(f.read_text()).get("must_fixes") for f in (p / doc["dossier"]).rglob("*must-fixes.json")]
+    check(rc == 0 and kept == [[want]],
+          f"and it stands in the signed dossier ({name})", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(TMP / "must-0.5.0-closed"), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(f"  - 2:post_ciso:S-1 (HIGH): closed by closing review 1, commit {closed_on[:12]}" in text, "a closed must-fix in the text", text)
+p = project("must-open", tagged=False, junit=FULL, budget=budget("0.5.0-must-fix"))
+rc, doc = build(p, env=SIGN)
+check(rc == 3 and doc.get("must_fixes") == [{**MUST, "status": "open", "closed_by": None, "commit": None}]
+      and gap(doc, "must_fix", "2:post_ciso:S-1", "round --closing"), "an open must-fix is listed and is a gap", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check("  - 2:post_ciso:S-1 (HIGH): open" in text, "an open must-fix in the text", text)
+said = budget("0.5.0-closed")
+said["gates"]["2:post_ciso"]["history"][-1]["resolved"] = []
+rc, doc = build(project("must-claimed", junit=FULL, budget=said), env=SIGN)
+check([m["status"] for m in doc.get("must_fixes", [])] == ["open"] and gap(doc, "must_fix"), "called resolved, and no review says so: open", doc)
+for name in ("0.4.0-stopped", "0.4.0-resolved", "0.4.0-carried"):
+    rc, doc = build(project(f"must-{name}", junit=FULL, budget=budget(name)), env=SIGN)
+    check(rc == 0 and doc.get("must_fixes") == [], f"a state of kernel 0.4.0 has no must-fix ({name})", doc)
 
 # 5. Recorded checks count only for the released code; their log stays out.
 PRINTS = {"lint": {"argv": [sys.executable, "-c", f"print('{LOG_TEXT}')"]}, "type": {"argv": ["true"]}}

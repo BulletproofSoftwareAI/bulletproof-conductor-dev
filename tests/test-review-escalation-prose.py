@@ -86,7 +86,15 @@ for sentence, what in (
         ("A finding backlogged after the Phase-4 exit is batched the same way before the last phase exit",
          "late backlog findings are batched before the last exit"),
         ("first fix that gate's backlog items: one re-dispatch for them, then the re-review recorded as the gate's next round",
-         "a verdict withheld for backlogged findings gets that gate's batch first")):
+         "a verdict withheld for backlogged findings gets that gate's batch first"),
+        ("**Repair round and must-fix** (unattended runs, kernel 0.5.0).", "the repair round has its own paragraph"),
+        ("write the gate's `verification_status` as `advisory_pass_with_findings` and go on", "the run goes on with a must-fix"),
+        ("only for a must-fix, and never for `spec_alignment`", "a must-fix never stands in for spec_alignment"),
+        ("Name every must-fix, as `<phase>:<gate>:<finding id>`, in the `findings` of a design rule whose test fails before the code",
+         "a must-fix gets a failing test before Phase 3"),
+        ("add `--closing` and give the gate's original `--phase` and `--gate`", "the closing review names the gate's own phase"),
+        ("At most 2 closing reviews per gate and 6 per run", "the closing reviews are bounded"),
+        ("the run ends with the release refused", "a must-fix that stays open ends the run as refused")):
     check(sentence in text, f"prose: {what}")
 check("printf '%s\\n' '<FINDINGS_JSON>'" not in text and "'<FINDINGS_JSON>'" not in text,
       "prose: no reviewer text is pasted into a shell command")
@@ -136,6 +144,30 @@ else:
         check(len(later) == 4 and all(e.returncode == 2 and "run the first command again" in e.stderr for e in ends),
               "commands: a path that was not filled in stops, and does not read as a missing kernel",
               str([(e.returncode, e.stdout, e.stderr) for e in ends]))
+
+        # A must-fix, with the round command as written: the run goes on, then --closing with the gate's own phase closes it.
+        main_state, env["CONDUCTOR_UNATTENDED"] = open(state).read(), "1"
+        os.makedirs(os.path.join(d, ".conductor-cache"), exist_ok=True)
+        ff = os.path.join(d, ".conductor-cache", "round-findings.json")
+        with open(state, "w") as f:
+            json.dump({"project_name": "fixture", "tier": "STANDARD", "current_phase": {"number": 2, "name": "x"}}, f)
+        must_fill = {"<current_phase.number>": "2", "<qualified reviewer agent>": "conductor-kernel:ciso",
+                     "<gate id: post_architect, post_ciso, post_implementation, ...>": "post_ciso"}
+        found = [{"id": "S-1", "severity": "HIGH", "category": "security", "title": "x"}]
+        codes = [run(round_cmd, **must_fill).returncode for _ in range(3)]
+        with open(state) as f:
+            built = json.load(f)
+        built["current_phase"]["number"] = 4
+        with open(state, "w") as f:
+            json.dump(built, f)
+        found = {"findings": [], "resolved": ["S-1"]}
+        r = run(round_cmd, **must_fill, **{" round --state": " round --closing --state"})
+        check(codes == [10, 10, 11] and r.returncode == 0 and "REVIEW-BUDGET: PASS" in r.stdout,
+              "commands: a must-fix goes on past Phase 2, and the round command with --closing closes it",
+              str(codes) + r.stdout + r.stderr)
+        del env["CONDUCTOR_UNATTENDED"]
+        with open(state, "w") as f:
+            f.write(main_state)
 
         # The findings file as the Write tool leaves it, with reviewer text a shell would run.
         cache = os.path.join(d, ".conductor-cache")
@@ -200,6 +232,22 @@ else:
               r.stdout + r.stderr)
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+# 3. The steps of the phases, and the text for the gate ---------------------------------------------
+phase4 = raw.split("### Phase 4: Final BRD Verification", 1)[-1].split("### Phase 5", 1)[0]
+closing, design = phase4.find("**CLOSING REVIEW**"), phase4.find("5b. **DESIGN ON THIS COMMIT**")
+check(0 < closing < design, "prose: Phase 4 has the closing review before step 5b", f"{closing} {design}")
+with open(os.path.join(ROOT, "commands", "conduct.md"), encoding="utf-8") as f:
+    conduct = f.read()
+row = next((x for x in conduct.splitlines() if x.startswith("| `review_budget` |")), "")
+check("--closing" in row and "blocks_run" in row, "prose: the release gate's review_budget row names the closing review", row)
+with open(os.path.join(ROOT, "data", "unattended-ask-points.json"), encoding="utf-8") as f:
+    points = {q["id"]: q for q in json.load(f)["points"]}
+check("repair round" in points["conduct-review-budget-escalation"]["behaviour"] and "repair round" in points["review-cap-escalation"]["behaviour"],
+      "prose: both ask points of the review cap name the repair round")
+if KERNEL and os.path.isfile(os.path.join(KERNEL, "lib", "dispatcher-core.md")):
+    with open(os.path.join(KERNEL, "lib", "dispatcher-core.md"), encoding="utf-8") as f:
+        check(f.read().strip() in conduct, "prose: commands/conduct.md holds this kernel's dispatcher core")
 
 print(f"\nreview-escalation-prose: {PASS} passed, {FAIL} failed, {SKIP} skipped")
 sys.exit(1 if FAIL else 0)
