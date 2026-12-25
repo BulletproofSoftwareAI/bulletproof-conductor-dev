@@ -286,7 +286,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
-- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). A
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
+  missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
   ([docs/UNATTENDED.md](docs/UNATTENDED.md#a-security-finding-that-stays-open));
 - one state file that names the run (`conductor-state.json` or `workflow-state.json`; with two, move the

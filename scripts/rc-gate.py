@@ -2506,6 +2506,10 @@ class Gate:
             self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
                                    "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)
+        if lost_reviews := lost_rounds(self.state, self.root):
+            problems.append(f"review_budget in {self.state_file} holds no review round, but {lost_reviews}, so nothing shows which findings are open: "
+                            "put review_budget back from an earlier copy of the state file (git history, for example) and never write one by "
+                            "hand; without such a copy, start a new run")
         budget = (self.state or {}).get("review_budget")
         refused = [i["key"] for i in items if i.get("blocks")]  # these do refuse, so the note below leaves them out
         late = [json.dumps(str(fid)[:80]) for name, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")
@@ -3959,6 +3963,33 @@ def read_state(root: Path, commit: str) -> RunState:
         f"{keep}. This lists the commits:{git_line(root, f'log --full-history -- {STATE_FILE}')}If the run was dropped on purpose, or this project never had one "
         f"and only a commit has a file of that name, commit {CONFIG_FILE} with the "
         f"exception {key} and the reason; a clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
+
+
+def lost_rounds(state: dict[str, Any] | None, root: Path) -> str | None:
+    """What shows that the run had review rounds although its review_budget holds no gate; None when nothing does. The same
+    rule as conductor-kernel scripts/review-budget.py: a run before its first review has no block either, so the phase history
+    (Phase 2 completed, in the domain dev and a tier with reviews) or a recorded design test of this run has to show it."""
+    rb = (state or {}).get("review_budget")
+    if not state or (rb is not None and not isinstance(rb, dict)) or (isinstance(rb, dict) and rb.get("gates")):
+        return None  # a block of another type is refused by review_budget_items
+    try:
+        record = json.loads((root / ".conductor" / "runs" / "design-red.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = {}
+    except (OSError, ValueError, RecursionError):
+        return ".conductor/runs/design-red.json, which can show one, cannot be read"
+    rules = record.get("rules") if isinstance(record, dict) else None
+    ids = [state[k] for k in ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+           if isinstance(state.get(k), str) and state[k]] or [""]
+    for r in rules.values() if isinstance(rules, dict) else []:
+        if isinstance(r, dict) and r.get("workflow") in ids and isinstance(r.get("findings"), list) and r["findings"]:
+            return f"a recorded design test names the review finding {printable(str(r['findings'][0]))[:80]}"
+    domain, history = state.get("domain"), state.get("phase_history")
+    if state.get("tier") in ("STANDARD", "MAJOR", "CRITICAL") and (domain is None or str(domain).strip().lower() in ("", "dev")):
+        for h in history if isinstance(history, list) else []:
+            if isinstance(h, dict) and h.get("completed_at") and re.fullmatch(r"2(\.[0-9]+)?", str(h.get("phase"))):
+                return "the phase history says that Phase 2, which ends with reviews, was completed"
+    return None
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:

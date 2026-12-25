@@ -1819,6 +1819,22 @@ def main() -> int:
             git(env, p, "commit", "-qam", "state")
             expect_refused(env, label, p, item, needle)
         # Which run this is: conductor-state.json, else workflow-state.json, as the kernel reads it.
+        # A run whose review rounds were taken out of the state file reads like one without findings.
+        done = {"phase_history": [{"phase": 2, "completed_at": "2026-12-11T01:00:00Z"}]}
+        for name, state in (("noblock", done), ("emptyblock", {**done, "review_budget": {}}), ("nogates", {**done, "review_budget": {"gates": {}}}),
+                            ("devdomain", {**done, "domain": "dev", "tier": "MAJOR"}), ("halfphase", {"phase_history": [{"phase": "2.5", "completed_at": "x"}]})):
+            expect_refused(env, f"Phase 2 is over and review_budget has no round ({name})", make_project(env, "lost" + name, state=state),
+                           "review_budget", "put review_budget back")
+        for name, state in (("minor", {**done, "tier": "MINOR"}), ("notyet", {"phase_history": [{"phase": 2}]}), ("otherdomain", {**done, "domain": "soc"}),
+                            ("rounds", {**done, "review_budget": {"gates": {"2:post_architect": {"rounds": 1, "findings": []}}}})):
+            rc, res = gate(env, make_project(env, "kept" + name, state=state))
+            rec(f"no review round is missing here ({name})", rc == 0, f"rc={rc} {res.get('missing')}")
+        for name, text, needle in (("named", json.dumps({"rules": {"R1": {"workflow": "2026-12-11T00:00:00Z", "findings": ["F-1"]}}}), "review finding F-1"),
+                                   ("damaged", "{", "cannot be read")):
+            p = make_project(env, "lostrecord" + name, extra={".conductor/runs/design-red.json": text})
+            rc, res = gate(env, p)
+            detail = {m["item"]: m["detail"] for m in res.get("missing") or []}
+            rec(f"a recorded design test shows that a review took place ({name})", rc == 1 and needle in detail.get("review_budget", ""), f"rc={rc} {detail}")
         blocked = {"review_budget": {"open_items": [{"id": "Y", "severity": "HIGH", "status": "blocks_run"}]}}
 
         def stateless(name: str, **kw) -> Path:
