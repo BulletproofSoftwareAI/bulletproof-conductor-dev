@@ -258,7 +258,7 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 `scripts/rc-gate.py` in the built project. The script creates a local annotated tag
 `vX.Y.Z-rc.N` (never pushed) only when all of these are present:
 
-- the tests pass with coverage recorded;
+- the tests pass with coverage recorded (or a note why a Python run's could not be measured);
 - a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
   `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit

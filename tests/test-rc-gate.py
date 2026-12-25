@@ -315,6 +315,84 @@ def test_side_in_this_process():
 """
 
 
+# A test that runs a pytest of its own, which clears PYTEST_CURRENT_TEST, and then measures something.
+NESTED_COV = """import coverage
+import pytest
+
+
+def test_nested(tmp_path):
+    (tmp_path / "test_inner.py").write_text("def test_inner():\\n    pass\\n")
+    pytest.main(["-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path), str(tmp_path / "test_inner.py")])
+    side = coverage.Coverage()
+    side.start()
+    side.stop()
+    side.save()
+"""
+# The project's measurement starts with the first test, so it lacks the collection and the gate lacks the tests.
+LATE_COV = """import coverage
+import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def own():
+    own = coverage.Coverage(source=["app"])
+    own.start()
+    yield
+    own.stop()
+    own.save()
+"""
+# What pytest-xdist or pytest-forked do: the tests run in another process, and this one only reports them.
+ELSEWHERE = """import os
+
+import pytest
+from _pytest.runner import runtestprotocol
+
+
+def pytest_runtest_protocol(item):
+    pid = os.fork()
+    if not pid:
+        os._exit(any(r.failed for r in runtestprotocol(item, log=False)))
+    outcome = "failed" if os.waitpid(pid, 0)[1] else "passed"
+    item.ihook.pytest_runtest_logreport(report=pytest.TestReport(item.nodeid, item.location, {}, outcome, None, "call"))
+    return True
+"""
+# pytest-cov registers itself as `_cov`, and a test marked no_cover pauses its measurement.
+PAUSED_COV = """import coverage
+import pytest
+
+own = coverage.Coverage(source=["app"])
+
+
+class Plugin:
+    pass
+
+
+def pytest_configure(config):
+    plugin = Plugin()
+    plugin.cov_controller = Plugin()
+    plugin.cov_controller.cov = own
+    config.pluginmanager.register(plugin, "_cov")
+    own.start()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    if item.name == "test_paused":
+        own.stop()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item):
+    if item.name == "test_paused":
+        own.start()
+
+
+def pytest_sessionfinish(session):
+    own.stop()
+    own.save()
+"""
+
+
 def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
                  tests: bool = True, readme: str | None = README, api_doc: bool = True,
                  state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
@@ -619,6 +697,41 @@ def main() -> int:
         rec("coverage data of a program that a test starts does not replace the gate's figure",
             rc == 0 and suite.get("coverage_measured_by") == "the gate" and 75.0 < suite.get("coverage_percent", 0) < 100.0,
             f"rc={rc} missing={res.get('missing')} suite={suite}")
+        # Who measured, and that a figure is the whole of one measurement: (project files, percent, by).
+        parallel, own_file = "[run]\nparallel = true\n", OWN_COV.replace('["app"]', '["app"], data_file="own.cov"')
+        gates, theirs = "the gate", "the project's own coverage settings"
+        for name, extra, percent, by in (
+                ("parallel", {".coveragerc": parallel}, None, gates),
+                ("patch", {".coveragerc": "[run]\npatch = subprocess\n"}, None, gates),
+                ("parallelside", {".coveragerc": parallel, "tests/test_side.py": SIDE_COV}, None, gates),
+                ("nestedcov", {"tests/test_nested.py": NESTED_COV}, None, gates),
+                ("parallelown", {".coveragerc": parallel, "conftest.py": OWN_COV, "app.py": OWN_APP}, 66.67, theirs),
+                ("ownfile", {"conftest.py": own_file, "app.py": OWN_APP, ".gitignore": "own.cov\n"}, 66.67, theirs),
+                ("pausedcov", {"conftest.py": PAUSED_COV, "app.py": OWN_APP,
+                               "tests/test_paused.py": "def test_paused():\n    pass\n"}, 66.67, theirs)):
+            p = make_project(env, "cov" + name, extra=extra)
+            rc, res = gate(env, p)
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            report = p / str(suite.get("coverage_report"))
+            files = {Path(f).name for f in json.loads(report.read_text())["files"]} if report.is_file() else set()
+            want = {"app.py"} if by == theirs else {"app.py", "test_app.py"}
+            rec(f"coverage of {name}: measured by {by}, with every file it should have and no other program's",
+                rc == 0 and suite.get("coverage_measured_by") == by and want <= files and "side.py" not in files
+                and (percent is None or suite.get("coverage_percent") == percent),
+                f"rc={rc} missing={res.get('missing')} files={files} suite={suite}")
+            left = sorted(f.name for f in (p / ".conductor/rc").rglob(".coverage*"))
+            again, res = gate(env, p)
+            rec(f"... {name}: one data file is kept, and the next run is not refused for it",
+                left == [".coverage"] and again == 0, f"left={left} rc={again} missing={res.get('missing')}")
+        for name, conftest, needle in (("latecov", LATE_COV, "for a part of the tests"),
+                                       ("elsewhere", ELSEWHERE, "ran in other processes")):
+            rc, res = gate(env, make_project(env, "cov" + name, extra={"conftest.py": conftest}))
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            rec(f"coverage of {name}: nobody measured every test, so there is a note and no figure",
+                rc == 0 and "coverage_percent" not in suite and any(needle in n for n in res.get("notes", [])),
+                f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} suite={suite}")
+            expect_refused(env, f"coverage of {name} with min_coverage", make_project(env, f"cov{name}min", extra={
+                "conftest.py": conftest, ".conductor/rc-gate.json": json.dumps({"min_coverage": 1})}), "coverage", needle)
         expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
         expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
                        "characters of text")

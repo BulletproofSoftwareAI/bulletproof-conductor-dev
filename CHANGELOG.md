@@ -6,7 +6,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ### Fixed
 
-- `scripts/rc-gate.py` recorded a wrong coverage figure, or none, for a Python project whose own pytest settings already measure coverage (`--cov` in `addopts`). The figure could be 0%, or too high. It now records the project's figure and says in `gate-result.json` who measured it (`coverage_measured_by`). A minimum in the project's settings (`--cov-fail-under`) still fails the test run. Needs coverage.py 6.3 or later in the project's environment.
+- `scripts/rc-gate.py` recorded a wrong coverage figure, or none, for a Python project that measures coverage itself (`--cov` in pytest's `addopts`, or its own `coverage.Coverage`). The figure is now one complete measurement, the gate's or the project's, and `gate-result.json` says whose (`coverage_measured_by`). When neither measured every test (pytest-xdist without `--cov`, for example), the release is not refused, but a note says why there is no figure; with `min_coverage` it is refused, because nothing shows that the minimum is reached. A minimum in the project's settings (`--cov-fail-under`) still fails the test run.
 
 ## 1.9.0 — 2026-12-25
 
