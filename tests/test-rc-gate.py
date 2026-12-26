@@ -318,6 +318,9 @@ OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --
                       r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>|update-index --chmod=\+x <file>)"
                       r"|python3 (?:'[^'\n]+/scripts/record-run\.py'|[^\s'`]+/scripts/record-run\.py) (?:design --green|record|gate --gate pre_release)"
                       r" --project (?:'[^'\n]+'|[^\s'`]+)"
+                      r"|git -C (?:'[^'\n]+'|[^\s'`]+) commit -m 'exceptions: who decided them' -- \.conductor/rc-gate\.json"
+                      r"|(?:P=\$\(bash [^`\n]+ && S=\$\(bash [^`\n]+; done && )?python3 (?:'[^'\n]+/scripts/hardening-verdict\.py'|[^\s'`]+/scripts/hardening-verdict\.py)"
+                      r" (?:check|confirm)(?: (?:'[^'\n]+'|[^\s'`]+)){1,2}(?: --scan \"\$S\")?"
                       r"|conda deactivate|yarn install|python3 .+ --before)")
 
 
