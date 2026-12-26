@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every write gets one valid entry in the change log, whatever shell options the hook inherits.
+"""Every write gets one valid entry in the change log when the hook inherits POSIX mode, errexit, nounset or pipefail.
 
 bash before 5.1 (macOS ships 3.2 as /bin/bash) cannot parse `< <(...)` in POSIX mode. The tracker's
 helpers then load only in part, and the log line has fields without a value. A newer bash parses it
