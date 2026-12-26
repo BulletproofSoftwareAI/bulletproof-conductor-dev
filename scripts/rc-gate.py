@@ -2648,7 +2648,7 @@ class Gate:
     def recorded_verdict(self) -> tuple[Any, dict[str, Any]]:
         """(the last scan's id, the verdict of the hardening loop) as the state file has them."""
         hardening = self.recorded_hardening()
-        return hardening.get("lastScanId"), hardening["verdict"] if isinstance(hardening.get("verdict"), dict) else {}
+        return hardening.get("lastScanId"), v if isinstance(v := hardening.get("verdict") or {}, dict) else {"result": v}
 
     def verdict_exceptions(self) -> list[str]:
         """The findings that the recorded verdict let pass because of an exception."""

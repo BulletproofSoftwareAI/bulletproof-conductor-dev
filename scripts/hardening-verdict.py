@@ -52,14 +52,14 @@ NOISY_SCANNERS = ("deepeval", "keploy", "threatmodel", "typos", "selenium-gen")
 SECRETS_SCANNERS = ("gitleaks", "trufflehog", "detect-secrets", "secretlint", "ggshield", "whispers")
 QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")  # "unknown": the scan assessed nothing
 PAGE_SIZE = 5000
-SCAN_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+SCAN_ID = re.compile(r"(?!(?i:null|none|undefined)\Z)[A-Za-z0-9_-]{1,100}")  # jq and a script print those words for an id that is not there
 # What another scanner says about a secret: the weakness, words for one that lies open, or nothing but its name. A bare "token" is none.
 SECRET_CWE = re.compile(r"(?i)(?:\bCWE-|\A\W*)0*(?:259|321|798)(?!\d)")
-SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|private|secret|encryption)[\s_-]*keys?(?:[\s_-]+id)?(?:[\s_-]+value)?|(?:api|access|auth|bearer|jwt|refresh|secret)[\s_-]*tokens?)"
+SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|private|secret|encryption)[\s_-]*keys?(?:[\s_-]+id)?(?:[\s_-]+value)?|(?:api|access|auth|bearer|jwt|refresh|secret)[\s_-]*tokens?|(?:slack|discord|teams)[\s_-]+(?:incoming[\s_-]+)?web[\s_-]*hooks?(?:[\s_-]+urls?)?)"
 SAYS_SECRET = re.compile(rf"(?i)(?<![a-z])(?:hard[\s_-]*coded|exposed|leaked|committed|embedded)(?:[\s_-]+[a-z]+){{0,2}}?[\s_-]+{SECRET_WORDS}(?![a-z])"
-                         rf"|(?<![a-z]){SECRET_WORDS}[\s_-]+(?:was |were |is |are )?(?:detected|found|leak(?:ed)?|exposed|hard[\s_-]*coded|in[\s_-]+(?:the[\s_-]+)?(?:source|code))(?![a-z])"
+                         rf"|(?<![a-z]){SECRET_WORDS}[\s_-]+(?:was |were |is |are )?(?:detected|found|leak(?:ed)?|exposed|hard[\s_-]*coded|in[\s_-]+(?:the[\s_-]+)?(?:source|code|repo(?:sitory)?))(?![a-z])"
                          rf"|\A\s*(?:secrets?|credentials?)\s*\Z|\bsecrets\.(?:security|gitleaks)\."
-                         rf"|\A\s*(?!.*\b(?:without|lacks|manage|reading)[\s_-]+{SECRET_WORDS}\s*\Z)(?!.*\b(?:no|missing|weak|unused|expired|invalid)\b)(?:[a-z0-9]+[\s_-]+){{1,4}}?(?:{SECRET_WORDS}|pat)\s*\Z|\A\s*private[\s_-]*key\s*\Z")
+                         rf"|\A\s*(?!.*\b(?:without|lacks|manage|reading)[\s_-]+{SECRET_WORDS}\s*\Z)(?!.*\b(?:no|missing|weak|unused|expired|invalid)\b)(?:[a-z0-9]+[\s_-]+){{1,4}}?(?:{SECRET_WORDS}|pat)\s*\Z|\A\s*(?:private[\s_-]*key|(?=[a-z\s_-]*hook){SECRET_WORDS})\s*\Z")
 SHOWN = 40  # rows of one list in the printed answer; the counts are always complete
 
 
@@ -354,7 +354,7 @@ def record(root, verdict):
     name, state = read_state(root)
     if name is None:
         sys.exit(f"hardening-verdict.py: the verdict ({verdict['result']}) is not saved: there is no state file of a run. Copy the run's state file "
-                 "back, or, when the project never had a run, write a conductor-state.json with {} in it; then run this again")
+                 "back, or, when the project never had a run, write a conductor-state.json with {} in it, list that file in .git/info/exclude and do not commit it; then run this again")
     path = os.path.join(root, name)
     hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
     hardening["lastScanId"] = verdict["scanId"]
@@ -402,7 +402,7 @@ def check(a):
                            "When git status does not show a file, it is flagged assume-unchanged or skip-worktree (git update-index --no-assume-unchanged "
                            "--no-skip-worktree <file> clears that) or listed in .git/info/exclude (list it in .gitignore instead)")
     except NoResult as why:
-        answer = {"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) else None, "reason": str(why)}
+        answer = {"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) and SCAN_ID.fullmatch(scan_id) else None, "reason": str(why)}
         # A new scan ends what an older one proved. Asking again about the old one does not, and neither does a start that made no scan.
         if a.scan is not None and (SCAN_ID.fullmatch(a.scan) or not scan_of_state(a.repository)):
             print(json.dumps(answer), flush=True)
@@ -515,7 +515,10 @@ def main():
     a.repository = os.path.abspath(a.repository)
     if hasattr(a, "scanner_path"):
         a.scanner_path = a.scanner_path.rstrip("/")
-    sys.exit(a.run(a))
+    try:
+        sys.exit(a.run(a))
+    except OSError as exc:
+        sys.exit(f"hardening-verdict.py: not saved: a file in {a.repository} cannot be read or written ({exc.strerror}). Make the folder writable, then run this again")
 
 
 if __name__ == "__main__":

@@ -315,12 +315,28 @@ def main():
             check(rc == 4 and verdict()["result"] == "no_result" and verdict()["scanId"] == "scan-9", f"a scan {name} replaces the pass before it", (v, verdict()))
         scan([], scannerResults=[{"scanner": "opengrep", "status": "success"}, {"scanner": "gitleaks", "status": "error"}])
         check(run("check", "--scan", "scan-8")[0] == 0, "one scanner that ran is enough for a result")
-        check(run("check", "--scan", "")[0] == 4, "an empty scan id does not fall back to the last scan")
+        for no_id in ("null", "undefined", "None", ""):
+            rc, v = run("check", "--scan", no_id)
+            check(rc == 4 and "no scan id" in v.get("reason", "") and verdict()["result"] == "pass" and verdict()["scanId"] == "scan-8",
+                  f"the scan id {no_id!r} is none: refused, and the recorded pass stays", (rc, v, verdict()))
         check(verdict()["scanId"] == "scan-8" and json.loads(state.read_text())["hardening"]["lastScanId"] == "scan-8", "and takes no recorded scan and verdict back", verdict())
         run("check", "--scan", "scan-8")
         env["CODEHARDENER_URL"] = "http://127.0.0.1:9"
         check(run("check")[0] == 4 and verdict()["result"] == "pass", "resume: a scanner that does not answer takes no verdict back")
         env["CODEHARDENER_URL"] = f"http://127.0.0.1:{server.server_port}"
+
+        # ---- a project folder that cannot be written: one sentence, no traceback
+        mode = repo.stat().st_mode
+        repo.chmod(0o555)
+        try:
+            if os.access(repo, os.W_OK):
+                print("SKIP: a read-only project folder: this user may write everywhere")
+            else:
+                rc, v = run("check", "--scan", "scan-8")
+                said = v.get("stderr", "").strip()
+                check(rc == 1 and "not saved" in said and "Traceback" not in said, "a read-only project folder: one sentence and exit 1", (rc, v))
+        finally:
+            repo.chmod(mode)
 
         # ---- the state file is the one that the release gate reads; nothing saved is an error
         other, kept = repo / "workflow-state.json", state.read_text()
@@ -379,9 +395,11 @@ def main():
         for title, more in (("t", {"cwe": "CWE-798: Use of Hard-coded Credentials"}), ("t", {"cwe": ["CWE-20", "CWE-0321: Use of Hard-coded Key"]}), ("t", {"cwe": 798}),
                             ("AWS Access Key ID Value detected", {}), ("JWT token detected", {}), ("GitHub Personal Access Token", {}), ("Asymmetric Private Key", {}),
                             ("AWS API Key", {}), ("AWS Access Key ID", {}), ("Stripe Secret Token", {}), ("t", {"ruleId": "generic.secrets.security.detected-x.detected-x"}),
+                            ("Private key in repository", {}), ("Password found in the repo", {}), ("Slack webhook URL", {}), ("Slack Webhook", {}), ("Discord webhook URL detected", {}),
                             ("t", {"ruleId": "github-pat"}), ("t", {"ruleId": "aws-access-key-id"})):
             check(rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"a secret by its words or CWE: {title} {more}")
         for title, more in (("Missing access token", {}), ("Weak private key", {}), ("CSRF token", {}), ("SQL injection", {"cwe": "CWE-89: 798 rows"}), ("t", {"cwe": "CWE-1321"}),
+                            ("Missing Slack webhook URL", {}), ("SSRF via webhook URL", {}), ("Slack webhook signature is not verified", {}),
                             ("Manage secrets", {}), ("RBAC allows reading secrets", {}), ("Login form without password", {}), ("Cookie lacks access token", {}), ("t", {"cwe": "CWE-7980"}), ("Access token is not checked for its audience", {})):
             check(not rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"no secret: {title} {more}")
         scan([finding(1, "medium", "scorecard", "TOKEN", "", "Token-Permissions: no CSRF token check, password field without autocomplete")])

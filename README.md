@@ -761,7 +761,7 @@ python3 <plugin>/scripts/hardening-verdict.py confirm <project>
 ```
 
 It refuses to run without a terminal and records the name you type. That is no proof of a person: a program can open a
-terminal of its own, or write the file directly. So look at the file's history before a release.
+terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
 
 When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
 once what is missing, without an agent or a new scan.

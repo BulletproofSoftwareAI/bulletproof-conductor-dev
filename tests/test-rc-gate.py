@@ -701,6 +701,7 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     for name, hardening in (("overrideopen", {"status": "skipped_operator_override", "lastScanId": None, "verdict": found}),
                             ("progressopen", {"status": "in_progress", "verdict": found}), ("completed", {"status": "completed"}), ("upper", {"status": "FAILED"}),
                             ("pending", {"status": "pending"}), ("nostatus", {"iteration": 1}), ("othername", {"status": "overridden"}), ("text", "failed"), ("list", ["x"]),
+                            ("verdicttext", {"status": "skipped_operator_override", "verdict": "open"}), ("verdictlist", {"status": "skipped_unavailable", "verdict": ["open"]}),
                             ("history", {"status": "skipped_unavailable", "scanHistory": [{"scanId": "scan-1", "openFindings": 1}]})):
         p = make_project(env, "hmnoid" + name, state={"hardening": hardening})
         expect_refused(env, f"no scan id, and no plain skip ({name})", p, "hardening_findings", "Scan this commit:")
@@ -734,6 +735,27 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     rc, res = gate(env, p)
     rec("a run kept in workflow-state.json: the printed command records the verdict there, and the gate passes", done.returncode == 0 and rc == 0
         and not (p / "conductor-state.json").exists(), f"{detail[:300]} -> {done.returncode} {done.stderr[-300:]}; rc={rc} {res.get('missing')}")
+
+    # A project that never had a run: what check advises, done as printed, leads to a pass.
+    p = make_project(env, "hmnostate")
+    git(env, p, "rm", "-q", "conductor-state.json")
+    git(env, p, "commit", "-q", "--amend", "-m", "no state")
+    FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+    command = f"python3 {script} check {shlex.quote(str(p))} /host-code/hmnostate --scan scan-42"
+    first = as_printed(command)
+    advice = re.search(r"write a (\S+) with (\S+) in it(?:, list that file in (\S+) and do not commit it)?; then run this again", first.stderr)
+    if advice:
+        (p / advice[1]).write_text(advice[2])
+        if advice[3]:
+            (p / advice[3]).open("a").write("\n" + advice[1] + "\n")
+        else:
+            git(env, p, "add", "-f", "--", advice[1])
+            git(env, p, "commit", "-qm", "state")
+            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+    done = as_printed(command)
+    rc, res = gate(env, p)
+    rec("no state file and never a run: the printed advice leads to a pass", first.returncode == 1 and bool(advice) and done.returncode == 0 and rc == 0,
+        f"{first.stderr[-400:]} -> {done.returncode} {done.stderr[-300:]}; rc={rc} {res.get('missing')}")
 
     # A reason has to say something, as the name has to.
     FakeCodeHardener.findings = [high]
@@ -2576,12 +2598,12 @@ def main() -> int:
         # In the reader only look() touches files and only ask_git() runs a command: exists, is_file, glob and walk answer "no" to an error.
         calls: dict[str, set[str]] = {}
         for node in ast.parse(GATE.read_text()).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "read_state", "names_run", "run_ids", "git_line", "own_line"):
+            if isinstance(node, ast.FunctionDef) and node.name in ("look", "run_traces", "ask_git", "had_run", "present_state", "read_state", "names_run", "run_ids", "git_line", "own_line"):
                 calls[node.name] = {ast.unparse(c.func).rsplit(".", 1)[-1] if isinstance(c.func, ast.Attribute) else ast.unparse(c.func)
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
         plainly = {"RunState", "all", "any", "len", "values", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
                    "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path", "git_line"}, "read_state": {"look", "had_run", "names_run", "run_ids", "git_line"}, "names_run": set(), "run_ids": set(),
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path", "git_line"}, "present_state": {"look", "names_run", "run_ids"}, "read_state": {"present_state", "had_run", "git_line"}, "names_run": set(), "run_ids": set(),
                  "git_line": {"own_line", "quote"}, "own_line": set()}  # these two only put a command's text together
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
