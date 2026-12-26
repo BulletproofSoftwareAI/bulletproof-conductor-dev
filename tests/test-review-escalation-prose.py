@@ -149,7 +149,7 @@ else:
 
         later = [b for b in blocks if 'RB="<path>"' in b]
         ends = [subprocess.run(["bash", "-c", b], capture_output=True, text=True, env=env, cwd=d, timeout=60) for b in later]
-        check(len(later) == 4 and all(e.returncode == 2 and "run the first command again" in e.stderr for e in ends),
+        check(len(later) == 5 and all(e.returncode == 2 and "run the first command again" in e.stderr for e in ends),
               "commands: a path that was not filled in stops, and does not read as a missing kernel",
               str([(e.returncode, e.stdout, e.stderr) for e in ends]))
 

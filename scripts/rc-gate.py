@@ -8,14 +8,19 @@ project's HEAD as `vX.Y.Z-rc.N` (a local annotated tag, never pushed) only when
 all of these are present:
 
   tests              the test suite ran and passed;
-  coverage           a coverage figure was recorded by that run;
+  coverage           a coverage figure was recorded by that run, or a note says why neither the gate nor the
+                     project could measure all tests (refused when min_coverage is set);
   scan_sast          a SAST scan ran and its results are attached;
   scan_secrets       a secrets scan ran and its results are attached;
   scan_dependencies  a dependency scan ran and its results are attached;
   secret_findings    no secrets finding, unless excepted;
   critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
-  review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
+  hardening_findings no open MEDIUM finding of Code Hardener, none about the whole repository and no unconfirmed reason;
+  review_budget      the review budget in conductor-state.json, if any, is readable, did not stop the run and holds
+                     every review round the kernel recorded for the run (.conductor/runs/review-rounds.json);
   token_cap          the run is not paused at its token cap;
+  approved_sources   the commit holds the approved PRD and design the run was started from, if it was
+                     started with their hashes (docs/APPROVED-SOURCES.md);
   readme             a README with real content;
   api_docs           API docs, when the project is an API;
   compliance_report  `bpc report` (bulletproof-compliance) produced its report.
@@ -55,6 +60,7 @@ Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
    "artifacts": ["dist/*.whl", ...], "extra_tools": ["jq", "make", ...]}
+and the exceptions (EXCEPTION_KEY below) and proposed_exceptions, reasons that wait for a person.
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
@@ -91,12 +97,14 @@ import ast
 import base64
 import contextlib
 import fnmatch
+import functools
 import glob
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -121,10 +129,12 @@ BUILD_TYPE = "https://bulletproofsoftware.ai/conductor-dev/rc-gate/v1"
 IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
 STATE_FILE = "conductor-state.json"
 STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel reads them
+SKIPPED = ("skipped_unavailable", "skipped_operator_override")  # hardening.status of a loop that did not run
+ROUNDS_FILE = ".conductor/runs/review-rounds.json"  # the review rounds as conductor-kernel (0.6.0 or later) last recorded them
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+              ".conductor/runs/must-fix.json", ROUNDS_FILE, ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
               ".conductor-cache/phase_entered_*", ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json",
               ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-audit-outbox.json", "docs/OPEN-ITEMS.md")
 OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
@@ -162,11 +172,12 @@ GATE_OUTPUT = re.compile(
     r"|conductor-state\.json|junit/[A-Za-z0-9._-]+\.xml|scans/(?:semgrep|gitleaks|trivy)\.(?:sarif|log)|scans/codehardener-(?:scan|findings)\.json))$")
 # The files the conductor's hooks keep in .conductor-cache/ (hooks/scripts/post-state-write.sh and
 # hooks/scripts/lib/audit_emitter.py), including their temporary and set-aside forms, and what a review round leaves there
-# (agents/conductor.md, the kernel's review-budget.py and its audit events). bpc does not read this folder.
+# (agents/conductor.md, the kernel's review-budget.py and its audit events), and its list of law entries. bpc does not read this
+# folder.
 CONDUCTOR_CACHE = re.compile(
     r"^\.conductor-cache/(?:prior_state\.json|audit-outbox\.(?:json|lock)|audit-spill-[0-9a-f]{32}\.json"
     r"|TOKEN-CAP-PAUSED\.txt"
-    r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|review-budget\.lock|audit-events\.jsonl"
+    r"|audit-sink-migration-noticed|escalation-(?:words|question)\.txt|backlog-evidence\.txt|gdpr-2016-679\.txt|review-budget\.lock|audit-events\.jsonl"
     r"|conductor_run_phase|conductor_last_phase|two_runs|cold_start_count|phase_entered_[0-9]+|\.phase\.[A-Za-z0-9]{6,}"
     r"|(?:prior_state|audit-outbox|audit-spill-[0-9a-f]{32})\.json\.(?:[a-z0-9_]{8}\.tmp|corrupt-[0-9]+-[0-9]+))$")
 
@@ -207,15 +218,167 @@ def live(p):
     r = os.path.realpath(p or '.')
     return r == L or r.startswith(L + os.sep)
 """
+# Notes every start of a coverage.Coverage: while a second one runs, the first misses what the tests run. Notes, too, when
+# anything but pytest-cov or coverage.py stops or erases the one that runs, or loads other data into it. In the gate's own
+# test process both are listed for measured(). In a pytest-xdist worker once pytest-cov measures there, either leaves the
+# file `flag`; so does a start of any other in a process that this one forked (a child may stop its measurement to save it
+# before it ends).
+COV_WATCH = """\
+import coverage, os, sys
+def watch(flag, worker):
+    starts, stops, here, begin = [], [], os.getpid(), coverage.Coverage.start
+    def caller(by):  # is it pytest-cov, and is it neither that nor coverage.py itself?
+        name = by.f_globals.get('__name__') or ''
+        plugin = name.startswith('pytest_cov.')
+        return plugin, not plugin and (not name.startswith('coverage.') or by.f_code.co_name == 'collect')
+    def start(self):
+        plugin, foreign = caller(sys._getframe(1))
+        if os.getpid() != here:
+            other = foreign
+        else:
+            if (plugin or not worker) and self not in (starts if worker else ()):
+                starts.append(self)
+            other = worker and starts and (not plugin or len(starts) > 2)  # pytest-cov itself starts two in a worker
+        if other:
+            open(flag, 'w').close()
+        return begin(self)
+    def ending(end):
+        def ended(self, *args, **kwargs):
+            runs = coverage.Coverage.current()
+            if caller(sys._getframe(1))[1] and (self is runs or self is getattr(runs, '_data', None)) and os.getpid() == here:
+                stops.append(runs)
+                if worker and starts:
+                    open(flag, 'w').close()
+            return end(self, *args, **kwargs)
+        return ended
+    coverage.Coverage.start = start
+    for owner, name in ((coverage.Coverage, 'stop'), (coverage.Coverage, 'erase'), (coverage.Coverage, 'load'),
+                        (coverage.CoverageData, 'erase')):
+        setattr(owner, name, ending(getattr(owner, name)))
+    return starts, stops
+"""
 # Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
 # their dependencies) are imported, so no project file can stand in for them; then the import roots go first.
-# `coverage run -m pytest` puts the project directory first, as `python -m pytest` does.
-PY_BOOT = PY_PRELUDE + """\
+# `pytest` does what `coverage run -m pytest` does; anything else is a command of coverage.py.
+# A project can measure coverage itself (pytest-cov, or a coverage.Coverage in a conftest.py). coverage.py measures
+# only for the instance started last, so the gate's own data then lacks the tests. Rcov therefore notes which instance
+# measures when the collection starts and in each test, COV_WATCH which others started and what was stopped, and
+# RC_GATE_COVERAGE/measured.json says whose data has every test: "gate", "project" (with its data files), or null with the
+# reason, and the settings file it used, for the report.
+# The two never share a data file: COVERAGE_FILE names the gate's until its measurement has started, then the project's.
+# Only while a multiprocessing child starts under the gate's measurement does it name the gate's again (the child reads
+# it when it starts to measure).
+PY_BOOT = PY_PRELUDE + f"WATCH = {COV_WATCH!r}\n" + """\
 sys.path[:] = [p for p in sys.path if p not in ('', '.', os.getcwd()) and p not in R and not live(p)]
 import coverage, pytest
 sys.path[:0] = R
-from coverage.cmdline import main
-sys.exit(main(sys.argv[1:]))
+if sys.argv[1] != 'pytest':
+    from coverage.cmdline import main
+    sys.exit(main(sys.argv[1:]))
+import glob, json, time
+from multiprocessing.process import BaseProcess
+D = os.environ.pop('RC_GATE_COVERAGE')
+FLAG = os.path.join(D, 'another-measurement')
+class Rcov:
+    controller, ours, tests, stopped = None, None, [], []
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection(self, session):
+        found = getattr(session.config.pluginmanager.getplugin('_cov'), 'cov_controller', None)
+        if getattr(found, 'cov', None) is not None:  # pytest-cov, which also gathers what pytest-xdist's workers measured
+            self.controller = found
+        self.ours = found.cov if self.controller else coverage.Coverage.current()
+    @pytest.hookimpl(hookwrapper=True, trylast=True)
+    def pytest_runtestloop(self):  # innermost: the project may stop its own measurement as soon as the last test has ended
+        yield
+        self.stopped = list(stops)
+    def note(self, item):
+        if not (self.controller and (item.get_closest_marker('no_cover') or 'no_cover' in getattr(item, 'fixturenames', ()))):
+            self.tests.append(coverage.Coverage.current())
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_call(self, item):
+        self.note(item)
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_teardown(self, item):
+        self.note(item)
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node):  # a worker of pytest-xdist, before it does anything
+        try:
+            if not node.gateway.spec.popen:
+                raise OSError('a worker on another machine')
+            node.gateway.remote_exec(WATCH + f'watch({FLAG!r}, True)').waitclose(60)
+        except Exception:  # whatever it is, nobody watches this worker
+            open(FLAG, 'w').close()
+def settings(cov):
+    return getattr(cov.config, 'config_file', None) or os.devnull
+def repeatable(cov):
+    # Would a report made with only the settings file leave out what this measurement's own report leaves out?
+    fresh = coverage.Coverage(data_file=None, config_file=settings(cov))
+    fresh.get_data()  # loads the plugins, which can add exclusions
+    def has(c, name):
+        return set(getattr(c.config, name, None) or ())
+    if any(has(cov, n) != has(fresh, n) for n in ('exclude_list', 'exclude_also', 'partial_list', 'partial_also', 'partial_always_list')):
+        return False
+    # omit= and include= in code set both the measurement's list and the report's: then the data already lacks those files.
+    return all(has(cov, 'report_' + n) == has(fresh, 'report_' + n)
+               or not has(fresh, 'report_' + n) and has(cov, 'report_' + n) == has(cov, 'run_' + n) for n in ('omit', 'include'))
+def measured(probe, gate, starts, began):
+    ours = probe.ours
+    if not probe.controller and not probe.tests:
+        return {'by': None, 'why': 'the tests ran in other processes (pytest-xdist, for example), which the gate does '
+                                   'not measure; measure them with pytest-cov (--cov in addopts)'}
+    since = starts[starts.index(ours):] if ours in starts else []
+    # pytest-cov itself stops and starts its measurement for a test marked no_cover
+    if (not since or any(c is not ours for c in [*probe.tests, *since]) or os.path.exists(FLAG)
+            or len(since) > 1 and not probe.controller or any(c is ours for c in probe.stopped)):
+        return {'by': None, 'why': 'a second coverage measurement ran, or the first one was stopped, for a part of the tests, '
+                                   'so none measured all of them; start only one, before the collection, and stop it in '
+                                   'pytest_sessionfinish (pytest-cov does both)'}
+    if ours is gate:
+        return {'by': 'gate', 'settings': settings(gate)}
+    theirs = probe.controller.cov if probe.controller else ours  # pytest-cov has put the data of all processes into one file
+    try:
+        data = os.path.abspath(theirs.get_data().data_filename())
+        if os.stat(data).st_mtime >= began:
+            if not repeatable(theirs):
+                return {'by': None, 'why': "the project's own coverage measurement leaves out lines or files that it sets in "
+                                           'its code, which a report cannot repeat; set them in its settings file'}
+            files = {data}
+            if not probe.controller and ('multiprocessing' in (theirs.get_option('run:concurrency') or ())
+                                         or getattr(theirs.config, 'patch', None)):
+                for base in (os.path.abspath(theirs.get_option('run:data_file')), os.path.join(D, 'project', '.coverage')):
+                    files.update(f for f in glob.glob(glob.escape(base) + '.*') if os.stat(f).st_mtime >= began)
+            return {'by': 'project', 'data': sorted(files), 'settings': settings(theirs)}
+    except (coverage.CoverageException, OSError, TypeError):
+        pass
+    return {'by': None, 'why': "the project measured the coverage of the tests itself and left no data file"}
+sys.argv[:] = [os.path.join(os.path.dirname(pytest.__file__), '__main__.py')] + sys.argv[2:]
+__file__ = sys.argv[0]
+os.environ['COVERAGE_RUN'] = 'true'
+exec(WATCH)
+starts, stops = watch(FLAG, False)
+probe, gate, began = Rcov(), coverage.Coverage(), int(time.time())
+gate.start()
+os.environ['COVERAGE_FILE'] = os.path.join(D, 'project', '.coverage')
+def start(self, begin=BaseProcess.start):
+    if coverage.Coverage.current() is not gate:
+        return begin(self)
+    before = os.environ.get('COVERAGE_FILE', '')
+    os.environ['COVERAGE_FILE'] = os.path.join(D, 'gate', '.coverage')
+    try:
+        return begin(self)
+    finally:
+        os.environ['COVERAGE_FILE'] = before
+BaseProcess.start = start
+code = int(pytest.main(plugins=[probe]))
+try:
+    gate.stop()
+    gate.save()
+    said = measured(probe, gate, starts, began)
+except Exception as e:  # the tests' result stands, whatever the project did to the measurement
+    said = {'by': None, 'why': f'the measurement could not be read ({type(e).__name__}: {e})'}
+with open(os.path.join(D, 'measured.json'), 'w') as f:
+    json.dump(said, f)
+sys.exit(code)
 """
 # Where each named module resolves, as the tests would import it (sys.path as PY_BOOT leaves it, with the
 # checkout first): {name: {"locs": [origin and package directories], "ns": namespace package}}, locs [] when it
@@ -326,7 +489,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "design", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
@@ -342,16 +505,22 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       the exception matching (it fails closed). Fingerprint values are never used: real scanners fill them with shared values (an
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
+#   codehardener-group:<scanner>:<rule>:<severity>:<count>#<hash>  all Code Hardener findings of one scanner, rule and severity
+#       (scripts/hardening-verdict.py, which also writes proposals for them). The hash covers their files, titles, lines and code, so it
+#       holds in a later scan while they stay the same, and not for one finding more. It never waives a secret;
 #   open_item:<phase>:<gate>:<id>  a review-budget open item in the run's state file, or a CRITICAL finding of a review
 #       round that no later round resolved. The short form open_item:<id> works while only one of them has that id.
 #   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
 #       refusal names the id; a later run has another.
-# An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
+# An exception names one key, never a pattern, and gives a reason. For a critical, high or medium finding, or a secret, it also
+# needs "confirmed_by", the name of the person who decided it; without it it waives nothing. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one), unless it is no secret and the key is listed once for
 # each of them (one CVE in two packages of one file; the key does not name the package); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
 #       SUPPRESSION_MARKS), needed only when Code Hardener, whose scanners may honour it, covers its category.
+CH_GROUP = "codehardener-group:"
 EXCEPTION_KEY = re.compile(r"^(?:sarif|open_item|suppression):[^*?\[\]]+$|^run_state:missing@[0-9a-f]{12}$|^codehardener:[A-Za-z0-9_.:-]+$"
+                           r"|^codehardener-group:[A-Za-z0-9_.%~-]+:[A-Za-z0-9_.%~-]*:[a-z0-9_.%~-]+:[1-9][0-9]*#[0-9a-f]{16}$"
                            r"|^sarif:[^\n]+#[0-9a-f]{16}$"  # complete, so *, ? and [ are part of a file's name
                            r"|^open_item:[^:*?\[\]\n]+:[^:*?\[\]\n]+:(?![*?]+$)[^\n]+$")  # complete, too: part of the reviewer's id
 # Committed scanner suppressions, by the category they hide findings in. The gate's local scans never honour
@@ -421,7 +590,8 @@ CH_NOT_APPLICABLE = {
     "no_k8s_manifests", "no_ci_config", "no_config_files", "no_package_manifest", "no_test_config", "no_verifiable_findings"}
 CH_QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
-# Code Hardener scanner names (its scan's scannerResults[].scanner) by category.
+# Code Hardener scanner names (its scan's scannerResults[].scanner) by category: which of them prove that a category was scanned.
+# Which findings are secrets is another question, and hardening-verdict.py's is_secret answers it, for more scanners than these.
 CH_CATEGORY = {
     "sast": {"opengrep", "semgrep", "bandit", "gosec", "eslint-security", "pmd", "codeql", "njsscan", "brakeman"},
     "secrets": {"gitleaks", "trufflehog", "detect-secrets"},
@@ -607,11 +777,23 @@ def kernel_script(name: str) -> Path | None:
     return next((p for p in (plugins / "local" / "conductor-kernel" / "scripts" / name, *cached) if p.is_file()), None)
 
 
+def load_script(name: str, path: Path) -> Any:
+    """A script of the kernel as a module; no bytecode is written beside it."""
+    written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = written
+
+
 def exempt(path: str) -> bool:
     """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
     conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
-    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path)
-                                         or RECORDED_RUNS.match(path))
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.fullmatch(path) or CONDUCTOR_CACHE.fullmatch(path)
+                                         or RECORDED_RUNS.fullmatch(path))
 
 
 def inside(root: Path, path: Path) -> bool:
@@ -638,6 +820,11 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
+
+
+# How a verdict of gemini_validations[] is named in the evidence; an ERROR is no validation.
+VERDICTS = {"PASS": "PASS", "PARTIAL": "PARTIAL", "FAIL": "FAIL", "ERROR": "no verdict (ERROR)"}
+UNKNOWN_VERDICT = "unknown verdict"
 
 
 def one_line(value: Any) -> str:
@@ -1254,10 +1441,18 @@ class Gate:
         if exc is not None and not isinstance(exc, list):
             problems.append("exceptions must be a list")
         for i, e in enumerate(exc if isinstance(exc, list) else []):
-            if not (isinstance(e, dict) and set(e) == {"finding", "reason"} and isinstance(e["finding"], str)
-                    and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
+            if not (isinstance(e, dict) and set(e) - {"confirmed_by"} == {"finding", "reason"} and isinstance(e["finding"], str)
+                    and EXCEPTION_KEY.match(e["finding"]) and hardening_rule().named(e["reason"])):
                 problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
-                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a non-empty reason}")
+                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a reason with at least one letter or digit}")
+            elif ("confirmed_by" in e or e["finding"].startswith(CH_GROUP)) and not hardening_rule().named(e.get("confirmed_by")):
+                problems.append(f"exceptions[{i}] needs \"confirmed_by\": the name of the person who confirmed the reason "
+                                "(scripts/hardening-verdict.py confirm writes it)")
+        proposed = data.get("proposed_exceptions")
+        if proposed is not None and not (isinstance(proposed, list) and all(
+                isinstance(e, dict) and set(e) == {"finding", "reason"} and all(hardening_rule().named(v) for v in e.values())
+                for e in proposed)):
+            problems.append("proposed_exceptions must be a list of {\"finding\", \"reason\"}, the reason with at least one letter or digit, as scripts/hardening-verdict.py propose writes it")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -1358,6 +1553,8 @@ class Gate:
         for s in suites:
             if not s["passed"]:
                 self.miss("tests", f"{s['suite']}: {s['detail']}" + (f"; log {s['log']}" if s.get("log") else ""))
+            elif s.get("coverage_unknown") and min_cov is None:
+                self.notes.append(f"{s['suite']}: {s['coverage_detail']}. No coverage figure is recorded")
             elif s.get("coverage_percent") is None:
                 self.miss("coverage", f"{s['suite']}: {s.get('coverage_detail') or 'no coverage recorded'}")
             elif min_cov is not None and s["coverage_percent"] < min_cov:
@@ -1730,9 +1927,15 @@ class Gate:
             res.update(passed=False, detail=problem)
             return res
         log = self.out / "tests-python.log"
-        env = {"COVERAGE_FILE": str(self.out / ".coverage"), "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
+        # Outside the project, so that no data file is left there whatever suffix the project's settings give it.
+        assert self.checkout_tmp is not None
+        cov = Path(tempfile.mkdtemp(prefix="coverage-", dir=self.checkout_tmp))
+        for name in ("gate", "project"):
+            (cov / name).mkdir()
+        env = {"COVERAGE_FILE": str(cov / "gate" / ".coverage"), "RC_GATE_COVERAGE": str(cov),
+               "PYTHONDONTWRITEBYTECODE": "1", **pyenv}
         timeout = self.timeouts["CONDUCTOR_RC_TEST_TIMEOUT"]
-        rc, out = run([py, "-B", "-c", PY_BOOT, "run", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+        rc, out = run([py, "-B", "-c", PY_BOOT, "pytest", "-q", "-p", "no:cacheprovider",
                         f"--junitxml={self.junit_env()['CONDUCTOR_JUNIT_DIR']}/pytest.xml"], self.work,
                       log=log, env=env, timeout=timeout, project=True)
         self.byproducts.append(log)
@@ -1752,17 +1955,53 @@ class Gate:
             res.update(passed=False, detail=(summarise_counts(res["counts"]) or "failed") + f" (pytest exit {rc})")
         if rc not in (0, 1):
             return res
-        cov_json = self.out / "coverage-python.json"
-        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", "-o", str(cov_json)], self.work, env=env, timeout=300,
+        self._python_coverage(res, py, env, cov)
+        return res
+
+    def _python_coverage(self, res: dict[str, Any], py: str, env: dict[str, str], cov: Path) -> None:
+        """The coverage figure of the run whose data is below `cov`, and who measured it (PY_BOOT): the gate, or the
+        project's own settings. When neither measured every test there is no figure, only the reason."""
+        assert self.out is not None
+        said = read_json(cov / "measured.json") if (cov / "measured.json").is_file() else None
+        if not isinstance(said, dict):
+            res["coverage_detail"] = "the test run ended before its coverage was saved"
+            return
+        if said.get("by") is None:
+            res["coverage_unknown"] = True
+            res["coverage_detail"] = f"coverage not measured: {one_line(said.get('why'))}"
+            return
+        data, cov_json = self.out / ".coverage", self.out / "coverage-python.json"
+        for old in (data, cov_json):
+            old.unlink(missing_ok=True)
+        # `parallel`, `patch = subprocess` and `concurrency = multiprocessing` in the project's settings make one file per process.
+        found = [Path(p) for p in said["data"]] if said["by"] == "project" else sorted((cov / "gate").iterdir())
+        rcfile = f"--rcfile={said['settings']}"
+        env = {**env, "COVERAGE_FILE": str(data)}
+        if len(found) > 1:
+            crc, cout = run([py, "-B", "-c", PY_BOOT, "combine", rcfile, *map(str, found)], self.work, env=env, timeout=300,
+                            project=True)
+            if crc != 0 or "Couldn't" in cout:  # coverage.py leaves out a file it cannot read, with only a warning
+                res["coverage_unknown"] = True
+                res["coverage_detail"] = f"coverage not measured: the data of the test processes could not be combined (run it again; end a multiprocessing pool with close() and join()): {one_line(cout.strip()[-200:])}"
+                return
+        elif found:
+            try:
+                shutil.copyfile(found[0], data)
+            except OSError as exc:
+                res["coverage_unknown"] = True
+                res["coverage_detail"] = ("coverage not measured: the data file of the project's own measurement is gone or not "
+                                          f"readable after the test run ({one_line(exc.strerror)}); keep it outside a temporary folder of the tests")
+                return
+        crc, cout = run([py, "-B", "-c", PY_BOOT, "json", rcfile, "-o", str(cov_json)], self.work, env=env, timeout=300,
                         project=True)
         pct = coverage_percent(cov_json) if cov_json.is_file() else None
         if pct is None:
-            res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {cout.strip()[-200:]}"
-        else:
-            res["coverage_percent"] = pct
-            res["coverage_report"] = rel(self.root, cov_json)
-            self.byproducts.append(cov_json)
-        return res
+            res["coverage_detail"] = f"coverage.py wrote no report (exit {crc}): {one_line(cout.strip()[-200:])}"
+            return
+        res["coverage_percent"] = pct
+        res["coverage_measured_by"] = "the gate" if said["by"] == "gate" else "the project's own coverage settings"
+        res["coverage_report"] = rel(self.root, cov_json)
+        self.byproducts.append(cov_json)
 
     def import_roots(self) -> list[Path]:
         """The checkout's import roots, first on sys.path for a Python run, so the tests import the checked-out
@@ -2216,6 +2455,8 @@ class Gate:
         find_file = scan_dir / "codehardener-findings.json"
         find_file.write_text(json.dumps(findings, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(find_file)
+        if hardening_rule().nothing_ran(scan):
+            return {"used": False, "scan_id": scan_id, "reason": f"none of its scanners succeeded in scan {scan_id}"}
         results = scan.get("scannerResults") or []
         results = [s if isinstance(s, dict) else {} for s in (results if isinstance(results, list) else [None])]
         ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
@@ -2478,7 +2719,7 @@ class Gate:
         ch = scans.get("codehardener") or {}
         if ch.get("used"):
             data = read_json(self.root / ch["files"][1])
-            hits = codehardener_findings(data if isinstance(data, list) else [])
+            hits = with_hardening_rule(codehardener_findings(data if isinstance(data, list) else []), data, str(self.root))
             found += hits
             secrets += [f for f in hits if f.get("secrets")]
         elif ch.get("findings_error"):
@@ -2489,6 +2730,13 @@ class Gate:
             self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
                                    "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)
+        if less := self.less_than_recorded():
+            problems.append(less)
+        elif lost_reviews := lost_rounds(self.state, self.root):
+            problems.append(f"review_budget in {self.state_file} holds no review round, but {lost_reviews}, so nothing shows which findings are open: "
+                            f"put review_budget back from the newest copy of the state file that has it (a backup or git history); there is no {ROUNDS_FILE} "
+                            "of this run to compare it with, so make sure that no later round is missing, and never write one by hand; without such a "
+                            "copy, start a new run")
         budget = (self.state or {}).get("review_budget")
         refused = [i["key"] for i in items if i.get("blocks")]  # these do refuse, so the note below leaves them out
         late = [json.dumps(str(fid)[:80]) for name, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")
@@ -2497,6 +2745,7 @@ class Gate:
             self.notes.append(f"{len(late)} unresolved HIGH finding{'s' * (len(late) > 1)} of review rounds in the run's state file: {', '.join(late[:20])}"
                               + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
                               "which can also mean that nobody recorded the fix. Look at them before you release")
+        self.note_reviewers()
         found += items + self.suppression_findings
         lost = {"key": self.state_missing, "critical": False}
         if self.state_missing:
@@ -2509,8 +2758,26 @@ class Gate:
         waived: set[int] = set()
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
         said: set[str] = set()
+        blocking = {id(f) for f in critical + high + secrets} | {id(f) for f in found if f.get("hardening")}
+        unsigned: list[str] = []
+        in_verdict = [] if ch.get("used") else self.verdict_exceptions()
         for e in exceptions:
+            if e["finding"].startswith(CH_GROUP):
+                members = [f for f in found if f.get("group") == e["finding"] and not f.get("secrets")]
+                waived.update(id(f) for f in members)
+                if members or (not ch.get("used") and (e["finding"] in self.recorded_groups() or e["finding"] in in_verdict)):
+                    applied.append({**e, "kinds": members[0]["hardening"] if members else "recorded by the hardening loop"})
+                else:
+                    unmatched.append(e)
+                    self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not applied (remove it)")
+                continue
             matches = [f for f in found if f["key"] == e["finding"]] or [f for f in found if f.get("short") == e["finding"]]
+            if not e.get("confirmed_by") and any(id(f) in blocking for f in matches):
+                unsigned.append(printable(e["finding"]))
+                continue
+            if not matches and e["finding"] in in_verdict:
+                applied.append({**e, "kinds": "recorded by the hardening loop"})
+                continue
             if len(matches) > 1 and matches[0]["key"] != e["finding"]:
                 if e["finding"] not in said:
                     self.miss("config", f"exception {printable(e['finding'])!r} in {CONFIG_FILE} can mean {len(matches)} findings, so it waives none of them. "
@@ -2543,6 +2810,9 @@ class Gate:
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
 
+        if unsigned:
+            self.miss("config", self.name_them(unsigned))
+
         def label(f: dict[str, Any]) -> str:
             return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
                 + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
@@ -2553,7 +2823,7 @@ class Gate:
         # The entries that are still missing for each HIGH finding: a shared key is listed once for every finding that has
         # it. The reason is empty, and an empty reason is refused.
         keys = sorted({f["key"] for f in high if id(f) not in waived})
-        entries = [{"finding": k, "reason": ""} for k in keys if EXCEPTION_KEY.match(k)
+        entries = [{"finding": k, "reason": "", "confirmed_by": ""} for k in keys if EXCEPTION_KEY.match(k)
                    for _ in range(sum(f["key"] == k for f in found) - listed.get(k, 0))]
         unnamed = [printable(k) for k in sorted({f["key"] for f in critical + high if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
         rounds = any(f["key"].startswith("open_item:") and id(f) not in waived for f in critical)
@@ -2566,21 +2836,135 @@ class Gate:
 
         if left_secrets:
             self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
-                                         f"secret (and rotate it), or list the key with a reason under exceptions "
+                                         f"secret (and rotate it), or have a person list the key with a reason and confirmed_by under exceptions "
                                          f"in {CONFIG_FILE}" + same_scan(secrets))
         if left_critical:
             open_ones = sum(id(f) not in waived for f in critical + high)
             self.miss("critical_findings", f"{open_ones} open CRITICAL or HIGH finding(s): {shown(left_critical)}; "
-                                           f"fix them, or list each key with a reason under exceptions in "
+                                           f"fix them, or have a person list each key with a reason and confirmed_by under exceptions in "
                                            f"{CONFIG_FILE}"
                                            + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
                                            + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
                                            + ("; a fixed open_item: finding stays open until a later round of that review lists its id under \"resolved\"" if rounds else "")
                                            + same_scan(critical + high))
+        self.check_hardening([f for f in found if f.get("hardening") and id(f) not in waived], critical + high + secrets, ch)
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
         if problems:
             self.miss("review_budget", "; ".join(problems))
+
+    def name_them(self, unsigned: list[str]) -> str:
+        return (f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
+                "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
+                f"decided it; earlier versions did not ask for it. That person adds `, \"confirmed_by\": \"<your name>\"` after the reason of each of these entries in "
+                f"{printable(str(self.root / CONFIG_FILE))} and then runs" + git_line(self.root, f"commit -m 'exceptions: who decided them' -- {CONFIG_FILE}"))
+
+    def recorded_groups(self) -> dict[str, str]:
+        """{key: title} of what the hardening loop left to the release, from the state file."""
+        lists = [self.recorded_verdict()[1].get(k) for k in ("repository", "proposed")]
+        return {str(e.get("key")): str(e.get("title")) for part in lists for e in (part if isinstance(part, list) else []) if isinstance(e, dict)}
+
+    def recorded_hardening(self) -> dict[str, Any]:
+        hardening = (self.state or self.state_other or {}).get("hardening")
+        return hardening if isinstance(hardening, dict) else {}
+
+    def recorded_verdict(self) -> tuple[Any, dict[str, Any]]:
+        """(the last scan's id, the verdict of the hardening loop) as the state file has them."""
+        hardening = self.recorded_hardening()
+        return hardening.get("lastScanId"), v if isinstance(v := hardening.get("verdict") or {}, dict) else {"result": v}
+
+    def verdict_exceptions(self) -> list[str]:
+        """The findings that the recorded verdict let pass because of an exception."""
+        used = self.recorded_verdict()[1].get("exceptions")
+        listed = used.get("findings") if isinstance(used, dict) else None
+        return [k for k in listed if isinstance(k, str)] if isinstance(listed, list) else []
+
+    def verdict_problem(self) -> str | None:
+        """Why the recorded verdict does not show that the tagged commit passed; None when it does. It has to be a pass of the last
+        scan, for this very code (only what own_record names may differ), with exceptions that the tagged commit still has."""
+        scan_id, verdict = self.recorded_verdict()
+        if verdict.get("result") != "pass" or verdict.get("scanId") != scan_id:
+            return "does not say that it passed"
+        commit, rule = verdict.get("commit"), hardening_rule()
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            return "names no commit, so it is not tied to the code"
+        names = git_out(self.root, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", commit, str(self.commit))
+        if names is None:
+            return f"is about commit {commit[:12]}, which git cannot compare with the tagged one"
+        parts = names.split("\0")  # ":<old mode> <new mode> ...", then the name; a link is no record, except for the state file
+        other = [n for how, n in zip(parts[::2], parts[1::2]) if not rule.own_record(n) or (how.split()[1] == "120000" and n not in STATE_FILES)]
+        if other:
+            return f"is about commit {commit[:12]}, and these files have changed since then: {shown(other)}"
+        if not isinstance(verdict.get("exceptions"), dict):
+            return "does not say which exceptions it used"
+        if rule.used_exceptions(self.config, set(self.verdict_exceptions())) != verdict["exceptions"]:
+            return f"used exceptions that the committed {CONFIG_FILE} does not have, or not in the same words: {shown(self.verdict_exceptions())}"
+        return None
+
+    def verdict_command(self, args: str = "") -> str:
+        """hardening-verdict.py check for this project, from any folder, with the path that Code Hardener's Docker stack sees."""
+        return f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} check {shlex.quote(str(self.root))} {self.scanner_path()}{args}"
+
+    def scanner_path(self) -> str:
+        shared = Path(os.environ.get("CODEHARDENER_CODE_DIR") or Path.home() / "Code").resolve()
+        inside_it = self.root.resolve().is_relative_to(shared)
+        return shlex.quote(f"/host-code/{self.root.resolve().relative_to(shared).as_posix()}" if inside_it else str(self.root))
+
+    def scan_command(self) -> str:
+        """One line that scans the commit, waits at most 15 minutes and renews the verdict."""
+        helper, project = (shlex.quote(str(PLUGIN_ROOT / "scripts" / n)) for n in ("codehardener-curl.sh", "codehardener-project.sh"))
+        name = shlex.quote(str((self.state or {}).get("project_name") or self.root.name))
+        return own_line(f"P=$(bash {project} {printable(name)} {self.scanner_path()}) && S=$(bash {helper} POST /api/v1/scans "
+                        f'"{{\\"projectId\\": \\"$P\\", \\"profile\\": \\"comprehensive\\", \\"commitSha\\": \\"{self.commit}\\"}}" | jq -er .data.id) && '
+                        f"for i in $(seq 60); do bash {helper} GET \"/api/v1/scans/$S\" | jq -e '.data.status | IN(\"completed\", \"failed\", \"cancelled\")' "
+                        "> /dev/null && break; sleep 15; done && " + self.verdict_command(' --scan "$S"'))
+
+    def no_scan(self) -> str | None:
+        """Without a scan id: what to refuse, unless there is no hardening block or a documented skip in which nothing else shows
+        a scan. Then no scan took place, the release is told so, and None."""
+        hardening, verdict = self.recorded_hardening(), self.recorded_verdict()[1]
+        status, block = hardening.get("status"), (self.state or self.state_other or {}).get("hardening")
+        reason = printable(str(hardening.get("reason") or verdict.get("reason") or "no reason recorded")[:300])
+        if status == "failed" or verdict.get("result") == "no_result":
+            return f"the hardening loop ended without a scan that counts ({reason}). Scan this commit:" + self.scan_command()
+        if block and (status not in SKIPPED or verdict or hardening.get("scanHistory")):
+            return (f"hardening in the state file names no scan (lastScanId), and it does not say that none took place: status {printable(str(status)[:60])}, "
+                    f"verdict {printable(str(verdict.get('result'))[:60])}. Scan this commit:" + self.scan_command())
+        why = f"{printable(status)}: {reason}" if hardening else "no hardening loop is recorded"
+        self.checks["hardening"] = {"scan": False, "reason": why}
+        self.notes.append(f"no Code Hardener scan took place ({why})")
+        return None
+
+    def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
+        """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
+        reason that no person confirmed. Without a scan that counts, go by the verdict that the loop recorded."""
+        said = []
+        if ch.get("used"):
+            others = [f for f in left if not any(f is r for r in refused)]
+            titles = {f["group"]: f["what"] for f in left}
+            if others:
+                said.append(f"{len(others)} open MEDIUM finding(s): " + shown([f"{k} ({titles[k]})" for k in sorted({f['group'] for f in others})]))
+        else:
+            confirmed = {e["finding"] for e in self.config.get("exceptions") or []}
+            titles = {k: v for k, v in self.recorded_groups().items() if k not in confirmed}
+            if titles:
+                said.append(f"{len(titles)} group(s) of findings that the hardening loop left to the release: "
+                            + shown([f"{printable(k)} ({printable(v)})" for k, v in sorted(titles.items())]))
+            if not self.recorded_verdict()[0]:
+                said += [why] if (why := self.no_scan()) else []
+            elif why := self.verdict_problem():
+                unsigned = [e["finding"] for e in self.config.get("exceptions") or [] if e["finding"].startswith("codehardener") and not e.get("confirmed_by")]
+                said.append((self.name_them(unsigned) + "After that: " if unsigned else "") + f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file {why}: "
+                            f"when only {CONFIG_FILE} was committed since that scan, judge it again:" + own_line(self.verdict_command())
+                            + "Otherwise scan this commit:" + self.scan_command())
+        waiting = {e["finding"]: e["reason"] for e in self.config.get("proposed_exceptions") or [] if e["finding"] in titles}
+        if waiting:
+            said.append(f"{len(waiting)} proposed reason(s) that no person has confirmed: "
+                        + shown([f"{printable(k)}: {printable(r)}" for k, r in sorted(waiting.items())]))
+        if said:
+            confirm = f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} confirm {shlex.quote(str(self.root))}"
+            self.miss("hardening_findings", "; ".join(said) + ("" if not titles else ". Fix the findings, or have a person confirm the proposed reasons in a "
+                      "terminal:" + own_line(confirm) + f"or write an entry with \"confirmed_by\" under exceptions in {CONFIG_FILE}; then commit only that file"))
 
     def _commits(self, *which: str) -> set[str]:
         return set((git_out(self.root, "-c", "core.commitGraph=false", "rev-list", *which) or "").split())
@@ -2659,6 +3043,69 @@ class Gate:
         else:
             self.notes.append("design: no record of what a design gate judged in this run")
 
+    def less_than_recorded(self) -> str | None:
+        """Why the state cannot be shown to hold every review round that conductor-kernel recorded in ROUNDS_FILE, or None.
+        Which run the file is of and what counts as less is asked of the kernel's review-budget.py, in its own words. Unlike the
+        kernel, which writes a damaged file anew with the next round, the gate refuses one: no round follows a release."""
+        if self.state is None:
+            return None  # refused elsewhere, or the project never had a run
+        try:
+            there = look(self.root, ROUNDS_FILE)
+        except OSError as exc:
+            there, unread = b"", exc.strerror or str(exc)
+        else:
+            unread = "it is a folder" if isinstance(there, list) else ""
+        if there is None:
+            if names_run(self.state):
+                self.notes.append(f"the review rounds in {self.state_file} were not compared with the kernel's own record: there is no {ROUNDS_FILE}. "
+                                  "A run of a conductor-kernel before 0.6.0 has none, git does not hold it, and it can have been deleted")
+            return None
+        if not unread:
+            script = kernel_script("review-budget.py")
+            if script is None or not script.is_file():
+                return (f"{ROUNDS_FILE} holds review rounds, and no conductor-kernel was found to compare {self.state_file} with it; set "
+                        "CONDUCTOR_KERNEL_ROOT to the installed conductor-kernel (0.6.0 or later)")
+            try:
+                kernel = load_script("conductor_kernel_review_budget", script.resolve())
+                block, unread = kernel._read_mark(str(self.root), self.state)
+                less = kernel.lost_message(self.state, str(self.root / self.state_file), 4)  # 4: past the ways out of Phase 2
+            except (Exception, SystemExit) as exc:
+                return (f"the conductor-kernel at {printable(str(script.resolve().parents[1]))} cannot compare {self.state_file} with "
+                        f"{ROUNDS_FILE} ({one_line(f'{type(exc).__name__}: {exc}')}); it must be 0.6.0 or later")
+            if block is None and not unread:
+                whose = "is of another run" if names_run(self.state) else f"names a run and {self.state_file} names none"
+                self.notes.append(f"the review rounds in {self.state_file} were not compared with the kernel's own record: {ROUNDS_FILE} {whose}")
+            if not unread:
+                return re.sub(r" ?`(python3 [^`]+)` ?", lambda m: own_line(m[1]), printable(f"{self.state_file}: {less}")) if less else None
+        return (f"{ROUNDS_FILE} cannot be read ({one_line(unread)}), so nothing shows whether {self.state_file} holds every review round. Make it "
+                "readable or put it back from a backup. Only if it is damaged and there is no backup: make sure that the state file has the "
+                "last review round and every finding of it, then delete the damaged file")
+
+    def note_reviewers(self) -> None:
+        """Name the run's reviewers and count what each of them said. What a model wrote into the state is a statement, not a
+        check. Only noted: nothing here refuses a release, also not a validation that ended without a verdict."""
+        entries = (self.state or {}).get("gemini_validations")
+        who: dict[str, dict[str, int]] = {}
+        for v in entries if isinstance(entries, list) else []:
+            v = v if isinstance(v, dict) else {}
+            name = one_line(v.get("validator") or "a reviewer that is not recorded")[:40]
+            name += f" ({one_line(v['validator_model'])[:80]})" if v.get("validator_model") else ""
+            name += ", same model family as the builder" if "claude" in str(v.get("validator")).lower() else ""
+            said = next((text for verdict, text in VERDICTS.items() if v.get("verdict") == verdict), UNKNOWN_VERDICT)
+            counts = who.setdefault(name, {})
+            counts[said] = counts.get(said, 0) + 1
+
+        def counted(groups: list[dict[str, int]]) -> str:
+            sums = {text: sum(g.get(text, 0) for g in groups) for text in (*VERDICTS.values(), UNKNOWN_VERDICT)}
+            return ", ".join(f"{n} {text}" for text, n in sums.items() if n)
+
+        if who:
+            groups = list(who.items())
+            parts = [f"{name}: {counted([counts])}" for name, counts in groups[:10]]
+            if groups[10:]:
+                parts.append(f"{len(groups) - 10} more reviewers: {counted([counts for _, counts in groups[10:]])}")
+            self.notes.append("verdicts of the run's reviewers, as its state file records them: " + "; ".join(parts))
+
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which
         paths are not code is asked of the kernel itself, so that no second list can differ from its own."""
@@ -2666,11 +3113,8 @@ class Gate:
         if script is None or not script.is_file():
             return None, ("no conductor-kernel found to compare the code with; set CONDUCTOR_KERNEL_ROOT to the installed "
                           "conductor-kernel")
-        written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
         try:
-            spec = importlib.util.spec_from_file_location("conductor_kernel_record_run", script)
-            kernel = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(kernel)
+            kernel = load_script("conductor_kernel_record_run", script)
             rc, out = git_io(self.root, "ls-tree", "-r", "-z", str(self.commit), errors="surrogateescape")
             if rc != 0:
                 return None, "git cannot list the files of the commit"
@@ -2682,10 +3126,23 @@ class Gate:
         except (Exception, SystemExit) as exc:
             return None, one_line(f"the conductor-kernel at {script.parents[1]} cannot be used to compare the code "
                                   f"({type(exc).__name__}: {exc}); it must be the one that judged the design")
-        finally:
-            sys.dont_write_bytecode = written
         text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in sorted(tree.items()))
         return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), ""
+
+    def check_sources(self) -> None:
+        """The approved PRD and design this run was started from (approved_sources in its state) are what the commit holds."""
+        if self.state is None:
+            return  # refused elsewhere: nothing shows which run this is
+        sources = self.state.get("approved_sources")
+        try:
+            check = runpy.run_path(str(Path(__file__).resolve().parent / "prd-intake.py"))["source_problems"]
+            problems = check(self.state, str(self.root), self.commit)
+        except Exception as exc:  # a check that did not run is no pass
+            problems = [f"prd-intake.py beside this script could not check them: {type(exc).__name__}: {exc}"]
+        for problem in problems:
+            self.miss("approved_sources", f"compared with the commit to tag: {problem}")
+        if sources and not problems:
+            self.checks["approved_sources"] = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
 
     def check_design(self) -> None:
         """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
@@ -3711,9 +4168,27 @@ def semgrep_severities(path: Path) -> dict[tuple[str, str, int], str]:
     return out
 
 
+@functools.lru_cache(maxsize=None)
+def hardening_rule() -> Any:
+    """scripts/hardening-verdict.py: the rule of the hardening loop, so that the gate has no second one."""
+    spec = importlib.util.spec_from_file_location("hardening_verdict", Path(__file__).resolve().parent / "hardening-verdict.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def with_hardening_rule(hits: list[dict[str, Any]], rows: Any, root: str) -> list[dict[str, Any]]:
+    """The findings with what that rule says: `hardening` (the kind), `group` (its key) and `what` (its title)."""
+    judged = hardening_rule().judge([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else [], root, "/", {})
+    of = {f"codehardener:{i}": e for kind in ("fix", "unplaced", "needsReason", "repository") for e in judged[kind] for i in e["ids"]}
+    return [{**f, "hardening": of[f["key"]]["kind"], "group": of[f["key"]]["key"], "what": of[f["key"]]["title"]} if f["key"] in of else f
+            for f in hits]
+
+
 def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
     """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL or HIGH by its severity, CRITICAL when the
-    severity is missing or not a severity word; a secrets finding when its scanner is a secrets scanner. A
+    severity is missing or not a severity word; a secrets finding when the hardening rule's is_secret says so. A
     finding without an id is refused before this (Gate._codehardener_findings)."""
     out = []
     for f in findings:
@@ -3722,7 +4197,7 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
             unknown = sev not in SEVERITY_WORDS
             out.append({"key": f"codehardener:{f['id']}", "critical": sev == "CRITICAL" or unknown,
                         "high": LEVEL_OF_WORD.get(sev) == "HIGH", "unknown": unknown, "status": str(f.get("status") or "open")[:40],
-                        "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
+                        "secrets": hardening_rule().is_secret(f)})
     return out
 
 
@@ -3834,9 +4309,9 @@ def had_run(root: Path, commit: str) -> tuple[str, list[tuple[str, bytes]], str]
     return (HAD_RUN if signs + traces else NEVER_RUN), signs + traces, ""
 
 
-def read_state(root: Path, commit: str) -> RunState:
-    """The run's state: the one of STATE_FILES that names a run. Two are a problem: nobody knows whose findings count. Without one, a problem
-    unless the project never had a run (no commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
+def present_state(root: Path) -> RunState | None:
+    """The state file that is there: the one of STATE_FILES that names a run, else a STATE_FILE that names none (as `other`), else None.
+    Two runs are a problem: nobody knows whose findings count. hardening-verdict.py writes to the file that this names."""
     unnamed, runs = None, []
     for name in STATE_FILES:
         try:
@@ -3858,8 +4333,16 @@ def read_state(root: Path, commit: str) -> RunState:
         said = " and ".join(f"{name} names " + (f"the run {json.dumps([*i.values()][0][:80])}" if (i := run_ids(s)) else "a run without an id") for s, name in runs)
         return RunState(None, STATE_FILE, f"{said}, so nothing shows whose findings count. Move the state file of the finished run out of the "
                                           "project and commit that; if both are finished, keep the one of the run this release comes from; if it is one run, remove one of them")
-    if runs:
-        return RunState(*runs[0])
+    return RunState(*runs[0]) if runs else None if unnamed is None else RunState(None, STATE_FILE, other=unnamed)
+
+
+def read_state(root: Path, commit: str) -> RunState:
+    """The run's state, as present_state finds it. Without one that names a run, a problem unless the project never had a run (no
+    commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
+    present = present_state(root)
+    if present and (present.state is not None or present.problem):
+        return present
+    unnamed = present.other if present else None
     absent = f"there is no {STATE_FILE}" if unnamed is None else f"{STATE_FILE} names no run"
     answer, signs, why = had_run(root, commit)
     if answer == UNKNOWN_RUN:  # no key, so no exception covers it
@@ -3876,6 +4359,33 @@ def read_state(root: Path, commit: str) -> RunState:
         f"{keep}. This lists the commits:{git_line(root, f'log --full-history -- {STATE_FILE}')}If the run was dropped on purpose, or this project never had one "
         f"and only a commit has a file of that name, commit {CONFIG_FILE} with the "
         f"exception {key} and the reason; a clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
+
+
+def lost_rounds(state: dict[str, Any] | None, root: Path) -> str | None:
+    """What shows that the run had review rounds although its review_budget holds no gate; None when nothing does. The same
+    rule as conductor-kernel scripts/review-budget.py: a run before its first review has no block either, so the phase history
+    (Phase 2 completed and not skipped, in the domain dev and a tier with reviews) or a recorded design test of this run has to show it."""
+    rb = (state or {}).get("review_budget")
+    if not state or (rb is not None and not isinstance(rb, dict)) or (isinstance(rb, dict) and rb.get("gates")):
+        return None  # a block of another type is refused by review_budget_items
+    try:
+        record = json.loads((root / ".conductor" / "runs" / "design-red.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = {}
+    except (OSError, ValueError, RecursionError):
+        return ".conductor/runs/design-red.json, which can show one, cannot be read"
+    rules = record.get("rules") if isinstance(record, dict) else None
+    ids = [state[k] for k in ("workflow_id", "initiated_at", "session_started_at", "started_at", "created_at")
+           if isinstance(state.get(k), str) and state[k]] or [""]
+    for r in rules.values() if isinstance(rules, dict) else []:
+        if isinstance(r, dict) and r.get("workflow") in ids and isinstance(r.get("findings"), list) and r["findings"]:
+            return f"a recorded design test names the review finding {printable(str(r['findings'][0]))[:80]}"
+    domain, history = state.get("domain"), state.get("phase_history")
+    if state.get("tier") in ("STANDARD", "MAJOR", "CRITICAL") and (domain is None or str(domain).strip().lower() in ("", "dev")):
+        for h in history if isinstance(history, list) else []:
+            if isinstance(h, dict) and h.get("completed_at") and not str(h.get("status")).lower().startswith("skipped") and re.fullmatch(r"2(\.[0-9]+)?", str(h.get("phase"))):
+                return "the phase history says that Phase 2, which ends with reviews, was completed"
+    return None
 
 
 def review_budget_items(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -4229,6 +4739,7 @@ def execute(gate: Gate) -> dict[str, Any]:
     gate.check_scans()
     gate.check_findings()
     gate.check_docs()
+    gate.check_sources()
     gate.check_design()
     gate.recheck_tree("test run and scans")
     bpc = gate.check_bpc_available()
@@ -4318,7 +4829,8 @@ def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
 def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     lines = [f"Release candidate {gate.tag}", "", f"commit: {gate.commit}"]
     for s in gate.checks.get("tests") or []:
-        lines.append(f"tests ({s['suite']}): {s['detail']}; coverage {s.get('coverage_percent')}%")
+        pct = s.get("coverage_percent")
+        lines.append(f"tests ({s['suite']}): {s['detail']}; coverage " + ("not measured" if pct is None else f"{pct}%"))
     scans = gate.checks.get("scans") or {}
     for cat, src in sorted((scans.get("covered") or {}).items()):
         f = (scans.get("local") or {}).get(src, {}).get("findings") if src in (scans.get("local") or {}) else None
@@ -4332,6 +4844,10 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
         for told in ([f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()],
                      [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]):
             lines += told[:TAG_LIST_MAX] + ([f"  and {len(told) - TAG_LIST_MAX} more, see gate-result.json"] if len(told) > TAG_LIST_MAX else [])
+    lines += [f"approved {kind}: {printable(s['path'])} sha256 {s['sha256']}"
+              for kind, s in sorted((gate.checks.get("approved_sources") or {}).items(), reverse=True)]
+    if "hardening" in gate.checks:
+        lines.append(f"no Code Hardener scan took place ({gate.checks['hardening']['reason']})")
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
@@ -4392,7 +4908,7 @@ def render_text(result: dict[str, Any]) -> str:
         lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
         if entries := (result["checks"].get("exceptions") or {}).get("to_copy"):
             lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
-                      "  write the reason into it (an empty one is refused) and commit the file:",
+                      "  write the reason and the name of the person who decided it into it (empty ones are refused) and commit the file:",
                       ",\n".join("    " + json.dumps(e) for e in entries)]
         if result.get("evidence_dir"):
             lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")

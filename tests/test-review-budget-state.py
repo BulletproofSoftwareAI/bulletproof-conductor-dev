@@ -259,8 +259,11 @@ else:
     run_last = (r.stdout.decode().strip().splitlines() or [""])[-1]
 
     def fresh(name):
-        """A new state file (a STOP elsewhere must not decide these rounds)."""
-        sp = os.path.join(d, f"{name}.json")
+        """A new state file in a folder of its own: a STOP elsewhere must not decide these rounds, and
+        since 0.6.0 the kernel keeps a mark of each run beside the state, so two states of one run in
+        one folder count as one that lost its reviews."""
+        os.makedirs(os.path.join(d, name))
+        sp = os.path.join(d, name, f"{name}.json")
         with open(sp, "w") as fh:
             json.dump(base, fh)
         return sp

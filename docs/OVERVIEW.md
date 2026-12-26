@@ -2,7 +2,7 @@
 
 ## What this is
 
-`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.5.0`, i.e. 0.5.0 or a later 0.5.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
+`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.6.0`, i.e. 0.6.0 or a later 0.6.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
 
 The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that a hook checks**, not only instructions. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
 
@@ -47,7 +47,7 @@ Five-signal weighted matrix: `scope` 0.25 + `type` 0.20 + `risk` 0.20 + `ambigui
 | TRIVIAL | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
 | MINOR | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
-| MAJOR | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
+| MAJOR | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop until no real finding is open, dual-AI adversarial review |
 
 Any task touching `intent.hard_limits[]` should go to STANDARD minimum. This is guidance to the conductor agent (`agents/conductor.md`); no hook reads the field or enforces it.
 

@@ -308,6 +308,13 @@ The implementer writes a negative test for every security rule listed there, unl
 
 **Privacy.** For each field that holds personal data, state why it is needed, how long it is kept, who sees it, and how it is exported and deleted. Collect the minimum; keep it out of logs.
 
+**Law references, only when the design holds personal data.** Without personal data, cite no law and skip this paragraph. With it, read the list of entries whose path your dispatch gives (the output of `bpc laws gdpr-2016-679`). A rule may name the entries its test gives evidence for, in `legal_refs`, for example `["gdpr-2016-679:Art.17.1"]`:
+- Cite an entry only when its "Supported by" text describes what the rule's test shows. Read "Evidence cannot show" first. When in doubt, leave it out: a missing reference is honest, a wrong one is a false claim in the dossier.
+- Copy the ids from the list; never write one from memory.
+- Write references only into `.conductor/design.json`, never into `BRD-tracker.json`: `record-run.py design --red` copies them there and marks them as proposed.
+- Your references stay marked as proposed by an agent until a person confirms them. Never say that the design complies with a law.
+- If your dispatch gives no such list, cite nothing and say so in the spec.
+
 **Rules file.** Write every acceptance criterion, security rule and privacy rule once, as a rule in `.conductor/design.json` (`id`, `kind`, `rule`, `requirements`; the file starts with `"format": "bulletproof.design.v1"`; the full format is in the kernel's `docs/DESIGN-GATE.md`, whose path your dispatch gives), the rules of the CISO review included. If the design has no security or no privacy rule, give the reason under `none`. A spec names the ids of its rules instead of repeating them. QA adds the tests.
 
 ### 3.3 Specification Template (MANDATORY)

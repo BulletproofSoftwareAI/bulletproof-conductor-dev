@@ -40,6 +40,31 @@
       ],
       "description": "Type of workflow being executed"
     },
+    "approved_sources": {
+      "type": "object",
+      "description": "The approved versions this workflow was started from (--expect-sha256; --design with --expect-design-sha256), as scripts/prd-intake.py printed them. Written once, at init. Absent when no version was given. The hash of a design covers its text and images (contract bp-design/1). What it proves and what not: docs/APPROVED-SOURCES.md.",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "prd": {
+          "type": "object",
+          "required": ["path", "sha256"],
+          "additionalProperties": false,
+          "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+        },
+        "design": {
+          "type": "object",
+          "required": ["path", "sha256", "text_sha256", "images"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "text_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "images": {"type": "object", "maxProperties": 12, "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+          }
+        }
+      }
+    },
     "prd_intake": {
       "type": "object",
       "description": "The PRD this workflow was started from with `/conduct new --prd <path>`, as checked by scripts/prd-intake.py before the state file was created. Written once, at init. Absent when the workflow was started from a description.",
@@ -767,6 +792,11 @@
                 "const": true,
                 "description": "The item is or was a must-fix: a repair round or a must_fix cap hit gave it the status blocks_run. It stays when the item is closed. Not set on an item that stopped the run, a timed-out validation included."
               },
+              "must_fix_entry": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many entries the gate's history had when the item became a must-fix. A reviewer that reports it only in a later entry did not raise it and cannot close it."
+              },
               "closed_by_entry": {
                 "type": "integer",
                 "minimum": 1,
@@ -1386,9 +1416,19 @@
           "validator": {
             "type": "string",
             "enum": [
-              "gemini-cli"
+              "gemini-cli",
+              "agy",
+              "claude"
             ],
-            "description": "Validation engine used"
+            "description": "The program that validated: agy (Google's Gemini; gemini-cli in older records) or claude (a separate Claude process)"
+          },
+          "validator_model": {
+            "type": "string",
+            "description": "The model as the reviewer reported it; agy reports none"
+          },
+          "independence": {
+            "type": "string",
+            "description": "What the reviewer has in common with the builder. For claude: same model family as the builder"
           },
           "verdict": {
             "type": "string",
@@ -1398,7 +1438,7 @@
               "PARTIAL",
               "ERROR"
             ],
-            "description": "Validation verdict from Gemini"
+            "description": "Validation verdict from the reviewer"
           },
           "completion_pct": {
             "type": "integer",
@@ -3474,6 +3514,7 @@
         "unfixableFindings": {
           "type": "array"
         },
+        "verdict": {"type": "object", "description": "What scripts/hardening-verdict.py decided about lastScanId; only that script writes it."},
         "lastScanId": {
           "type": [
             "string",
@@ -3510,7 +3551,7 @@
         "manifest_sha256": {"type": ["string", "null"]},
         "missing": {
           "type": "array",
-          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
         },
         "checked_at": {"type": ["string", "null"]}
       },

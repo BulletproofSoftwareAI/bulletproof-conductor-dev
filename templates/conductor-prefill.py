@@ -108,6 +108,22 @@ def main():
 
     # Gemini validation stats
     gv_stats = state.get("gemini_validation_stats", {})
+    verdicts = {"PASS": "PASS", "PARTIAL": "PARTIAL", "FAIL": "FAIL", "ERROR": "no verdict (ERROR)"}
+    reviewers = {}
+    validations = state.get("gemini_validations")
+    for v in validations if isinstance(validations, list) else []:
+        v = v if isinstance(v, dict) else {}
+        validator = str(v.get("validator") or "(not recorded)").strip()
+        who = validator
+        if v.get("validator_model"):
+            who += f", {v['validator_model']}"
+        who = " ".join(who.replace("|", "/").split())[:200]
+        if "claude" in validator.lower():
+            who += ", same model family as the builder"
+        said = next((text for verdict, text in verdicts.items() if v.get("verdict") == verdict), "unknown verdict")
+        counts = reviewers.setdefault(who, dict.fromkeys([*verdicts.values(), "unknown verdict"], 0))
+        counts[said] += 1
+    reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
@@ -167,15 +183,16 @@ def main():
 
 **Summary:** {len(gates_passed)} passed, {len(gates_advisory)} advisory, {len(gates_failed)} failed, {len([k for k,v in vs.items() if v == 'pending'])} pending.
 
-### A.3 Independent Validation (Gemini) Statistics
+### A.3 Independent Validation Statistics
 
 | Metric | Value |
 |--------|-------|
+| Reviewer | {reviewer_row or '(not recorded)'} |
 | Total validations run | {gv_stats.get('total_validations', 0)} |
 | Pass | {gv_stats.get('pass_count', 0)} |
 | Fail | {gv_stats.get('fail_count', 0)} |
 | Partial | {gv_stats.get('partial_count', 0)} |
-| Error (Gemini unavailable) | {gv_stats.get('error_count', 0)} |
+| Error (no verdict) | {gv_stats.get('error_count', 0)} |
 | Re-dispatches triggered | {gv_stats.get('re_dispatches_triggered', 0)} |
 | Escalations to operator | {gv_stats.get('escalations_triggered', 0)} |
 | Average completion % | {gv_stats.get('avg_completion_pct', 'N/A')} |

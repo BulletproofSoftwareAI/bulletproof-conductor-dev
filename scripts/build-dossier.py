@@ -40,6 +40,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -52,7 +53,12 @@ from typing import Any
 
 OUT_ROOT = ".conductor-dossier"
 RUNS = ".conductor/runs"
+# The kernel's own files there: no check, and nothing in them is a result. It refuses a check of these names; a check can
+# be named design-refs, so that file is the kernel's only by what it holds (kernel_refs).
+KERNEL_FILES = ("gate-status", "review-rounds")
 EVIDENCE_DIR = re.compile(r"\.conductor/rc/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+UNMARKED = "law-references-without-a-mark.txt"  # bpc lists it by this name under "Other evidence"
+LAW = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_BYTES = 64 * 1024 * 1024
 # What a JUnit file keeps in the dossier, by element: its attributes. A property is kept only when it names a commit.
@@ -216,6 +222,7 @@ class Run:
         self.fingerprint: str | None = None
         self.workflows: list[str] = []
         self.must_fixes: list[dict[str, Any]] = []
+        self.sources: dict[str, dict[str, str]] = {}  # the approved PRD and design that the released commit holds
         self.settled: set[str] = set()  # the result files that were used, or left out with a stated reason
         self.open_rules: dict[str, str] = {}  # requirement: a design rule for it that did not plainly pass and is left out
 
@@ -386,12 +393,27 @@ class Run:
                 self.gap("recorded_run", f"{name} {exc}; left out")
             return None
 
+    def kernel_refs(self) -> bool:
+        """Whether design-refs.json is wholly the kernel's own record of the references that rules named, and no check's result."""
+        path = self.root / RUNS / "design-refs.json"
+        try:
+            record = parsed(self.evidence(path) if path.relative_to(self.root).as_posix() in self.listed else read(path, self.root))
+        except Unreadable:
+            return False
+        named = record.get("requirements")
+        return set(record) == {"format", "requirements"} and record["format"] == "bulletproof.design-refs.v1" and isinstance(named, dict) and all(
+            isinstance(v, dict) and set(v) == {"workflow", "legal_refs"} and isinstance(v["workflow"], str) and isinstance(v["legal_refs"], list)
+            and all(isinstance(x, str) for x in v["legal_refs"]) for v in named.values())
+
     def collect_checks(self) -> None:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
         runs = self.root / RUNS
-        found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
+        found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - set(KERNEL_FILES)
         found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
+        if self.kernel_refs():
+            found.discard("design-refs")
+            self.settled.add(f"{RUNS}/design-refs.json")
         unlisted = "says that it was declared, but the released .conductor/checks.json does not list it"
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
@@ -399,6 +421,7 @@ class Run:
             why = "has no recorded run that the release binds" if raw is None else \
                 "is a hook's run, which needs its output" if record.get("kind") == "hook" else \
                 f"holds the record of another check, {str(record.get('check'))[:32]}" if record.get("check") != name else \
+                "is mixed with the kernel's own record of references" if name == "design-refs" and "requirements" in record else \
                 "was recorded with another command than the released .conductor/checks.json declares" \
                 if name in declared and (record.get("declared") is not True or record.get("argv") != declared[name]) else \
                 unlisted if name not in declared and record.get("declared") is True else \
@@ -561,6 +584,21 @@ class Run:
             self.add("--design", "design-green.json", green)
             self.proof = True
 
+    def collect_sources(self, state: dict[str, Any]) -> None:
+        """The approved PRD and design the run was started from (docs/APPROVED-SOURCES.md), compared with the released commit."""
+        sources = state.get("approved_sources")
+        try:
+            check = runpy.run_path(str(Path(__file__).resolve().parent / "prd-intake.py"))["source_problems"]
+            problems = check(state, str(self.root), self.commit)
+        except Exception as exc:  # a check that did not run is no pass
+            problems = [f"prd-intake.py beside this script could not check them: {type(exc).__name__}: {exc}"]
+        for problem in problems:
+            self.gap("approved_sources", f"compared with the released commit: {problem}", "put the approved version back, then /conduct rc")
+        if sources and not problems:
+            self.sources = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
+            self.add("--attach", "approved-sources.json", json.dumps({"format": "conductor-dev.approved-sources/v1",
+                                                                      "approved_sources": self.sources}, indent=1).encode())
+
     def released_project(self) -> Path:
         """A folder with the requirements as the released commit holds them and the run's state as the gate copied it.
         What changed since then cannot change a verdict; a changed requirement is named."""
@@ -594,6 +632,7 @@ class Run:
         if self.must_fixes:
             self.add("--attach", "must-fixes.json", json.dumps({"format": "conductor-dev.must-fixes/v1",
                                                                 "must_fixes": self.must_fixes}, indent=1).encode())
+        self.collect_sources(parsed(state))
         asked = json.loads(released)
         nameless = [str(n) for n, q in enumerate(asked["requirements"] if isinstance(asked, dict) else asked, 1) if not q.get("id")]
         if nameless:
@@ -692,10 +731,36 @@ def find_bpc(run: Run) -> str | None:
     return bpc
 
 
+def cited_laws(project: Path) -> list[str]:
+    """The laws the requirements cite in legal_refs, for the command line of bpc. A name that no law can have is left out
+    here only: bpc reads the same tracker and refuses a reference to no entry by name."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    refs = [ref for q in as_list(data.get("requirements") if isinstance(data, dict) else data) for ref in as_list(as_dict(q).get("legal_refs"))]
+    laws = {ref.partition(":")[0] for ref in refs if isinstance(ref, str) and ":" in ref}
+    return sorted(law for law in laws if LAW.fullmatch(law))[:100]  # far more than there are, and short enough for any command line
+
+
+def unrecorded_origin(project: Path) -> list[str]:
+    """The requirements with legal_refs and no legal_refs_proposed list: the kernel (from 0.6.0) keeps that list for what an
+    agent proposed, so without it nothing shows whether an agent or a person chose the references."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    return [str(q.get("id")) for q in map(as_dict, as_list(data.get("requirements") if isinstance(data, dict) else data))
+            if as_list(q.get("legal_refs")) and not isinstance(q.get("legal_refs_proposed"), list)]
+
+
+def unmarked_references(project: Path) -> str:
+    """The lines of UNMARKED: each requirement with its references that are not listed as proposed by an agent."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    rows = [(q.get("id"), [r for r in as_list(q.get("legal_refs")) if r not in as_list(q.get("legal_refs_proposed"))])
+            for q in map(as_dict, as_list(data.get("requirements") if isinstance(data, dict) else data))]
+    return "".join(f"{one_line(str(q))}: {', '.join(one_line(str(r)) for r in refs)}\n" for q, refs in rows if refs)
+
+
 def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: Path) -> bool:
     rc, text = call(bpc, "dossier", "build", "--path", str(project), "--out", str(out), "--commit", run.commit,
                     *(["--fingerprint", run.fingerprint] if run.fingerprint else []),
-                    *(["--key", keys[0]] if keys else ["--unsigned"]), *run.args)
+                    *(["--key", keys[0]] if keys else ["--unsigned"]),
+                    *(f"--framework={law}" for law in cited_laws(project)), *run.args)
     if rc != 0:
         run.gap("bpc", f"bpc dossier build refused: {' '.join(text.split())[:600]}")
     return rc == 0
@@ -798,19 +863,23 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
     keys = signing(root)
     run = Run(root, work)
     result: dict[str, Any] = {"status": "not_built", "headline": "NO DOSSIER", "dossier": None, "signed": False,
-                              "gaps": run.gaps}
+                              "law_references_without_origin": [], "gaps": run.gaps}
     folder = None
     try:
         gate = run.find_release()
         run.fingerprint = run.released_fingerprint()
         project = run.released_project()
+        result["law_references_without_origin"] = unrecorded_origin(project)
+        if unmarked := unmarked_references(project):
+            run.add("--attach", UNMARKED, f"References without a mark: no record shows whether a person confirmed them.\n\n{unmarked}"
+                    .encode("utf-8", "replace"))
         run.collect_tests()
         run.collect_scans(gate)
         run.collect_checks()
         run.collect_design()
         # The net under the steps above: no listed result may vanish without a word.
         results = re.compile(rf"{re.escape(run.release.relative_to(root).as_posix() if run.release else '-')}/junit/.*\.xml"
-                             rf"|{re.escape(RUNS)}/(?!gate-status\.json).*\.json")
+                             rf"|{re.escape(RUNS)}/(?!(?:{'|'.join(KERNEL_FILES)})\.json).*\.json")
         lost = sorted(rel for rel in run.listed if results.fullmatch(rel) and rel not in run.settled)
         if lost:
             raise Stop(f"{', '.join(lost[:20])}: neither used nor left out for a stated reason", "report this as a fault of "
@@ -834,6 +903,8 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         if not run.bound and run.release is None:
             result["headline"] = "NOT A DOSSIER, nothing is signed."
     result["commit"], result["must_fixes"] = run.commit, run.must_fixes
+    if run.sources:
+        result["approved_sources"] = run.sources
     if folder:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
         for r in model["requirements"]:
@@ -864,6 +935,8 @@ def render(result: dict[str, Any]) -> str:
     lines = [result["headline"]]
     if result["dossier"]:
         lines.append(f"Dossier: {result['dossier']}/dossier.md, checked by bpc, commit {result['commit'][:12]}")
+    lines += [f"Started from the approved {kind}: {s['path']}, SHA-256 {s['sha256']}"
+              for kind, s in sorted(result.get("approved_sources", {}).items(), reverse=True)]
     if result.get("requirements"):
         lines += ["What each requirement has, and what to do next:",
                   *(f"  - {q['id']}: {q['has']}. Next: {q['next']}" for q in result["requirements"])]
@@ -871,6 +944,9 @@ def render(result: dict[str, Any]) -> str:
         lines += ["Findings that blocked the release until a review closed them:", *(
             f"  - {json.dumps(m['id'])} ({m['severity']}): " + (", ".join(filter(None, ("open", m.get("reason")))) if m["status"] == "open" else
             f"closed by {m['closed_by']}, commit {m['commit'][:12] if m['commit'] else 'not recorded'}") for m in result["must_fixes"])]
+    if ids := result["law_references_without_origin"]:
+        lines.append(f"Law references of {', '.join(ids[:10])}{f' and {len(ids) - 10} more' if ids[10:] else ''}: origin not recorded. The dossier shows them "
+                     "without a mark, but nothing shows that a person confirmed them.")
     lines.append(f"Missing ({len(result['gaps'])}):" if result["gaps"] else "Nothing is missing.")
     seen = Counter()
     for g in result["gaps"]:

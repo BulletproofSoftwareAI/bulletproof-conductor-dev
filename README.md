@@ -1,8 +1,8 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.9.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. conductor-dev 1.9.0 requires `conductor-kernel` 0.5.0 or a later 0.5.x (declared as a plugin dependency, `^0.5.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.10.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. It requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
-Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
+Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent validation** (Gemini or a separate Claude), BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
 ![bulletproof-conductor-dev — overview](docs/media/infographic.png)
 
@@ -15,7 +15,7 @@ The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then rou
 Key design properties:
 
 - **Strict sequencing** — no phase or step skipped or reordered (for STANDARD/MAJOR/CRITICAL tiers the PostToolUse hook reports an invalid transition as a block after the write and keeps re-blocking until the gates pass; see [Hooks](#hooks-programmatic-enforcement) for what it does not cover)
-- **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent Gemini validator (`conductor-kernel:gemini-validator`) after every agent dispatch. This is an orchestrator instruction, not a hook
+- **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent validator (`conductor-kernel:gemini-validator`: Gemini through `agy` or, where `agy` is not installed, a separate Claude, which is of the same model family as the builder) after every agent dispatch. This is an orchestrator instruction, not a hook
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate
 - **Audit trail by construction** — NHI tracking, handoff history, gate decisions and Gemini verdicts are recorded in `conductor-state.json` and optionally sent to an external SIEM. No code detects prohibited behaviour yet: the `prohibited_behavior` audit event is reserved and never emitted
 - **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap at which conductor-kernel's hook makes the run save its state and pause. The cap is on by default (a STANDARD run 120M tokens); `--token-cap 60M` at the end of the command sets another one, `--token-cap none` turns it off, and `/conduct resume --token-cap <n>` goes on with a paused run. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`
@@ -39,7 +39,7 @@ Bulletproof Software plugin. Run these in Claude Code:
 Without an SSH key for GitHub, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before you start Claude Code: the install and its
 lookup of the kernel's versions then use HTTPS.
 
-`conductor-dev` declares `conductor-kernel` (`^0.5.0`) in the `dependencies` field of
+`conductor-dev` declares `conductor-kernel` (`^0.6.0`) in the `dependencies` field of
 `.claude-plugin/plugin.json` without naming a marketplace, so Claude Code resolves the kernel
 in the same marketplace conductor-dev came from and installs it automatically (the install
 reports `+ 1 dependency: conductor-kernel`). You do not need a separate install step for the
@@ -54,8 +54,8 @@ lists both plugins, so the per-repo route also pulls the kernel automatically:
 ```
 
 The text after `@` is the marketplace name (`bulletproof` or `conductor-dev`), not the
-repository name. The `^0.5.0` constraint resolves against `conductor-kernel--v<version>` git
-tags on the kernel repository. If the installed kernel is older than 0.5.0 or outside 0.5.x, Claude Code keeps
+repository name. The `^0.6.0` constraint resolves against `conductor-kernel--v<version>` git
+tags on the kernel repository. If the installed kernel is older than 0.6.0 or outside 0.6.x, Claude Code keeps
 conductor-dev disabled and `claude plugin list` names the mismatch. Pick one route: the
 kernel id is `conductor-kernel@bulletproof` on the first and `conductor-kernel@conductor-dev`
 on the second.
@@ -83,7 +83,7 @@ Verify both are enabled:
 | `conductor-kernel` | **Required** | Supplies the agents `/conduct` dispatches. |
 | `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
-| `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, Gemini steps are recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass — the workflow continues. |
+| `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, a separate Claude process does the validation and the record says so; the Gemini side of the adversarial review is recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass, and the workflow continues. |
 | Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
@@ -143,6 +143,8 @@ is missing report SKIP rather than failing.
 
 `/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. The one exception is Section 3.6 (Intent Engineering): a missing or empty 3.6 part only warns (`PRD-INTENT-MISSING`), and the conductor derives it in an unattended run or asks the operator for it in an interactive one ([docs/UNATTENDED.md](docs/UNATTENDED.md)). Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
 
+To build only from the version a person approved, add its hash: `--expect-sha256 <hash>` for the PRD, `--design <path> --expect-design-sha256 <hash>` for a design with its images. A file with another hash is refused at the start, on resume and by the release candidate gate. What this does not prove is in [docs/APPROVED-SOURCES.md](docs/APPROVED-SOURCES.md).
+
 ```bash
 python3 scripts/prd-intake.py check --prd PRD.md --json
 ```
@@ -158,7 +160,7 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 | TRIVIAL   | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
 | MINOR     | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD  | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
-| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
+| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop until no real finding is open, dual-AI adversarial review |
 
 Auto-escalation (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook; no hook reads the field): any task touching the `intent.hard_limits[]` should go to STANDARD minimum.
 
@@ -200,7 +202,7 @@ As of v1.1.0, conductor-dev exports **no skills directly**. All 14 skills (conte
 Detects active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent if no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
 ### `UserPromptSubmit`
-Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. Every other prompt passes through unchanged.
+Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. It also checks the approved versions of `new` and `resume` (`docs/APPROVED-SOURCES.md`). Every other prompt passes through unchanged.
 
 ### `PreToolUse` (AskUserQuestion)
 `ask-guard.sh` refuses the question in an unattended conductor workflow and points the agent at the ask-point table in [`docs/UNATTENDED.md`](docs/UNATTENDED.md). Outside a workflow, and in interactive runs, questions pass through. It fails open.
@@ -258,11 +260,12 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 `scripts/rc-gate.py` in the built project. The script creates a local annotated tag
 `vX.Y.Z-rc.N` (never pushed) only when all of these are present:
 
-- the tests pass with coverage recorded;
+- the tests pass with coverage recorded (or a note why a Python run's could not be measured);
 - a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
   `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit
-  being tagged, so before every gate run the conductor commits what it still owes, scans `HEAD`,
+  being tagged, so before every gate run, when Code Hardener answers (with `CODEHARDENER_URL` unset, at
+  `http://localhost:4000`) or a scan is recorded, the conductor commits what it still owes, scans `HEAD`,
   waits for the scan and records it as `hardening.lastScanId` without another commit.
   **One exception:** a scan of an earlier commit still counts when every commit since then,
   merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must
@@ -275,15 +278,21 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
   in the run's state file, a CRITICAL finding of any review round that no later round resolved included
   (an unresolved HIGH one of a review round is only noted, with its id), unless the
-  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
+  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason and `confirmed_by`, the
+  name of the person who decided it. An entry without the name waives nothing, also one from an earlier version;
+  the refusal names it.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
   matching when different code is flagged at the same place. The hash covers only the flagged
   lines (at most 50) and the key holds the line number: a change elsewhere (a taint source above a
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
-  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
-- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). A
+  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
+- no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
+  reason that an agent proposed for a false alarm is listed and refused until a person confirms it
+  ([the hardening rule](#what-the-hardening-loop-lets-through));
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
+  missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
   ([docs/UNATTENDED.md](docs/UNATTENDED.md#a-security-finding-that-stays-open));
 - one state file that names the run (`conductor-state.json` or `workflow-state.json`; with two, move the
@@ -535,6 +544,7 @@ Covers:
 
 - Tier classification + signals + override tracking
 - PRD intake: the PRD path, SHA-256 and template a `--prd` workflow started from (`prd_intake`)
+- Approved versions: the paths and hashes of the approved PRD and design a workflow was started from, when they were given (`approved_sources`)
 - NHI (Non-Human Identity) registry — every agent dispatch tracked with spawn/terminate times, parent lineage, tool usage, token consumption
 - Handoff history — source/target/expected/received deliverables/checkpoint IDs/rollback status
 - Gemini validations — verdicts, completion %, per-finding RESOLVED/UNRESOLVED/REGRESSED status, attempt counts, aggregate stats
@@ -610,7 +620,7 @@ CI (`.github/workflows/validate.yml`) does not run `validate-plugin.sh` itself. 
 
 ```
 .claude-plugin/
-  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.5.0
+  plugin.json                Plugin manifest: version (single source) + dependency on conductor-kernel ^0.6.0
   marketplace.json           Marketplace entry (version must match)
 plugin.json                  Loader-ignored descriptor: repo-root marker for the copy checkers + optional services
 commands/
@@ -671,6 +681,12 @@ Used for the Gemini side of the adversarial review (and, through
 conductor-kernel's `gemini-validator`, to validate agent output after a
 dispatch). `agy` is the CLI formerly published as `gemini`.
 
+**The validation works without `agy`.** Where it is not installed, a separate
+Claude process validates with your existing Claude sign-in, and the report says
+"same model family as the builder". If `agy` is installed but fails, that is an
+ERROR; start Claude Code with `CONDUCTOR_VALIDATOR=claude` to choose the Claude
+reviewer. See conductor-kernel's `docs/ADMINISTRATOR.md`.
+
 **The adversarial-review Gemini leg is off by default.** Its prompt is the diff
 under review, which is untrusted repository content, so it runs only when you
 opt in:
@@ -717,6 +733,47 @@ path; any other value is refused and not printed. In `/conduct workflow hardenin
 and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
 script checks their form and that every open finding is accounted for, but cannot prove that they were copied
 correctly.
+
+#### What the hardening loop lets through
+
+`scripts/hardening-verdict.py` decides, for both loops and for the release gate. No agent decides, and the score is
+shown but is no pass mark. The rule covers findings of critical, high, medium or unknown severity:
+
+| Finding | Build | Release |
+|---------|-------|---------|
+| In a file of the project | stops until fixed, or excepted by a person | the same |
+| From `deepeval`, `keploy`, `threatmodel`, `typos` or `selenium-gen`, which often raise false alarms | stops until fixed or a reason is written down; an agent may propose it | stops until a person confirms the reason |
+| About the whole repository, without a file | goes on | stops until fixed, or excepted by a person |
+
+A scan that failed, whose scanners all failed, that is of other code or whose findings do not add up to the stated
+total is never a pass, and it ends an older pass. The loop needs a git repository, because a scan is tied to a commit
+(it always did). An uncommitted file of the project is no pass either, and is named; only the run's own records may
+differ. The release gate counts a recorded pass only for exactly the commit it tags, with the same rule.
+
+A secret always needs an exception of its own, whichever scanner names it. For a scanner that does not only look for
+secrets, the script goes by the finding's CWE and words, so an unusual wording can be missed.
+
+A file that an index flag or `.git/info/exclude` hides from `git status` counts as uncommitted. Not checked are files
+that the project's `.gitignore` or only your own exclude file names, and those in `.conductor/rc/<tag>/artifacts/`, where the
+gate copies the build's artifacts.
+
+The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
+you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
+
+One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
+another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
+the line: the gate then asks again instead of guessing. Reasons are in the project's `.conductor/rc-gate.json`: `proposed_exceptions` from an
+agent, `exceptions` from a person, with the name, and only once they are committed. To confirm the proposed ones, run this in a terminal and commit that file:
+
+```bash
+python3 <plugin>/scripts/hardening-verdict.py confirm <project>
+```
+
+It refuses to run without a terminal and records the name you type. That is no proof of a person: a program can open a
+terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
+
+When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
+once what is missing, without an agent or a new scan.
 
 A scan counts only when Code Hardener gives it a quality level other than `unknown`. The loops do not check the
 result of each scanner: a scan in which one scanner did nothing, or Code Hardener could not list the files, can
@@ -793,7 +850,7 @@ session start and on every request) that only a development-mode Code Hardener a
 
 ## Companion Tools
 
-- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.5.0 or a later 0.5.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
+- **[conductor-kernel](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel)** — required dependency (0.6.0 or a later 0.6.x). Supplies orchestration primitives, 19 kernel agents, and 14 skills.
 - **[BPS.ai Dashboard](https://github.com/BulletproofSoftwareAI/bulletproofsoftware)** (in the Bulletproof suite): its "Current project" panel shows the run in the suite's workspace from its `conductor-state.json` (milestones, current step, task counts, gates, last update), and its Project page adds the open decisions. Outside the suite, read `conductor-state.json` directly: it is plain JSON (kernel skill `dashboard-integration`).
 - **[bulletproof-memory](https://github.com/BulletproofSoftwareAI/bulletproof-memory)** — self-hosted, Qdrant-backed memory MCP server used by `conductor-kernel:retrospective` and by the dev agents that list `memory_recall` / `memory_store` in their `tools:`. Each memory tool is listed under both registration names, `mcp__claude-memory__*` and `mcp__bulletproof-memory__*`, so the agents can call the server whether it is registered in Claude Code as `claude-memory` or as `bulletproof-memory` (the name bulletproof-memory's own README uses). Under any other name those agents cannot call it
 - **[governance-plugin](https://github.com/BulletproofSoftwareAI/bulletproof-governance-plugin)** — identity manifests, constitutional contracts, audit bus integration

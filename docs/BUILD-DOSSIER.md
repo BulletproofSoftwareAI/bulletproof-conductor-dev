@@ -113,6 +113,9 @@ gitleaks' report (run with `--redact`) keeps the rule, file, line and commit of 
 mail address, date or message. All scan reports go in without the source lines they
 quote; the message of a finding can still name a piece of the code.
 
+When the run was started from approved versions, `approved-sources.json` names the PRD and the design with their hashes, after a
+comparison with the released commit. A difference is a gap ([APPROVED-SOURCES.md](APPROVED-SOURCES.md)).
+
 ## Where it goes
 
 `.conductor-dossier/<tag>-<n>/`, ignored by git, with all gaps in `.conductor-dossier/<tag>-<n>.gaps.json`. Start

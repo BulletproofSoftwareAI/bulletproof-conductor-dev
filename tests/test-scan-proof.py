@@ -101,7 +101,7 @@ class Repo:
         gate.git_common, gate.checkout_tmp, gate.byproducts, gate.notes = self.root / ".git", work / "own", [], []
         gate.timeouts = {"CONDUCTOR_RC_SCAN_TIMEOUT": self.limit, "CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT": 77}
         gate.materialised = {p: ("100644", "") for p in self.git("ls-files", "-z").split("\0") if p}
-        gate.venv = gate.toolbin = gate.state = gate.state_problem = gate.state_missing = None
+        gate.venv = gate.toolbin = gate.state = gate.state_other = gate.state_problem = gate.state_missing = None
         gate.tool_dirs, gate.missing, gate.suppression_findings, gate._blobs = [], [], [], {}
         gate.commit, gate.object_format = self.git("rev-parse", "HEAD").strip(), "sha1"
         gate.find_tool = lambda name, internal=False: str(exe)
@@ -118,7 +118,7 @@ class Repo:
         if not r["ran"]:
             return r, [], []
         self.gate.checks = {"scans": {"local": {tool: r}}}
-        self.gate.config = {"exceptions": [{"finding": k, "reason": "made up"} for k in excepted]}
+        self.gate.config = {"exceptions": [{"finding": k, "reason": "made up", "confirmed_by": "A. Person"} for k in excepted]}
         self.gate.check_findings()
         return r, [m["detail"] for m in self.gate.missing], self.gate.notes
 

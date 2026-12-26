@@ -76,7 +76,7 @@ def seal(p):
     git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
 
 
-def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None):
+def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None, sources=None, files=None):
     """A finished run: a committed project, what before_gate(p) records (checks and rules run before the gate),
     and the release gate's evidence as rc-gate.py leaves it."""
     p = TMP / name
@@ -85,6 +85,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
     put(p / "BRD-tracker.json", tracker or {"requirements": [{"id": f"FR-{n}", "description": f"thing {n}"} for n in (1, 2, 3)]})
     if checks:
         put(p / ".conductor/checks.json", {"format": "bulletproof.checks.v1", "checks": checks})
+    for rel, body in (files or {}).items():
+        put(p / rel, body)
     git(TMP, "init", "-q", str(p))
     git(p, "add", ".")
     git(p, "commit", "-qm", "release")
@@ -95,6 +97,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
              "governance": {"audit_session_id": "build-1"}}
     if budget:
         state["review_budget"] = budget
+    if sources is not None:
+        state["approved_sources"] = sources
     if gate:
         out = p / RC
         for tool in ("semgrep", "gitleaks", "trivy"):
@@ -173,6 +177,56 @@ md = victim / "dossier.md"
 before = md.read_text()
 md.write_text(before.replace("| Not proven |", "| Proven |", 1))
 check(md.read_text() != before and sh(TMP, BPC, "dossier", "verify", str(victim), "--anchor", PUB).returncode == 1, "a tampered dossier is refused")
+
+# 1a. A law that a requirement cites gets its table, and only then.
+check("laws" not in model(p, doc), "no requirement cites a law: the dossier has no table of one")
+law = "gdpr-2016-679"
+cites = {"requirements": [{"id": "FR-1", "description": "thing 1", "legal_refs": [f"{law}:Art.17.1", f"{law}:Art.5.1.c"]},
+                          {"id": "FR-2", "description": "thing 2", "legal_refs": [f"{law}:Art.17.1"]},
+                          {"id": "FR-3", "description": "thing 3"}]}
+p = project("cites", tracker=cites)
+rc, doc = build(p, env=SIGN)
+laws = model(p, doc).get("laws", []) if doc.get("dossier") else []
+check([x["id"] for x in laws] == [law] and any(r["entry"] == "Art.17.1" and len(r["requirements"]) == 2
+      for r in laws[0]["entries"]), "a cited law is shown once, with the requirements that cite each entry", doc)
+cites["requirements"][0]["legal_refs"] = [f"{law}:Art.17.99"]
+rc, doc = build(project("cites-nothing", tracker=cites), env=SIGN)
+check(rc == 3 and gap(doc, "bpc", "Art.17.99"), "a reference to no entry stops the dossier and is named", doc)
+cites["requirements"][0]["legal_refs"] = ["--unsigned:x", 7, "no-colon"]
+rc, doc = build(project("cites-junk", tracker=cites), env=SIGN)
+check(rc == 3 and gap(doc, "bpc"), "references that are no references are refused, and never read as an option", doc)
+for n, (what, ref) in enumerate((("a NUL", "a\0b:x"), ("half a surrogate pair", "\ud800:x"), ("a name longer than a command line may be", "x" * 2_000_000 + ":x"))):
+    cites["requirements"][0]["legal_refs"] = [ref]
+    for tagged in (True, False):
+        rc, doc = build(project(f"cites-odd{n}-{tagged}", tracker=cites, tagged=tagged), env=SIGN)
+        check(rc == 3 and gap(doc, "bpc", "FR-1"), f"{what} in the name of a law is refused by name, no crash (tagged: {tagged})", doc)
+cites["requirements"][0]["legal_refs"] = [f"{law}:Art.17.1"]
+p = project("cites-list", tracker=cites["requirements"])
+rc, doc = build(p, env=SIGN)
+check(bool(doc.get("dossier")) and [x["id"] for x in model(p, doc).get("laws", [])] == [law],
+      "a tracker that is a plain list of requirements gets the table, too", doc)
+# Who chose a reference: the kernel marks what an agent proposed (legal_refs_proposed). Without that list nobody knows.
+ref = f"{law}:Art.17.1"
+for name, listed, tagged, want in (("none", {}, True, True), ("untagged", {}, False, True), ("odd", {"legal_refs_proposed": "yes"}, True, True),
+                                   ("confirmed", {"legal_refs_proposed": []}, True, False), ("proposed", {"legal_refs_proposed": [ref]}, True, False),
+                                   ("mixed", {"legal_refs": [f"{law}:Art.5.1.c", ref], "legal_refs_proposed": [ref]}, True, False)):
+    p = project(f"origin-{name}", tagged=tagged, tracker={"requirements": [
+        {"id": "FR-1", "description": "thing 1", "legal_refs": [ref], **listed}, {"id": "FR-2", "description": "thing 2"}, {"id": "FR-3", "description": "thing 3"}]})
+    rc, doc = build(p, env=SIGN)
+    text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+    check(doc.get("law_references_without_origin") == (["FR-1"] if want else []) and ("origin not recorded" in text) == want
+          and not any("origin" in g["detail"] for g in doc["gaps"]) and rc == (1 if tagged and name != "odd" else 3)
+          and bool(gap(doc, "bpc", "legal_refs_proposed is not a list")) == (name == "odd"),  # bpc itself refuses the odd one
+          f"law reference, list of proposals {name}: " + ("the output says that its origin is not recorded, and it is no gap" if want else "nothing to say"), doc)
+    # In the dossier itself: a signed file that says it, whenever a reference has no mark, also beside a proposed one.
+    if doc.get("dossier"):
+        told = [f.read_text() for f in (p / doc["dossier"]).rglob("*law-references-without-a-mark.txt")]
+        check(len(told) == (name != "proposed") and all(
+                  t.startswith("References without a mark: no record shows whether a person confirmed them.\n") and "FR-1: " in t
+                  and f"{law}:Art.5.1.c" * (name == "mixed") in t and (ref in t) == (name != "mixed") for t in told)
+              and ("law-references-without-a-mark.txt" in (p / doc["dossier"] / "dossier.md").read_text()) == bool(told)
+              and sh(TMP, BPC, "dossier", "verify", str(p / doc["dossier"]), "--anchor", PUB).returncode == 0,
+              f"law reference, list of proposals {name}: the dossier says whether references have no mark, and bpc verifies it", told)
 
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
 p = project("unsigned")
@@ -319,10 +373,13 @@ def compare(seeds):
     kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock) // 20))
     kernel._head_commit = lambda _state: f"{next(clock):040x}"
     kernel.run_emitter = lambda *_a, **_k: None
-    path, given = TMP / "sequence.json", TMP / "sequence-findings.json"
+    given = TMP / "sequence-findings.json"
     states, closed, wrong = 0, 0, []
     for seed in seeds:
         rnd = random.Random(seed)
+        # A folder per run: since 0.6.0 the kernel keeps a mark of each run beside its state.
+        path = TMP / f"sequence-{seed}" / "conductor-state.json"
+        path.parent.mkdir()
         put(path, {"project_name": "x", "tier": "STANDARD", "workflow_id": "w", "run_mode": {"mode": "unattended", "source": "--unattended"},
                    "current_phase": {"number": 2, "name": "Architecture"}})
         blocked, closer = set(), {}
@@ -961,6 +1018,65 @@ p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec",
 (p / ".conductor/runs/design-lint.json").unlink()
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
+# The kernel's own files there are no checks: the record of the review rounds, written by a real round, and the references of the rules.
+REFS = ".conductor/runs/design-refs.json"
+NAME_REFS = """import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("kernel", sys.argv[1])
+kernel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kernel)
+kernel._named_refs(pathlib.Path("."), {"SEC-1": {"requirements": ["FR-1"], "legal_refs": ["gdpr-2016-679:32"]}}, json.load(open("conductor-state.json")))"""
+
+
+def reviewed(p):
+    put(p / "conductor-state.json", {"project_name": p.name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD"})
+    put(TMP / "none.json", "[]")
+    done = sh(p, sys.executable, str(Path(KERNEL) / "scripts/review-budget.py"), "round", "--state", "conductor-state.json", "--phase", "4",
+              "--gate", "pre_release", "--reviewer", "conductor-kernel:critic", "--findings", str(TMP / "none.json"))
+    check(done.returncode == 0 and (p / ".conductor/runs/review-rounds.json").is_file(), "control: the kernel recorded a round", done.stdout + done.stderr)
+    named = sh(p, sys.executable, "-B", "-c", NAME_REFS, str(RECORDER))
+    check(named.returncode == 0 and (p / REFS).is_file(), "control: the kernel recorded the references of the rules", named.stdout + named.stderr)
+
+
+p = project("rounds", junit=FULL, before_gate=reviewed)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and not gap(doc, "check", "review-rounds") and not gap(doc, "design_rule", "design-refs"), "the kernel's own files are not taken for checks", doc)
+own_refs = json.loads((p / REFS).read_text())
+(p / REFS).write_text(json.dumps(own_refs) + "\n")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "recorded_run", "design-refs.json", "changed after"), "references that changed after the release are a gap", doc)
+
+
+# The kernel does not reserve the name design-refs, so a project can have a check of that name.
+def dropped_check(p):
+    kept_list = (p / ".conductor/checks.json").read_text()
+    put(p / ".conductor/checks.json", {"format": "bulletproof.checks.v1", "checks": {**LINT, "design-refs": {"argv": ["false"]}}})
+    record_all(p)
+    check(json.loads((p / REFS).read_text())["exit_code"] == 1, "control: the kernel recorded a refused check named design-refs")
+    put(p / ".conductor/checks.json", kept_list)
+
+
+p = project("refscheck", junit=FULL, checks=LINT, before_gate=dropped_check)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "check", "design-refs", "does not list it"), "the result of a check named design-refs does not vanish", doc)
+p = project("refspassed", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "design-refs", "--", "true"))
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and [c["check"] for c in model(p, doc).get("checks", [])] == ["design-refs"], "and one that passed counts like any other", doc)
+result = json.loads((p / REFS).read_text())
+for name, text in (("damaged", "{"), ("list", "[]"), ("mixed", json.dumps({**result, **own_refs})), ("mixedlist", json.dumps({**result, "requirements": {}})),
+                   ("added", json.dumps({**own_refs, "exit_code": 1})), ("otherformat", json.dumps({**own_refs, "format": "x"})),
+                   ("entry", json.dumps({**own_refs, "requirements": {"FR-1": {"workflow": "w", "legal_refs": "x"}}}))):
+    put(p / REFS, text)
+    seal(p)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 1 and any("design-refs" in g["detail"] for g in doc["gaps"]) and not model(p, doc).get("checks"),
+          f"a design-refs.json that is not wholly the kernel's own is a gap ({name})", doc)
+(p / REFS).unlink()
+(p / REFS).symlink_to("nowhere.json")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "recorded_run", "design-refs.json", "symbolic link"), "and so is one that cannot be read", doc)
+for name in ("gate-status", "review-rounds"):
+    refused = recorder(p, "exec", "--project", ".", "--name", name, "--", "true")
+    check(refused.returncode == 2 and "is reserved" in refused.stderr, f"the kernel reserves the name {name}", refused.stdout + refused.stderr)
 p = project("newkernel", junit=FULL)
 put(p / ".conductor/runs/design-later.json", {"format": "bulletproof.design-later.v1"})
 seal(p)
@@ -1271,6 +1387,81 @@ rc, doc = build(p, env=SIGN)
 listed = {r["id"]: r for r in doc.get("requirements", [])}
 check(rc == 3 and "SEC-1" in listed.get("FR-1", {}).get("has", "") and "passed" in listed.get("FR-2", {}).get("has", ""),
       "a refused release keeps its list, and an open rule shows in it", doc)
+
+# The approved PRD and design a run was started from (docs/APPROVED-SOURCES.md): in the dossier, compared with the released commit.
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+files = {"docs/PRD.md": "# PRD\n", "docs/design/links.md": "# Links\n", "docs/design/links/home.png": "picture"}
+whole = digest(f"bp-design/1\ntext {digest('# Links' + chr(10))}\nimage {digest('picture')} home.png\n")
+sources = {"prd": {"path": "docs/PRD.md", "sha256": digest("# PRD\n")},
+           "design": {"path": "docs/design/links.md", "sha256": whole, "text_sha256": digest("# Links\n"), "images": {"home.png": digest("picture")}}}
+brief = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
+
+
+def attached(p, doc):
+    return [json.loads(f.read_text())["approved_sources"] for f in (p / doc["dossier"]).rglob("*approved-sources.json")] if doc.get("dossier") else None
+
+
+p = project("sources", junit=FULL, sources=sources, files=files)
+rc, doc = build(p, env=SIGN)
+check(attached(p, doc) == [brief] and doc.get("approved_sources") == brief and not gap(doc, "approved_sources"),
+      "the dossier holds the approved PRD and design of the run and their hashes", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(f"Started from the approved prd: docs/PRD.md, SHA-256 {brief['prd']['sha256']}" in text and f"SHA-256 {whole}" in text, "the text output names them", text)
+p = project("nosources", junit=FULL)
+rc, doc = build(p, env=SIGN)
+check(attached(p, doc) == [] and "approved_sources" not in doc, "a run without approved versions gets no such file", doc)
+for name, given, there, words in (("other", sources, {**files, "docs/PRD.md": "# Another\n"}, "docs/PRD.md is not the approved version"),
+                                  ("image", sources, {**files, "docs/design/links/home.png": "x"}, "with its images is not the approved version"),
+                                  ("odd", ["x"], files, "is not what prd-intake.py printed"),
+                                  ("outside", {"prd": {"path": "../sources/docs/PRD.md", "sha256": brief["prd"]["sha256"]}}, files, "not a plain path inside the project")):
+    p = project(f"sources-{name}", junit=FULL, sources=given, files=there)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 1 and attached(p, doc) == [] and gap(doc, "approved_sources", words), f"approved versions that the released commit does not hold are a gap ({name})", doc)
+
+# A path in the state never leads out of the folder the files are copied to, also when the project is a subfolder of its repository.
+def nested(name, path, more=None):
+    """A project two folders down, whose state names path as the PRD; what a wrong copy could write lands in spill."""
+    p, spill = TMP / f"nested-{name}", TMP / f"spill-{name}"
+    spill.mkdir()
+    sub = p / "a/b"
+    put(p / "escaped.md", "# PRD\n")
+    put(sub / "docs/PRD.md", "# PRD\n")
+    for rel, body in (more or {}).items():
+        put(sub / rel, body)
+    put(sub / "BRD-tracker.json", {"requirements": [{"id": "FR-1", "description": "thing"}]})
+    put(sub / "conductor-state.json", {"initiated_at": "2026-12-22T00:00:00Z", "release_candidate": {"status": "refused", "missing": ["git"]},
+                                       "approved_sources": {"prd": {"path": path.replace("ROOT", str(sub)), "sha256": digest("# PRD\n")}}})
+    git(TMP, "init", "-q", str(p))
+    git(p, "add", ".")
+    git(p, "commit", "-qm", "x")
+    rc, doc = build(sub, env={**SIGN, "TMPDIR": str(spill)})
+    return doc, sorted(f.name for f in spill.rglob("*.md"))
+
+
+for name, path in (("dots", "../../escaped.md"), ("inner", "docs/../../../escaped.md"), ("absolute", "ROOT/docs/PRD.md"), ("top", ":(top)escaped.md"),
+                   ("root", ":/escaped.md"), ("home", "~/escaped.md")):
+    doc, spilled = nested(name, path)
+    check(gap(doc, "approved_sources", "not a plain path inside the project") and "approved_sources" not in doc and spilled == [],
+          f"a path that leads out of the project is a gap by name, and nothing is written outside ({name})", (doc, spilled))
+doc, spilled = nested("wild", "docs/*.md")
+check(gap(doc, "approved_sources", "docs/*.md: no such file") and spilled == [], "a wildcard matches no other file", (doc, spilled))
+for name, path, more in (("plain", "docs/PRD.md", {}), ("star", "docs/P*.md", {"docs/P*.md": "# PRD\n", "docs/Pother.md": "x"})):
+    doc, spilled = nested(name, path, more)
+    check(doc.get("approved_sources") == {"prd": {"path": path, "sha256": digest("# PRD\n")}} and not gap(doc, "approved_sources") and spilled == [],
+          f"a path inside a project in a subfolder still passes ({name})", (doc, spilled))
+p = project("sources-link", junit=FULL, sources={"prd": sources["prd"]}, before_gate=None, files={"docs/real.md": "# PRD\n"})
+(p / "docs/PRD.md").symlink_to("real.md")
+git(p, "add", "docs/PRD.md")
+git(p, "commit", "-qm", "link")
+doc_state = json.loads((p / "conductor-state.json").read_text())
+doc_state.pop("release_candidate")
+put(p / "conductor-state.json", doc_state)
+shutil.rmtree(p / ".conductor")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "approved_sources", "docs/PRD.md") and "approved_sources" not in doc, "a link in the commit is not followed", doc)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"{sum(results)} passed, {len(results) - sum(results)} failed")
