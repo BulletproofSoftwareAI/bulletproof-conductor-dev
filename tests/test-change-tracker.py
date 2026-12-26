@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The change log stays valid JSON when the hook inherits bash's POSIX mode.
+"""Every write gets one valid entry in the change log, whatever shell options the hook inherits.
 
 bash before 5.1 (macOS ships 3.2 as /bin/bash) cannot parse `< <(...)` in POSIX mode. The tracker's
 helpers then load only in part, and the log line has fields without a value. A newer bash parses it
-either way, so the order of the lines in the hook is checked as well.
+either way, so the order of the lines in the hook is checked as well. An inherited `errexit` stopped the hook
+before it wrote anything.
 """
 import json
 import os
@@ -26,9 +27,9 @@ def shells():
     """Every different bash of this machine."""
     found = {}
     for folder in ["/bin", *os.environ.get("PATH", "").split(os.pathsep)]:
-        path = pathlib.Path(folder or ".") / "bash"
-        if path.is_file() and os.access(path, os.X_OK):
-            found.setdefault(path.resolve(), str(path))
+        path = os.path.abspath(os.path.join(folder, "bash"))
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            found.setdefault(os.path.realpath(path), path)
     return list(found.values())
 
 
@@ -51,6 +52,8 @@ MODES = {
     "no POSIX mode": {},
     "POSIXLY_CORRECT": {"POSIXLY_CORRECT": "1"},
     "SHELLOPTS=posix": {"SHELLOPTS": "posix"},
+    "SHELLOPTS=errexit:nounset:pipefail": {"SHELLOPTS": "errexit:nounset:pipefail"},
+    "SHELLOPTS=errexit:nounset:pipefail:posix": {"SHELLOPTS": "errexit:nounset:pipefail:posix"},
 }
 
 found = shells()

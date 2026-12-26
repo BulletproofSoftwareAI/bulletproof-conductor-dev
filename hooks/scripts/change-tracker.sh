@@ -24,7 +24,8 @@
 
 # NOTE: Intentionally NO set -e here. The hook is non-blocking and must never
 # exit non-zero regardless of internal failures. All error handling is explicit.
-# Hard limit: this script ALWAYS exits 0.
+# Hard limit: this script ALWAYS exits 0. An exported SHELLOPTS can switch these options on from outside.
+set +e +u +o pipefail
 
 # ---------------------------------------------------------------------------
 # Budget tracking — uses EPOCHREALTIME (bash 5+, no subprocess).
