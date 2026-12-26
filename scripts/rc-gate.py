@@ -1269,7 +1269,7 @@ class Gate:
                     and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
                 problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
                                 "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a non-empty reason}")
-            elif ("confirmed_by" in e or e["finding"].startswith(CH_GROUP)) and not (isinstance(e.get("confirmed_by"), str) and e["confirmed_by"].strip()):
+            elif ("confirmed_by" in e or e["finding"].startswith(CH_GROUP)) and not hardening_rule().named(e.get("confirmed_by")):
                 problems.append(f"exceptions[{i}] needs \"confirmed_by\": the name of the person who confirmed the reason "
                                 "(scripts/hardening-verdict.py confirm writes it)")
         proposed = data.get("proposed_exceptions")
@@ -2589,7 +2589,8 @@ class Gate:
         if unsigned:
             self.miss("config", f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
                                 "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
-                                "decided it. A person adds it to each entry and commits the file; earlier versions did not ask for it")
+                                f"decided it; earlier versions did not ask for it. That person adds `, \"confirmed_by\": \"<your name>\"` after the reason of each of these entries in "
+                                f"{printable(str(self.root / CONFIG_FILE))} and then runs" + git_line(self.root, f"commit -m 'exceptions: who decided them' -- {CONFIG_FILE}"))
 
         def label(f: dict[str, Any]) -> str:
             return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
@@ -2636,10 +2637,13 @@ class Gate:
         lists = [self.recorded_verdict()[1].get(k) for k in ("repository", "proposed")]
         return {str(e.get("key")): str(e.get("title")) for part in lists for e in (part if isinstance(part, list) else []) if isinstance(e, dict)}
 
+    def recorded_hardening(self) -> dict[str, Any]:
+        hardening = (self.state or self.state_other or {}).get("hardening")
+        return hardening if isinstance(hardening, dict) else {}
+
     def recorded_verdict(self) -> tuple[Any, dict[str, Any]]:
         """(the last scan's id, the verdict of the hardening loop) as the state file has them."""
-        hardening = (self.state or self.state_other or {}).get("hardening")
-        hardening = hardening if isinstance(hardening, dict) else {}
+        hardening = self.recorded_hardening()
         return hardening.get("lastScanId"), hardening["verdict"] if isinstance(hardening.get("verdict"), dict) else {}
 
     def verdict_exceptions(self) -> list[str]:
@@ -2669,6 +2673,36 @@ class Gate:
             return f"used exceptions that the committed {CONFIG_FILE} does not have, or not in the same words: {shown(self.verdict_exceptions())}"
         return None
 
+    def verdict_command(self, args: str = "") -> str:
+        """hardening-verdict.py check for this project, from any folder, with the path that Code Hardener's Docker stack sees."""
+        return f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} check {shlex.quote(str(self.root))} {self.scanner_path()}{args}"
+
+    def scanner_path(self) -> str:
+        shared = Path(os.environ.get("CODEHARDENER_CODE_DIR") or Path.home() / "Code").resolve()
+        inside_it = self.root.resolve().is_relative_to(shared)
+        return shlex.quote(f"/host-code/{self.root.resolve().relative_to(shared).as_posix()}" if inside_it else str(self.root))
+
+    def scan_command(self) -> str:
+        """One line that scans the commit, waits at most 15 minutes and renews the verdict."""
+        helper, project = (shlex.quote(str(PLUGIN_ROOT / "scripts" / n)) for n in ("codehardener-curl.sh", "codehardener-project.sh"))
+        name = shlex.quote(str((self.state or {}).get("project_name") or self.root.name))
+        return own_line(f"P=$(bash {project} {printable(name)} {self.scanner_path()}) && S=$(bash {helper} POST /api/v1/scans "
+                        f'"{{\\"projectId\\": \\"$P\\", \\"profile\\": \\"comprehensive\\", \\"commitSha\\": \\"{self.commit}\\"}}" | jq -er .data.id) && '
+                        f"for i in $(seq 60); do bash {helper} GET \"/api/v1/scans/$S\" | jq -e '.data.status | IN(\"completed\", \"failed\", \"cancelled\")' "
+                        "> /dev/null && break; sleep 15; done && " + self.verdict_command(' --scan "$S"'))
+
+    def no_scan(self) -> str | None:
+        """Without a recorded scan: what to refuse when one failed. When none took place, the release is told so, and None."""
+        hardening, verdict = self.recorded_hardening(), self.recorded_verdict()[1]
+        status = hardening.get("status")
+        reason = printable(str(hardening.get("reason") or verdict.get("reason") or "no reason recorded")[:300])
+        if status == "failed" or verdict.get("result") == "no_result":
+            return f"the hardening loop ended without a scan that counts ({reason}). Scan this commit:" + self.scan_command()
+        why = f"{printable(str(status or 'no status')[:60])}: {reason}" if hardening else "no hardening loop is recorded"
+        self.checks["hardening"] = {"scan": False, "reason": why}
+        self.notes.append(f"no Code Hardener scan took place ({why})")
+        return None
+
     def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
         """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
         reason that no person confirmed. Without a scan that counts, go by the verdict that the loop recorded."""
@@ -2684,17 +2718,20 @@ class Gate:
             if titles:
                 said.append(f"{len(titles)} group(s) of findings that the hardening loop left to the release: "
                             + shown([f"{printable(k)} ({printable(v)})" for k, v in sorted(titles.items())]))
-            if self.recorded_verdict()[0] and (why := self.verdict_problem()):
+            if not self.recorded_verdict()[0]:
+                said += [why] if (why := self.no_scan()) else []
+            elif why := self.verdict_problem():
                 said.append(f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file {why}: "
-                            "scan this commit and run scripts/hardening-verdict.py check")
+                            f"when only {CONFIG_FILE} was committed since that scan, judge it again:" + own_line(self.verdict_command())
+                            + "Otherwise scan this commit:" + self.scan_command())
         waiting = {e["finding"]: e["reason"] for e in self.config.get("proposed_exceptions") or [] if e["finding"] in titles}
         if waiting:
             said.append(f"{len(waiting)} proposed reason(s) that no person has confirmed: "
                         + shown([f"{printable(k)}: {printable(r)}" for k, r in sorted(waiting.items())]))
         if said:
-            self.miss("hardening_findings", "; ".join(said) + ". Fix them, or have a person confirm the reasons in a terminal "
-                      "(`python3 scripts/hardening-verdict.py confirm <project>` of this plugin), or write an entry with \"confirmed_by\" "
-                      f"under exceptions in {CONFIG_FILE}; then commit only that file")
+            confirm = f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} confirm {shlex.quote(str(self.root))}"
+            self.miss("hardening_findings", "; ".join(said) + ("" if not titles else ". Fix the findings, or have a person confirm the proposed reasons in a "
+                      "terminal:" + own_line(confirm) + f"or write an entry with \"confirmed_by\" under exceptions in {CONFIG_FILE}; then commit only that file"))
 
     def _commits(self, *which: str) -> set[str]:
         return set((git_out(self.root, "-c", "core.commitGraph=false", "rev-list", *which) or "").split())
@@ -4491,6 +4528,8 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
         for told in ([f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()],
                      [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]):
             lines += told[:TAG_LIST_MAX] + ([f"  and {len(told) - TAG_LIST_MAX} more, see gate-result.json"] if len(told) > TAG_LIST_MAX else [])
+    if "hardening" in gate.checks:
+        lines.append(f"no Code Hardener scan took place ({gate.checks['hardening']['reason']})")
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))

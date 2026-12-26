@@ -52,12 +52,13 @@ SECRETS_SCANNERS = ("gitleaks", "trufflehog", "detect-secrets", "secretlint", "g
 QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")  # "unknown": the scan assessed nothing
 PAGE_SIZE = 5000
 SCAN_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-# What an unknown scanner says about a secret: the weakness, or words for one that lies open. A bare "token" is none.
-SECRET_CWE = re.compile(r"(?i)(?:CWE-)?0*(?:259|321|798)")
-SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|private|secret|encryption)[\s_-]*keys?|(?:api|access|auth|bearer)[\s_-]*tokens?)"
+# What another scanner says about a secret: the weakness, words for one that lies open, or nothing but its name. A bare "token" is none.
+SECRET_CWE = re.compile(r"(?i)(?:\bCWE-|\A\W*)0*(?:259|321|798)(?!\d)")
+SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|private|secret|encryption)[\s_-]*keys?(?:[\s_-]+id)?(?:[\s_-]+value)?|(?:api|access|auth|bearer|jwt|refresh|secret)[\s_-]*tokens?)"
 SAYS_SECRET = re.compile(rf"(?i)(?<![a-z])(?:hard[\s_-]*coded|exposed|leaked|committed|embedded)(?:[\s_-]+[a-z]+){{0,2}}?[\s_-]+{SECRET_WORDS}(?![a-z])"
                          rf"|(?<![a-z]){SECRET_WORDS}[\s_-]+(?:was |were |is |are )?(?:detected|found|leak(?:ed)?|exposed|hard[\s_-]*coded|in[\s_-]+(?:the[\s_-]+)?(?:source|code))(?![a-z])"
-                         rf"|\A\s*(?:secrets?|credentials?)\s*\Z")
+                         rf"|\A\s*(?:secrets?|credentials?)\s*\Z|\bsecrets\.(?:security|gitleaks)\."
+                         rf"|\A\s*(?!.*\b(?:no|missing|weak|unused|expired|invalid)\b)(?:[a-z0-9]+[\s_-]+){{1,4}}?(?:{SECRET_WORDS}|pat)\s*\Z|\A\s*private[\s_-]*key\s*\Z")
 SHOWN = 40  # rows of one list in the printed answer; the counts are always complete
 
 
@@ -99,8 +100,13 @@ def is_secret(row):
         return True
     if scanner in NOISY_SCANNERS or severity_of(row) in ("low", "info"):
         return False
-    return bool(SECRET_CWE.fullmatch(str(row.get("cwe") or "").strip())
+    return bool(SECRET_CWE.search(str(row.get("cwe") or ""))
                 or any(SAYS_SECRET.search(str(row.get(k) or "")) for k in ("title", "ruleId", "category", "type")))
+
+
+def named(value):
+    """Whether confirmed_by names somebody: a letter or digit that can be seen. The four fillers count as letters, but show nothing."""
+    return isinstance(value, str) and any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0" for c in value)
 
 
 def content_of(row):
@@ -180,7 +186,7 @@ def entries(config, name):
     listed = config.get(name) if isinstance(config, dict) else None
     return [e for e in (listed if isinstance(listed, list) else [])
             if isinstance(e, dict) and isinstance(e.get("finding"), str) and isinstance(e.get("reason"), str) and e["reason"].strip()
-            and (name != "exceptions" or (isinstance(e.get("confirmed_by"), str) and e["confirmed_by"].strip()))]
+            and (name != "exceptions" or named(e.get("confirmed_by")))]
 
 
 def used_exceptions(config, findings):
@@ -274,14 +280,21 @@ def own_record(name):
 
 
 def changed_since(root, commit):
-    """The files under root that are not as in `commit`, committed or not, without own_record; None when git cannot say."""
+    """The files under root that are not as in `commit`, committed or not, without own_record; None when git cannot say. A file that an
+    index flag or .git/info/exclude hides from git status is one, whatever it holds. A link is no record, except for the state file."""
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         return None
     lists = [git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--relative", "--ignore-submodules=none", "-z", commit, "--"),
              git(root, "ls-files", "--others", "--exclude-standard", "-z")]
-    if None in lists:
+    flags = git(root, "ls-files", "-v", "-z")
+    # Without the user's own exclude file, once with and once without .git/info/exclude.
+    ignored, all_new = (git(root, "-c", f"core.excludesFile={os.devnull}", "ls-files", "--others", how, "-z")
+                        for how in ("--exclude-standard", "--exclude-per-directory=.gitignore"))
+    if None in (*lists, flags, ignored, all_new):
         return None
-    return sorted(n for n in {n for part in lists for n in part.split("\0") if n} if not own_record(n))
+    names = {n for part in lists for n in part.split("\0")} | (set(all_new.split("\0")) - set(ignored.split("\0")))
+    names |= {e[2:] for e in flags.split("\0") if e[:1].islower() or e[:1] == "S"}
+    return sorted(n for n in names - {""} if not own_record(n) or (n != STATE_FILE and os.path.islink(os.path.join(root, n))))
 
 
 def committed_config(root):
@@ -375,7 +388,9 @@ def check(a):
             raise NoResult("the scan names no commit of this repository, so it is not tied to the code: a new scan is needed")
         if changed:
             raise NoResult(f"{len(changed)} file(s) are not as in the scanned commit ({', '.join(text(n, 100) for n in changed[:5])}"
-                           f"{', ...' if len(changed) > 5 else ''}): commit or undo what is not committed; a new scan is needed for changed code")
+                           f"{', ...' if len(changed) > 5 else ''}): commit or undo what is not committed; a new scan is needed for changed code. "
+                           "When git status does not show a file, it is flagged assume-unchanged or skip-worktree (git update-index --no-assume-unchanged "
+                           "--no-skip-worktree <file> clears that) or listed in .git/info/exclude (list it in .gitignore instead)")
     except NoResult as why:
         answer = {"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) else None, "reason": str(why)}
         if a.scan is not None:  # a new scan ends what an older one proved; asking again about the old one does not
@@ -444,7 +459,7 @@ def confirm(a):
         print("No reason is proposed.")
         return 0
     name = input("Your name, recorded with every reason you confirm: ").strip()
-    if not name:
+    if not named(name):
         sys.exit("hardening-verdict.py: no name, nothing was confirmed")
     done = []
     hardening = read_object(os.path.join(a.repository, STATE_FILE), STATE_FILE).get("hardening")

@@ -433,6 +433,8 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
             body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "qualityLevel": self.level, "commit": self.commit,
                              "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
                              "scannerResults": self.scanners}}
+        elif self.path.startswith("/api/v1/projects"):
+            body = {"data": [], "meta": {"total": 0}}
         elif self.path.startswith("/api/v1/scans/scan-42/findings"):
             from urllib.parse import parse_qs, urlparse
             q = parse_qs(urlparse(self.path).query)
@@ -447,12 +449,27 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        self.answer(body)
+
+    def do_POST(self):
+        """A new project, or a scan of the commit that the request names."""
+        sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/v1/scans":
+            FakeCodeHardener.commit = sent["commitSha"]
+        self.answer({"data": {"id": "scan-42" if self.path == "/api/v1/scans" else "proj-1"}})
+
+    def answer(self, body):
         raw = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+def printed(detail: str, word: str) -> str:
+    """The command with `word` that a refusal prints on a line of its own."""
+    return next((line.strip() for line in detail.splitlines() if line.startswith("    ") and word in line), "false")
 
 
 def scanned(scan: str) -> str:
@@ -606,6 +623,75 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
         p = ch_project("hmcontent" + name)
         settings(p, exceptions=[{"finding": key, "reason": "a demo reason", "confirmed_by": "A. Person"}])
         expect_refused(env, f"a reason for another finding of the same rule, title and file (other {name})", p, "hardening_findings", "1 open MEDIUM", ch_env)
+
+    # The documented run with CODEHARDENER_URL unset: the loop passed, then a commit. The refusal prints what leads on.
+    def told(p: Path, extra: dict[str, str] | None = None) -> str:
+        return "\n".join(m["detail"] for m in gate(env, p, extra)[1].get("missing") or [])
+
+    def as_printed(command: str) -> subprocess.CompletedProcess:
+        names = {f"GIT_{who}_{what}": "f@example.invalid" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
+        return subprocess.run(["bash", "-c", command], cwd="/", capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                              env={**os.environ, **ch_env, **names, "CODEHARDENER_CODE_DIR": str(env.base), "NO_PROXY": "*"})
+
+    FakeCodeHardener.findings = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
+    p = recorded("hm next", clean)
+    (p / "CHANGELOG.md").write_text("# 1.2.3\n")
+    git(env, p, "add", "--", "CHANGELOG.md")
+    git(env, p, "commit", "-qm", "docs")
+    expect_refused(env, "a commit after the loop, CODEHARDENER_URL unset", p, "hardening_findings", "CHANGELOG.md")
+    detail = told(p)
+    done = as_printed(printed(detail, "/api/v1/scans"))
+    rc, res = gate(env, p)
+    rec("the printed command scans the commit and renews the verdict, from any folder; then the gate passes", done.returncode == 0 and rc == 0,
+        f"{detail} -> {done.returncode} {done.stdout[-300:]} {done.stderr[-300:]}; rc={rc} {res.get('missing')}")
+    p = recorded("hmrejudge", clean)
+    settings(p, exceptions=[one])
+    judged(env, p, exceptions=[{**one, "reason": "older words"}])
+    FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD~1").strip()
+    FakeCodeHardener.findings = [{"id": "m1", "severity": "medium", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py"}]
+    detail = told(p)
+    done = as_printed(printed(detail, "hardening-verdict.py check"))
+    rc, res = gate(env, p)
+    rec("only the settings changed since the scan: the printed check is enough", done.returncode == 0 and rc == 0,
+        f"{detail} -> {done.returncode} {done.stdout[-300:]} {done.stderr[-300:]}; rc={rc} {res.get('missing')}")
+
+    # The printed confirm command, and the printed edit for an entry without a name.
+    p = recorded("hmconfirm", left)
+    settings(p, proposed_exceptions=[{"finding": whole, "reason": "a demo reason"}])
+    detail = told(p)
+    done = as_printed(printed(detail, " confirm "))
+    rec("the printed confirm command runs from any folder", "for a person at a terminal" in done.stderr, f"{detail} -> {done.stderr}")
+    FakeCodeHardener.findings = [{"id": "m1", "severity": "high", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py"}]
+    p = ch_project("hmunsigned")
+    settings(p, exceptions=[{"finding": "codehardener:m1", "reason": "a demo reason"}])
+    detail = told(p, ch_env)
+    edit = re.search(r'"confirmed_by": "<your name>"', detail)
+    if edit and str(p / conf) in detail:
+        text = (p / conf).read_text()
+        (p / conf).write_text(text.replace('"a demo reason"', '"a demo reason", ' + edit[0].replace("<your name>", "A. Person")))
+    done = as_printed(printed(detail, "commit"))
+    rc, res = gate(env, p, ch_env)
+    rec("an entry without a name: the printed edit and command lead to a pass", bool(edit) and done.returncode == 0 and rc == 0,
+        f"{detail} -> {done.stderr}; rc={rc} {res.get('missing')}")
+    settings(p, exceptions=[{**one, "confirmed_by": "\u200b"}])
+    rec("an invisible name is refused", "confirmed_by" in told(p, ch_env) and tags(env, p) == ["v1.2.3-rc.1"], told(p, ch_env))
+
+    # Without a scan id: a scan that failed is refused; without any scan the release says so.
+    for name, hardening in (("failed", {"status": "failed", "reason": "scanner refused"}), ("noresult", {"verdict": {"result": "no_result", "reason": "scanner refused"}})):
+        p = make_project(env, "hmnoid" + name, state={"hardening": hardening})
+        expect_refused(env, f"a hardening loop without a scan id ({name})", p, "hardening_findings", "scanner refused")
+    none = "no Code Hardener scan took place"
+    for name, hardening, why in (("absent", None, "no hardening loop is recorded"), ("operator", {"status": "skipped_operator_override"}, "skipped_operator_override"),
+                                 ("skipped", {"status": "skipped_unavailable", "reason": "codehardener_unreachable"}, "codehardener_unreachable"),
+                                 ("override", {"status": "overridden", "reason": "a\nb"}, "overridden")):
+        p = make_project(env, "hmnoscan" + name, state={"hardening": hardening} if hardening else {})
+        rc, res = gate(env, p)
+        message = git(env, p, "tag", "-l", "--format=%(contents)")
+        rec(f"no scan ({name}): tagged, and the output and the tag message say it with the reason", rc == 0
+            and len([x for x in message.splitlines() if none in x and why in x]) == 1 and any(none in n and why in n for n in res.get("notes") or []),
+            f"rc={rc} {res.get('missing')} {res.get('notes')} {message}")
+    rc, res = gate(env, recorded("hmscanned", clean))
+    rec("with a recorded scan it is not said", rc == 0 and none not in json.dumps(res), f"rc={rc} {res.get('missing')}")
 
     # A scan whose scanners all failed found nothing because it looked at nothing.
     FakeCodeHardener.findings = []
@@ -4301,7 +4387,7 @@ def main() -> int:
 
     rcsec = conduct.split("## Release Candidate Gate (STANDARD + MAJOR tiers, on by default)", 1)[-1]
     cand = rcsec.split("```bash", 1)[0]
-    good, why = order(cand, "**Candidate scan (before every gate run, when `CODEHARDENER_URL` is set).**",
+    good, why = order(cand, "**Candidate scan (before every gate run, when Code Hardener answers the health probe or a scan is recorded).**",
                       "1. Commit everything the run still owes", "commit nothing",
                       "3. Start the scan", "COMMIT=$(git rev-parse HEAD)", "**wait**", "GET /api/v1/scans/$SCAN_ID",
                       "4. Record the scan's id as `hardening.lastScanId`", "Do not commit this write",
@@ -4309,6 +4395,10 @@ def main() -> int:
     rec("commands/conduct.md: the candidate scan commits first, then scans HEAD, waits, records lastScanId "
         "uncommitted, and precedes the gate command", good and "scripts/rc-gate.py" in rcsec.split("```bash", 1)[1]
         and "scripts/rc-gate.py" not in cand.split("**Candidate scan", 1)[-1], why)
+    for name in ("commands/conduct.md", "agents/conductor.md"):
+        prose = (GATE.parent.parent / name).read_text()
+        rec(f"{name}: the candidate scan does not wait for CODEHARDENER_URL, and a release without a scan says so",
+            "When `CODEHARDENER_URL` is set, then run" not in prose and "no Code Hardener scan took place" in prose, "")
     refusal = rcsec.split("**On refusal", 1)[-1].split("**On success", 1)[0]
     rec("commands/conduct.md: every re-run after a refusal scans the candidate again first",
         "re-running the candidate scan and then the gate" in refusal, "")

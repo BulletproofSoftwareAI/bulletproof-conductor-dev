@@ -8,6 +8,7 @@ cases check that both loops use the script and that no text still asks for a sco
 Run: python3 tests/test-hardening-verdict.py   (exit 0 = all pass)
 """
 import http.server
+import importlib.util
 import json
 import os
 import pty
@@ -73,6 +74,13 @@ class Scanner(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+def load_rule():
+    spec = importlib.util.spec_from_file_location("hardening_verdict", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main():
@@ -206,6 +214,11 @@ def main():
             config(data)
             rc, v = run("check", "--scan", "scan-3")
             check(rc == want, f"real: {name}: exit {want}", v)
+        for name in ("\u200b", "\u2060\ufeff", "\u3164", "\u00ad \u115f", "\u2800"):
+            config({"exceptions": [{**person("codehardener:id-1"), "confirmed_by": name}]})
+            check(run("check", "--scan", "scan-3")[0] == 3, f"invisible characters are no name: {ascii(name)}")
+        config({"exceptions": [{**person("codehardener:id-1"), "confirmed_by": "\u674e"}]})
+        check(run("check", "--scan", "scan-3")[0] == 0, "a name in another script is one")
         config({})
         scan(REST)
         check(run("check", "--scan", "scan-3")[0] == 0, "low and info findings stop nothing")
@@ -259,6 +272,37 @@ def main():
         commit()
         check(run("check")[0] == 0, "and may be committed after the scan")
 
+        # ---- what git status does not show: index flags, .git/info/exclude, and a link in the place of a record
+        scan([])
+        for flag in ("assume-unchanged", "skip-worktree"):
+            git("update-index", f"--{flag}", "src/demo/app.py")
+            (repo / "src/demo/app.py").write_text("x = 77\n")
+            rc, v = run("check", "--scan", "scan-7")
+            check(rc == 4 and "src/demo/app.py" in v["reason"] and flag in v["reason"], f"a changed file that {flag} hides is no pass, and is named", v)
+            git("update-index", f"--no-{flag}", "src/demo/app.py")
+            git("checkout", "--", "src/demo/app.py")
+        exclude = repo / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("hidden.py\n")
+        (repo / "hidden.py").write_text("")
+        rc, v = run("check", "--scan", "scan-7")
+        check(rc == 4 and "hidden.py" in v["reason"] and ".git/info/exclude" in v["reason"], "a new file that .git/info/exclude hides is no pass, and is named", v)
+        (repo / ".gitignore").write_text("hidden.py\n")
+        git("add", "--", ".gitignore")
+        git("commit", "-qm", "ignore")
+        scan([])
+        rc, v = run("check", "--scan", "scan-7")
+        check(rc == 0, "a file that the project's .gitignore names is ignored", v)
+        exclude.write_text("")
+        (repo / "hidden.py").unlink()
+        progress = repo / "claude_progress.txt"
+        progress.unlink()
+        progress.symlink_to("src/demo/app.py")
+        rc, v = run("check", "--scan", "scan-7")
+        check(rc == 4 and "claude_progress.txt" in v["reason"], "a link under the name of a run's record is no record", v)
+        progress.unlink()
+        progress.write_text("{}")
+
         # ---- an old pass does not outlive a later scan without a result
         for name, change in (("failed", {"status": "failed"}), ("in which every scanner failed", {"scannerResults": [
                 {"scanner": "opengrep", "status": "error"}, {"scanner": "gitleaks", "status": "skipped"}]})):
@@ -302,6 +346,15 @@ def main():
             check(rc == 3 and key != "none", f"secret, {name}: no group exception waives it", (key, v))
             config({"exceptions": [person("codehardener:id-1")]})
             check(run("check", "--scan", "scan-3")[0] == 0, f"secret, {name}: a person's exception for the one finding does")
+        rule = load_rule()
+        for title, more in (("t", {"cwe": "CWE-798: Use of Hard-coded Credentials"}), ("t", {"cwe": ["CWE-20", "CWE-0321: Use of Hard-coded Key"]}), ("t", {"cwe": 798}),
+                            ("AWS Access Key ID Value detected", {}), ("JWT token detected", {}), ("GitHub Personal Access Token", {}), ("Asymmetric Private Key", {}),
+                            ("AWS API Key", {}), ("AWS Access Key ID", {}), ("Stripe Secret Token", {}), ("t", {"ruleId": "generic.secrets.security.detected-x.detected-x"}),
+                            ("t", {"ruleId": "github-pat"}), ("t", {"ruleId": "aws-access-key-id"})):
+            check(rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"a secret by its words or CWE: {title} {more}")
+        for title, more in (("Missing access token", {}), ("Weak private key", {}), ("CSRF token", {}), ("SQL injection", {"cwe": "CWE-89: 798 rows"}), ("t", {"cwe": "CWE-1321"}),
+                            ("t", {"cwe": "CWE-7980"}), ("Access token is not checked for its audience", {})):
+            check(not rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"no secret: {title} {more}")
         scan([finding(1, "medium", "scorecard", "TOKEN", "", "Token-Permissions: no CSRF token check, password field without autocomplete")])
         config({})
         check(run("check", "--scan", "scan-3")[0] == 0, "a finding that only mentions tokens is no secret")

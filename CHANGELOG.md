@@ -14,7 +14,9 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **The release gate refuses open medium findings of Code Hardener, findings about the whole repository and reasons that nobody confirmed** (`hardening_findings`). It also refuses when the recorded scan does not count and the state file has no passed verdict for exactly the tagged code, with exceptions that the commit still has.
 - **An exception in `.conductor/rc-gate.json` now needs `confirmed_by`**, the name of the person who decided it, when it is for a critical, high or medium finding or a secret. Existing entries without it waive nothing until a person adds the name; the refusal lists them. This also holds for `sarif:` and `open_item:` entries.
 - **A written reason covers only what its writer saw**: the same files, titles, lines and code. When a line moves, the reason is asked for again.
-- **Uncommitted project files stop the hardening loop**, which names them, because a scan is tied to a commit.
+- **Uncommitted project files stop the hardening loop**, which names them, because a scan is tied to a commit. Files hidden by an index flag or `.git/info/exclude` count, too.
+- **The scan before the release no longer waits for `CODEHARDENER_URL` to be set**, because the hardening loop does not either. A refusal prints the command that leads on.
+- **A release without a Code Hardener scan says so** in the gate's notes and the tag message. A scan that failed refuses the release.
 - **The release gate refuses a run whose review rounds are missing from its state file** although the phase history or a recorded design test shows that it had reviews.
 - **A resumed run that stopped in the hardening loop says at once what is missing**, without an agent or a new scan, when the code did not change.
 

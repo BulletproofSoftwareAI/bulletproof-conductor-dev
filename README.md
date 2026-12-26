@@ -262,7 +262,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
   `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit
-  being tagged, so before every gate run the conductor commits what it still owes, scans `HEAD`,
+  being tagged, so before every gate run, when Code Hardener answers (with `CODEHARDENER_URL` unset, at
+  `http://localhost:4000`) or a scan is recorded, the conductor commits what it still owes, scans `HEAD`,
   waits for the scan and records it as `hardening.lastScanId` without another commit.
   **One exception:** a scan of an earlier commit still counts when every commit since then,
   merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must
@@ -740,7 +741,15 @@ total is never a pass, and it ends an older pass. The loop needs a git repositor
 (it always did). An uncommitted file of the project is no pass either, and is named; only the run's own records may
 differ. The release gate counts a recorded pass only for exactly the commit it tags, with the same rule.
 
-A secret always needs an exception of its own, whichever scanner names it.
+A secret always needs an exception of its own, whichever scanner names it. For a scanner that does not only look for
+secrets, the script goes by the finding's CWE and words, so an unusual wording can be missed.
+
+A file that an index flag or `.git/info/exclude` hides from `git status` counts as uncommitted. Not checked are files
+that the project's `.gitignore` or your own exclude file names, and those in `.conductor/rc/<tag>/artifacts/`, where the
+gate copies the build's artifacts.
+
+The release is refused when a scan failed or had no result. When none took place, because Code Hardener was not there or
+you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
 
 One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
 another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
