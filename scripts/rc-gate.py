@@ -3067,11 +3067,14 @@ class Gate:
                         "CONDUCTOR_KERNEL_ROOT to the installed conductor-kernel (0.6.0 or later)")
             try:
                 kernel = load_script("conductor_kernel_review_budget", script.resolve())
-                unread = kernel._read_mark(str(self.root), self.state)[1]
+                block, unread = kernel._read_mark(str(self.root), self.state)
                 less = kernel.lost_message(self.state, str(self.root / self.state_file), 4)  # 4: past the ways out of Phase 2
             except (Exception, SystemExit) as exc:
                 return (f"the conductor-kernel at {printable(str(script.resolve().parents[1]))} cannot compare {self.state_file} with "
                         f"{ROUNDS_FILE} ({one_line(f'{type(exc).__name__}: {exc}')}); it must be 0.6.0 or later")
+            if block is None and not unread:
+                whose = "is of another run" if names_run(self.state) else f"names a run and {self.state_file} names none"
+                self.notes.append(f"the review rounds in {self.state_file} were not compared with the kernel's own record: {ROUNDS_FILE} {whose}")
             if not unread:
                 return re.sub(r" ?`(python3 [^`]+)` ?", lambda m: own_line(m[1]), printable(f"{self.state_file}: {less}")) if less else None
         return (f"{ROUNDS_FILE} cannot be read ({one_line(unread)}), so nothing shows whether {self.state_file} holds every review round. Make it "

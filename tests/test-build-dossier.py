@@ -1019,18 +1019,64 @@ p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec",
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
 # The kernel's own files there are no checks: the record of the review rounds, written by a real round, and the references of the rules.
+REFS = ".conductor/runs/design-refs.json"
+NAME_REFS = """import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("kernel", sys.argv[1])
+kernel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kernel)
+kernel._named_refs(pathlib.Path("."), {"SEC-1": {"requirements": ["FR-1"], "legal_refs": ["gdpr-2016-679:32"]}}, json.load(open("conductor-state.json")))"""
+
+
 def reviewed(p):
     put(p / "conductor-state.json", {"project_name": p.name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD"})
     put(TMP / "none.json", "[]")
     done = sh(p, sys.executable, str(Path(KERNEL) / "scripts/review-budget.py"), "round", "--state", "conductor-state.json", "--phase", "4",
               "--gate", "pre_release", "--reviewer", "conductor-kernel:critic", "--findings", str(TMP / "none.json"))
     check(done.returncode == 0 and (p / ".conductor/runs/review-rounds.json").is_file(), "control: the kernel recorded a round", done.stdout + done.stderr)
-    put(p / ".conductor/runs/design-refs.json", {"format": "bulletproof.design-refs.v1", "requirements": {}})
+    named = sh(p, sys.executable, "-B", "-c", NAME_REFS, str(RECORDER))
+    check(named.returncode == 0 and (p / REFS).is_file(), "control: the kernel recorded the references of the rules", named.stdout + named.stderr)
 
 
 p = project("rounds", junit=FULL, before_gate=reviewed)
 rc, doc = build(p, env=SIGN)
 check(rc == 0 and not gap(doc, "check", "review-rounds") and not gap(doc, "design_rule", "design-refs"), "the kernel's own files are not taken for checks", doc)
+own_refs = json.loads((p / REFS).read_text())
+(p / REFS).write_text(json.dumps(own_refs) + "\n")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "recorded_run", "design-refs.json", "changed after"), "references that changed after the release are a gap", doc)
+
+
+# The kernel does not reserve the name design-refs, so a project can have a check of that name.
+def dropped_check(p):
+    kept_list = (p / ".conductor/checks.json").read_text()
+    put(p / ".conductor/checks.json", {"format": "bulletproof.checks.v1", "checks": {**LINT, "design-refs": {"argv": ["false"]}}})
+    record_all(p)
+    check(json.loads((p / REFS).read_text())["exit_code"] == 1, "control: the kernel recorded a refused check named design-refs")
+    put(p / ".conductor/checks.json", kept_list)
+
+
+p = project("refscheck", junit=FULL, checks=LINT, before_gate=dropped_check)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "check", "design-refs", "does not list it"), "the result of a check named design-refs does not vanish", doc)
+p = project("refspassed", junit=FULL, before_gate=lambda p: recorder(p, "exec", "--project", ".", "--name", "design-refs", "--", "true"))
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and [c["check"] for c in model(p, doc).get("checks", [])] == ["design-refs"], "and one that passed counts like any other", doc)
+result = json.loads((p / REFS).read_text())
+for name, text in (("damaged", "{"), ("list", "[]"), ("mixed", json.dumps({**result, **own_refs})), ("mixedlist", json.dumps({**result, "requirements": {}})),
+                   ("added", json.dumps({**own_refs, "exit_code": 1})), ("otherformat", json.dumps({**own_refs, "format": "x"})),
+                   ("entry", json.dumps({**own_refs, "requirements": {"FR-1": {"workflow": "w", "legal_refs": "x"}}}))):
+    put(p / REFS, text)
+    seal(p)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 1 and any("design-refs" in g["detail"] for g in doc["gaps"]) and not model(p, doc).get("checks"),
+          f"a design-refs.json that is not wholly the kernel's own is a gap ({name})", doc)
+(p / REFS).unlink()
+(p / REFS).symlink_to("nowhere.json")
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and gap(doc, "recorded_run", "design-refs.json", "symbolic link"), "and so is one that cannot be read", doc)
+for name in ("gate-status", "review-rounds"):
+    refused = recorder(p, "exec", "--project", ".", "--name", name, "--", "true")
+    check(refused.returncode == 2 and "is reserved" in refused.stderr, f"the kernel reserves the name {name}", refused.stdout + refused.stderr)
 p = project("newkernel", junit=FULL)
 put(p / ".conductor/runs/design-later.json", {"format": "bulletproof.design-later.v1"})
 seal(p)

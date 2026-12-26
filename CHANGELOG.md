@@ -27,7 +27,7 @@ Now requires conductor-kernel 0.6.0 or a later 0.6.x (`^0.6.0`), which marks the
 - **Uncommitted project files stop the hardening loop**, which names them, because a scan is tied to a commit. Files hidden by an index flag or `.git/info/exclude` count, too.
 - **The scan before the release no longer waits for `CODEHARDENER_URL` to be set**, because the hardening loop does not either. A refusal prints the command that leads on.
 - **A release without a Code Hardener scan says so** in the gate's notes and the tag message. That holds only for the two documented skips and a run without a hardening block; a scan that failed, an open verdict or any other status refuses the release, and a later start or skip keeps the scan that is recorded.
-- **The release gate refuses a run whose state file lacks review rounds.** It compares the file with the kernel's own record of the rounds (`.conductor/runs/review-rounds.json`) and prints the kernel's `restore` command. Without that record, the phase history or a recorded design test can still show that a run had reviews; the gate notes that nothing could be compared.
+- **The release gate refuses a run whose state file lacks review rounds.** It compares the file with the kernel's own record of the rounds (`.conductor/runs/review-rounds.json`) and prints the kernel's `restore` command. Without a record of this run, the phase history or a recorded design test can still show that a run had reviews; the gate notes that nothing could be compared.
 - **A resumed run that stopped in the hardening loop says at once what is missing**, without an agent or a new scan, when the code did not change. The verdict is kept in the state file that the release gate reads, also when that is `workflow-state.json`.
 
 ## 1.9.0 — 2026-12-25

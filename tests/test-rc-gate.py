@@ -782,7 +782,7 @@ def review_rounds_cases(env: Env) -> None:
     git(env, p, "commit", "-qm", "what was asked for")
     review(p, [], 0)
     rc, _, res = judge(p)
-    rec("a state with every recorded round is tagged", rc == 0 and not kernel_refuses(p), f"rc={rc} {res.get('missing')}")
+    rec("a state with every recorded round is tagged", rc == 0 and not kernel_refuses(p) and not any(ROUNDS in n for n in res["notes"]), f"rc={rc} {res}")
     if os.environ.get("BPC_BIN"):
         edit(p, release_candidate=res["state_patch"]["release_candidate"])
         done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/build-dossier.py"), "--project", str(p), "--format", "json"],
@@ -816,6 +816,9 @@ def review_rounds_cases(env: Env) -> None:
     git(env, p, "commit", "-qam", "a new run")
     rc, _, res = judge(p)
     rec("a new run in the folder of another is not held by its record", rc == 0 and not kernel_refuses(p), f"rc={rc} {res.get('missing')}")
+    said = [n for n in res["notes"] if ROUNDS in n]
+    rec("and the gate notes that it compared nothing, without a value of that record", len(said) == 1 and "not compared" in said[0]
+        and "of another run" in said[0] and "2026-12" not in said[0] and "w-1" not in said[0], f"{res['notes']}")
     p = run("resumed")
     review(p, [], 0)
     edit(p, session_started_at="2026-12-13T00:00:00Z")

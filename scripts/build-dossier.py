@@ -53,8 +53,9 @@ from typing import Any
 
 OUT_ROOT = ".conductor-dossier"
 RUNS = ".conductor/runs"
-# The kernel's own files there: no check, and nothing in them is a result.
-KERNEL_FILES = ("gate-status", "review-rounds", "design-refs")
+# The kernel's own files there: no check, and nothing in them is a result. It refuses a check of these names; a check can
+# be named design-refs, so that file is the kernel's only by what it holds (kernel_refs).
+KERNEL_FILES = ("gate-status", "review-rounds")
 EVIDENCE_DIR = re.compile(r"\.conductor/rc/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 UNMARKED = "law-references-without-a-mark.txt"  # bpc lists it by this name under "Other evidence"
 LAW = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
@@ -392,12 +393,27 @@ class Run:
                 self.gap("recorded_run", f"{name} {exc}; left out")
             return None
 
+    def kernel_refs(self) -> bool:
+        """Whether design-refs.json is wholly the kernel's own record of the references that rules named, and no check's result."""
+        path = self.root / RUNS / "design-refs.json"
+        try:
+            record = parsed(self.evidence(path) if path.relative_to(self.root).as_posix() in self.listed else read(path, self.root))
+        except Unreadable:
+            return False
+        named = record.get("requirements")
+        return set(record) == {"format", "requirements"} and record["format"] == "bulletproof.design-refs.v1" and isinstance(named, dict) and all(
+            isinstance(v, dict) and set(v) == {"workflow", "legal_refs"} and isinstance(v["workflow"], str) and isinstance(v["legal_refs"], list)
+            and all(isinstance(x, str) for x in v["legal_refs"]) for v in named.values())
+
     def collect_checks(self) -> None:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
         runs = self.root / RUNS
         found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - set(KERNEL_FILES)
         found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
+        if self.kernel_refs():
+            found.discard("design-refs")
+            self.settled.add(f"{RUNS}/design-refs.json")
         unlisted = "says that it was declared, but the released .conductor/checks.json does not list it"
         for name in sorted(found | set(declared)):
             raw = self.recorded(f"{name}.json")
@@ -405,6 +421,7 @@ class Run:
             why = "has no recorded run that the release binds" if raw is None else \
                 "is a hook's run, which needs its output" if record.get("kind") == "hook" else \
                 f"holds the record of another check, {str(record.get('check'))[:32]}" if record.get("check") != name else \
+                "is mixed with the kernel's own record of references" if name == "design-refs" and "requirements" in record else \
                 "was recorded with another command than the released .conductor/checks.json declares" \
                 if name in declared and (record.get("declared") is not True or record.get("argv") != declared[name]) else \
                 unlisted if name not in declared and record.get("declared") is True else \
