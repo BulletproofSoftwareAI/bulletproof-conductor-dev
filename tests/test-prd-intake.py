@@ -29,6 +29,7 @@ Exit 0 = all pass.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -609,6 +610,138 @@ try:
         rec("prd_intake carries intent_to_ask or intent_to_derive, never both",
             valid(dict(good, intent_to_ask=["3.6"])) and valid(dict(good, intent_to_derive=["3.6"]))
             and not valid(dict(good, intent_to_ask=["3.6"], intent_to_derive=["3.6"])))
+
+    # ------------------------------------------------------------ approved versions (docs/APPROVED-SOURCES.md)
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def printed(out, key):
+        """The JSON object the hook prints on a line of its own as key=..., or None."""
+        return next((json.loads(line[len(key) + 1:]) for line in out.splitlines() if line.startswith(key + "=")), None)
+
+    app = work / "approved"
+    pics = app / "docs" / "design" / "shop"
+    pics.mkdir(parents=True)
+    (app / "PRD.md").write_text(complete)
+    text_file = app / "docs" / "design" / "shop.md"
+    text_file.write_text("# Shop\n\nOne blue button.\n")
+    (pics / "b-cart.png").write_bytes(b"cart")
+    (pics / "a-home.webp").write_bytes(b"home")
+    P, T = digest((app / "PRD.md").read_bytes()), digest(text_file.read_bytes())
+    # The contract, written out by hand: images sorted by name, every line ends with a newline.
+    D = digest(f"bp-design/1\ntext {T}\nimage {digest(b'home')} a-home.webp\nimage {digest(b'cart')} b-cart.png\n".encode())
+    WRONG = "0" * 64
+    NEW = "/conductor-dev:conduct new "
+    want_prd = {"path": "PRD.md", "sha256": P}
+    want_design = {"path": "docs/design/shop.md", "sha256": D, "text_sha256": T,
+                   "images": {"a-home.webp": digest(b"home"), "b-cart.png": digest(b"cart")}}
+    DESIGN = f"--design docs/design/shop.md --expect-design-sha256 {D}"
+
+    code, plain, err = hook(NEW + "--prd PRD.md a shop", app)
+    rec("without the options the hook records no approved version", code == 0 and "approved" not in plain.lower(), plain + err)
+    for name, prompt, want in (
+            ("a PRD with its hash", f"--prd PRD.md --expect-sha256 {P} a shop", {"prd": want_prd}),
+            ("a hash in capitals", f"--prd PRD.md --expect-sha256={P.upper()}", {"prd": want_prd}),
+            ("a token cap between them", f"--prd PRD.md --token-cap 5M --expect-sha256 {P} {DESIGN} a shop", {"prd": want_prd, "design": want_design}),
+            ("a PRD without a hash and a design", f"--prd PRD.md {DESIGN} a shop", {"design": want_design}),
+            ("a quoted path of a design", f"--prd PRD.md --expect-design-sha256 {D} --design 'docs/design/shop.md' a shop", {"design": want_design}),
+            ("a design without a PRD", f"{DESIGN} a shop", {"design": want_design})):
+        code, out, err = hook(NEW + prompt, app)
+        rec(f"approved versions, {name}: the hook lets it start and prints the record",
+            code == 0 and printed(out, "approved_sources") == want and (printed(out, "prd_intake") is not None) == ("--prd" in prompt), f"rc={code} {out} {err}")
+    for name, prompt, words in (
+            ("another PRD", f"--prd PRD.md --expect-sha256 {WRONG} a shop", ("PRD-SHA256-MISMATCH", P, WRONG, "PRD.md", "nothing was started")),
+            ("another design", f"--prd PRD.md --design docs/design/shop.md --expect-design-sha256 {WRONG} x", ("DESIGN-SHA256-MISMATCH", D, WRONG, "nothing was started")),
+            ("another design, no PRD", f"--design docs/design/shop.md --expect-design-sha256 {WRONG} x", ("DESIGN-SHA256-MISMATCH",)),
+            ("the hash of the design's text alone", f"--design docs/design/shop.md --expect-design-sha256 {T} x", ("DESIGN-SHA256-MISMATCH",)),
+            ("a hash that is none", "--prd PRD.md --expect-sha256 abc a shop", ("64 characters",)),
+            ("no value", "--prd PRD.md --expect-sha256", ("with a value",)),
+            ("an option as the value", f"--prd PRD.md --expect-sha256 {DESIGN}", ("with a value",)),
+            ("the same option twice", f"--prd PRD.md --expect-sha256 {P} --expect-sha256 {WRONG} x", ("given once",)),
+            ("a design without its hash", "--design docs/design/shop.md a shop", ("--expect-design-sha256",)),
+            ("the hash of a design without the design", f"--prd PRD.md --expect-design-sha256 {D} x", ("--design",)),
+            ("the hash of a PRD without the PRD", f"{DESIGN} --expect-sha256 {P} x", ("--prd",)),
+            ("no such design", f"--design docs/design/none.md --expect-design-sha256 {D} x", ("DESIGN-NOT-FOUND",)),
+            ("a design outside the project", f"--design ../outside/PRD.md --expect-design-sha256 {D} x", ("DESIGN-OUTSIDE-PROJECT",)),
+            ("the option after the description", f"--prd PRD.md a shop --expect-sha256 {P}", ("before the description",)),
+            ("a long dash", f"--prd PRD.md \u2014expect-sha256 {P}", ("two hyphens",)),
+            ("one hyphen", f"--prd PRD.md -expect-sha256 {P}", ("two hyphens",)),
+            ("a misspelt option", f"--prd PRD.md --expected-sha256 {P}", ("two hyphens",)),
+            ("the option after a plain description", f"a shop --expect-sha256 {P}", ("before the description",)),
+            ("a design after a plain description", f"a shop --design docs/design/shop.md --expect-design-sha256 {D}", ("before the description",))):
+        code, out, err = hook(NEW + prompt, app)
+        rec(f"approved versions, {name}: refused before anything starts", code == 2 and not out and all(w in err for w in words), f"rc={code} {out} {err}")
+    code, out, err = hook("/conduct a tool with a --design flag that reads page.md", app)
+    rec("a description may speak of a --design flag", code == 0 and not out and not err, f"rc={code} {out} {err}")
+
+    def design_now(change, undo, word):
+        change()
+        code, out, err = hook(NEW + DESIGN + " x", app)
+        undo()
+        return code == 2 and word in err, f"rc={code} {out} {err}"
+
+    extra = pics / "c-new.png"
+    rec("an added image is another design", *design_now(lambda: extra.write_bytes(b"new"), extra.unlink, "DESIGN-SHA256-MISMATCH"))
+    rec("a changed image is another design", *design_now(lambda: (pics / "b-cart.png").write_bytes(b"other"),
+                                                         lambda: (pics / "b-cart.png").write_bytes(b"cart"), "DESIGN-SHA256-MISMATCH"))
+    rec("a renamed image is another design", *design_now(lambda: (pics / "b-cart.png").rename(extra),
+                                                         lambda: extra.rename(pics / "b-cart.png"), "DESIGN-SHA256-MISMATCH"))
+    rec("a file that is no image stops it", *design_now(lambda: (pics / "Notes.txt").write_text("x"), (pics / "Notes.txt").unlink, "DESIGN-UNEXPECTED-FILE"))
+    rec("a link among the images is not followed", *design_now(lambda: extra.symlink_to(pics / "b-cart.png"), extra.unlink, "DESIGN-UNREADABLE"))
+    rec("a folder among the images stops it", *design_now(extra.mkdir, extra.rmdir, "DESIGN-NOT-A-FILE"))
+    many = [pics / f"m-{n}.png" for n in range(11)]
+    rec("more than 12 images stop it", *design_now(lambda: [m.write_bytes(b"m") for m in many], lambda: [m.unlink() for m in many], "DESIGN-TOO-LARGE"))
+    (app / "bare.md").write_text("# Bare\n")
+    bare = digest(f"bp-design/1\ntext {digest(b'# Bare' + bytes([10]))}\n".encode())
+    code, out, err = hook(NEW + f"--design bare.md --expect-design-sha256 {bare} x", app)
+    rec("a design without a folder has no images", code == 0 and (printed(out, "approved_sources") or {}).get("design", {}).get("images") == {}, f"rc={code} {out} {err}")
+
+    # On resume, and by hand: the files are compared with the record again.
+    state_file = app / "conductor-state.json"
+    record = {"prd_intake": {"path": "PRD.md", "sha256": P}, "approved_sources": {"prd": want_prd, "design": want_design}}
+
+    def again(state):
+        state_file.write_text(state if isinstance(state, str) else json.dumps(state))
+        return hook("/conductor-dev:conduct resume", app), run(["sources", "--project-root", str(app)], work)
+
+    (code, out, err), by_hand = again(record)
+    rec("resume with the approved files goes on and names them", code == 0 and P in out and D in out and by_hand[0] == 0, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").write_text(complete + "\nOne more wish.\n")
+    (code, out, err), by_hand = again(record)
+    rec("resume with a changed PRD is refused", code == 2 and "PRD.md" in err and P in err and "Nothing was resumed" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again({"prd_intake": record["prd_intake"]})
+    rec("resume of a run without an approved version is as before", code == 0 and not out and not err and by_hand[0] == 0, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").write_text(complete)
+    (pics / "b-cart.png").write_bytes(b"other")
+    (code, out, err), by_hand = again(record)
+    rec("resume with a changed image is refused", code == 2 and "docs/design/shop.md" in err and D in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (pics / "b-cart.png").write_bytes(b"cart")
+    for name, block in (("empty", {}), ("a list", ["x"]), ("an unknown kind", {"other": want_prd}), ("no hash", {"prd": {"path": "PRD.md"}}),
+                        ("a path that leads out", {"prd": {"path": "../outside/PRD.md", "sha256": P}})):
+        (code, out, err), by_hand = again(dict(record, approved_sources=block))
+        rec(f"a damaged record is refused, never taken for none ({name})", code == 2 and "Nothing was resumed" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again(dict(record, prd_intake={"path": "PRD.md", "sha256": WRONG}))
+    rec("the two records of the PRD must agree", code == 2 and "different PRDs" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again("{")
+    rec("a state that cannot be read: the hook leaves it to the command, a call by hand says so", code == 0 and by_hand[0] == 2
+        and "conductor-state.json cannot be read" in by_hand[2], f"rc={code} {out} {err} {by_hand}")
+
+    code, out, err = run(["check", "--prd", "PRD.md", "--expect-sha256", P, "--json"], app)
+    rec("check --expect-sha256 passes the approved PRD", code == 0 and json.loads(out).get("approved_sources") == {"prd": want_prd}, f"rc={code} {out[:300]} {err}")
+    code, out, err = run(["check", "--prd", "PRD.md", "--expect-sha256", WRONG], app)
+    rec("check --expect-sha256 refuses another", code == 2 and "PRD-SHA256-MISMATCH" in err, f"rc={code} {out} {err}")
+    code, out, err = run(["check"], app)
+    rec("check without a file is refused in words", code == 2 and "name a file with --prd or --design" in err, f"rc={code} {out} {err}")
+    try:
+        import jsonschema as js
+        block = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())["properties"].get("approved_sources")
+        rec("the state schema knows approved_sources", block is not None)
+        if block:
+            js.validate(record["approved_sources"], block)
+            for bad in ({}, {"other": want_prd}, {"prd": {"path": "PRD.md", "sha256": "abc"}}):
+                rec(f"the state schema refuses {bad}", not js.Draft202012Validator(block).is_valid(bad))
+    except ImportError:
+        skip("the state schema of approved_sources", "no jsonschema")
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

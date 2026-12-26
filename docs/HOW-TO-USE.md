@@ -50,7 +50,7 @@ PRD-CHECK FAIL PRD.md (prd/v1): 2 of 66 required sections missing or empty (1 mi
 
 A section counts as empty when it holds only comments, rules, bare list markers, placeholders (`TBD`, `TODO`, `[...]`) or table rows made of them. The check is structural: it proves every section is there and says something. It does not judge whether the content is real. A PRD that still carries the template's sample rows passes it, and the requirement and critic phases are where content gets judged. The PRD must be a `.md` or `.markdown` file inside the project directory, at most 4 MiB and 50,000 lines of UTF-8 text. A path that leaves the project (`..`, an absolute path elsewhere, or a symlink that points outside) is refused, as are missing, empty, binary, PDF and Word files. Convert a PDF or Word PRD to Markdown first, for example `pandoc prd.docx -t gfm -o PRD.md`.
 
-A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_intake`, and the PRD becomes the BRD for Phase 0 and Phase 1.
+A passing PRD's path and SHA-256 are recorded in `conductor-state.json` as `prd_intake`, and the PRD becomes the BRD for Phase 0 and Phase 1. To accept only the version a person approved, and to give the run an approved design, see [APPROVED-SOURCES.md](APPROVED-SOURCES.md).
 
 **Headless and CI.** The check is a standalone script with exit codes a pipeline can act on: `0` pass, `1` sections missing or empty, `2` input refused or bad arguments, `3` internal error. Add `--json` for a machine-readable result.
 

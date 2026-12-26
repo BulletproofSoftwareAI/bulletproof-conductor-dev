@@ -218,6 +218,7 @@ class Run:
         self.fingerprint: str | None = None
         self.workflows: list[str] = []
         self.must_fixes: list[dict[str, Any]] = []
+        self.sources: dict[str, dict[str, str]] = {}  # the approved PRD and design that the released commit holds
         self.settled: set[str] = set()  # the result files that were used, or left out with a stated reason
         self.open_rules: dict[str, str] = {}  # requirement: a design rule for it that did not plainly pass and is left out
 
@@ -563,6 +564,32 @@ class Run:
             self.add("--design", "design-green.json", green)
             self.proof = True
 
+    def collect_sources(self, state: dict[str, Any]) -> None:
+        """The approved PRD and design the run was started from (docs/APPROVED-SOURCES.md), compared with the released commit."""
+        sources = state.get("approved_sources")
+        if sources is None:
+            return
+        folder = self.work / "sources"
+        folder.mkdir()
+        for path in [p for v in as_dict(sources).values() if isinstance(p := as_dict(v).get("path"), str) and "\0" not in p]:
+            # git names only what the commit holds, so nothing in the state can lead out of the folder
+            names = self.git("ls-tree", "-r", "-z", "--name-only", self.commit, "--", path, os.path.splitext(path)[0] + "/")
+            for name in filter(None, os.fsdecode(names or b"").split("\0")):
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_bytes(self.git("show", f"{self.commit}:./{name}") or b"")
+        (folder / "conductor-state.json").write_text(json.dumps(state))
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "prd-intake.py"), "sources", "--json",
+                            "--project-root", str(folder)], capture_output=True, text=True)
+        problems = parsed(r.stdout.encode()).get("problems")
+        if not isinstance(problems, list):
+            problems = [f"the approved versions could not be checked: {r.stderr.strip()[-300:]}"]
+        for problem in problems:
+            self.gap("approved_sources", f"in the released commit: {problem}", "put the approved version back, then /conduct rc")
+        if not problems:
+            self.sources = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
+            self.add("--attach", "approved-sources.json", json.dumps({"format": "conductor-dev.approved-sources/v1",
+                                                                      "approved_sources": self.sources}, indent=1).encode())
+
     def released_project(self) -> Path:
         """A folder with the requirements as the released commit holds them and the run's state as the gate copied it.
         What changed since then cannot change a verdict; a changed requirement is named."""
@@ -596,6 +623,7 @@ class Run:
         if self.must_fixes:
             self.add("--attach", "must-fixes.json", json.dumps({"format": "conductor-dev.must-fixes/v1",
                                                                 "must_fixes": self.must_fixes}, indent=1).encode())
+        self.collect_sources(parsed(state))
         asked = json.loads(released)
         nameless = [str(n) for n, q in enumerate(asked["requirements"] if isinstance(asked, dict) else asked, 1) if not q.get("id")]
         if nameless:
@@ -866,6 +894,8 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         if not run.bound and run.release is None:
             result["headline"] = "NOT A DOSSIER, nothing is signed."
     result["commit"], result["must_fixes"] = run.commit, run.must_fixes
+    if run.sources:
+        result["approved_sources"] = run.sources
     if folder:
         model = json.loads((folder / "dossier.json").read_text(encoding="utf-8"))
         for r in model["requirements"]:
@@ -896,6 +926,8 @@ def render(result: dict[str, Any]) -> str:
     lines = [result["headline"]]
     if result["dossier"]:
         lines.append(f"Dossier: {result['dossier']}/dossier.md, checked by bpc, commit {result['commit'][:12]}")
+    lines += [f"Started from the approved {kind}: {s['path']}, SHA-256 {s['sha256']}"
+              for kind, s in sorted(result.get("approved_sources", {}).items(), reverse=True)]
     if result.get("requirements"):
         lines += ["What each requirement has, and what to do next:",
                   *(f"  - {q['id']}: {q['has']}. Next: {q['next']}" for q in result["requirements"])]

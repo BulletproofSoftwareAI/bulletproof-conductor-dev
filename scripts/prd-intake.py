@@ -22,12 +22,23 @@ Subcommands
         each part is listed in `intent_to_ask`; at step 4b scripts/intent-intake.py returns
         action "ask" and the conductor asks the operator for it. Every other section is required
         in both modes.
+        --expect-sha256 <hash>: refuse a PRD whose bytes do not have this SHA-256.
+        --design <path> --expect-design-sha256 <hash>: also (or, without --prd, only) check a
+        design and its images. The hashes are recorded as `approved_sources`; what they cover
+        and what they do not prove: docs/APPROVED-SOURCES.md.
+  sources [--project-root DIR] [--json]
+        Compare the files that `approved_sources` of conductor-state.json names with the hashes
+        recorded there. Exits 0 when they match or the run has none, 1 when one differs, 2 when
+        the state cannot be read.
   hook  Run as a Claude Code UserPromptSubmit hook. Reads the hook JSON on stdin. Acts only on
         `/conductor-dev:conduct new --prd <path> ...` (or `/conduct new --prd ...`), with or
         without an `--unattended` / `--interactive` word anywhere in the arguments (removed
         before matching, as commands/conduct.md does): a passing PRD (including one whose only
         gap is Section 3.6, in either mode) adds its check result to the context; a failing or
-        refused one blocks the prompt (exit 2) so no model turn and no Phase 0 runs. Every other prompt passes through. The run mode comes from
+        refused one blocks the prompt (exit 2) so no model turn and no Phase 0 runs.
+        `new --design ...` is checked in the same way, and `resume` does what `sources` does.
+        Every other prompt passes through, unless one of these options stands where it is not
+        read: that is refused. The run mode comes from
         scripts/run-mode.sh, given the flag word when one was typed (both typed: interactive);
         if it cannot run, the mode is interactive.
   sections [--json]
@@ -69,6 +80,9 @@ MODES = ("interactive", "unattended")
 INTENT_NUMBER = "3.6"  # Section 3.6 Intent Engineering and its parts 3.6.1-3.6.4
 
 MAX_BYTES = 4 * 1024 * 1024
+MAX_IMAGES = 12
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_IMAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,55}\.(?:png|jpg|webp)")  # the image names of contract bp-design/1
 MAX_LINES = 50_000  # a real PRD is hundreds of lines; this bounds the check to well under a second
 MARKDOWN_SUFFIXES = (".md", ".markdown")
 CONVERTIBLE_SUFFIXES = (".pdf", ".docx", ".doc", ".odt", ".rtf", ".pages")
@@ -377,50 +391,8 @@ def _open_inside(root_real: str, rel_parts):
         os.close(dfd)
 
 
-def read_prd(path_arg: str, project_root: str):
-    """Read the PRD bytes safely. Returns (display_path, data). Raises Refused."""
-    if not path_arg or not path_arg.strip():
-        raise Refused("PRD-USAGE", "no PRD path given: use --prd <path>")
-    if "\x00" in path_arg:
-        raise Refused("PRD-USAGE", "the PRD path contains a NUL byte")
-    root_abs = os.path.abspath(project_root)
-    root_real = os.path.realpath(project_root)
-    if not os.path.isdir(root_real):
-        raise Refused("PRD-USAGE", f"project root is not a directory: {project_root}")
-    candidate = os.path.normpath(os.path.join(root_abs, os.path.expanduser(path_arg)))
-    lexically_inside = _within(candidate, root_abs) or _within(candidate, root_real)
-    if not lexically_inside:
-        raise Refused("PRD-OUTSIDE-PROJECT",
-                      f"{path_arg}: the PRD must be inside the project ({root_real}); copy it into the project first")
-    real = os.path.realpath(candidate)
-    if not _within(real, root_real):
-        raise Refused("PRD-SYMLINK-ESCAPE",
-                      f"{path_arg}: a symlink on this path leads outside the project; copy the PRD into the project instead")
-    if real == root_real:
-        raise Refused("PRD-NOT-A-FILE", f"{path_arg}: is the project directory, not a file")
-    if not os.path.lexists(real):
-        raise Refused("PRD-NOT-FOUND", f"{path_arg}: no such file in {root_real}")
-    display = os.path.relpath(real, root_real)
-
-    suffix = os.path.splitext(path_arg)[1].lower()
-    if suffix in CONVERTIBLE_SUFFIXES:
-        raise Refused("PRD-UNSUPPORTED-FORMAT",
-                      f"{display}: {suffix} is not accepted; convert the PRD to Markdown first "
-                      f"(for example `pandoc {os.path.basename(path_arg)} -t gfm -o PRD.md`) and pass the .md file")
-    if suffix not in MARKDOWN_SUFFIXES:
-        raise Refused("PRD-UNSUPPORTED-FORMAT",
-                      f"{display}: only Markdown PRDs (.md, .markdown) are accepted")
-
-    try:
-        fd = _open_inside(root_real, display.split(os.sep))
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
-            raise Refused("PRD-SYMLINK-ESCAPE", f"{display}: the path changed to a symlink while it was being opened")
-        if exc.errno == errno.ENOENT:
-            raise Refused("PRD-NOT-FOUND", f"{display}: no such file in {root_real}")
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            raise Refused("PRD-UNREADABLE", f"{display}: permission denied")
-        raise Refused("PRD-UNREADABLE", f"{display}: {exc.strerror}")
+def _read_regular(fd: int, display: str) -> bytes:
+    """The bytes of an open regular file of at most MAX_BYTES; closes fd."""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -439,14 +411,61 @@ def read_prd(path_arg: str, project_root: str):
         os.close(fd)
     if len(data) > MAX_BYTES:
         raise Refused("PRD-TOO-LARGE", f"{display}: larger than {MAX_BYTES} bytes")
-    return display, data
+    return data
 
 
-def decode_prd(display: str, data: bytes) -> str:
+def read_prd(path_arg: str, project_root: str, what: str = "PRD"):
+    """Read the bytes of the PRD (or of the design) safely. Returns (display_path, data). Raises Refused."""
+    if not path_arg or not path_arg.strip():
+        raise Refused("PRD-USAGE", f"no {what} path given: use --{what.lower()} <path>")
+    if "\x00" in path_arg:
+        raise Refused("PRD-USAGE", f"the {what} path contains a NUL byte")
+    root_abs = os.path.abspath(project_root)
+    root_real = os.path.realpath(project_root)
+    if not os.path.isdir(root_real):
+        raise Refused("PRD-USAGE", f"project root is not a directory: {project_root}")
+    candidate = os.path.normpath(os.path.join(root_abs, os.path.expanduser(path_arg)))
+    lexically_inside = _within(candidate, root_abs) or _within(candidate, root_real)
+    if not lexically_inside:
+        raise Refused("PRD-OUTSIDE-PROJECT",
+                      f"{path_arg}: the {what} must be inside the project ({root_real}); copy it into the project first")
+    real = os.path.realpath(candidate)
+    if not _within(real, root_real):
+        raise Refused("PRD-SYMLINK-ESCAPE",
+                      f"{path_arg}: a symlink on this path leads outside the project; copy the {what} into the project instead")
+    if real == root_real:
+        raise Refused("PRD-NOT-A-FILE", f"{path_arg}: is the project directory, not a file")
+    if not os.path.lexists(real):
+        raise Refused("PRD-NOT-FOUND", f"{path_arg}: no such file in {root_real}")
+    display = os.path.relpath(real, root_real)
+
+    suffix = os.path.splitext(path_arg)[1].lower()
+    if suffix in CONVERTIBLE_SUFFIXES:
+        raise Refused("PRD-UNSUPPORTED-FORMAT",
+                      f"{display}: {suffix} is not accepted; convert the {what} to Markdown first "
+                      f"(for example `pandoc {os.path.basename(path_arg)} -t gfm -o {what}.md`) and pass the .md file")
+    if suffix not in MARKDOWN_SUFFIXES:
+        raise Refused("PRD-UNSUPPORTED-FORMAT",
+                      f"{display}: only Markdown {what}s (.md, .markdown) are accepted")
+
+    try:
+        fd = _open_inside(root_real, display.split(os.sep))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+            raise Refused("PRD-SYMLINK-ESCAPE", f"{display}: the path changed to a symlink while it was being opened")
+        if exc.errno == errno.ENOENT:
+            raise Refused("PRD-NOT-FOUND", f"{display}: no such file in {root_real}")
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise Refused("PRD-UNREADABLE", f"{display}: permission denied")
+        raise Refused("PRD-UNREADABLE", f"{display}: {exc.strerror}")
+    return display, _read_regular(fd, display)
+
+
+def decode_prd(display: str, data: bytes, what: str = "PRD") -> str:
     if not data:
         raise Refused("PRD-EMPTY", f"{display}: the file is empty")
     if b"\x00" in data:
-        raise Refused("PRD-BINARY", f"{display}: binary content (NUL bytes); a PRD must be Markdown text")
+        raise Refused("PRD-BINARY", f"{display}: binary content (NUL bytes); a {what} must be Markdown text")
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -459,12 +478,130 @@ def decode_prd(display: str, data: bytes) -> str:
     return text
 
 
+# ---------------------------------------------------------------- approved versions (docs/APPROVED-SOURCES.md)
+
+def _expected(value: str, option: str) -> str:
+    if not _SHA256.fullmatch(value.strip().lower()):
+        raise Refused("PRD-USAGE", f"{option} needs a SHA-256: 64 characters, 0-9 and a-f")
+    return value.strip().lower()
+
+
+def _must_be(expected: str, actual: str, display: str, code: str) -> None:
+    if actual != expected:
+        raise Refused(code, f"{display} is not the approved version: approved is SHA-256 {expected}, the project has {actual}. "
+                            "Put the approved version back, or start a new run with the version that is approved now")
+
+
+def design_sha256(text_sha256: str, images: dict) -> str:
+    """The one hash of a design (contract `bp-design/1`): its text and the names and bytes of all its images."""
+    lines = ["bp-design/1", f"text {text_sha256}", *(f"image {images[name]} {name}" for name in sorted(images))]
+    return hashlib.sha256(("\n".join(lines) + "\n").encode("ascii")).hexdigest()
+
+
+def read_design(path_arg: str, project_root: str) -> dict:
+    """What approved_sources.design records of the design as it is in the project now. Raises Refused."""
+    display = path_arg
+    try:
+        display, data = read_prd(path_arg, project_root, "design")
+        decode_prd(display, data, "design")
+        root, folder, images = os.path.realpath(project_root), os.path.splitext(display)[0], {}
+        try:
+            fd = _open_inside(root, folder.split(os.sep))
+        except FileNotFoundError:
+            names = []  # a design without images
+        else:
+            try:
+                names = sorted(os.listdir(fd))
+            finally:
+                os.close(fd)
+        for name in names:
+            if not _IMAGE.fullmatch(name):
+                raise Refused("PRD-UNEXPECTED-FILE", f"{folder}/ holds {ascii(name)}, which is no image of a design; move it elsewhere")
+        if len(names) > MAX_IMAGES:
+            raise Refused("PRD-TOO-LARGE", f"{folder}/ holds {len(names)} images; the limit is {MAX_IMAGES}")
+        for name in names:
+            fd = _open_inside(root, [*folder.split(os.sep), name])
+            images[name] = hashlib.sha256(_read_regular(fd, f"{folder}/{name}")).hexdigest()
+    except Refused as r:
+        raise Refused(r.code.replace("PRD-", "DESIGN-", 1), r.message)
+    except OSError as exc:
+        raise Refused("DESIGN-UNREADABLE", f"the images of {display}: {exc.strerror} (a link is not followed)")
+    text = hashlib.sha256(data).hexdigest()
+    return {"path": display, "sha256": design_sha256(text, images), "text_sha256": text, "images": images}
+
+
+def source_problems(state: dict, project_root: str) -> list:
+    """Why the files in the project are not the approved versions this run was started from; [] when they are, or when
+    the run was started without any. Used on resume, by scripts/rc-gate.py and by scripts/build-dossier.py."""
+    block = state.get("approved_sources")
+    if block is None:
+        return []
+    unreadable = "in the state of the run is not what prd-intake.py printed at its start"
+    if not isinstance(block, dict) or not block or set(block) - {"prd", "design"}:
+        return [f"approved_sources {unreadable}"]
+    problems = []
+    for kind, entry in sorted(block.items()):
+        path, sha = (entry.get("path"), entry.get("sha256")) if isinstance(entry, dict) else (None, None)
+        if not isinstance(path, str) or not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+            problems.append(f"approved_sources.{kind} {unreadable}")
+            continue
+        try:
+            if kind == "prd":
+                display, data = read_prd(path, project_root)
+                _must_be(sha, hashlib.sha256(data).hexdigest(), display, "PRD-SHA256-MISMATCH")
+            else:
+                now = read_design(path, project_root)
+                _must_be(sha, now["sha256"], now["path"] + " with its images", "DESIGN-SHA256-MISMATCH")
+        except Refused as r:
+            problems.append(r.message)
+    intake = state.get("prd_intake")
+    if "prd" in block and not problems and isinstance(intake, dict) and intake.get("sha256") != block["prd"]["sha256"]:
+        problems.append("prd_intake and approved_sources.prd in the state of the run name different PRDs")
+    return problems
+
+
+def format_sources(sources: dict) -> str:
+    return "\n".join(f"APPROVED-SOURCE {kind} {e['path']} sha256={e['sha256']}"
+                     + (f" (the text and {len(e['images'])} image(s))" if isinstance(e.get("images"), dict) else "")
+                     for kind, e in sorted(sources.items(), reverse=True))
+
+
+def run_intake(prd, expect, design, expect_design, project_root: str, sections_doc, mode: str):
+    """run_check, with the approved versions that were asked for. Returns (exit_code, result dict). Without the
+    options the result is run_check's own."""
+    result, sources = {}, {}
+    try:
+        if prd is None and design is None:
+            raise Refused("PRD-USAGE", "name a file with --prd or --design")
+        if expect is not None and prd is None:
+            raise Refused("PRD-USAGE", "--expect-sha256 needs --prd <path>")
+        if (design is None) != (expect_design is None):
+            raise Refused("DESIGN-USAGE", "--design <path> and --expect-design-sha256 <hash> go together")
+        expect = None if expect is None else _expected(expect, "--expect-sha256")
+        expect_design = None if expect_design is None else _expected(expect_design, "--expect-design-sha256")
+        if prd is not None:
+            code, result = run_check(prd, project_root, sections_doc, mode, expect)
+            if code != EXIT_PASS:
+                return code, result
+            if expect is not None:
+                sources["prd"] = {"path": result["prd_path"], "sha256": expect}
+        if design is not None:
+            sources["design"] = read_design(design, project_root)
+            _must_be(expect_design, sources["design"]["sha256"], sources["design"]["path"] + " with its images",
+                     "DESIGN-SHA256-MISMATCH")
+    except Refused as r:
+        return EXIT_REFUSED, {"template_id": sections_doc["template_id"], "result": "refused", "code": r.code, "message": r.message,
+                              "prd_path": (design if r.code.startswith("DESIGN-") else prd) or "(no file)"}
+    return EXIT_PASS, dict(result or {"result": "pass", "code": "DESIGN-OK", "run_mode": mode},
+                           **({"approved_sources": sources} if sources else {}))
+
+
 def _is_intent(sec) -> bool:
     number = sec.get("number") or ""
     return number == INTENT_NUMBER or number.startswith(INTENT_NUMBER + ".")
 
 
-def run_check(path_arg: str, project_root: str, sections_doc, mode: str = "interactive"):
+def run_check(path_arg: str, project_root: str, sections_doc, mode: str = "interactive", expect: str | None = None):
     """Full intake. Returns (exit_code, result dict).
 
     A missing or empty Section 3.6 part is a warning in both modes, never a failure: it is moved
@@ -479,6 +616,8 @@ def run_check(path_arg: str, project_root: str, sections_doc, mode: str = "inter
         display, data = read_prd(path_arg, project_root)
         base["prd_path"] = display
         base["sha256"] = hashlib.sha256(data).hexdigest()
+        if expect is not None:
+            _must_be(expect, base["sha256"], display, "PRD-SHA256-MISMATCH")
         text = decode_prd(display, data)
     except Refused as r:
         return EXIT_REFUSED, dict(base, result="refused", code=r.code, message=r.message)
@@ -510,6 +649,11 @@ def _expected_heading(sec) -> str:
 
 
 def format_text(res) -> str:
+    if res["result"] == "pass" and res.get("approved_sources"):
+        checked = [format_text(dict(res, approved_sources=None))] if "prd_path" in res else []
+        return "\n".join([*checked, format_sources(res["approved_sources"])])
+    if res["code"].startswith("DESIGN-"):
+        return f"{res['code']} {res['message']}\nDESIGN-CHECK REFUSED {res['prd_path']}: nothing was started."
     tid, path = res["template_id"], res["prd_path"]
     if res["result"] == "refused":
         return f"{res['code']} {res['message']}\nPRD-CHECK REFUSED {path} ({tid}): nothing was started."
@@ -553,6 +697,13 @@ _PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*
 # `new ... --prd` with the flag anywhere later: refused, so it can never start unchecked.
 _PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd", re.S | re.I)
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
+_PROMPT_DESIGN = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+(?=--design(?:[=\s]|\Z))", re.I)
+_PROMPT_RESUME = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+resume(?=\s|\Z)", re.I)
+_SOURCE_OPTION = re.compile(r"--(expect-sha256|design|expect-design-sha256|token-cap)(?:=|\s+|\Z)", re.I)
+# One of these options where it is not read, also with the long dash an editor makes of two hyphens: refused, so a run
+# never starts without a check that was asked for. A description may still speak of "a --design flag".
+_SOURCE_ELSEWHERE = re.compile(r"(?<!\S)[-\u2010-\u2015\u2212]{1,2}(?:expect[a-z0-9-]*sha|design(?:=|\s+)"
+                               r"(?:\"[^\"\n]{0,4096}|'[^'\n]{0,4096}|\S{0,4096})\.(?:md|markdown)\b)", re.I)
 _CONDUCT_CMD = re.compile(r"\s*/(?:conductor-dev:)?conduct(?=\s|\Z)", re.I)
 _MODE_FLAG = re.compile(r"(?<!\S)--(unattended|interactive)(?!\S)", re.I)
 
@@ -587,17 +738,56 @@ def detect_mode(flag: str) -> str:
 
 
 def parse_prd_prompt(prompt: str):
-    """Return the --prd path for `/conduct new --prd <path> ...`, '' if --prd has no value or is
-    not right after `new`, or None when the prompt is not a --prd intake at all."""
+    """Return (path, the text after it) for `/conduct new --prd <path> ...`. The path is '' if --prd has no
+    value or is not right after `new`, and None when the prompt is not a --prd intake at all."""
     if _PROMPT_NO_PATH.match(prompt):
-        return ""
+        return "", ""
     m = _PROMPT.match(prompt)
     if not m:
-        return "" if _PROMPT_PRD_LATER.match(prompt) else None
-    tm = _PATH_TOKEN.match(m.group(1).strip())
+        return ("" if _PROMPT_PRD_LATER.match(prompt) else None), ""
+    after = m.group(1).strip()
+    tm = _PATH_TOKEN.match(after)
     if not tm:
-        return ""
-    return next(g for g in tm.groups() if g is not None)
+        return "", ""
+    return next(g for g in tm.groups() if g is not None), after[tm.end():]
+
+
+def no_source_option(text: str) -> None:
+    if _SOURCE_ELSEWHERE.search(text):
+        raise Refused("PRD-USAGE", "--expect-sha256 <hash>, --design <path> and --expect-design-sha256 <hash> come right after `new`, or "
+                                   "after the path of --prd, and before the description; type each with two hyphens")
+
+
+def take_options(text: str) -> dict:
+    """The options at the start of text, up to the first word of the description (--token-cap may stand between
+    them; commands/conduct.md reads it). Raises Refused for one that is given twice or without a value."""
+    found, text = {}, text.lstrip()
+    while m := _SOURCE_OPTION.match(text):
+        name, value = m.group(1).lower(), _PATH_TOKEN.match(text[m.end():])
+        if name != "token-cap" and (name in found or not value or value.group().startswith("--")):
+            raise Refused("PRD-USAGE", f"--{name} must be given once, with a value")
+        if value:
+            found[name] = next(g for g in value.groups() if g is not None)
+        text = text[m.end() + (value.end() if value else 0):].lstrip()
+    no_source_option(text)
+    return found
+
+
+def resume_check(cwd: str) -> int:
+    """On `resume`: the approved versions this run was started from must still be the files in the project."""
+    try:
+        with open(os.path.join(cwd, "conductor-state.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return 0  # commands/conduct.md says what a missing or damaged state means
+    if not isinstance(state, dict) or state.get("approved_sources") is None:
+        return 0
+    problems = source_problems(state, cwd)
+    if problems:
+        sys.stderr.write("".join(f"APPROVED-SOURCE-CHANGED {p}\n" for p in problems) + "Nothing was resumed.\n")
+        return 2
+    sys.stdout.write(format_sources(state["approved_sources"]) + "\n")
+    return 0
 
 
 def hook_main() -> int:
@@ -605,7 +795,7 @@ def hook_main() -> int:
         raw = sys.stdin.read()
         payload = json.loads(raw or "{}")
     except ValueError:
-        if "--prd" in raw.lower():  # cannot tell whether this is a --prd intake: refuse, never pass unchecked
+        if any(o in raw.lower() for o in ("--prd", "--design", "--expect-")):  # cannot tell whether this is an intake: refuse, never pass unchecked
             sys.stderr.write("PRD-USAGE the hook input could not be read; run the command again\n")
             return 2
         return 0
@@ -613,22 +803,35 @@ def hook_main() -> int:
     if not isinstance(prompt, str):
         return 0
     prompt, flag = split_mode_flag(prompt)
-    path_arg = parse_prd_prompt(prompt)
-    if path_arg is None:
-        return 0
-    if not path_arg:
+    path_arg, rest = parse_prd_prompt(prompt)
+    if path_arg == "":
         sys.stderr.write("PRD-USAGE --prd must come right after `new` and name a path: "
                          "use /conductor-dev:conduct new --prd <path> [description]\n")
         return 2
+    options, design, command = {}, _PROMPT_DESIGN.match(prompt), _CONDUCT_CMD.match(prompt)
+    try:
+        if path_arg is not None or design:
+            options = take_options(prompt[design.end():] if design else rest)
+        elif command:
+            no_source_option(prompt[command.end():])
+    except Refused as r:
+        sys.stderr.write(f"{r.code} {r.message}\nNothing was started.\n")
+        return 2
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else os.getcwd()
     try:
-        doc = load_sections()
-        code, res = run_check(path_arg, cwd, doc, detect_mode(flag))
+        if _PROMPT_RESUME.match(prompt):
+            return resume_check(cwd)
+        if path_arg is None and not design:
+            return 0
+        code, res = run_intake(path_arg, options.get("expect-sha256"), options.get("design"), options.get("expect-design-sha256"),
+                               cwd, load_sections(), detect_mode(flag))
     except Exception as exc:  # a --prd intake never proceeds on a check that did not run
         sys.stderr.write(f"PRD-INTERNAL-ERROR the PRD check could not run: {exc}\n")
         return 2
     if code == EXIT_PASS:
-        sys.stdout.write(format_text(res) + "\nprd_intake=" + json.dumps(_state_block(res), sort_keys=True) + "\n")
+        sources = res.get("approved_sources")
+        sys.stdout.write(format_text(res) + "\n" + (f"approved_sources={json.dumps(sources, sort_keys=True)}\n" if sources else "")
+                         + (f"prd_intake={json.dumps(_state_block(res), sort_keys=True)}\n" if path_arg is not None else ""))
         return 0
     sys.stderr.write(format_text(res) + "\n")
     return 2
@@ -652,12 +855,18 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="prd-intake.py", description="Check a PRD against the conductor's prd/v1 sections.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="check one PRD")
-    c.add_argument("--prd", required=True, help="path to the PRD, inside the project")
+    c.add_argument("--prd", help="path to the PRD, inside the project")
+    c.add_argument("--expect-sha256", metavar="HASH", help="refuse a PRD with any other SHA-256")
+    c.add_argument("--design", help="path to a design, inside the project; its images are in the folder of the same name beside it")
+    c.add_argument("--expect-design-sha256", metavar="HASH", help="refuse a design with any other hash (docs/APPROVED-SOURCES.md)")
     c.add_argument("--project-root", default=None, help="project directory (default: current directory)")
     c.add_argument("--mode", choices=MODES, default="interactive",
                    help="run mode (default interactive); a missing Section 3.6 warns and exits 0 in both "
                         "modes: unattended lists it to derive, interactive lists it to ask the operator")
     c.add_argument("--json", action="store_true", help="print the result as JSON")
+    a = sub.add_parser("sources", help="compare the approved versions this run was started from with the project's files")
+    a.add_argument("--project-root", default=None, help="project directory (default: current directory)")
+    a.add_argument("--json", action="store_true", help="print the result as JSON")
     sub.add_parser("hook", help="run as a UserPromptSubmit hook (reads hook JSON on stdin)")
     s = sub.add_parser("sections", help="print the required sections")
     s.add_argument("--json", action="store_true")
@@ -667,6 +876,24 @@ def main(argv=None) -> int:
 
     if args.cmd == "hook":
         return hook_main()
+    if args.cmd == "sources":
+        root = args.project_root or os.getcwd()
+        try:
+            with open(os.path.join(root, "conductor-state.json"), encoding="utf-8") as fh:
+                state = json.load(fh)
+            if not isinstance(state, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError, RecursionError) as exc:
+            sys.stderr.write(f"PRD-USAGE conductor-state.json cannot be read: {exc}\n")
+            return EXIT_REFUSED
+        sources, problems = state.get("approved_sources"), source_problems(state, root)
+        if args.json:
+            sys.stdout.write(json.dumps({"approved_sources": sources, "problems": problems}, indent=2, sort_keys=True) + "\n")
+        elif problems:
+            sys.stderr.write("".join(f"APPROVED-SOURCE-CHANGED {p}\n" for p in problems))
+        else:
+            sys.stdout.write((format_sources(sources) if sources else "This run was started without an approved version to check.") + "\n")
+        return EXIT_FAIL if problems else EXIT_PASS
     if args.cmd == "extract":
         try:
             with open(args.template, encoding="utf-8") as fh:
@@ -696,7 +923,8 @@ def main(argv=None) -> int:
             for sec in doc["sections"]:
                 sys.stdout.write(_expected_heading(sec) + "\n")
         return EXIT_PASS
-    code, res = run_check(args.prd, args.project_root or os.getcwd(), doc, args.mode)
+    code, res = run_intake(args.prd, args.expect_sha256, args.design, args.expect_design_sha256,
+                           args.project_root or os.getcwd(), doc, args.mode)
     if args.json:
         sys.stdout.write(json.dumps(res, indent=2, sort_keys=True) + "\n")
     else:

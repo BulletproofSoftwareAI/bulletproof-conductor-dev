@@ -628,6 +628,36 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def approved_sources_cases(env: Env) -> None:
+    """A run started from approved versions is tagged only when the commit holds them (docs/APPROVED-SOURCES.md)."""
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    env.fakes(*ALL_FAKES)
+    files = {"docs/PRD.md": "# PRD\n\nA short link.\n", "docs/design/links.md": "# Links\n", "docs/design/links/home.png": "picture"}
+    text = digest(files["docs/design/links.md"])
+    whole = digest(f"bp-design/1\ntext {text}\nimage {digest('picture')} home.png\n")
+    prd = {"path": "docs/PRD.md", "sha256": digest(files["docs/PRD.md"])}
+    design = {"path": "docs/design/links.md", "sha256": whole, "text_sha256": text, "images": {"home.png": digest("picture")}}
+    state = {"approved_sources": {"prd": prd, "design": design}}
+    p = make_project(env, "approvedsame", extra=files, state=state)
+    rc, res = gate(env, p)
+    rec("a commit with the approved PRD and design is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+    message = git(env, p, "tag", "-l", "--format=%(contents)")
+    rec("its tag names both and their hashes", f"approved prd: docs/PRD.md sha256 {prd['sha256']}" in message
+        and f"approved design: docs/design/links.md sha256 {whole}" in message, message)
+    rec("its result names them", (res.get("checks") or {}).get("approved_sources") == {
+        "prd": prd, "design": {"path": design["path"], "sha256": whole}}, str((res.get("checks") or {}).get("approved_sources")))
+    p = make_project(env, "approvedprd", extra={**files, "docs/PRD.md": "# PRD\n\nAnother wish.\n"}, state=state)
+    expect_refused(env, "a commit with another PRD than the approved one", p, "approved_sources", "docs/PRD.md is not the approved version")
+    p = make_project(env, "approvedimage", extra={**files, "docs/design/links/home.png": "another"}, state=state)
+    expect_refused(env, "a commit with another image than the approved design", p, "approved_sources", "docs/design/links.md with its images is not")
+    p = make_project(env, "approvedgone", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {"prd": prd}})
+    expect_refused(env, "a commit without the approved PRD", p, "approved_sources", "docs/PRD.md: no such file")
+    p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
+    expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
+
+
 def main() -> int:
     try:
         import coverage  # noqa: F401
@@ -2684,6 +2714,7 @@ def main() -> int:
         note.unlink()
         rc, res = gate(env, p)
         rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        approved_sources_cases(env)
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})
