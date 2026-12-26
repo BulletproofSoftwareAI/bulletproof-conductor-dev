@@ -24,7 +24,8 @@
 
 # NOTE: Intentionally NO set -e here. The hook is non-blocking and must never
 # exit non-zero regardless of internal failures. All error handling is explicit.
-# Hard limit: this script ALWAYS exits 0.
+# Hard limit: this script ALWAYS exits 0. An exported SHELLOPTS can switch these options on from outside.
+set +e +u +o pipefail
 
 # ---------------------------------------------------------------------------
 # Budget tracking — uses EPOCHREALTIME (bash 5+, no subprocess).
@@ -86,6 +87,8 @@ if [[ ! -f "${HELPERS}" ]]; then
   echo "change-tracker: WARNING: helpers not found at ${HELPERS}" >&2
   exit 0
 fi
+# On a line of its own: in an inherited POSIX mode, bash before 5.1 cannot parse the `< <(...)` in the helpers.
+set +o posix
 # shellcheck source=./lib/change-tracker-helpers.sh
 source "${HELPERS}"
 

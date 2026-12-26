@@ -2,6 +2,13 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.10.1 — 2026-12-26
+
+### Fixed
+
+- **The change log gets a valid entry when its hook inherits POSIX mode, `errexit`, `nounset` or `pipefail`.** With bash before 5.1, such as the one of macOS, an inherited POSIX mode gave entries in `.conductor/change-log.jsonl` that were invalid JSON and named neither the tool nor the file; an inherited `errexit` could leave the entry out. Entries already written that way are not repaired.
+- A temporary file left by a stopped run could keep `scripts/hardening-verdict.py` from saving a new file, with the wrong advice to make the folder writable. The temporary file now has a random name.
+
 ## 1.10.0 — 2026-12-26
 
 Now requires conductor-kernel 0.6.0 or a later 0.6.x (`^0.6.0`), which marks the law references an agent proposed and brings the Claude reviewer. Upgrade both plugins together.
