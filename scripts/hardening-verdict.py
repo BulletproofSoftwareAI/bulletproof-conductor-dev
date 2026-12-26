@@ -36,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -337,12 +338,17 @@ def put_object(path, data):
     if re.search("[\ud800-\udfff]", body):  # half of a character: only its escape can be written
         body = json.dumps(data, indent=2)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hardening-")
+    if os.path.exists(path):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hardening-")
+        out = os.fdopen(fd, "w", encoding="utf-8")
+    else:  # a new file gets the permissions that the umask gives any new file
+        tmp = os.path.join(os.path.dirname(path), f".hardening-{os.getpid()}")
+        out = open(tmp, "x", encoding="utf-8")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(body + "\n")
-        os.chmod(tmp, mode)
+        with out:
+            out.write(body + "\n")
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)

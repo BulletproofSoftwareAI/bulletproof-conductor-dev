@@ -371,8 +371,26 @@ def main():
         check(not rule.is_secret(blank) and rule.is_secret({**blank, "title": "Private   key\n in  repository"}) and time.monotonic() - start < 2,
               "a title of 20,000 spaces takes no time, and spaces do not hide a secret", time.monotonic() - start)
 
+        # ---- permissions: a file that exists keeps its own, a new one gets those of any new file
+        with tempfile.TemporaryDirectory() as d:
+            before, seen = os.umask(0o022), {}
+            try:
+                for name, mask, mode in (("private", 0o022, 0o600), ("shared", 0o077, 0o644), ("new", 0o022, None), ("new and private", 0o077, None)):
+                    path = Path(d) / name
+                    if mode is not None:
+                        path.write_text("{}")
+                        path.chmod(mode)
+                    os.umask(mask)
+                    rule.put_object(str(path), {"a": 1})
+                    seen[name] = path.stat().st_mode & 0o777
+            finally:
+                os.umask(before)
+            check(seen == {"private": 0o600, "shared": 0o644, "new": 0o644, "new and private": 0o600} and len(os.listdir(d)) == 4,
+                  "a saved file keeps its permissions, a new one follows the umask, and nothing else is left", (seen, os.listdir(d)))
+
         # ---- the state file is the one that the release gate reads; nothing saved is an error
-        other, kept = repo / "workflow-state.json", state.read_text()
+        # An old time in the verdict: one that is saved again within the same second would otherwise be the same text.
+        other, kept = repo / "workflow-state.json", re.sub(r'("checkedAt": ")[^"]*', r"\g<1>2020-01-01T00:00:00Z", state.read_text())
         run_state = json.dumps({"workflow_id": "wf_other"})
         scan([])
         for name, mine, theirs, rc_wanted, where in (("only workflow-state.json", None, run_state, 0, other), ("conductor-state.json names no run", "{}", run_state, 0, other),

@@ -310,7 +310,7 @@ with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        os.chmod(path, 0o755)
+        os.chmod(path, 0o700)
         return path
 
     good = put("bpc", f'#!/bin/sh\n[ "$*" = "laws gdpr-2016-679" ] && echo "{ENTRY.strip()}"\n')
