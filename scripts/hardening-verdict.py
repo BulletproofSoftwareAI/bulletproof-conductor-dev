@@ -342,7 +342,7 @@ def put_object(path, data):
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hardening-")
         out = os.fdopen(fd, "w", encoding="utf-8")
     else:  # a new file gets the permissions that the umask gives any new file
-        tmp = os.path.join(os.path.dirname(path), f".hardening-{os.getpid()}")
+        tmp = os.path.join(os.path.dirname(path), f".hardening-{os.urandom(8).hex()}")
         out = open(tmp, "x", encoding="utf-8")
     try:
         with out:

@@ -7,6 +7,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 ### Fixed
 
 - **The change log keeps valid entries when its hook inherits bash's POSIX mode.** With bash before 5.1, such as the one of macOS, each entry in `.conductor/change-log.jsonl` was invalid JSON that named neither the tool nor the file. Entries already written that way stay as they are; the missing names can't be recovered from them.
+- A temporary file left by a stopped run could keep `scripts/hardening-verdict.py` from saving a new file, with the wrong advice to make the folder writable. The temporary file now has a random name.
 
 ## 1.10.0 — 2026-12-26
 

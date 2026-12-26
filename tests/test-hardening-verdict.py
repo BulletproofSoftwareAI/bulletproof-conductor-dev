@@ -381,7 +381,9 @@ def main():
                         path.write_text("{}")
                         path.chmod(mode)
                     os.umask(mask)
+                    (Path(d) / f".hardening-{os.getpid()}").write_text("left by a stopped run")
                     rule.put_object(str(path), {"a": 1})
+                    (Path(d) / f".hardening-{os.getpid()}").unlink()
                     seen[name] = path.stat().st_mode & 0o777
             finally:
                 os.umask(before)
