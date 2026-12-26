@@ -61,6 +61,11 @@ def git_tag(project_root):
         return ""
 
 
+def cell(text):
+    """Foreign text for one cell of a table."""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).replace("|", "/").split())[:600]
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: conductor-prefill.py <project-root>", file=sys.stderr)
@@ -125,9 +130,16 @@ def main():
         counts[said] += 1
     reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
-    # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
-    hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
+    # Who released without the record of the run (.conductor/rc-gate.json, which the release gate checks)
     settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))
+    listed = settings.get("exceptions") if isinstance(settings, dict) else None
+    if not any(state.get(k) for k in ("workflow_id", "initiated_at", "tier", "gemini_validations")):
+        for e in listed if isinstance(listed, list) else []:
+            if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("finding", "reason", "confirmed_by")) and e["finding"].startswith("run_state:missing@"):
+                reviewer_row = cell(f"No validation record exists: the record of the run is missing, and {e['confirmed_by']} released without it: {e['reason']}")
+
+    # Code Hardener: the last scan, or who released without one (the same file)
+    hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
     skip = settings.get("no_scan") if isinstance(settings, dict) else None
     status = hardening.get("status")
     if hardening.get("lastScanId"):
@@ -138,7 +150,7 @@ def main():
         scan_row = f"No Code Hardener scan took place. For version {skip['version']} skipped by {skip['confirmed_by']}: {skip['reason']}"
     else:
         scan_row = "No Code Hardener scan took place. No person's reason is recorded"
-    scan_row = " ".join("".join(c if c.isprintable() else " " for c in scan_row).replace("|", "/").split())[:600]
+    scan_row = cell(scan_row)
 
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0

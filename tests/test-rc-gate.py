@@ -606,11 +606,11 @@ def history(env: Env, p: Path, extra: dict[str, str] | None = None, limit: float
     return json.loads(run.stdout) if run.returncode == 0 else ["crash", run.stderr[-300:], "", False]
 
 
-def excepted(env: Env, p: Path) -> dict[str, str]:
-    """Commit the exception that the refusal of `p` names."""
+def excepted(env: Env, p: Path, more: dict = NO_SCAN) -> dict[str, str]:
+    """Commit the exception that the refusal of `p` names, and `more` of the settings."""
     _, res = gate(env, p)
     found = re.search(r"run_state:missing@[0-9a-f]{12}", " ".join(m["detail"] for m in res.get("missing", [])))
-    config = json.dumps({"exceptions": [{"finding": found[0] if found else "?", "reason": "run dropped with reset"}]})
+    config = json.dumps({**more, "exceptions": [{"finding": found[0] if found else "?", "reason": "run dropped with reset", "confirmed_by": "C. Person"}]})
     (p / ".conductor").mkdir(exist_ok=True)
     (p / ".conductor/rc-gate.json").write_text(config)
     git(env, p, "add", ".conductor/rc-gate.json")
@@ -1253,6 +1253,19 @@ def no_scan_cases(env: Env) -> None:
     rec("a hostile name and reason stay in one short line of the tag message", rc == 0 and len(told) == 1 and len(told[0]) < 600 and all(c.isprintable() for x in lines for c in x)
         and len([x for x in lines if x.startswith("manifest: ")]) == 1 and all(n.isprintable() for n in res["notes"] if none in n), f"rc={rc} {res.get('missing')} {lines}")
 
+    # The settings are read as a whole: an error in another part of them leaves the entry unread, and the refusal says so.
+    p = make_project(env, "nsunread", no_scan=False, extra={conf: json.dumps({"no_scan": entry, "exceptions": [{"finding": "x"}]})})
+    expect_refused(env, "a no_scan entry beside a malformed exception", p, "config", "exceptions[0] must be", also=("hardening_findings",))
+    detail = str(gate(env, p)[1].get("missing"))
+    rec("and the refusal says that the entry is there but not read yet", "is not read until" in detail, detail)
+    detail = str(gate(env, project("unreadnone", {}, None))[1].get("missing"))
+    rec("which it does not say without an entry", "Skipped by" not in detail and "is not read until" not in detail, detail)
+
+    # A tier that stands only under governance counts here as it does for second_review.
+    p = make_project(env, "nsgovernance", no_scan=False, extra={".gitignore": "conductor-state.json\n"},
+                     state={"tier": None, "initiated_at": None, "governance": {"conductor_tier": "STANDARD"}})
+    expect_refused(env, "no scan and no person, the tier only under governance", p, "hardening_findings", "no hardening loop is recorded")
+
     # What the refusal prints, done by a person at a terminal, leads to a pass.
     p = project("confirm", {})
     _, res = gate(env, p)
@@ -1303,10 +1316,84 @@ def second_review_cases(env: Env) -> None:
     expect_refused(env, "a validation without a verdict at MAJOR", p, "second_review", "step 4.2: ERROR")
     p = make_project(env, "srodd", state={"gemini_validations": {"odd": 1}})
     expect_refused(env, "a gemini_validations that is no list", p, "second_review", "is not a list of validations")
+    for n, (first, repeat) in enumerate((((4, 4.2), ("4", "4.2")), (("4", "4.2"), (4, 4.2)), ((4, 4), (4.0, "4")))):
+        p = make_project(env, f"srnumber{n}", state={"gemini_validations": [said("ERROR", phase=first[0], step=first[1])]})
+        expect_refused(env, f"a phase and a step as numbers or text ({n})", p, "second_review", f"phase 4, step {first[1]}: ERROR")
+        detail = str(gate(env, p)[1].get("missing"))
+        rec(f"and a repeat can close it ({n})", "cannot be matched" not in detail, detail)
+        state = json.loads((p / "conductor-state.json").read_text())
+        state["gemini_validations"].append(said("PASS", phase=repeat[0], step=repeat[1]))
+        (p / "conductor-state.json").write_text(json.dumps(state))
+        rc, res = gate(env, p)
+        rec(f"and the repeat closes it ({n})", rc == 0, f"rc={rc} {res.get('missing')}")
+    for n, odd in enumerate((True, float("nan"), float("inf"), [4], None, " ")):
+        p = make_project(env, f"sroddstep{n}", state={"gemini_validations": [said("ERROR", step=odd), said("PASS", step=odd)]})
+        expect_refused(env, f"a step that is neither a text nor a finite number ({odd!r})", p, "second_review", "step not recorded: ERROR (entry 1, which cannot be matched)")
+    for name, state, wanted in (("absent", {}, True), ("empty", {"gemini_validations": []}, True), ("emptymajor", {"tier": "MAJOR", "gemini_validations": []}, True),
+                                ("emptyminor", {"tier": "MINOR", "gemini_validations": []}, False)):
+        rc, res = gate(env, make_project(env, "srnone" + name, state=state))
+        rec(f"no validation at all ({name}): tagged, {'and noted' if wanted else 'without a note'}",
+            rc == 0 and any("no independent validation is recorded" in n for n in res["notes"]) == wanted, f"rc={rc} {res.get('missing')} {res.get('notes')}")
     p = make_project(env, "srminor", state={"tier": "MINOR", "gemini_validations": [said("ERROR")]})
     rc, res = gate(env, p)
     rec("MINOR: tagged, and the notes count the verdict that is missing", rc == 0 and any("1 no verdict (ERROR)" in n for n in res.get("notes") or []),
         f"rc={rc} {res.get('missing')} {res.get('notes')}")
+
+
+def dropped_run_cases(env: Env) -> None:
+    """A release without the record of its run needs the name of a person, and, as nothing says its tier, a scan or a no_scan entry."""
+    env.fakes(*ALL_FAKES)
+    conf, state, none = ".conductor/rc-gate.json", "conductor-state.json", "no validation record exists"
+
+    def settings(p: Path, **data) -> None:
+        (p / ".conductor").mkdir(exist_ok=True)
+        (p / conf).write_text(json.dumps(data))
+        git(env, p, "add", "--", conf)
+        git(env, p, "commit", "-qm", "settings", "--allow-empty")
+
+    def refusal(p: Path, item: str) -> str:
+        return " ".join(m["detail"] for m in gate(env, p)[1].get("missing") or [] if m["item"] == item)
+
+    for name, left in (("removed", {}), ("empty", {state: "{}"}), ("othertool", {"workflow-state.json": '{"jobs": []}'}),
+                       ("outcome", {state: '{"release_candidate": {"status": "refused"}}'})):
+        p = make_project(env, "dr" + name, no_scan=False)
+        git(env, p, "rm", "-q", state)
+        for file, text in left.items():
+            (p / file).write_text(text)
+            git(env, p, "add", "-f", "--", file)
+        git(env, p, "commit", "-qm", "the run is gone")
+        expect_refused(env, f"no record of the run ({name})", p, "review_budget", "had a Conductor run")
+        detail = refusal(p, "review_budget")
+        shown = next((json.loads(x) for x in detail.splitlines() if x.strip().startswith('{"finding"')), {})
+        rec(f"the refusal prints the whole entry, reason and name empty ({name})", list(shown) == ["finding", "reason", "confirmed_by"]
+            and shown["finding"].startswith("run_state:missing@") and shown["reason"] == shown["confirmed_by"] == "", detail)
+        entry = {"finding": next((w.strip('",') for w in detail.split() if w.strip('",').startswith("run_state:missing@")), "?"), "reason": "started again from nothing"}
+        named = {**entry, "confirmed_by": "C. Person"}
+        settings(p, exceptions=[entry], **NO_SCAN)
+        expect_refused(env, f"the exception without a name ({name})", p, "config", "do not say who decided them", also=("review_budget",))
+        rec(f"and that refusal prints the whole entry, too ({name})", json.dumps({**entry, "reason": "", "confirmed_by": ""}) in refusal(p, "review_budget"))
+        for odd in ("", "\u3164", 1) if name == "removed" else ():
+            settings(p, exceptions=[{**entry, "confirmed_by": odd}], **NO_SCAN)
+            expect_refused(env, f"the exception with the name {odd!a}", p, "config", "confirmed_by", also=("review_budget",))
+        settings(p, exceptions=[named])
+        expect_refused(env, f"the exception with a name, and nobody decided about the scan ({name})", p, "hardening_findings", "--no-scan 1.2.3")
+        rec(f"and it says why a scan is asked for ({name})", "its tier is unknown" in refusal(p, "hardening_findings"))
+        settings(p, exceptions=[named], **NO_SCAN)
+        rc, res = gate(env, p)
+        message = git(env, p, "tag", "-l", "--format=%(contents)").splitlines()
+        told = [x for x in message if none in x]
+        rec(f"with both names: tagged, and one line of the tag message names who released without the run's record ({name})", rc == 0 and len(told) == 1
+            and "C. Person released without it: started again from nothing" in told[0] and any("Skipped by A. Person" in x for x in message), f"rc={rc} {res.get('missing')} {message}")
+        listed = json.loads((p / res["evidence_dir"] / "rc-manifest.json").read_text()) if rc == 0 else {}
+        rec(f"the manifest, the notes and the result say the same ({name})", rc == 0 and [listed.get("run_record")] == told and told[0] in res["notes"]
+            and res["checks"]["run_record"].get("released_by") == "C. Person" and "Skipped by A. Person" in str(listed.get("code_hardener")), f"{listed} {res.get('notes')}")
+
+    settings(p, exceptions=[{**named, "confirmed_by": "C.\nPerson\u202e\x1b[2J" + "w" * 5000}], **NO_SCAN)
+    rc, res = gate(env, p)
+    told = [x for x in git(env, p, "tag", "-l", "--format=%(contents)", str(res.get("tag"))).splitlines() if none in x]
+    rec("a hostile name stays in one short line", rc == 0 and len(told) == 1 and len(told[0]) < 1000 and told[0].isprintable(), f"rc={rc} {res.get('missing')} {told}")
+    rc, res = gate(env, make_project(env, "drpresent"))
+    rec("a run whose record is there: not said", rc == 0 and none not in json.dumps(res) and "run_record" not in res["checks"], f"rc={rc} {res.get('missing')}")
 
 
 def main() -> int:
@@ -1404,6 +1491,7 @@ def main() -> int:
 
         second_review_cases(env)
         no_scan_cases(env)
+        dropped_run_cases(env)
 
         # ---- each missing item is refused, by name ----
         env.fakes(*ALL_FAKES)
@@ -1930,7 +2018,7 @@ def main() -> int:
             p = make_project(env, "chdropped")
             git(env, p, "rm", "-q", "conductor-state.json")
             git(env, p, "commit", "-qm", "reset")
-            excepted(env, p)
+            excepted(env, p, {})
             (p / "conductor-state.json").write_text(json.dumps(hard))
             FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
             FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
@@ -3304,7 +3392,7 @@ def main() -> int:
                                     for c in ast.walk(node) if isinstance(c, ast.Call)}
         plainly = {"RunState", "all", "any", "len", "values", "append", "compile", "decode", "dumps", "encode", "fnmatchcase", "fullmatch", "get", "hexdigest", "isinstance", "join",
                    "loads", "lstrip", "rstrip", "rpartition", "sha256", "sorted", "split", "splitlines", "startswith", "str", "OSError"}
-        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path", "git_line"}, "present_state": {"look", "names_run", "run_ids"}, "read_state": {"present_state", "had_run", "git_line"}, "names_run": set(), "run_ids": set(),
+        known = {"run_traces": {"look"}, "had_run": {"ask_git", "run_traces", "rel", "Path", "git_line"}, "present_state": {"look", "names_run", "run_ids"}, "read_state": {"present_state", "had_run", "git_line", "own_line"}, "names_run": set(), "run_ids": set(),
                  "git_line": {"own_line", "quote"}, "own_line": set()}  # these two only put a command's text together
         extra = {f: sorted(c - plainly - known[f]) for f, c in calls.items() if f in known and c - plainly - known[f]}
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
@@ -5008,7 +5096,10 @@ def main() -> int:
                 ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False, True)], f"{got_f}")
         ranks = [({"security-severity": "6.9"}, "MEDIUM"), ({"security-severity": "4.0"}, "MEDIUM"), ({"security-severity": "3.9"}, ""), ({"tags": ["MEDIUM"]}, "MEDIUM"),
                  ({"severity": "moderate"}, "MEDIUM"), ({"tags": ["LOW"]}, ""), ({"tags": ["LOW"], "security-severity": "5.0"}, "MEDIUM"),
-                 ({"tags": ["MEDIUM"], "security-severity": "7.5"}, "HIGH"), ({"tags": ["MEDIUM CONFIDENCE"], "severity": "INFO"}, "")]
+                 ({"tags": ["MEDIUM"], "security-severity": "7.5"}, "HIGH"), ({"tags": ["MEDIUM CONFIDENCE"], "severity": "INFO"}, ""),
+                 *(({"security-severity": x}, "CRITICAL") for x in ("nan", "-1", "10.1", "inf", "-inf", True, False, float("nan"), -0.1, 11, 10 ** 400, "high", None)),
+                 *(({"security-severity": x, "severity": "LOW"}, "") for x in ("nan", "-1", True)), ({"security-severity": "nan", "tags": ["HIGH"]}, "HIGH"),
+                 ({"security-severity": 0}, ""), ({"security-severity": "10"}, "CRITICAL"), ({"security-severity": 10.0}, "CRITICAL")]
         levels = env.base / "levels.sarif"
         levels.write_text(json.dumps({"runs": [{"results": [{"ruleId": "R", "properties": props} for props, _ in ranks]}]}))
         got_l = [next((k.upper() for k in ("critical", "high", "medium") if f.get(k)), "") for f in mod.sarif_findings(levels, "trivy")]

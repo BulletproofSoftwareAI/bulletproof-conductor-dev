@@ -293,10 +293,11 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
 - a Code Hardener scan of a STANDARD or MAJOR run, or the name and reason of the person who releases exactly this version
-  without one (`no_scan`, same section);
+  without one (`no_scan`, same section). A run whose record is missing counts as one, because its tier is unknown;
 - a verdict for every validated step (STANDARD and MAJOR): a validation that ended with ERROR or ran out of time does not
   stop an unattended STANDARD build, but the release waits until a repeat of it succeeds. The run repeats it once before
-  the gate, `/conduct rc` does too, and no exception replaces it;
+  the gate, `/conduct rc` does too. No exception waives a single step; only the exception for a missing record of the whole
+  run (below) releases without its verdicts, and the release then says that no validation record exists, and who decided it;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
   missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
@@ -307,7 +308,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Conductor run: any commit in its history that touches `conductor-state.json`, `.conductor/design.json`,
   the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
   findings are open, so the gate says where to get it back. A run dropped on purpose needs the
-  exception the refusal names, with a reason; another commit that touches the file ends the exception.
+  exception that the refusal prints, with a reason and `confirmed_by`, the name of the person who decided it, and a
+  scan that counts or `no_scan`. The tag message, `rc-manifest.json`, the notes and the proof dossier's list of gaps
+  name that person. Another commit that touches the file ends the exception.
   Without a state file that names a run the gate also refuses when it cannot tell whether there was
   one: git cannot show the whole history, as in a shallow clone (`git fetch --unshallow`), or a record
   cannot be read. It does not look for a `workflow-state.json` that an earlier commit had, because

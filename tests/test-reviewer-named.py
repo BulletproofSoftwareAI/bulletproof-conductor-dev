@@ -43,7 +43,7 @@ def second(entries, tier="STANDARD", **state):
     it.state = {"initiated_at": "2026-01-01T00:00:00Z", "tier": tier, "gemini_validations": entries, **state}
     if entries is None:
         del it.state["gemini_validations"]
-    it.state_file, it.notes, it.missing, it.checks = "conductor-state.json", [], [], {}
+    it.state_file, it.notes, it.missing, it.checks, it.dropped = "conductor-state.json", [], [], {}, None
     it.check_second_review()
     assert {m["item"] for m in it.missing} <= {"second_review"}, it.missing
     return "\n".join(m["detail"] for m in it.missing), it.notes
@@ -126,6 +126,21 @@ class Named(unittest.TestCase):
         self.assertEqual(self.scan_row({"status": "completed", "lastScanId": "s-1"}, said), "| Code Hardener | scan s-1, completed |")
         self.assertEqual(self.scan_row({"status": "failed"}, said), "| Code Hardener | no scan that counts, failed |")
 
+    def test_compliance_prefill_names_who_released_without_the_record_of_the_run(self):
+        entry = {"finding": "run_state:missing@0123456789ab", "reason": "a|b\nc\u202e", "confirmed_by": "C. Person"}
+        none = "| Reviewer | (not recorded) |"
+        gone = "| Reviewer | No validation record exists: the record of the run is missing, and C. Person released without it: a/b c |"
+        for state, listed, wanted in ((None, [entry], gone), ("{}", [entry], gone), ('{"tier": "MAJOR"}', [entry], none), (None, [{**entry, "confirmed_by": 1}], none),
+                                      (None, [{**entry, "finding": "open_item:x"}], none), (None, "x", none), (None, [1], none), (None, None, none)):
+            with self.subTest((state, listed)), tempfile.TemporaryDirectory() as folder:
+                Path(folder, ".conductor").mkdir()
+                Path(folder, ".conductor/rc-gate.json").write_text(json.dumps({"exceptions": listed}))
+                if state:
+                    Path(folder, "conductor-state.json").write_text(state)
+                r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), ""), wanted)
+
     def test_compliance_prefill(self):
         row = self.row(CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
                        {**AGY, "validator_model": "d", "verdict": "ok | PASS"})
@@ -168,7 +183,7 @@ class Named(unittest.TestCase):
 
     def test_what_cannot_be_matched_stays_open(self):
         for key in ("agent_validated", "phase", "step"):
-            for odd in ("missing", None, "", " ", 4, ["4"], {}):
+            for odd in ("missing", None, "", " ", True, float("nan"), float("inf"), ["4"], {}, *([4] if key == "agent_validated" else [])):
                 a, b = said("ERROR"), said("PASS")
                 for entry in (a, b):
                     entry.pop(key)

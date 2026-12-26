@@ -63,7 +63,8 @@ Optional project settings, .conductor/rc-gate.json:
    "artifacts": ["dist/*.whl", ...], "extra_tools": ["jq", "make", ...]}
 and the exceptions (EXCEPTION_KEY below), proposed_exceptions, reasons that wait for a person, and
   "no_scan": {"version": "X.Y.Z", "reason": "...", "confirmed_by": "<name>"}
-the person who releases exactly this version of a STANDARD or MAJOR run without a Code Hardener scan, and why.
+the person who releases exactly this version of a STANDARD or MAJOR run, or of one whose record is missing, without a
+Code Hardener scan, and why.
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
@@ -105,6 +106,7 @@ import glob
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import runpy
@@ -514,9 +516,9 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #   open_item:<phase>:<gate>:<id>  a review-budget open item in the run's state file, or a CRITICAL finding of a review
 #       round that no later round resolved. The short form open_item:<id> works while only one of them has that id.
 #   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
-#       refusal names the id; a later run has another.
-# An exception names one key, never a pattern, and gives a reason. For a critical, high or medium finding, or a secret, it also
-# needs "confirmed_by", the name of the person who decided it; without it it waives nothing. An exception whose key matches more than one
+#       refusal names the id; a later run has another. Its tier is unknown then, so a scan that counts or no_scan is needed, too.
+# An exception names one key, never a pattern, and gives a reason. For a critical, high or medium finding, a secret, or a run whose
+# record is missing, it also needs "confirmed_by", the name of the person who decided it; without it it waives nothing. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one), unless it is no secret and the key is listed once for
 # each of them (one CVE in two packages of one file; the key does not name the package); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
@@ -544,7 +546,7 @@ GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
 # never decides: "error" is not a severity. HIGH is found the same way: a security-severity of 7.0 or more, or the
 # word HIGH, or ERROR, which is semgrep's older word for it. So is MEDIUM: 4.0 or more, the word MEDIUM or MODERATE,
-# or semgrep's WARNING. A SAST or dependency result whose severity none of these states
+# or semgrep's WARNING. A security-severity that is no number from 0 to 10 states nothing. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
 SECURITY_SEVERITY = {"CRITICAL": 9.0, "HIGH": 7.0, "MEDIUM": 4.0}
 LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH", "MEDIUM": "MEDIUM", "MODERATE": "MEDIUM", "WARNING": "MEDIUM"}
@@ -838,6 +840,13 @@ def one_line(value: Any) -> str:
     return text if len(text) <= 200 else text[:199] + "…"
 
 
+def step_text(value: Any, numbers: bool) -> str:
+    """A part of STEP_KEYS as text, so that 4 and "4" are the same phase; "" for what names none."""
+    if numbers and type(value) in (int, float) and (type(value) is int or math.isfinite(value)):
+        return str(int(value) if value == int(value) else value)
+    return value if isinstance(value, str) and value.strip() else ""
+
+
 def shown(paths: list[str]) -> str:
     # A line break in a name must not start a line of its own, where a command is expected.
     return ", ".join(printable(p) for p in paths[:10]) + (f" (+{len(paths) - 10} more)" if len(paths) > 10 else "")
@@ -863,7 +872,9 @@ class Gate:
         self.state_problem: str | None = None
         self.state_missing: str | None = None
         self.state_other: dict[str, Any] | None = None
+        self.dropped: dict[str, Any] | None = None  # the exception that a person wrote for the run whose record is missing
         self.config: dict[str, Any] = {}
+        self.unread_no_scan = False  # no_scan is there, and an error elsewhere in the settings keeps it from being read
         self.timeouts: dict[str, int] = {}
         self.tree_before: set[str] = set()
         # The fresh checkout of the commit being tagged, where the tests, scans and build run (make_checkout).
@@ -1458,11 +1469,12 @@ class Gate:
                 isinstance(e, dict) and set(e) == {"finding", "reason"} and all(hardening_rule().named(v) for v in e.values())
                 for e in proposed)):
             problems.append("proposed_exceptions must be a list of {\"finding\", \"reason\"}, the reason with at least one letter or digit, as scripts/hardening-verdict.py propose writes it")
-        skip = data.get("no_scan")
+        skip, before = data.get("no_scan"), len(problems)
         if skip is not None and not (isinstance(skip, dict) and set(skip) == {"version", "reason", "confirmed_by"} and isinstance(skip["version"], str)
                                      and SEMVER.fullmatch(skip["version"]) and all(hardening_rule().named(skip[k]) for k in ("reason", "confirmed_by"))):
             problems.append("no_scan must be {\"version\": the exact release version X.Y.Z, \"reason\", \"confirmed_by\"}, the reason and the name with at least "
                             "one letter or digit, as scripts/hardening-verdict.py confirm --no-scan writes it")
+        self.unread_no_scan = skip is not None and len(problems) == before
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -1476,7 +1488,7 @@ class Gate:
         if problems:
             self.miss("config", f"{CONFIG_FILE}: " + "; ".join(problems))
             return
-        self.config = data
+        self.config, self.unread_no_scan = data, False
 
     @staticmethod
     def _inside(value: Any) -> bool:
@@ -2770,7 +2782,7 @@ class Gate:
         waived: set[int] = set()
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
         said: set[str] = set()
-        blocking = {id(f) for f in rated + secrets} | {id(f) for f in found if f.get("hardening")}
+        blocking = {id(f) for f in [*rated, *secrets, lost]} | {id(f) for f in found if f.get("hardening")}
         unsigned: list[str] = []
         in_verdict = [] if ch.get("used") else self.verdict_exceptions()
         for e in exceptions:
@@ -2814,6 +2826,8 @@ class Gate:
             else:
                 f = next((f for f in matches if id(f) not in waived), matches[0])
                 waived.add(id(f))
+                if f is lost:
+                    self.release_without_record(e)
                 if f["key"] != e["finding"]:
                     self.notes.append(f"exception {printable(e['finding'])!r} in {CONFIG_FILE} was used for {printable(f['key'])}. A later finding with the same id "
                                       "would be waived, too: replace the short key with the whole one")
@@ -2867,9 +2881,17 @@ class Gate:
 
     def name_them(self, unsigned: list[str]) -> str:
         return (f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
-                "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
+                "An exception for a critical, high or medium finding, a secret or a missing record of the run needs \"confirmed_by\", the name of the person who "
                 f"decided it; earlier versions did not ask for it. That person adds `, \"confirmed_by\": \"<your name>\"` after the reason of each of these entries in "
                 f"{printable(str(self.root / CONFIG_FILE))} and then runs" + git_line(self.root, f"commit -m 'exceptions: who decided them' -- {CONFIG_FILE}"))
+
+    def release_without_record(self, entry: dict[str, Any]) -> None:
+        """Say in the release who released it although the record of its run is missing, and what is unknown for that."""
+        self.dropped, name = entry, one_line(entry["confirmed_by"])
+        said = (f"the record of the Conductor run is missing, and {name} released without it: {one_line(entry['reason'])}. So no validation record exists, "
+                "and the tier and the open findings of that run are unknown")
+        self.checks["run_record"] = {"finding": entry["finding"], "released_by": name, "said": said}
+        self.notes.append(said)
 
     def recorded_groups(self) -> dict[str, str]:
         """{key: title} of what the hardening loop left to the release, from the state file."""
@@ -2948,8 +2970,10 @@ class Gate:
             name = one_line(entry["confirmed_by"])
             said += f". Skipped by {name}: {one_line(entry['reason'])}"
             self.checks["hardening"] = {"scan": False, "reason": why, "skipped_by": name, "said": said}
-        elif names_run(self.state) and self.run_tier() not in ("TRIVIAL", "MINOR"):
+        elif self.needs_person():
             other = f" The no_scan entry in {CONFIG_FILE} is for version {entry['version']}, not {self.version}." if entry else ""
+            other += f" The no_scan entry in {CONFIG_FILE} is not read until the error in that file is fixed (config): fix that first." if self.unread_no_scan else ""
+            other += " The record of the run is missing, so its tier is unknown and counts as STANDARD." if self.dropped else ""
             return (f"{said}.{other} Scan this commit:" + self.scan_command() + "Or a person decides to release this version without a scan, gives a name and a "
                     "reason in a terminal:" + own_line(f"{self.confirm_command()} --no-scan {self.version or 'X.Y.Z'}") + f"and commits only {CONFIG_FILE}")
         else:
@@ -3133,16 +3157,22 @@ class Gate:
     def run_tier(self) -> Any:
         state = self.state or {}
         governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
-        return state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+        return state.get("tier") if state.get("tier") not in (None, False, "") else governance.get("conductor_tier")
+
+    def needs_person(self) -> bool:
+        """Must this run have a verdict for each step, and a scan or a person's no_scan? Every run but a TRIVIAL or MINOR one, also one
+        whose tier is not known, whose tier stands only under governance, or whose record is missing."""
+        a_run = self.dropped or names_run(self.state) or "gemini_validations" in (self.state or {}) or self.run_tier() not in (None, "")
+        return bool(a_run) and self.run_tier() not in ("TRIVIAL", "MINOR")
 
     def check_second_review(self) -> None:
         """Refuse while a validated step has no verdict: its validation ended with ERROR (a time budget that ran out included) or
         with a word that is no verdict, and no later entry of the same step let the run proceed. A FAIL alone is not looked at: the
         protocol stops there. TRIVIAL and MINOR log an ERROR and proceed; any other tier, also one that is not known, is covered."""
-        if self.state is None or self.run_tier() in ("TRIVIAL", "MINOR"):
+        if self.state is None or not self.needs_person():
             return
-        if "gemini_validations" not in self.state:
-            self.notes += [f"no independent validation is recorded in {self.state_file}"] if names_run(self.state) else []
+        if self.state.get("gemini_validations", []) == []:
+            self.notes.append(f"no independent validation is recorded in {self.state_file}")
             return
         entries = self.state["gemini_validations"]
         if not isinstance(entries, list) or not all(isinstance(v, dict) for v in entries):
@@ -3151,13 +3181,13 @@ class Gate:
             return
         open_steps: dict[Any, str] = {}
         for n, v in enumerate(entries, 1):
-            step = tuple(v.get(k) for k in STEP_KEYS)
-            matched = all(isinstance(s, str) and s.strip() for s in step)
+            step = tuple(step_text(v.get(k), k != "agent_validated") for k in STEP_KEYS)
+            matched = all(step)
             verdict, done = v.get("verdict"), v.get("completion_pct")
             if matched and (verdict == "PASS" or verdict == "PARTIAL" and type(done) in (int, float) and 70 <= done <= 100):
                 open_steps.pop(step, None)
             elif verdict not in ("PASS", "PARTIAL", "FAIL"):
-                agent, phase, number = (one_line(s)[:60] if isinstance(s, str) and s.strip() else "not recorded" for s in step)
+                agent, phase, number = (one_line(s)[:60] or "not recorded" for s in step)
                 open_steps[step if matched else n] = (f"{agent}, phase {phase}, step {number}: {one_line(verdict)[:40]}"
                                                       + ("" if matched else f" (entry {n}, which cannot be matched)"))
         if open_steps:
@@ -4127,18 +4157,24 @@ def runner_passed(output: str) -> tuple[int | None, str | None]:
     return min(n for n, _ in found), "+".join(r for _, r in found)
 
 
+def _score(props: dict[str, Any]) -> float | None:
+    """The security-severity when it is a number from 0 to 10, else None: "nan", -1 or true states no severity."""
+    value = props.get("security-severity")
+    try:
+        score = float(value) if not isinstance(value, bool) else math.nan
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return score if 0 <= score <= 10 else None
+
+
 def _level(props: list[Any]) -> str:
     """CRITICAL, HIGH, MEDIUM or "" (none is stated); the highest that any of the properties states."""
     found = set()
     for p in props:
         if not isinstance(p, dict):
             continue
-        try:
-            found |= {k for k, least in SECURITY_SEVERITY.items() if float(p.get("security-severity")) >= least}
-        except (TypeError, ValueError):
-            pass
-        except OverflowError:  # a number without end
-            found.add("CRITICAL")
+        if (score := _score(p)) is not None:
+            found |= {k for k, least in SECURITY_SEVERITY.items() if score >= least}
         tags = p["tags"] if isinstance(p.get("tags"), list) else []
         found |= {LEVEL_OF_WORD.get(str(w).strip().upper(), "") for w in [p.get("severity", ""), *tags]}
     return next((k for k in SECURITY_SEVERITY if k in found), "")
@@ -4205,11 +4241,8 @@ def _severity_stated(props: list[Any]) -> bool:
     for p in props:
         if not isinstance(p, dict):
             continue
-        try:
-            float(p.get("security-severity"))
+        if _score(p) is not None:
             return True
-        except (TypeError, ValueError):
-            pass
         if str(p.get("severity", "")).strip().upper() in SEVERITY_WORDS:
             return True
         if isinstance(p.get("tags"), list) and any(str(t).upper() in SEVERITY_WORDS for t in p["tags"]):
@@ -4420,8 +4453,11 @@ def read_state(root: Path, commit: str) -> RunState:
         f"{absent}, but this project had a Conductor run ({signs[0][0]}), so nothing shows whether its findings are closed. Copy the "
         "state file from the folder of that run, a backup or an earlier commit, which does not know what was found later"
         f"{keep}. This lists the commits:{git_line(root, f'log --full-history -- {STATE_FILE}')}If the run was dropped on purpose, or this project never had one "
-        f"and only a commit has a file of that name, commit {CONFIG_FILE} with the "
-        f"exception {key} and the reason; a clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
+        f"and only a commit has a file of that name, a person can release without it: copy this entry into \"exceptions\" in {CONFIG_FILE}, write the reason and "
+        "the name of that person into it (empty ones are refused) and commit the file:"
+        + own_line(json.dumps({"finding": key, "reason": "", "confirmed_by": ""}))
+        + "The run's tier is unknown then, so the release also needs a Code Hardener scan that counts, or no_scan for its version in the same file. "
+        "A clone without the run's ignored records can name another key, and both may be listed"), key, unnamed)
 
 
 def lost_rounds(state: dict[str, Any] | None, root: Path) -> str | None:
@@ -4886,6 +4922,8 @@ def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
            "created_at": now(), "slsa_build_level": 1, "files": files}
     if (gate.checks.get("hardening") or {}).get("skipped_by"):
         doc["code_hardener"] = gate.checks["hardening"]["said"]
+    if "run_record" in gate.checks:
+        doc["run_record"] = gate.checks["run_record"]["said"]
     path = gate.out / "rc-manifest.json"
     path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"path": rel(gate.root, path), "sha256": sha256_file(path), "files": len(files)}
@@ -4911,8 +4949,7 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
             lines += told[:TAG_LIST_MAX] + ([f"  and {len(told) - TAG_LIST_MAX} more, see gate-result.json"] if len(told) > TAG_LIST_MAX else [])
     lines += [f"approved {kind}: {printable(s['path'])} sha256 {s['sha256']}"
               for kind, s in sorted((gate.checks.get("approved_sources") or {}).items(), reverse=True)]
-    if "hardening" in gate.checks:
-        lines.append(gate.checks["hardening"]["said"])
+    lines += [gate.checks[k]["said"] for k in ("run_record", "hardening") if k in gate.checks]
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))

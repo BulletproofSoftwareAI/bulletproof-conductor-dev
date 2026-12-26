@@ -294,6 +294,8 @@ class Run:
         self.listed = {str(f.get("path")): str(f.get("sha256")) for f in map(as_dict, as_list(manifest.get("files")))}
         if manifest.get("code_hardener"):  # who released without a scan, and why
             self.gap("scan", str(manifest["code_hardener"]))
+        if manifest.get("run_record"):  # who released without the record of the run, and why
+            self.gap("run_record", str(manifest["run_record"]))
         self.bound = True
         self.add("--attach", "rc-manifest.json", raw)
 

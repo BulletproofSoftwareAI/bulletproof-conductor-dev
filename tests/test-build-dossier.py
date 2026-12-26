@@ -650,6 +650,12 @@ seal(p, code_hardener=told)
 rc, doc = build(p, env=SIGN)
 check(rc == 1 and [(g["item"], g["detail"]) for g in doc["gaps"]] == [("scan", told)] and told in everything(p, doc),
       "a release without a Code Hardener scan: the list of gaps and the tagged manifest in the dossier say who skipped it and why", doc)
+gone = "the record of the Conductor run is missing, and C. Person released without it: started again. So no validation record exists"
+p = project("norecord", junit=FULL)
+seal(p, run_record=gone)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and [(g["item"], g["detail"]) for g in doc["gaps"]] == [("run_record", gone)] and gone in everything(p, doc),
+      "a release without the record of its run: the list of gaps and the tagged manifest in the dossier say who decided it and why", doc)
 p = project("trackeredit", junit=FULL.replace("test_FR_3_ok", "test_other"))
 data = json.loads((p / "BRD-tracker.json").read_text())
 data["requirements"][2]["test_files"] = ["tests/test_app.py"]
