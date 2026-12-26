@@ -278,6 +278,134 @@ def git(env: Env, repo: Path, *args: str) -> str:
                           stderr=subprocess.PIPE, text=True).stdout
 
 
+# What pytest-cov does when a project's own pytest settings use --cov: erase, start before the tests, save after.
+OWN_COV = """import coverage
+
+own = coverage.Coverage(source=["app"])
+
+
+def pytest_configure(config):
+    own.erase()
+    own.start()
+
+
+def pytest_sessionfinish(session):
+    own.stop()
+    own.save()
+"""
+# 4 of 6 statements run. The gate's displaced measurement would say 75%, all of it from conftest.py.
+OWN_APP = ("def shorten(url):\n    return url[:8]\n\n\ndef unused():\n    return 1\n\n\n"
+           "def unused_too():\n    return 2\n")
+# A test that runs a small program of its own under coverage.py.
+SIDE_COV = """import subprocess
+import sys
+
+
+def test_side(tmp_path):
+    (tmp_path / "side.py").write_text("x = 1\\n")
+    subprocess.run([sys.executable, "-m", "coverage", "run", str(tmp_path / "side.py")], check=True)
+
+
+def test_side_in_this_process():
+    import coverage
+    side = coverage.Coverage()
+    side.start()
+    side.stop()
+    side.save()
+"""
+
+
+# A test that runs a pytest of its own, which clears PYTEST_CURRENT_TEST, and then measures something.
+NESTED_COV = """import coverage
+import pytest
+
+
+def test_nested(tmp_path):
+    (tmp_path / "test_inner.py").write_text("def test_inner():\\n    pass\\n")
+    pytest.main(["-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path), str(tmp_path / "test_inner.py")])
+    side = coverage.Coverage()
+    side.start()
+    side.stop()
+    side.save()
+"""
+# The project's measurement starts with the first test, so it lacks the collection and the gate lacks the tests.
+LATE_COV = """import coverage
+import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def own():
+    own = coverage.Coverage(source=["app"])
+    own.start()
+    yield
+    own.stop()
+    own.save()
+"""
+# What pytest-xdist or pytest-forked do: the tests run in another process, and this one only reports them.
+ELSEWHERE = """import os
+
+import pytest
+from _pytest.runner import runtestprotocol
+
+
+def pytest_runtest_protocol(item):
+    pid = os.fork()
+    if not pid:
+        os._exit(any(r.failed for r in runtestprotocol(item, log=False)))
+    outcome = "failed" if os.waitpid(pid, 0)[1] else "passed"
+    item.ihook.pytest_runtest_logreport(report=pytest.TestReport(item.nodeid, item.location, {}, outcome, None, "call"))
+    return True
+"""
+# The two functions no test calls run in child processes only, which coverage.py measures with `concurrency = multiprocessing`.
+CHILD_COV = """import multiprocessing
+
+import app
+
+
+def test_children():
+    for target in (app.unused, app.unused_too):
+        child = multiprocessing.get_context("%s").Process(target=target)
+        child.start()
+        child.join()
+        assert child.exitcode == 0
+"""
+# pytest-cov registers itself as `_cov`, and a test marked no_cover pauses its measurement.
+PAUSED_COV = """import coverage
+import pytest
+
+own = coverage.Coverage(source=["app"])
+
+
+class Plugin:
+    pass
+
+
+def pytest_configure(config):
+    plugin = Plugin()
+    plugin.cov_controller = Plugin()
+    plugin.cov_controller.cov = own
+    config.pluginmanager.register(plugin, "_cov")
+    own.start()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    if item.name == "test_paused":
+        own.stop()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item):
+    if item.name == "test_paused":
+        own.start()
+
+
+def pytest_sessionfinish(session):
+    own.stop()
+    own.save()
+"""
+
+
 def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
                  tests: bool = True, readme: str | None = README, api_doc: bool = True,
                  state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
@@ -557,6 +685,97 @@ def main() -> int:
             "coverage", "names no coverage_report")
         expect_refused(env, "coverage below min_coverage", make_project(env, "lowcov", extra={
             ".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})}), "coverage", "below min_coverage")
+        # A project whose own pytest settings measure coverage (pytest-cov): a second coverage.py starts in the
+        # gate's run, displaces the gate's measurement and saves to COVERAGE_FILE. OWN_COV does what pytest-cov does.
+        p = make_project(env, "owncov", extra={"conftest.py": OWN_COV, "app.py": OWN_APP})
+        rc, res = gate(env, p)
+        suite = (res.get("checks", {}).get("tests") or [{}])[0]
+        rec("a project that measures its own coverage: its figure is recorded",
+            rc == 0 and suite.get("coverage_percent") == 66.67
+            and suite.get("coverage_measured_by") == "the project's own coverage settings",
+            f"rc={rc} missing={res.get('missing')} suite={suite}")
+        rc, res = gate(env, p)
+        rec("... and the files of that run do not dirty the tree", rc == 0 and res.get("tag") == "v1.2.3-rc.2",
+            f"rc={rc} missing={res.get('missing')}")
+        expect_refused(env, "a project's own coverage below min_coverage", make_project(env, "owncovlow", extra={
+            "conftest.py": OWN_COV, "app.py": OWN_APP, ".conductor/rc-gate.json": json.dumps({"min_coverage": 70})}),
+            "coverage", "66.67% is below min_coverage")
+        # The project's own minimum still fails its test run: the gate does not switch pytest-cov off.
+        expect_refused(env, "a project's own coverage minimum that is not reached", make_project(
+            env, "owncovmin", extra={"conftest.py": OWN_COV + "    session.exitstatus = 1\n"}), "tests", "pytest exit 1")
+        # Data that a test leaves in COVERAGE_FILE is not the figure.
+        p = make_project(env, "sidecov", extra={"tests/test_side.py": SIDE_COV})
+        rc, res = gate(env, p)
+        suite = (res.get("checks", {}).get("tests") or [{}])[0]
+        rec("coverage data of a program that a test starts does not replace the gate's figure",
+            rc == 0 and suite.get("coverage_measured_by") == "the gate" and 75.0 < suite.get("coverage_percent", 0) < 100.0,
+            f"rc={rc} missing={res.get('missing')} suite={suite}")
+        # Who measured, and that a figure is the whole of one measurement: (project files, percent, by).
+        parallel, own_file = "[run]\nparallel = true\n", OWN_COV.replace('["app"]', '["app"], data_file="own.cov"')
+        gates, theirs = "the gate", "the project's own coverage settings"
+        for name, extra, percent, by in (
+                ("parallel", {".coveragerc": parallel}, None, gates),
+                ("patch", {".coveragerc": "[run]\npatch = subprocess\n"}, None, gates),
+                ("parallelside", {".coveragerc": parallel, "tests/test_side.py": SIDE_COV}, None, gates),
+                ("nestedcov", {"tests/test_nested.py": NESTED_COV}, None, gates),
+                ("parallelown", {".coveragerc": parallel, "conftest.py": OWN_COV, "app.py": OWN_APP}, 66.67, theirs),
+                ("ownfile", {"conftest.py": own_file, "app.py": OWN_APP, ".gitignore": "own.cov\n"}, 66.67, theirs),
+                ("pausedcov", {"conftest.py": PAUSED_COV, "app.py": OWN_APP,
+                               "tests/test_paused.py": "def test_paused():\n    pass\n"}, 66.67, theirs)):
+            p = make_project(env, "cov" + name, extra=extra)
+            rc, res = gate(env, p)
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            report = p / str(suite.get("coverage_report"))
+            files = {Path(f).name for f in json.loads(report.read_text())["files"]} if report.is_file() else set()
+            want = {"app.py"} if by == theirs else {"app.py", "test_app.py"}
+            rec(f"coverage of {name}: measured by {by}, with every file it should have and no other program's",
+                rc == 0 and suite.get("coverage_measured_by") == by and want <= files and "side.py" not in files
+                and (percent is None or suite.get("coverage_percent") == percent),
+                f"rc={rc} missing={res.get('missing')} files={files} suite={suite}")
+            left = sorted(f.name for f in (p / ".conductor/rc").rglob(".coverage*"))
+            again, res = gate(env, p)
+            rec(f"... {name}: one data file is kept, and the next run is not refused for it",
+                left == [".coverage"] and again == 0, f"left={left} rc={again} missing={res.get('missing')}")
+        # What child processes ran counts, for the measurement that was active when they started, and the measurer's own
+        # settings file makes the report: (project files, app.py's percent, by).
+        children, most = "[run]\nconcurrency = multiprocessing\n", {".conductor/rc-gate.json": json.dumps({"min_coverage": 95})}
+        settings = {"app.py": OWN_APP, "cov.ini": "[report]\nexclude_lines =\n    def unused\n"}
+        for name, extra, percent, by in (
+                ("spawn", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", **most}, 100, gates),
+                ("spawnparallel", {".coveragerc": children + "parallel = true\n", "tests/test_mp.py": CHILD_COV % "spawn", **most}, 100, gates),
+                ("fork", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "fork", **most}, 100, gates),
+                ("forkparallel", {".coveragerc": children + "parallel = true\n", "tests/test_mp.py": CHILD_COV % "fork", **most}, 100, gates),
+                ("spawnside", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", "tests/test_side.py": SIDE_COV}, 100, gates),
+                ("ownspawn", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", "conftest.py": OWN_COV, **most}, 100, theirs),
+                ("ownfork", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "fork", "conftest.py": OWN_COV, **most}, 100, theirs),
+                ("ownsettings", {**settings, "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file="cov.ini"'), **most}, 100, theirs),
+                ("nosettings", {**settings, ".coveragerc": settings["cov.ini"],
+                                "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file=False')}, 66.67, theirs)):
+            p = make_project(env, "cov" + name, extra={"app.py": OWN_APP, **extra})
+            rc, res = gate(env, p)
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            report = p / str(suite.get("coverage_report"))
+            files = {Path(f).name: round(x["summary"]["percent_covered"], 2)
+                     for f, x in json.loads(report.read_text())["files"].items()} if report.is_file() else {}
+            rec(f"coverage of {name}: measured by {by}, app.py at {percent}%",
+                rc == 0 and suite.get("coverage_measured_by") == by and files.get("app.py") == percent and "side.py" not in files,
+                f"rc={rc} missing={res.get('missing')} files={files} suite={suite}")
+        for name, extra, needle in (
+                ("latecov", {"conftest.py": LATE_COV}, "for a part of the tests"),
+                ("elsewhere", {"conftest.py": ELSEWHERE}, "ran in other processes"),
+                # a program that a test starts is measured, too, and that says nothing about the tests
+                ("elsewherepatch", {"conftest.py": ELSEWHERE, ".coveragerc": "[run]\npatch = subprocess\n", "tests/test_program.py":
+                                    "import subprocess\nimport sys\n\n\ndef test_program():\n"
+                                    "    subprocess.run([sys.executable, '-c', 'x = 1'], check=True)\n"}, "ran in other processes"),
+                ("codesettings", {"conftest.py": OWN_COV.replace("    own.erase()", "    own.exclude('def unused')\n    own.erase()")},
+                 "excludes lines in its code")):
+            rc, res = gate(env, make_project(env, "cov" + name, extra=extra))
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            rec(f"coverage of {name}: nobody measured every test, so there is a note and no figure",
+                rc == 0 and "coverage_percent" not in suite and any(needle in n for n in res.get("notes", [])),
+                f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} suite={suite}")
+            expect_refused(env, f"coverage of {name} with min_coverage", make_project(env, f"cov{name}min", extra={
+                **extra, ".conductor/rc-gate.json": json.dumps({"min_coverage": 1})}), "coverage", needle)
         expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
         expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
                        "characters of text")

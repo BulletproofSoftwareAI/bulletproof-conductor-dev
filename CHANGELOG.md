@@ -10,6 +10,10 @@ Now requires conductor-kernel 0.6.0 or a later 0.6.x (`^0.6.0`), which marks the
 
 - **A build with personal data shows its evidence beside the GDPR.** The architect may name the GDPR entries that a design rule's test gives evidence for, the post-architect critic checks each pair, and the dossier of the finished run (`scripts/build-dossier.py`) adds the table of every law the requirements cite. An agent proposes the references, and the dossier says so until a person confirms them; for references with no record of who chose them, the script's output says "origin not recorded". This needs conductor-kernel 0.6.0, which marks the references, and the next release of bulletproof-compliance, which has `bpc laws`: the conductor checks for both, and without either the run cites nothing. The table is evidence, not a legal opinion.
 
+### Fixed
+
+- `scripts/rc-gate.py` recorded a wrong coverage figure, or none, for a Python project that measures coverage itself (`--cov` in pytest's `addopts`, or its own `coverage.Coverage`). The figure is now one complete measurement, the gate's or the project's, and `gate-result.json` says whose (`coverage_measured_by`). When neither measured every test (pytest-xdist without `--cov`, for example), the release is not refused, but a note says why there is no figure; with `min_coverage` it is refused, because nothing shows that the minimum is reached. What `multiprocessing` children ran counts, too, and the report uses the settings file of whoever measured. A minimum in the project's settings (`--cov-fail-under`) still fails the test run.
+
 ## 1.9.0 — 2026-12-25
 
 Now requires conductor-kernel 0.5.0 or a later 0.5.x (`^0.5.0`), for the repair round. Upgrade both plugins together.
