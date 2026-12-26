@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -674,12 +675,14 @@ try:
         rec(f"approved versions, {name}: refused before anything starts", code == 2 and not out and all(w in err for w in words), f"rc={code} {out} {err}")
     for text in (f"--prd PRD.md --expect_sha256 {WRONG} x", f"--prd PRD.md --sha256 {WRONG} x", f"--prd PRD.md --expect\u2011sha256 {WRONG} x",
                  f"--prd PRD.md tea,--expect-sha256 {WRONG}", f'--prd PRD.md tea "--expect-sha256" {WRONG}', "a tea shop --design docs/design/shop",
-                 "--prd PRD.md tea shop --design=docs/design/shop/", f"--prd PRD.md \u2212\u2212expect-sha256 {WRONG}", "a tool with a --design flag"):
+                 "--prd PRD.md tea shop --design=docs/design/shop/", f"--prd PRD.md \u2212\u2212expect-sha256 {WRONG}", "a tool with a --design flag",
+                 "shop ---design docs/x.md", "shop )--design docs/x.md", "shop \u2014-design docs/x.md"):
         code, out, err = hook(NEW + text, app)
         rec(f"approved versions, an option in another spelling or place is refused and the way out is named ({ascii(text)[:60]})",
             code == 2 and not out and "without the hyphens" in err, f"rc={code} {out} {err}")
     for text in ("a tool with a design flag and expect-sha256 checks", "a tea-design shop\u2014design matters", "use the --design-system option",
-                 "a shop--design it in blue", "improve notes/plan--design.md", "fix the class card__design"):
+                 "a shop--design it in blue", "improve notes/plan--design.md", "fix the class card__design",
+                 "a --designer tool with --design-tokens", "a (co)-design tool"):
         code, out, err = hook(NEW + text, app)
         rec(f"a description without the options passes ({ascii(text)[:40]})", code == 0 and not out and not err, f"rc={code} {out} {err}")
     code, out, err = hook(NEW + f"{DESIGN} --prd PRD.md x", app)
@@ -870,6 +873,74 @@ try:
     git("commit", "-qm", "design")
     rec("the same for a design and the folder of its images", code == 0 and state["approved_sources"] and intake(state, str(kept), "HEAD") == [],
         f"rc={code} {ascii(state)} {err}")
+
+    # Names git holds in another case, and files that no commit of this project can hold: refused at the start, with a remedy that works.
+    def follow(err):
+        """Run the commands that the refusal prints, each on a line of its own, and commit."""
+        lines = [x.strip() for x in err.splitlines() if x.startswith("    git mv")]
+        done = [subprocess.run(shlex.split(x), cwd=kept, capture_output=True, text=True).returncode for x in lines]
+        git("commit", "-qm", "names", "--allow-empty")
+        return len(lines), set(done)
+
+    one = digest(f"bp-design/1\ntext {digest(b'# Shop' + bytes([10]))}\nimage {digest(b'a')} a.png\n".encode())
+    shop = {"docs/shop.md": b"# Shop\n", "docs/shop/a.png": b"a"}
+    prd_start = NEW + f"--prd 'docs/PRD v2.md' --expect-sha256 {digest(complete.encode())} x"
+    design_start = NEW + f"--design docs/shop.md --expect-design-sha256 {one} x"
+    if (app / "prd.md").exists():
+        for n, (name, files, old, new, prompt, moves) in enumerate((
+                ("a PRD", {"docs/prd v2.md": complete.encode()}, "docs/prd v2.md", "docs/PRD v2.md", prd_start, 1),
+                ("the folder of a PRD", {"Docs/PRD v2.md": complete.encode()}, "Docs", "docs", prd_start, 1),
+                ("an image", {"docs/shop.md": b"# Shop\n", "docs/shop/A.png": b"a"}, "docs/shop/A.png", "docs/shop/a.png", design_start, 1),
+                ("the folder of the images", {"docs/shop.md": b"# Shop\n", "docs/Shop/a.png": b"a"}, "docs/Shop", "docs/shop", design_start, 1),
+                ("the folder of a design", {k.replace("docs", "Docs"): v for k, v in shop.items()}, "Docs", "docs", design_start, 2))):
+            fresh(f"case{n}", "README.md", b"x")
+            git("add", "README.md")
+            for path, data in files.items():
+                (kept / path).parent.mkdir(parents=True, exist_ok=True)
+                (kept / path).write_bytes(data)
+                git("add", path)
+            git("commit", "-qm", "old name")
+            (kept / old).rename(kept / new)
+            clean = git("status", "--short")
+            code, out, err = hook(prompt, kept)
+            rec(f"{name} renamed only in case, which git does not notice: refused at the start", code == 2 and not clean and "git mv" in err, f"rc={code} {clean} {out} {err}")
+            did = follow(err)
+            code, out, err = hook(prompt, kept)
+            state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+            (kept / "conductor-state.json").write_text(json.dumps(state))
+            git("add", "conductor-state.json")
+            git("commit", "-qm", "state")
+            rec(f"{name} renamed only in case: the printed command makes the start, resume and the commit pass",
+                did == (moves, {0}) and code == 0 and hook("/conduct resume", kept)[0] == 0 and intake(state, str(kept), "HEAD") == [],
+                f"{did} rc={code} {err} {intake(state, str(kept), 'HEAD')}")
+    else:
+        skip("names renamed only in case", "this disk tells them apart")
+    fresh("inner", "docs/PRD v2.md", complete.encode())
+    git("add", "docs/PRD v2.md")
+    git("commit", "-qm", "inner")
+    inner = kept
+    fresh("outer", "README.md", b"x")
+    git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", inner.as_uri(), "sub")
+    shutil.copytree(inner, kept / "other")
+    for name, folder in (("a submodule", "sub"), ("another repository", "other")):
+        code, out, err = hook(prd_start.replace("docs/PRD", f"{folder}/docs/PRD"), kept)
+        rec(f"a PRD in {name} is refused at the start with the true reason", code == 2 and "copy it to a folder of the project" in err and "git mv" not in err, f"rc={code} {out} {err}")
+    shutil.copytree(kept / "sub/docs", kept / "docs")
+    rec("a copy in a folder that git does not know yet may start", hook(prd_start, kept)[0] == 0, str(hook(prd_start, kept)))
+    (kept / ".gitignore").write_text("docs/\n")
+    code, out, err = hook(prd_start, kept)
+    rec("an ignored one is called ignored", code == 2 and "ignored by git" in err and "submodule" not in err, f"rc={code} {out} {err}")
+    (work / "nogit/docs").mkdir(parents=True)
+    (work / "nogit/docs/PRD v2.md").write_text(complete)
+    rec("a project without git may start", hook(prd_start, work / "nogit")[0] == 0, str(hook(prd_start, work / "nogit")))
+    kept = work / "nogit"
+    (kept / "docs/é.md").write_text(complete)
+    code, out, err = hook(prd_start.replace("PRD v2", "é"), kept)
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+    git("init", "-q")
+    git("add", "docs")
+    git("commit", "-qm", "first")
+    rec("a name that git stores in another Unicode form is not called a file of a submodule", code == 0 and "submodule" not in str(intake(state, str(kept), "HEAD")), str(intake(state, str(kept), "HEAD")))
 
     # A design approved without images: a link, or a file, in the place of their folder is refused in the commit as on disk.
     fresh("nopics", "docs/shop.md", b"# Shop\n")

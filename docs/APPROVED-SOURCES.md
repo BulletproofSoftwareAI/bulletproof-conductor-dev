@@ -13,8 +13,9 @@ sure that a run starts from that version and from no other.
 - `--expect-sha256 <hash>` belongs to `--prd`.
 - `--design <path>` and `--expect-design-sha256 <hash>` go together. A design can also come without a PRD: `new --design ...`.
 - The options stand after the path of `--prd` (or after `new`) and before the description.
-- Anywhere else in a `/conduct` command, `--expect` or `--sha256`, also inside a word, and a word that starts with `--design` (but not
-  `--design-system`) block the prompt.
+- Anywhere else in a `/conduct` command, `--expect` or `--sha256`, also inside a word, and `--design` block the prompt. `--design`
+  does not count when a letter, a digit or `_` stands right before it, or one of these or a hyphen right after it: `shop--design`,
+  `--designer` and `--design-tokens` pass.
   Other dashes, one dash, `_` for `-` and quotes make no difference. Another misspelling is not noticed and becomes part of the
   description: look for the `APPROVED-SOURCE` line at the start.
 - So a description that mentions such an option is blocked too, also in a run without approved versions. Write its name without the
@@ -41,7 +42,9 @@ a filter such as Git LFS replaces, the refusal lists the git attributes the file
 `.git/info/attributes`. For `core.autocrlf` alone, any of them will do. In `.gitattributes` of a folder the path starts at that folder,
 and `[`, `*`, `?` and spaces in a name need the quoting that `git help attributes` describes. The path is recorded as the disk writes it,
 also on a disk that takes `docs/prd.md` for `docs/PRD.md`; an accented name is recorded in the form git stores (`core.precomposeunicode`).
-In a folder without git these questions are left out.
+A file that git still holds under a name with other capitals, which it does not notice on such a disk, is refused with the `git mv` that
+corrects it, and a file in a submodule or in another repository with the advice to copy it into the project. In a folder without git these
+questions are left out.
 
 The record itself is compared too, on resume, in the gate and in the dossier: `approved_sources` must be what the first commit of this
 run's state file has. A removed or changed record is refused. It is the same run when `initiated_at` is the same or, if one of the two
@@ -93,6 +96,8 @@ a new name in the first line.
   go on there; the gate then refuses only when gitleaks does its secrets scan, which needs the whole history. If the Conductor never wrote the record, nothing later reports it: the hook that saw the
   options keeps nothing. Compare the hash in the tag or the dossier with the one you approved; if they name none, the run was not
   tied to a version.
+- **That a run started before `git init` can go on.** With a file name in decomposed Unicode form (an accent as a character of its own) it
+  is refused at the first resume, because git stores the name in another form, and needs a new run.
 - **That the file was the same at every moment between two checks.** A file that is changed and put back in between is not noticed.
 - On a machine without `python3` the hook does not run. The command then tells the Conductor to run the check itself, which is an
   instruction and not a lock.

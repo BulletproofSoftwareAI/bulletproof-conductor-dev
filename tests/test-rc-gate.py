@@ -678,6 +678,14 @@ def approved_sources_cases(env: Env) -> None:
     detail = str(gate(env, p)[1].get("missing"))
     rec("an ignored PRD: the gate says so and names no temporary folder", "ignored by git" in detail and "commit it" in detail
         and "no such file in /" not in detail, detail)
+    p = make_project(env, "approvedcase", extra={"docs/prd.md": files["docs/PRD.md"]}, state={"approved_sources": {"prd": prd}})
+    if (p / "docs" / "PRD.md").exists():  # a disk that takes one name for the other
+        (p / "docs" / "prd.md").rename(p / "docs" / "PRD.md")
+        expect_refused(env, "a PRD that git holds under a name in another case", p, "approved_sources", "\n    git mv -- docs/prd.md docs/PRD.md\nand commit")
+        git(env, p, "mv", "--", "docs/prd.md", "docs/PRD.md")
+        git(env, p, "commit", "-qm", "name")
+        rc, res = gate(env, p)
+        rec("after the printed command and a commit it is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
     p = make_project(env, "approvednopics", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {
         "design": {"path": design["path"], "sha256": digest(f"bp-design/1\ntext {text}\n"), "text_sha256": text, "images": {}}}})
     (p / "docs" / "design" / "links").symlink_to("../other")

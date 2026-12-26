@@ -69,6 +69,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -534,7 +535,7 @@ def _from_commit(root: str, commit: str, path: str):
         mode, _, oid = meta.split()
         found[name] = _git(root, "cat-file", "blob", oid) if mode.startswith("100") else None
     if found.get(path) is None:
-        raise Refused("PRD-NOT-FOUND", f"{path}: no such file in the commit (a link does not count); commit it")
+        raise Refused("PRD-NOT-FOUND", f"{path}: no such file in the commit (a link does not count); it has to be committed under this name")
     return found[path], {n[len(folder):]: data for n, data in found.items() if f"{n}/".startswith(folder)}
 
 
@@ -603,8 +604,17 @@ def not_kept(root: str, names: list) -> list:
     ignored = os.fsdecode(_git(root, "check-ignore", "-z", "--stdin", given=os.fsencode("\0".join(names))) or b"").split("\0")
     held = os.fsdecode(_git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *names) or b"").split("\0")
     raw, kept, problems = raw.decode().split(), (kept or b"").decode().split() or [""] * len(names), []
+    listed = _git(root, "ls-files", "-z", "-t", "-c", "-o", "--", *(f":(icase,literal){n}" for n in names))
+    listed = None if listed is None else [x for x in os.fsdecode(listed).split("\0") if x]
+    tracked = [x[2:] for x in listed or [] if x[0] != "?"]
+    one_name = (_git(root, "config", "--bool", "core.ignorecase") or b"").strip() == b"true"  # git takes docs/prd.md for docs/PRD.md
     for name, a, b in zip(names, raw, kept):
-        if name in ignored:
+        other = next((t for t in tracked if one_name and name not in tracked and t.casefold() == name.casefold()), None)
+        if other:
+            problems.append(f"git holds {name} as {other} and does not notice the new name: run\n    git mv -- {shlex.quote(other)} {shlex.quote(name)}\nand commit")
+        elif listed is not None and not {name, unicodedata.normalize("NFC", name)} & {x[2:] for x in listed}:
+            problems.append(f"{name} is in a submodule, in another repository or in .git, so no commit of this project holds it: copy it to a folder of the project itself")
+        elif name in ignored:
             problems.append(f"{name} is ignored by git, so no release could hold it: commit it all the same (git add -f)")
         elif a != b and not any(h.endswith(f" {a}\t{name}") for h in held):
             rules = os.fsdecode(_git(root, "check-attr", "-z", "-a", "--", name) or b"").split("\0")
@@ -831,7 +841,7 @@ _PROMPT_DESIGN = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+(?=--design
 _PROMPT_RESUME = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+(?:--token-cap(?:=|\s+)\S+\s+)*[\"']?resume(?=[\"'\s]|\Z)", re.I)
 _SOURCE_OPTION = re.compile(r"--(expect-sha256|design|expect-design-sha256|token-cap)(?:=|\s+|\Z)", re.I)
 # One of these options where it is not read. no_source_option first makes every kind of dash and `_` a hyphen and drops quotes.
-_SOURCE_ELSEWHERE = re.compile(r"(?:--|(?<![\w)])-)(?:expect|sha-?256)|(?<![\w)-])--?design(?![\w-])", re.I)
+_SOURCE_ELSEWHERE = re.compile(r"(?:--|(?<![\w)])-)(?:expect|sha-?256)|(?<![\w-])(?:-{2,}|(?<!\))-)design(?![\w-])", re.I)
 _CONDUCT_CMD = re.compile(r"\s*/(?:conductor-dev:)?conduct(?=\s|\Z)", re.I)
 _MODE_FLAG = re.compile(r"(?<!\S)--(unattended|interactive)(?!\S)", re.I)
 
