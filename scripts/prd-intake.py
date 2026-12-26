@@ -510,7 +510,8 @@ def _git(root: str, *args: str, given: bytes | None = None):
 
 
 def _as_on_disk(root: str, rel: str) -> str:
-    """rel with the names the disk has: some disks take docs/prd.md for docs/PRD.md, and git does not."""
+    """rel with the names the disk has: some disks take docs/prd.md for docs/PRD.md, and git does not. Where git stores an
+    accented name in another form than the disk (core.precomposeunicode), with the name git stores."""
     def same(name):
         return unicodedata.normalize("NFC", name).casefold()
     real = []
@@ -520,19 +521,21 @@ def _as_on_disk(root: str, rel: str) -> str:
         except OSError:
             names = []
         real.append(part if part in names else next((n for n in names if same(n) == same(part)), part))
-    return os.sep.join(real)
+    stored = os.fsdecode(_git(root, "--literal-pathspecs", "ls-files", "-z", "-c", "-o", "--", os.sep.join(real)) or b"").split("\0")[0]
+    return "/".join(stored.split("/")[:len(real)]) or os.sep.join(real)
 
 
 def _from_commit(root: str, commit: str, path: str):
-    """(the bytes of the file path, {name: bytes or None for no file} of the folder of its images), as the commit holds them."""
+    """(the bytes of the file path, {name: bytes or None for no file} of the folder of its images), as the commit holds them.
+    The name "" stands for a link or a file in the place of that folder."""
     folder, found = os.path.splitext(path)[0] + "/", {}
-    for item in filter(None, os.fsdecode(_git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path, folder) or b"").split("\0")):
+    for item in filter(None, os.fsdecode(_git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path, folder[:-1], folder) or b"").split("\0")):
         meta, _, name = item.partition("\t")
         mode, _, oid = meta.split()
         found[name] = _git(root, "cat-file", "blob", oid) if mode.startswith("100") else None
     if found.get(path) is None:
         raise Refused("PRD-NOT-FOUND", f"{path}: no such file in the commit (a link does not count); commit it")
-    return found[path], {n[len(folder):]: data for n, data in found.items() if n.startswith(folder)}
+    return found[path], {n[len(folder):]: data for n, data in found.items() if f"{n}/".startswith(folder)}
 
 
 def _from_disk(root: str, display: str) -> dict:
@@ -572,6 +575,8 @@ def read_source(kind: str, path_arg: str, project_root: str, commit: str | None 
         if kind == "prd":
             return {"path": display, "sha256": sha}
         decode_prd(display, data, kind)
+        if "" in (images if commit else ()):
+            raise Refused("PRD-UNEXPECTED-FILE", f"{os.path.splitext(display)[0]} is no folder in the commit; images are in a folder of that name")
         if commit:
             _check_names(os.path.splitext(display)[0], images)
         else:
@@ -600,11 +605,13 @@ def not_kept(root: str, names: list) -> list:
     raw, kept, problems = raw.decode().split(), (kept or b"").decode().split() or [""] * len(names), []
     for name, a, b in zip(names, raw, kept):
         if name in ignored:
-            problems.append(f"{name} is ignored by git, so no release could hold it: commit it with `git add -f`")
+            problems.append(f"{name} is ignored by git, so no release could hold it: commit it all the same (git add -f)")
         elif a != b and not any(h.endswith(f" {a}\t{name}") for h in held):
-            line = json.dumps(name, ensure_ascii=False) + " -text -filter -ident"
-            problems.append(f"git would store {name} with other bytes than the approved ones (line endings, or a filter such as Git LFS): add the "
-                            f"line `{line}` at the end of .gitattributes, then run `git add` and `git add --renormalize` on both files and commit")
+            rules = os.fsdecode(_git(root, "check-attr", "-z", "-a", "--", name) or b"").split("\0")
+            rules = ", ".join(f"{k}={v}" for k, v in zip(rules[1::3], rules[2::3])) or "none, so core.autocrlf does it"
+            problems.append(f"git would store {name} with other bytes than the approved ones. Its git attributes: {rules}. Give this file "
+                            "`-text -filter -ident !working-tree-encoding`, after the rule that sets them and in the same file (.gitattributes in "
+                            "the project or in a folder of it, or .git/info/attributes), then add it again (git add, with --renormalize if git has it) and commit")
     return problems
 
 
@@ -624,8 +631,9 @@ def first_record(root: str, commit: str, state: dict):
         except (ValueError, RecursionError):
             continue
         if isinstance(old, dict) and old.get("approved_sources") is not None:
-            shared = [old[k] == state[k] for k in ("workflow_id", "initiated_at") if old.get(k) and state.get(k)]
-            if any(shared) or not shared:  # a state that lost its ids is not taken for a new run
+            ids = [(old.get(k), state.get(k)) for k in ("initiated_at", "workflow_id")]
+            # The first id that both have decides. A state that lost its ids is not taken for a new run.
+            if next((a == b for a, b in ids if a and b), any(a for a, _ in ids) or not any(b for _, b in ids)):
                 return old["approved_sources"], c
     return None, ""
 
@@ -643,9 +651,11 @@ def source_problems(state: dict, project_root: str, commit: str | None = None) -
     first, where = first_record(project_root, commit or "HEAD", state)
     if first is not None and block != first:
         return [f"approved_sources in the state of this run is not what it was first committed with ({where[:12]}): put that back "
-                f"(`git show {where[:12]}:./conductor-state.json`), or start a new run"]
+                "from this commit, or start a new run, with an initiated_at and a workflow_id of its own"]
     if block is None:
         return []
+    if (_git(project_root, "rev-parse", "--is-shallow-repository") or b"").strip() == b"true":
+        return ["this clone is shallow, so the first record of this run may be missing: run\n    git fetch --unshallow"]
     unreadable = "in the state of the run is not what prd-intake.py printed at its start"
     if not isinstance(block, dict) or not block or set(block) - {"prd", "design"}:
         return [f"approved_sources {unreadable}"]
@@ -821,7 +831,7 @@ _PROMPT_DESIGN = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+(?=--design
 _PROMPT_RESUME = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+(?:--token-cap(?:=|\s+)\S+\s+)*[\"']?resume(?=[\"'\s]|\Z)", re.I)
 _SOURCE_OPTION = re.compile(r"--(expect-sha256|design|expect-design-sha256|token-cap)(?:=|\s+|\Z)", re.I)
 # One of these options where it is not read. no_source_option first makes every kind of dash and `_` a hyphen and drops quotes.
-_SOURCE_ELSEWHERE = re.compile(r"(?:--|(?<![\w)])-)(?:expect|sha-?256|design(?![\w-]))", re.I)
+_SOURCE_ELSEWHERE = re.compile(r"(?:--|(?<![\w)])-)(?:expect|sha-?256)|(?<![\w)-])--?design(?![\w-])", re.I)
 _CONDUCT_CMD = re.compile(r"\s*/(?:conductor-dev:)?conduct(?=\s|\Z)", re.I)
 _MODE_FLAG = re.compile(r"(?<!\S)--(unattended|interactive)(?!\S)", re.I)
 

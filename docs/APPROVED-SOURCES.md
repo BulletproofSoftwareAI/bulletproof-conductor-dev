@@ -13,7 +13,8 @@ sure that a run starts from that version and from no other.
 - `--expect-sha256 <hash>` belongs to `--prd`.
 - `--design <path>` and `--expect-design-sha256 <hash>` go together. A design can also come without a PRD: `new --design ...`.
 - The options stand after the path of `--prd` (or after `new`) and before the description.
-- Anywhere else in a `/conduct` command, a word that starts with `--expect`, `--sha256` or `--design` (as a whole word) blocks the prompt.
+- Anywhere else in a `/conduct` command, `--expect` or `--sha256`, also inside a word, and a word that starts with `--design` (but not
+  `--design-system`) block the prompt.
   Other dashes, one dash, `_` for `-` and quotes make no difference. Another misspelling is not noticed and becomes part of the
   description: look for the `APPROVED-SOURCE` line at the start.
 - So a description that mentions such an option is blocked too, also in a run without approved versions. Write its name without the
@@ -34,12 +35,18 @@ dossier (`approved-sources.json`) repeat them, so a reviewer can compare them wi
 committed, or the gate does not find them.
 
 The start and resume also ask git whether a commit would hold the same bytes. If not, they refuse and name the remedy, because the gate
-could never pass: a file that git ignores must be committed with `git add -f`; one whose line endings git changes, or that a filter such
-as Git LFS replaces, needs a line `"docs/PRD.md" -text -filter -ident` in `.gitattributes`. The path is recorded as the disk writes it, also
-on a disk that takes `docs/prd.md` for `docs/PRD.md`. In a folder without git these questions are left out.
+could never pass. A file that git ignores must be committed with `git add -f`. For one whose line endings or encoding git changes, or that
+a filter such as Git LFS replaces, the refusal lists the git attributes the file has. Give this file `-text -filter -ident
+!working-tree-encoding`, after the rule that sets them and in the same file: `.gitattributes` in the project or in a folder of it, or
+`.git/info/attributes`. For `core.autocrlf` alone, any of them will do. In `.gitattributes` of a folder the path starts at that folder,
+and `[`, `*`, `?` and spaces in a name need the quoting that `git help attributes` describes. The path is recorded as the disk writes it,
+also on a disk that takes `docs/prd.md` for `docs/PRD.md`; an accented name is recorded in the form git stores (`core.precomposeunicode`).
+In a folder without git these questions are left out.
 
 The record itself is compared too, on resume, in the gate and in the dossier: `approved_sources` must be what the first commit of this
-run's state file (same `workflow_id` or `initiated_at`) has. A removed or changed record is refused.
+run's state file has. A removed or changed record is refused. It is the same run when `initiated_at` is the same or, if one of the two
+states has none, `workflow_id`. A state without either is taken for the same run, so a new run needs ids of its own. In a shallow clone
+the first commit may be missing, so a run with a record is refused there until `git fetch --unshallow` has run.
 
 The same checks by hand, in the project folder:
 
@@ -82,7 +89,8 @@ a new name in the first line.
   Who approved that hash, and whether it was withdrawn since, is known only where it was approved.
 - **That the record was written, or that nobody changed it.** The Conductor writes `conductor-state.json`, and the agents of the run can
   write it too. A change is noticed once the record was committed. It is not noticed before that, when the history is rewritten, or when
-  the state is given out as another run. If the Conductor never wrote the record, nothing later reports it: the hook that saw the
+  the state is given out as another run. In a shallow clone a removed record is not noticed, because a run without a record may
+  go on there; the gate then refuses only when gitleaks does its secrets scan, which needs the whole history. If the Conductor never wrote the record, nothing later reports it: the hook that saw the
   options keeps nothing. Compare the hash in the tag or the dossier with the one you approved; if they name none, the run was not
   tied to a version.
 - **That the file was the same at every moment between two checks.** A file that is changed and put back in between is not noticed.

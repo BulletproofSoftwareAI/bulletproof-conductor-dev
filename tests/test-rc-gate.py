@@ -673,11 +673,27 @@ def approved_sources_cases(env: Env) -> None:
     crlf = files["docs/PRD.md"].replace("\n", "\r\n")
     p = make_project(env, "approvedcrlf", extra={"docs/PRD.md": crlf, ".gitattributes": "* text=auto\n"},
                      state={"approved_sources": {"prd": dict(prd, sha256=digest(crlf))}})
-    expect_refused(env, "a PRD that git holds with other line endings", p, "approved_sources", "-text -filter -ident")
+    expect_refused(env, "a PRD that git holds with other line endings", p, "approved_sources", "-text -filter -ident !working-tree-encoding")
     p = make_project(env, "approvedignored", extra={"docs/PRD.md": files["docs/PRD.md"], ".gitignore": "docs/PRD.md\n"}, state={"approved_sources": {"prd": prd}})
     detail = str(gate(env, p)[1].get("missing"))
     rec("an ignored PRD: the gate says so and names no temporary folder", "ignored by git" in detail and "commit it" in detail
         and "no such file in /" not in detail, detail)
+    p = make_project(env, "approvednopics", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {
+        "design": {"path": design["path"], "sha256": digest(f"bp-design/1\ntext {text}\n"), "text_sha256": text, "images": {}}}})
+    (p / "docs" / "design" / "links").symlink_to("../other")
+    git(env, p, "add", "docs/design/links")
+    git(env, p, "commit", "-qm", "link")
+    expect_refused(env, "a link in the place of the images of a design approved without any", p, "approved_sources", "docs/design/links is no folder in the commit")
+    for name, block in (("removed", None), ("swapped", {"prd": dict(prd, sha256=digest(changed["docs/PRD.md"]))})):
+        p = make_project(env, f"approveddeep{name}", extra=changed, state={"approved_sources": {"prd": prd}})
+        at = p / "conductor-state.json"
+        at.write_text(json.dumps({**json.loads(at.read_text()), "approved_sources": block}))
+        git(env, p, "commit", "-qam", "state")
+        clone = p.parent / f"shallow{name}"
+        git(env, p, "clone", "-q", "--depth", "1", p.as_uri(), str(clone))
+        rc, res = gate(env, clone)
+        missing = [m for m in res.get("missing") or [] if name == "removed" or m.get("item") == "approved_sources"]
+        rec(f"a shallow clone with a record {name} is not tagged", rc != 0 and "fetch --unshallow" in str(missing), f"rc={rc} {res.get('missing')}")
     p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
     expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
 

@@ -33,6 +33,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -677,7 +678,8 @@ try:
         code, out, err = hook(NEW + text, app)
         rec(f"approved versions, an option in another spelling or place is refused and the way out is named ({ascii(text)[:60]})",
             code == 2 and not out and "without the hyphens" in err, f"rc={code} {out} {err}")
-    for text in ("a tool with a design flag and expect-sha256 checks", "a tea-design shop\u2014design matters", "use the --design-system option"):
+    for text in ("a tool with a design flag and expect-sha256 checks", "a tea-design shop\u2014design matters", "use the --design-system option",
+                 "a shop--design it in blue", "improve notes/plan--design.md", "fix the class card__design"):
         code, out, err = hook(NEW + text, app)
         rec(f"a description without the options passes ({ascii(text)[:40]})", code == 0 and not out and not err, f"rc={code} {out} {err}")
     code, out, err = hook(NEW + f"{DESIGN} --prd PRD.md x", app)
@@ -788,12 +790,12 @@ try:
     git("rm", "-q", "--cached", "PRD.md")
     git("commit", "-qm", "gone")
     code, out, err = hook(start_prd, kept)
-    rec("line endings git would change are named at the start, with the remedy", code == 2 and '"PRD.md" -text -filter -ident' in err and ".gitattributes" in err, f"rc={code} {out} {err}")
+    rec("line endings git would change are named at the start, with the remedy", code == 2 and "text=auto" in err and "-text -filter -ident !working-tree-encoding" in err and ".gitattributes" in err, f"rc={code} {out} {err}")
     git("add", "PRD.md")
     git("commit", "-qm", "converted")
     (kept / "conductor-state.json").write_text(json.dumps({"approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(crlf)}}}))
     code, out, err = hook("/conduct resume", kept)
-    rec("the same on resume", code == 2 and "-text -filter -ident" in err, f"rc={code} {out} {err}")
+    rec("the same on resume", code == 2 and "-text -filter -ident !working-tree-encoding" in err, f"rc={code} {out} {err}")
     (kept / ".gitattributes").write_text('* text=auto\n"PRD.md" -text -filter -ident\n')
     git("add", "--renormalize", "PRD.md")
     git("commit", "-qm", "remedy")
@@ -802,12 +804,91 @@ try:
     git("config", "filter.big.clean", "echo pointer")
     (kept / ".gitattributes").write_text("*.png filter=big\n")
     code, out, err = hook(start_design, kept)
-    rec("an image that a filter such as Git LFS would replace is named", code == 2 and "docs/design/shop/a.png" in err and "-filter" in err, f"rc={code} {out} {err}")
+    rec("an image that a filter such as Git LFS would replace is named", code == 2 and "docs/design/shop/a.png" in err and "filter=big" in err, f"rc={code} {out} {err}")
     (kept / ".gitattributes").unlink()
     (kept / ".gitignore").write_text("docs/design/\n")
     code, out, err = hook(start_design, kept)
     rec("a file git ignores is named at the start", code == 2 and "ignored by git" in err and "git add -f" in err, f"rc={code} {out} {err}")
     (kept / ".gitignore").unlink()
+
+    # What the refusal says in words is true wherever the rule stands: unset there, the next start passes and git holds the bytes.
+    def fresh(name, path, data):
+        global kept
+        kept = work / name
+        (kept / path).parent.mkdir(parents=True)
+        (kept / path).write_bytes(data)
+        git("init", "-q")
+        return NEW + f'--prd "{path}" --expect-sha256 {digest(data)} x'
+
+    unset = "-text -filter -ident !working-tree-encoding"
+    latin = complete.replace("Real", "R\u00e9al").encode() + "\u00e9\n".encode()
+    for n, (name, path, data, rules, rule, its) in enumerate((
+            ("a folder's .gitattributes", "docs/PRD.md", crlf, "docs/.gitattributes", "* text=auto", "PRD.md"),
+            (".git/info/attributes", "docs/PRD.md", crlf, ".git/info/attributes", "* text=auto", "docs/PRD.md"),
+            ("a name with brackets", "docs/PRD [v2].md", crlf, ".gitattributes", "* text=auto", '"docs/PRD \\\\[v2].md"'),
+            ("working-tree-encoding", "docs/PRD.md", latin, ".gitattributes", "*.md working-tree-encoding=ISO-8859-1", "docs/PRD.md"),
+            ("core.autocrlf", "docs/PRD.md", crlf, ".gitattributes", "", "docs/PRD.md"))):
+        prompt = fresh(f"rules{n}", path, data)
+        if not rule:
+            git("config", "core.autocrlf", "true")
+        (kept / rules).write_text(rule + "\n")
+        code, out, err = hook(prompt, kept)
+        shown = rule.split()[-1] if rule else "core.autocrlf"
+        rec(f"bytes git would change ({name}): the refusal names the rule and prints no line that may fail",
+            code == 2 and path in err and shown in err and "add the line" not in err and "in the same file" in err, f"rc={code} {out} {err}")
+        (kept / rules).write_text(f"{rule}\n{its} {unset}\n")
+        git("add", path)
+        git("commit", "-qm", "unset")
+        held = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=kept, capture_output=True).stdout
+        rec(f"bytes git would change ({name}): what the refusal says to do works", hook(prompt, kept)[0] == 0 and held == data, str(hook(prompt, kept)))
+
+    # Accented names: the record has the name git stores, which the gate looks for.
+    intake = runpy.run_path(str(SCRIPT))["source_problems"]
+    apart, whole = "e\u0301tude", "\u00e9tude"
+    for n, setting in enumerate(("true", "false")):
+        for kind, path in (("file", f"docs/{apart}.md"), ("folder", f"{apart}/PRD.md")):
+            prompt = fresh(f"accent{n}{kind}", path, complete.encode())
+            git("config", "core.precomposeunicode", setting)
+            code, out, err = hook(prompt, kept)
+            sources = printed(out, "approved_sources") or {}
+            state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": sources}
+            (kept / "conductor-state.json").write_text(json.dumps(state))
+            git("add", path, "conductor-state.json")
+            git("commit", "-qm", "accent")
+            stored = [f for f in git("ls-files", "-z").split("\0") if f.endswith(".md")]
+            rec(f"a {kind} with a decomposed accent, core.precomposeunicode={setting}: recorded as git stores it, and resume and the gate find it",
+                code == 0 and [sources["prd"]["path"]] == stored and hook("/conduct resume", kept)[0] == 0 and intake(state, str(kept), "HEAD") == [],
+                f"rc={code} {ascii(sources)} {ascii(stored)} {ascii(intake(state, str(kept), 'HEAD'))} {err}")
+    design_text = b"# Studies\n"
+    whole_design = digest(f"bp-design/1\ntext {digest(design_text)}\nimage {digest(b'a')} a.png\n".encode())
+    fresh("accentdesign", f"docs/{apart}.md", design_text)
+    (kept / f"docs/{apart}").mkdir()
+    (kept / f"docs/{apart}/a.png").write_bytes(b"a")
+    code, out, err = hook(NEW + f"--design docs/{whole if (kept / f'docs/{whole}.md').exists() else apart}.md --expect-design-sha256 {whole_design} x", kept)
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+    git("add", f"docs/{apart}.md", f"docs/{apart}/a.png")
+    git("commit", "-qm", "design")
+    rec("the same for a design and the folder of its images", code == 0 and state["approved_sources"] and intake(state, str(kept), "HEAD") == [],
+        f"rc={code} {ascii(state)} {err}")
+
+    # A design approved without images: a link, or a file, in the place of their folder is refused in the commit as on disk.
+    fresh("nopics", "docs/shop.md", b"# Shop\n")
+    alone = digest(b"# Shop\n")
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": {"design": {
+        "path": "docs/shop.md", "sha256": digest(f"bp-design/1\ntext {alone}\n".encode()), "text_sha256": alone, "images": {}}}}
+    (kept / "conductor-state.json").write_text(json.dumps(state))
+    git("add", "docs/shop.md", "conductor-state.json")
+    git("commit", "-qm", "no images")
+    rec("a design without images passes in the commit", intake(state, str(kept), "HEAD") == [], str(intake(state, str(kept), "HEAD")))
+    for name, make in (("link", lambda at: at.symlink_to("../other")), ("file", lambda at: at.write_text("x"))):
+        make(kept / "docs/shop")
+        git("add", "docs/shop")
+        git("commit", "-qm", name)
+        found = intake(state, str(kept), "HEAD")
+        rec(f"a {name} in the place of the images' folder is refused in the commit, as on resume",
+            "docs/shop is no folder in the commit" in str(found) and hook("/conduct resume", kept)[0] == 2, str(found))
+        (kept / "docs/shop").unlink()
+    kept = work / "kept"
 
     # The record itself is compared with the first one this run committed.
     def saved(state, commit=True):
@@ -825,6 +906,44 @@ try:
             rec(f"a record that was {name} is refused ({'committed' if commit else 'not committed'})", code == 2 and "first committed" in err, f"rc={code} {out} {err}")
     code, out, err = saved({"initiated_at": "2026-12-23T00:00:00Z"})
     rec("a new run in the same project owes nothing to the record of the old one", code == 0 and not out and not err, f"rc={code} {out} {err}")
+
+    # Which state is the same run: the first of initiated_at and workflow_id that both have decides.
+    old_prd, new_prd = b"# PRD\n\nOld.\n", b"# PRD\n\nNew.\n"
+    T1, T2 = "2026-12-22T00:00:00Z", "2026-12-23T00:00:00Z"
+    for n, (name, first, second, same) in enumerate((
+            ("a state that lost its ids", {"initiated_at": T1, "workflow_id": "w"}, {}, True),
+            ("a state without ids after one without any", {}, {}, True),
+            ("a state that lost initiated_at", {"initiated_at": T1, "workflow_id": "w"}, {"workflow_id": "w"}, True),
+            ("another id than the first one had", {"workflow_id": "w"}, {"initiated_at": T1}, True),
+            ("the same initiated_at with another workflow_id", {"initiated_at": T1, "workflow_id": "w"}, {"initiated_at": T1, "workflow_id": "x"}, True),
+            ("a used workflow_id with a new initiated_at", {"initiated_at": T1, "workflow_id": "w"}, {"initiated_at": T2, "workflow_id": "w"}, False),
+            ("a run with ids after one without any", {}, {"initiated_at": T2, "workflow_id": "x"}, False),
+            ("a run with both ids after one with a workflow_id", {"workflow_id": "w"}, {"initiated_at": T2, "workflow_id": "x"}, False))):
+        fresh(f"run{n}", "PRD.md", old_prd)
+        git("add", "PRD.md")
+        saved(dict(first, approved_sources={"prd": {"path": "PRD.md", "sha256": digest(old_prd)}}))
+        (kept / "PRD.md").write_bytes(new_prd)
+        git("add", "PRD.md")
+        code, out, err = saved(dict(second, approved_sources={"prd": {"path": "PRD.md", "sha256": digest(new_prd)}}))
+        rec(f"{name}: {'the same run, so another record is refused' if same else 'a new run, with a record of its own'}",
+            code == 2 and "an initiated_at and a workflow_id of its own" in err if same else code == 0 and digest(new_prd) in out, f"rc={code} {out} {err}")
+
+    # A shallow clone does not have the first record, so nothing can be compared with it.
+    fresh("deep", "PRD.md", old_prd)
+    git("add", "PRD.md")
+    saved({"initiated_at": T1, "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(old_prd)}}})
+    (kept / "PRD.md").write_bytes(new_prd)
+    git("add", "PRD.md")
+    saved({"initiated_at": T1, "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(new_prd)}}})
+    deep, kept = kept, work / "shallow"
+    kept.mkdir()
+    git("clone", "-q", "--depth", "1", deep.as_uri(), ".")
+    code, out, err = hook("/conduct resume", kept)
+    rec("a shallow clone with a swapped record is refused, with the way out", code == 2 and "git fetch --unshallow" in err, f"rc={code} {out} {err}")
+    git("fetch", "-q", "--unshallow")
+    code, out, err = hook("/conduct resume", kept)
+    rec("with the whole history the swap itself is named", code == 2 and "first committed" in err, f"rc={code} {out} {err}")
+    kept = work / "kept"
     (code, out, err), by_hand = again(dict(record, prd_intake={"path": "PRD.md", "sha256": WRONG}))
     rec("the two records of the PRD must agree", code == 2 and "different PRDs" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
     (code, out, err), by_hand = again("{")
