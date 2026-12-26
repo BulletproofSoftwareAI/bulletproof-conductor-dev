@@ -3194,13 +3194,14 @@ class Gate:
         if open_steps:
             self.checks["second_review"] = {"open": list(open_steps.values())}
             self.miss("second_review", f"{len(open_steps)} step(s) whose independent validation ended without a verdict: {shown(list(open_steps.values()))}. "
-                      f"Run conductor-kernel:gemini-validator again for each and append its result to gemini_validations in {self.state_file} with the "
+                      + ("First write each phase and step that is a number with a decimal point as text, as in \"step\": \"4.10\", from the run's records: such a "
+                         "number counts as not recorded, because 4.10 is then read as 4.1. If a step is still open: "
+                         if any(type(v.get(k)) is float for v in entries for k in ("phase", "step")) else "")
+                      + f"Run conductor-kernel:gemini-validator again for each and append its result to gemini_validations in {self.state_file} with the "
                       "same agent_validated, phase and step, then run the gate again (/conduct rc does both). Only PASS, or PARTIAL with a completion_pct "
                       "of 70 or more, closes a step"
                       + ("" if all(isinstance(k, tuple) for k in open_steps) else ". No repeat closes an entry that cannot be matched: first complete its "
-                         "agent_validated, phase and step from the run's records")
-                      + (". A phase or step that is a number with a decimal point counts as not recorded, because 4.10 is then read as 4.1: write each phase and "
-                         "step as text, as in \"step\": \"4.10\", from the run's records" if any(type(v.get(k)) is float for v in entries for k in ("phase", "step")) else ""))
+                         "agent_validated, phase and step from the run's records"))
 
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which

@@ -149,8 +149,10 @@ def main():
         counts[said] += 1
     reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
-    # Who released without the record of the run: the release gate decides that, and its manifest says it
-    reviewer_row = cell(without_run_record(project_root, git_tag(project_root))) or reviewer_row
+    # Who released without the record of the run: the release gate decides that, and its manifest says it. The newest tag can be
+    # older than the run in the state file, so what a run recorded there comes first
+    if not any(state.get(k) for k in ("workflow_id", "initiated_at", "tier", "gemini_validations")):
+        reviewer_row = cell(without_run_record(project_root, git_tag(project_root))) or reviewer_row
 
     # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
     settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))

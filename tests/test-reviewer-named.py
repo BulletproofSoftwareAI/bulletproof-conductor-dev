@@ -134,6 +134,8 @@ class Named(unittest.TestCase):
         cases = {  # name: (the manifest, what is changed after the tag, the state file, the row)
             "released": (said, {}, None, gone), "and an outcome in the state": (said, {}, {"release_candidate": {"status": "tagged"}}, gone),
             "nobody released without it": ({}, {}, None, none), "only the settings": (None, {}, None, none),
+            "a later run that has validations": (said, {}, {"workflow_id": "w", "tier": "STANDARD", "gemini_validations": [AGY, AGY]}, "| Reviewer | agy, not reported by agy: 2 PASS |"),
+            "a later run without one yet": (said, {}, {"workflow_id": "w"}, none), "only validations": (said, {}, {"gemini_validations": [AGY]}, "| Reviewer | agy, not reported by agy: 1 PASS |"),
             "a run that only began": ({}, {}, {"session_started_at": "x", "current_phase": 1, "review_budget": {}}, none),
             "changed after the tag": ({}, said, None, none), "of another tag": ({**said, "tag": "v0.9.0-rc.1"}, {}, None, none), "no text": ({"run_record": {"a": 1}}, {}, None, none)}
         for name, (manifest, later, state, wanted) in cases.items():
@@ -176,6 +178,10 @@ class Named(unittest.TestCase):
         text = second([said("ERROR")])[0]
         for needle in ("conductor-kernel:gemini-validator", "gemini_validations in conductor-state.json", "same agent_validated, phase and step", "/conduct rc"):
             self.assertIn(needle, text)
+        self.assertNotIn("decimal point", text)
+        text = second([{**said("ERROR"), "step": 4.1}])[0]
+        self.assertLess(-1, text.find("First write each phase and step"))
+        self.assertLess(text.find("First write each phase and step"), text.find("Run conductor-kernel:gemini-validator"))
         for tier in ("TRIVIAL", "MINOR"):
             self.assertEqual(second([said("ERROR")], tier)[0], "")
             self.assertEqual(second("odd", tier)[0], "")

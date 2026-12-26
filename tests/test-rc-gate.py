@@ -1326,7 +1326,7 @@ def second_review_cases(env: Env) -> None:
         (p / "conductor-state.json").write_text(json.dumps(state))
         rc, res = gate(env, p)
         rec(f"and the repeat closes it ({n})", rc == 0, f"rc={rc} {res.get('missing')}")
-    text = "write each phase and step as text"
+    text = "First write each phase and step that is a number with a decimal point as text"
     for n, (first, repeat) in enumerate((("4.10", "4.1"), ("4.1", "4.10"), ('"4.10"', "4.1"), ("4.1", '"4.1"'), ("4.0", '"4"'), ('"4"', "4.0"))):  # as written in the file
         p = make_project(env, f"srfraction{n}", state={"gemini_validations": [said("ERROR", step="FIRST"), said("PASS", step="REPEAT")]})
         raw = (p / "conductor-state.json").read_text()
