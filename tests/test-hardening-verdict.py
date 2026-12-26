@@ -97,8 +97,8 @@ def main():
             git("commit", "-qm", "x", "--allow-empty")
             return git("rev-parse", "HEAD")
 
-        def run(command, *args):
-            paths = [str(repo)] + ([] if command == "confirm" else ["/host-code/demo-project"])
+        def run(command, *args, at=repo):
+            paths = [str(at)] + ([] if command == "confirm" else ["/host-code/demo-project"])
             p = subprocess.run([sys.executable, str(SCRIPT), command, *paths, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
             try:
                 return p.returncode, json.loads(p.stdout)
@@ -109,9 +109,23 @@ def main():
             Scanner.rows, Scanner.total, Scanner.cap = rows, total, cap
             Scanner.scan = {"status": "completed", "score": 605, "qualityLevel": "moderate", "commit": git("rev-parse", "HEAD"), **change}
 
-        def config(data):
+        def config(data, committed=True):
             (repo / ".conductor").mkdir(exist_ok=True)
             (repo / CONFIG).write_text(json.dumps(data))
+            if committed:
+                git("add", "--", CONFIG)
+                git("commit", "-qm", "settings", "--allow-empty", "--", CONFIG)
+
+        def verdict():
+            return json.loads(state.read_text())["hardening"]["verdict"]
+
+        def group_key(row):
+            """The key that `propose` names when it refuses a finding in a file."""
+            _, v = run("propose", "--scan", "scan-3", "--scanner", row["scanner"], "--rule", row["ruleId"], "--reason", "x")
+            return (re.findall(r"codehardener-group:\S+#[0-9a-f]{16}", v.get("stderr", "")) or ["none"])[0]
+
+        def person(finding):
+            return {"finding": finding, "reason": "a demo reason", "confirmed_by": "A. Person"}
 
         git("init", "-q")
         commit()
@@ -154,7 +168,10 @@ def main():
 
         # ---- a reason covers what its writer has seen, and nothing else
         for name, rows, want in (
-                ("the same findings with new ids and lines", [{**r, "id": "n" + r["id"], "lineNumber": 9} for r in REPLAY], 0),
+                ("the same findings with new ids", [{**r, "id": "n" + r["id"]} for r in REPLAY], 0),
+                ("the same findings on other lines", [{**r, "lineNumber": r.get("lineNumber", 0) + 1} for r in REPLAY], 3),
+                ("other code on the same line", SCORECARD + [{**THREATS[0], "codeSnippet": "run(query)"}] + THREATS[1:] + KEPLOY, 3),
+                ("another text, without a line or code to tell them apart", SCORECARD + THREATS + [{**KEPLOY[0], "description": "another defect"}, KEPLOY[1]], 3),
                 ("one more finding of the same rule", REPLAY + [finding("x", "medium", "threatmodel", "STRIDE-DOS-001", "src/demo/app.py", THREATS[0]["title"])], 3),
                 ("the same number, one in another file", SCORECARD + [{**THREATS[0], "filePath": "src/demo/app.py"}] + THREATS[1:] + KEPLOY, 3),
                 ("another rule of the scanner", REPLAY + [finding("x", "medium", "threatmodel", "STRIDE-SPOOF-1")], 3),
@@ -184,7 +201,8 @@ def main():
                                  ("an exception without the person's name", {"exceptions": [{"finding": key, "reason": "x"}]}, 3),
                                  ("an exception without a reason", {"exceptions": [{"finding": key, "reason": " ", "confirmed_by": "A. Person"}]}, 3),
                                  ("a person's exception", {"exceptions": [{"finding": key, "reason": "x", "confirmed_by": "A. Person"}]}, 0),
-                                 ("a person's exception for the one id", {"exceptions": [{"finding": "codehardener:id-1", "reason": "x"}]}, 0)):
+                                 ("an exception for the one id without the person's name", {"exceptions": [{"finding": "codehardener:id-1", "reason": "x"}]}, 3),
+                                 ("a person's exception for the one id", {"exceptions": [person("codehardener:id-1")]}, 0)):
             config(data)
             rc, v = run("check", "--scan", "scan-3")
             check(rc == want, f"real: {name}: exit {want}", v)
@@ -211,6 +229,108 @@ def main():
         check(rc == 4 and v["result"] == "no_result", "no result: Code Hardener does not answer", v)
         env["CODEHARDENER_URL"] = f"http://127.0.0.1:{server.server_port}"
 
+        # ---- the answer names what has to be read, and every spelling of a rule can be proposed
+        scan([finding(1, "medium", "keploy", None, "tests/test_a.py", "No recorded test", lineNumber=7), finding(2, "medium", "typos", "-x", "tests/test_b.py", "typo")])
+        rc, v = run("check", "--scan", "scan-6")
+        shown = {e["scanner"]: e for e in v.get("needsReason") or []}
+        check(rc == 3 and shown.get("keploy", {}).get("where") == ["tests/test_a.py:7"], "the groups that need a reason are listed with file and line", v)
+        rc, v = run("propose", "--scan", "scan-6", "--scanner", "keploy", "--rule", "(none)", "--reason", "x")
+        check(rc == 0, "propose: a finding without a rule is named as it is shown", v)
+        rc, v = run("propose", "--scan", "scan-6", "--scanner", "typos", "--rule", "-x", "--reason", "-- a demo reason")
+        check(rc == 0, "propose: a rule that begins with a dash", v)
+        config({})
+
+        # ---- uncommitted files: the scan is tied to the commit, so a pass would be about other code
+        scan([])
+        (repo / "src/demo/app.py").write_text("x = 99\n")
+        rc, v = run("check", "--scan", "scan-7")
+        check(rc == 4 and "src/demo/app.py" in v["reason"], "a changed project file is no pass, and is named", v)
+        git("checkout", "--", "src/demo/app.py")
+        for name in ("new.py", ".conductor/runs/helper.py", ".conductor-cache/helper.py"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("")
+            rc, v = run("check", "--scan", "scan-7")
+            check(rc == 4 and name in v["reason"], f"an untracked {name} is no pass, and is named", v)
+            (repo / name).unlink()
+        for name in ("claude_progress.txt", ".conductor/runs/design-red.json", ".conductor-cache/prior_state.json"):
+            (repo / name).write_text("{}")
+        rc, v = run("check", "--scan", "scan-7")
+        check(rc == 0, "the run's own records may differ", v)
+        commit()
+        check(run("check")[0] == 0, "and may be committed after the scan")
+
+        # ---- an old pass does not outlive a later scan without a result
+        for name, change in (("failed", {"status": "failed"}), ("in which every scanner failed", {"scannerResults": [
+                {"scanner": "opengrep", "status": "error"}, {"scanner": "gitleaks", "status": "skipped"}]})):
+            scan([])
+            check(run("check", "--scan", "scan-8")[0] == 0 and verdict()["result"] == "pass", f"before a scan {name}: pass")
+            scan([], **change)
+            rc, v = run("check", "--scan", "scan-9")
+            check(rc == 4 and verdict()["result"] == "no_result" and verdict()["scanId"] == "scan-9", f"a scan {name} replaces the pass before it", (v, verdict()))
+        scan([], scannerResults=[{"scanner": "opengrep", "status": "success"}, {"scanner": "gitleaks", "status": "error"}])
+        check(run("check", "--scan", "scan-8")[0] == 0, "one scanner that ran is enough for a result")
+        check(run("check", "--scan", "")[0] == 4, "an empty scan id does not fall back to the last scan")
+        run("check", "--scan", "scan-8")
+        env["CODEHARDENER_URL"] = "http://127.0.0.1:9"
+        check(run("check")[0] == 4 and verdict()["result"] == "pass", "resume: a scanner that does not answer takes no verdict back")
+        env["CODEHARDENER_URL"] = f"http://127.0.0.1:{server.server_port}"
+
+        # ---- the exceptions are those of the commit, as in the release gate, and the verdict says which it used
+        row = finding(1, "high", "ruff", lineNumber=3, codeSnippet="open(x)")
+        scan([row])
+        key = group_key(row)
+        config({"exceptions": [person(key)]}, committed=False)
+        rc, v = run("check", "--scan", "scan-3")
+        check(rc == 3 and "commit" in " ".join(v["missing"]) and CONFIG in " ".join(v["missing"]), "an exception that is not committed waives nothing, and the answer says so", v)
+        config({"exceptions": [person(key), person("codehardener:other")]})
+        rc, v = run("check", "--scan", "scan-3")
+        used = verdict().get("exceptions") or {}
+        check(rc == 0 and used.get("findings") == [key] and re.fullmatch(r"[0-9a-f]{64}", used.get("digest") or ""), "committed: it passes, and the verdict names the used exception", used)
+        for name, change in (("another line", {"lineNumber": 4}), ("other code", {"codeSnippet": "open(y)"})):
+            scan([{**row, **change}])
+            check(run("check", "--scan", "scan-3")[0] == 3, f"the exception does not cover another finding of the same rule, title and file: {name}")
+
+        # ---- secrets: one list, any spelling, and an unknown scanner that says so
+        for name, row in (("secretlint", finding(1, "high", "secretlint")), ("Gitleaks", finding(1, "high", "Gitleaks")), ("ggshield", finding(1, "medium", "ggshield")),
+                          ("whispers", finding(1, "medium", "Whispers")), ("an unknown scanner, by its title", finding(1, "high", "newtool", title="Hardcoded password in source")),
+                          ("an unknown scanner, by its rule", finding(1, "high", "newtool", "exposed-api-key")), ("an unknown scanner, by CWE", finding(1, "high", "newtool", cwe="CWE-798"))):
+            scan([row])
+            config({})
+            key = group_key(row)
+            config({"exceptions": [person(key)]})
+            rc, v = run("check", "--scan", "scan-3")
+            check(rc == 3 and key != "none", f"secret, {name}: no group exception waives it", (key, v))
+            config({"exceptions": [person("codehardener:id-1")]})
+            check(run("check", "--scan", "scan-3")[0] == 0, f"secret, {name}: a person's exception for the one finding does")
+        scan([finding(1, "medium", "scorecard", "TOKEN", "", "Token-Permissions: no CSRF token check, password field without autocomplete")])
+        config({})
+        check(run("check", "--scan", "scan-3")[0] == 0, "a finding that only mentions tokens is no secret")
+
+        # ---- odd data
+        for name, row in (("severity n/a", finding(1, "n/a", "ruff")), ("a lone surrogate", finding(1, "high", "ruff", "r\ud800", title="t\ud800", codeSnippet="\udfff"))):
+            scan([row])
+            rc, v = run("check", "--scan", "scan-3")
+            key = v["fix"][0]["key"] if v.get("fix") else ""
+            check(rc == 3 and re.fullmatch(r"codehardener-group:[A-Za-z0-9_.%~-]+:[A-Za-z0-9_.%~-]*:[a-z]+:1#[0-9a-f]{16}", key), f"{name}: open, with a key the release gate accepts", v)
+
+        # ---- a folder of a repository, and no repository
+        scan([])
+        sub = repo / "src"
+        (sub / "conductor-state.json").write_text(json.dumps({"workflow_id": "wf_sub"}))
+        commit()
+        scan([])
+        rc, v = run("check", "--scan", "scan-3", at=sub)
+        rc2, v2 = run("check", at=sub)
+        check((rc, rc2) == (0, 0), "a project in a folder of its repository: its own state file is no change", (v, v2))
+        (sub / "demo/app.py").write_text("x = 5\n")
+        rc, v = run("check", at=sub)
+        check(rc == 4 and "demo/app.py" in v["reason"], "and a changed file in it is one", v)
+        git("checkout", "--", "src/demo/app.py")
+        bare = Path(tmp) / "no-git"
+        bare.mkdir()
+        rc, v = run("check", "--scan", "scan-3", at=bare)
+        check(rc == 4 and "git repository" in v["reason"], "without git: it says that a git repository is needed", v)
+
         # ---- who confirms
         config({"min_coverage": 80, "exceptions": [{"finding": "codehardener:other", "reason": "y"}]})
         scan(REPLAY)
@@ -233,6 +353,8 @@ def main():
         data = json.loads((repo / CONFIG).read_text())
         check(data["min_coverage"] == 80 and data["proposed_exceptions"] == [] and data["exceptions"][1]["confirmed_by"] == "A. Person"
               and data["exceptions"][1]["reason"] == "test code", "confirm: a person at a terminal moves the reason to the exceptions", (data, out))
+        p = subprocess.run([sys.executable, str(SCRIPT), "confirm", "."], cwd=repo, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check("for a person at a terminal" in p.stderr, "confirm: takes the path `.`", p.stderr)
         (repo / CONFIG).write_text("{broken")
         rc, v = run("check", "--scan", "scan-5")
         check(rc not in (0, 3) and (repo / CONFIG).read_text() == "{broken", "a damaged settings file is no pass and is not overwritten", v)

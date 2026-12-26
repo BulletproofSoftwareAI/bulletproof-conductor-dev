@@ -460,6 +460,24 @@ def scanned(scan: str) -> str:
     return json.dumps({"hardening": {"lastScanId": scan, "verdict": {"result": "pass", "scanId": scan}}})
 
 
+def judged(env: Env, p: Path, **change) -> Path:
+    """`p`, with a verdict about its HEAD in the state file, as hardening-verdict.py check records it; not committed."""
+    state = json.loads((p / "conductor-state.json").read_text())
+    rule = load_verdict_rule()
+    used = change.pop("exceptions", [])
+    recorded = None if used is None else rule.used_exceptions({"exceptions": used}, {e["finding"] for e in used}) if hasattr(rule, "used_exceptions") else {}
+    state["hardening"]["verdict"].update({"commit": git(env, p, "rev-parse", "HEAD").strip(), "exceptions": recorded, **change})
+    (p / "conductor-state.json").write_text(json.dumps(state))
+    return p
+
+
+def load_verdict_rule():
+    spec = importlib.util.spec_from_file_location("hardening_verdict", GATE.parent / "hardening-verdict.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     """What the hardening loop leaves to the release: medium findings, findings about the whole repository, proposed reasons."""
     conf = ".conductor/rc-gate.json"
@@ -480,7 +498,7 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
         (p / conf).parent.mkdir(exist_ok=True)
         (p / conf).write_text(json.dumps({**old, **data}))
         git(env, p, "add", "--", conf)
-        git(env, p, "commit", "-q", "-m", "settings")
+        git(env, p, "commit", "-q", "-m", "settings", "--allow-empty")
 
     env.fakes(*ALL_FAKES)
     whole, noisy = group("hmwhole", licence), group("hmnoisy", threats)
@@ -504,14 +522,15 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     expect_refused(env, "one finding more than the person confirmed", p, "hardening_findings", "57 open MEDIUM", ch_env)
     FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "title": "key", "scanner": "gitleaks", "ruleId": "k", "filePath": "app.py"}]
     p = ch_project("hmsecret")
-    digest = hashlib.sha256(json.dumps([["app.py", "key"]]).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps([["app.py", "key", "", "", ""]]).encode()).hexdigest()[:16]
     settings(p, exceptions=[{"finding": f"codehardener-group:gitleaks:k:medium:1#{digest}", "reason": "x", "confirmed_by": "A. Person"}])
     expect_refused(env, "a group exception for a secret", p, "secret_findings", "codehardener:s1", ch_env)
 
     # Without a scan that counts, the verdict that the loop recorded says what is open.
     def recorded(name: str, verdict: dict | None) -> Path:
         hardening = {"status": "completed", "lastScanId": "scan-42", **({"verdict": verdict} if verdict else {})}
-        return make_project(env, name, state={"hardening": hardening})
+        p = make_project(env, name, state={"hardening": hardening})
+        return judged(env, p) if verdict else p
 
     left = {"result": "pass", "scanId": "scan-42", "repository": [{"key": whole, "severity": "medium", "title": "no licence"}], "proposed": []}
     p = recorded("hmoffline", left)
@@ -522,6 +541,79 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     for label, verdict in (("no verdict", None), ("a verdict that is open", {**left, "repository": [], "result": "open"}),
                            ("a verdict about another scan", {**left, "repository": [], "scanId": "scan-1"})):
         expect_refused(env, f"a recorded scan with {label}", recorded("hm" + label.replace(" ", ""), verdict), "hardening_findings", "does not say that it passed")
+
+    # The verdict is for the commit that is released; only the run's own records may differ.
+    clean = {**left, "repository": []}
+    p = recorded("hmsamecode", clean)
+    for name in ("claude_progress.txt", ".conductor/runs/design-red.json"):
+        (p / name).parent.mkdir(parents=True, exist_ok=True)
+        (p / name).write_text("{}\n")
+        git(env, p, "add", "-f", "--", name)
+    git(env, p, "commit", "-qm", "records")
+    rc, res = gate(env, p)
+    rec("a verdict about the commit before one that changes only the run's records", rc == 0, f"rc={rc} {res.get('missing')}")
+    for name in ("app.py", ".conductor/runs/helper.py"):
+        p = recorded("hmother" + name[:3].strip("."), clean)
+        (p / name).parent.mkdir(parents=True, exist_ok=True)
+        (p / name).write_text(((p / name).read_text() if (p / name).is_file() else "") + "\n# changed after the scan\n")
+        git(env, p, "add", "-f", "--", name)
+        git(env, p, "commit", "-qm", "more code")
+        expect_refused(env, f"a verdict about the code before {name} changed", p, "hardening_findings", name)
+    p = recorded("hmnocommit", clean)
+    judged(env, p, commit=None)
+    expect_refused(env, "a verdict that names no commit", p, "hardening_findings", "names no commit")
+
+    # What the verdict let pass because of an exception is let pass only while the commit has that exception.
+    one = {"finding": "codehardener:m1", "reason": "a demo reason", "confirmed_by": "A. Person"}
+    for name, listed, ok in (("kept", [one], True), ("withdrawn", [], False), ("changed", [{**one, "reason": "another reason"}], False)):
+        p = recorded("hmexc" + name, clean)
+        settings(p, exceptions=[one])
+        judged(env, p, exceptions=[one])
+        settings(p, exceptions=listed)
+        if ok:
+            rc, res = gate(env, p)
+            exc = (res.get("checks") or {}).get("exceptions", {})
+            rec("Code Hardener not reachable: an exception that the verdict used and the commit still has", rc == 0 and [a["finding"] for a in exc.get("applied", [])] == ["codehardener:m1"],
+                f"rc={rc} {res.get('missing')} {exc}")
+        else:
+            expect_refused(env, f"an exception that the verdict used, {name} since then", p, "hardening_findings", "codehardener:m1")
+    p = recorded("hmnoexc", clean)
+    judged(env, p, exceptions=None)
+    expect_refused(env, "a verdict that does not say which exceptions it used", p, "hardening_findings", "which exceptions")
+
+    # Secrets: the same list as the loop's, in any spelling. No reason for a group waives one.
+    for n, (scanner, title) in enumerate((("secretlint", "t"), ("ggshield", "t"), ("whispers", "t"), ("Gitleaks", "t"), ("newtool", "Hardcoded password in source"))):
+        FakeCodeHardener.findings = [{"id": "s1", "severity": "medium", "title": title, "scanner": scanner, "ruleId": "k", "filePath": "app.py", "lineNumber": 3}]
+        p = ch_project(f"hmsec{n}")
+        digest = hashlib.sha256(json.dumps([["app.py", title, "3", "", ""]]).encode()).hexdigest()[:16]
+        settings(p, exceptions=[{"finding": f"codehardener-group:{scanner.lower()}:k:medium:1#{digest}", "reason": "x", "confirmed_by": "A. Person"}])
+        expect_refused(env, f"a group exception for a secret of {scanner}", p, "secret_findings", "codehardener:s1", ch_env)
+
+    # An exception holds for one finding, and names a person when the finding is critical, high, medium or a secret.
+    for sev in ("critical", "high", "medium"):
+        FakeCodeHardener.findings = [{"id": "m1", "severity": sev, "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py", "lineNumber": 3}]
+        p = ch_project("hmname" + sev)
+        settings(p, exceptions=[{"finding": "codehardener:m1", "reason": "a demo reason"}])
+        expect_refused(env, f"an exception for a {sev} finding without a person's name", p, "config", "codehardener:m1", ch_env,
+                       also=("hardening_findings" if sev == "medium" else "critical_findings",))
+        settings(p, exceptions=[one])
+        rc, res = gate(env, p, ch_env)
+        rec(f"the same with the name ({sev})", rc == 0, f"rc={rc} {res.get('missing')}")
+    row = {"id": "m1", "severity": "medium", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py", "lineNumber": 3, "codeSnippet": "run(a)"}
+    key = group("hmcontent", [row])
+    for name, change in (("line", {"lineNumber": 9}), ("code", {"codeSnippet": "run(b)"})):
+        FakeCodeHardener.findings = [{**row, **change}]
+        p = ch_project("hmcontent" + name)
+        settings(p, exceptions=[{"finding": key, "reason": "a demo reason", "confirmed_by": "A. Person"}])
+        expect_refused(env, f"a reason for another finding of the same rule, title and file (other {name})", p, "hardening_findings", "1 open MEDIUM", ch_env)
+
+    # A scan whose scanners all failed found nothing because it looked at nothing.
+    FakeCodeHardener.findings = []
+    scanners, FakeCodeHardener.scanners = FakeCodeHardener.scanners, [{"scanner": s, "status": "error"} for s in ("opengrep", "gitleaks", "trivy")]
+    p = ch_project("hmallfailed")
+    judged(env, p, result="no_result")
+    expect_refused(env, "a scan whose scanners all failed", p, "hardening_findings", "none of its scanners succeeded", ch_env)
+    FakeCodeHardener.scanners = scanners
 
 
 def main() -> int:
@@ -722,7 +814,7 @@ def main() -> int:
             p = make_project(env, name, state=hard, extra=extra)
             FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
             FakeCodeHardener.status = "completed"
-            return p
+            return judged(env, p)
 
         try:
             FakeCodeHardener.scanners = [{"scanner": s, "status": "success"} for s in ("opengrep", "gitleaks", "trivy")]
@@ -821,7 +913,7 @@ def main() -> int:
                 git(env, p, "commit", "-qm", msg, "--allow-empty")
 
             def entry(reason: str = "no fixed version yet") -> str:
-                return json.dumps({"exceptions": [{"finding": "codehardener:h1", "reason": reason}]})
+                return json.dumps({"exceptions": [{"finding": "codehardener:h1", "reason": reason, "confirmed_by": "A. Person"}]})
 
             env.fakes("gitleaks", "bpc")
             p = ch_project("chsince")
@@ -839,7 +931,7 @@ def main() -> int:
                 all(advice.values()) and [m["item"] for m in by_gitleaks.get("missing", [])] == ["secret_findings"], f"has the advice: {advice}")
             state = json.loads((p / "conductor-state.json").read_text())  # as the instructions after a refusal say: written, not committed
             (p / "conductor-state.json").write_text(json.dumps({**state, **(res.get("state_patch") or {})}))
-            put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet"} for e in copied]})})
+            put(p, {conf: json.dumps({"exceptions": [{**e, "reason": "no fixed version yet", "confirmed_by": "A. Person"} for e in copied]})})
             put(p, {conf: entry("a better reason")})
             put(p, {}, "nothing changed")
             rc2, res = gate(env, p, ch_env)
@@ -893,7 +985,8 @@ def main() -> int:
                 same = (p / "app.py").read_text()
                 for step in steps:
                     put(p, {k: same if v is None else v for k, v in step.items()})
-                expect_refused(env, f"after Code Hardener's scan, {what}", p, "scan_sast", "not the tagged commit", ch_env, also=("scan_dependencies",))
+                expect_refused(env, f"after Code Hardener's scan, {what}", p, "scan_sast", "not the tagged commit", ch_env,
+                               also=("scan_dependencies",) if name == "chsinceback" else ("scan_dependencies", "hardening_findings"))
             p = ch_project("chsincelink")
             (p / "docs").mkdir(exist_ok=True)
             (p / ".conductor").mkdir(exist_ok=True)
@@ -1360,7 +1453,7 @@ def main() -> int:
                                                                  "region": {"startLine": 2}}}]}])
         p = make_project(env, "flagconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 0})})
         (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [
-            {"finding": ckey("sarif:gitleaks:generic-api-key@app.py:2", "return url[:8]"), "reason": "local only"}]}))
+            {"finding": ckey("sarif:gitleaks:generic-api-key@app.py:2", "return url[:8]"), "reason": "local only", "confirmed_by": "A. Person"}]}))
         git(env, p, "update-index", "--skip-worktree", ".conductor/rc-gate.json")
         expect_refused(env, "an exception added to the config only in a skip-worktree working copy", p, "clean_tree",
                        ".conductor/rc-gate.json", {"FAKE_GITLEAKS_RESULTS": leak1}, also=("secret_findings",))
@@ -1390,7 +1483,7 @@ def main() -> int:
         expect_refused(env, "a gitleaks finding", make_project(env, "secretfound"), "secret_findings", leak_key,
                        {"FAKE_GITLEAKS_RESULTS": leak})
         p = make_project(env, "secretexcepted", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": leak_key, "reason": "fixture token in a test, not a credential"}]})})
+            {"finding": leak_key, "reason": "fixture token in a test, not a credential", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
         applied = res.get("checks", {}).get("exceptions", {}).get("applied", [])
         msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
@@ -1742,7 +1835,7 @@ def main() -> int:
                 rc == 1 and [e.get("reason") for e in entries] == [""] * count and tags(env, p) == [], f"rc={rc} {entries}")
             for label, reason, want in (("as printed, without a reason", "", 1), ("with a reason", "no fixed version yet", 0)):
                 (p / ".conductor").mkdir(exist_ok=True)
-                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": reason} for e in entries]}))
+                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": reason, "confirmed_by": "A. Person"} for e in entries]}))
                 git(env, p, "add", ".conductor/rc-gate.json")
                 git(env, p, "commit", "-qm", label, "--allow-empty")
                 rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
@@ -1750,17 +1843,17 @@ def main() -> int:
             msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
             rec(f"{name}: the tag names each exception with its reason",
                 msg.count(f"exception (high): {entries[0]['finding'] if entries else '?'}: no fixed version yet") == count, msg)
-        p = make_project(env, "highonce", extra={".conductor/rc-gate.json": json.dumps({"exceptions": entries[:1] and [{**entries[0], "reason": "one of two"}]})})
+        p = make_project(env, "highonce", extra={".conductor/rc-gate.json": json.dumps({"exceptions": entries[:1] and [{**entries[0], "reason": "one of two", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
         rec("a key that two HIGH findings share, listed once, waives none", rc == 1 and "list it once for each" in str(res.get("missing"))
             and len(res["checks"]["exceptions"]["to_copy"]) == 1, f"rc={rc} {res.get('missing')}")
         rec("the refusal counts both findings of a shared key", "2 open CRITICAL or HIGH" in str(res.get("missing")) and "(x2)" in str(res.get("missing")), str(res.get("missing")))
         # One is listed already: only the missing entry is printed, and with it the gate passes.
-        p = make_project(env, "highmore", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{**entries[0], "reason": "one of two"}] if entries else []})})
+        p = make_project(env, "highmore", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{**entries[0], "reason": "one of two", "confirmed_by": "A. Person"}] if entries else []})})
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
         more = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
         for extra_entries, want in ((more, 0), (more * 2, 1)):
-            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in entries[:1] + extra_entries]}))
+            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in entries[:1] + extra_entries]}))
             git(env, p, "add", ".conductor/rc-gate.json")
             git(env, p, "commit", "-qm", "entries", "--allow-empty")
             rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
@@ -1773,7 +1866,7 @@ def main() -> int:
         both = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
         put_conf = p / ".conductor" / "rc-gate.json"
         put_conf.parent.mkdir(exist_ok=True)
-        put_conf.write_text(json.dumps({"exceptions": [{**e, "reason": "r"} for e in both]}))
+        put_conf.write_text(json.dumps({"exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in both]}))
         git(env, p, "add", ".conductor/rc-gate.json")
         git(env, p, "commit", "-qm", "entries")
         rc2, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
@@ -1785,7 +1878,7 @@ def main() -> int:
             rc == 0 and any("app.py (100% unread)" in n for n in res.get("notes") or []) and "partly read: app.py (100%" in msg, f"rc={rc} {res.get('notes')} {msg}")
         text = gate(env, make_project(env, "hightext"), {"FAKE_TRIVY_RESULTS": high}, "--format", "text")[1].get("_stdout", "")
         rec("the text output says that fixing comes first and prints the entry",
-            "Fix each HIGH finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": ""}' in text, text[-900:])
+            "Fix each HIGH finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": "", "confirmed_by": ""}' in text, text[-900:])
         expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
             env, "critopen", state={"review_budget": {"open_items": [
                 {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
@@ -1826,7 +1919,7 @@ def main() -> int:
                             ("devdomain", {**done, "domain": "dev", "tier": "MAJOR"}), ("halfphase", {"phase_history": [{"phase": "2.5", "completed_at": "x"}]})):
             expect_refused(env, f"Phase 2 is over and review_budget has no round ({name})", make_project(env, "lost" + name, state=state),
                            "review_budget", "put review_budget back")
-        for name, state in (("minor", {**done, "tier": "MINOR"}), ("notyet", {"phase_history": [{"phase": 2}]}), ("otherdomain", {**done, "domain": "soc"}),
+        for name, state in (("minor", {**done, "tier": "MINOR"}), ("notyet", {"phase_history": [{"phase": 2}]}), ("skipped", {"phase_history": [{**done["phase_history"][0], "status": "skipped"}]}), ("otherdomain", {**done, "domain": "soc"}),
                             ("rounds", {**done, "review_budget": {"gates": {"2:post_architect": {"rounds": 1, "findings": []}}}})):
             rc, res = gate(env, make_project(env, "kept" + name, state=state))
             rec(f"no review round is missing here ({name})", rc == 0, f"rc={rc} {res.get('missing')}")
@@ -1866,6 +1959,7 @@ def main() -> int:
         git(env, p, "commit", "-qam", "reset")
         expect_refused(env, "a state file whose deletion was committed", p, "review_budget", " log --full-history -- conductor-state.json\n")
         (p / "conductor-state.json").write_text(scanned("scan-2"))
+        judged(env, p)
         expect_refused(env, "a lost run beside a new scan's id", p, "review_budget", "keep the `hardening` part of the present one")
         (p / "conductor-state.json").write_text(git(env, p, "show", "HEAD~1:conductor-state.json"))
         rc, res = gate(env, p)
@@ -1919,6 +2013,8 @@ def main() -> int:
         for n, loose in enumerate((only, scanned("scan-1") + "\n")):
             p = stateless(f"patchloose{n}")
             (p / "conductor-state.json").write_text(loose)
+            if n:
+                judged(env, p)
             rc, res = gate(env, p)
             rec(f"a release's outcome or a scan's id that is not committed is no run, and the note says so ({n})", rc == 0
                 and any(n.startswith("no state file of a Conductor run") for n in res["notes"]), f"rc={rc} missing={res.get('missing')} {res.get('notes')}")
@@ -2044,6 +2140,7 @@ def main() -> int:
         expect_refused(env, "a new run that is not committed", p, "clean_tree", "commit the removal of")
         git(env, p, "commit", "-qam", "the new run")
         (p / A).write_text(json.dumps({"workflow_id": "run-new", "tier": "MINOR", **json.loads(scanned("scan-9"))}))
+        judged(env, p)
         rc, res = gate(env, p)
         rec("and once it is committed, its uncommitted scan id passes", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "twobroken", extra={"workflow-state.json": "{"})
@@ -2448,8 +2545,8 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": "sarif:gitleaks:*", "reason": "all of them"},
-            {"finding": leak_key, "reason": "  "}]})})
+            {"finding": "sarif:gitleaks:*", "reason": "all of them", "confirmed_by": "A. Person"},
+            {"finding": leak_key, "reason": "  ", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": leak})
         cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
         rec("a wildcard exception and a blank reason are bad config, and the finding is still refused",
@@ -2462,7 +2559,7 @@ def main() -> int:
                           {"ruleId": "aws-key", "message": {"text": "s"}, "locations": loc("README.md", 3),
                            "partialFingerprints": pfp}])
         p = make_project(env, "fpexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": "fingerprint:Alice", "reason": "all of Alice's"}]})})
+            {"finding": "fingerprint:Alice", "reason": "all of Alice's", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": two})
         items = [m.get("item") for m in res.get("missing", [])]
         rec("a fingerprint exception (author 'Alice') is bad config and waives nothing",
@@ -2471,14 +2568,14 @@ def main() -> int:
         dup = json.dumps([{"ruleId": "generic-api-key", "message": {"text": "s"}, "locations": loc("app.py", 2)},
                           {"ruleId": "generic-api-key", "message": {"text": "t"}, "locations": loc("app.py", 2)}])
         p = make_project(env, "dupexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": leak_key, "reason": "one of them"}]})})
+            {"finding": leak_key, "reason": "one of them", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
         cfg = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "config")
         rec("an exception whose key matches two findings is refused as config and waives neither",
             rc == 1 and "matches 2 findings" in cfg
             and "secret_findings" in [m.get("item") for m in res.get("missing", [])], f"rc={rc} {res.get('missing')}")
         p = make_project(env, "duptwice", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": leak_key, "reason": "one"}, {"finding": leak_key, "reason": "two"}]})})
+            {"finding": leak_key, "reason": "one", "confirmed_by": "A. Person"}, {"finding": leak_key, "reason": "two", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_GITLEAKS_RESULTS": dup})
         rec("two secrets that share a key are not waived by listing it twice",
             rc == 1 and {"config", "secret_findings"} <= {m.get("item") for m in res.get("missing", [])}, f"rc={rc} items={[m.get('item') for m in res.get('missing', [])]}")
@@ -2499,7 +2596,7 @@ def main() -> int:
         sgcrit = json.dumps([{"ruleId": "demo.no-eval", "message": {"text": "eval"}, "locations": loc("app.py", 2)}])
         reviewed = ckey("sarif:semgrep:demo.no-eval@app.py:2", "return url[:8]")
         p = make_project(env, "contentkey", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": reviewed, "reason": "constant slice, reviewed"}]})})
+            {"finding": reviewed, "reason": "constant slice, reviewed", "confirmed_by": "A. Person"}]})})
         sg_crit = {"FAKE_SEMGREP_RESULTS": sgcrit, "FAKE_SEMGREP_SEVERITY": "CRITICAL"}
         rc, res = gate(env, p, sg_crit)
         rec("an exception naming the finding with its flagged content is applied", rc == 0, f"rc={rc} {res.get('missing')}")
@@ -2514,11 +2611,11 @@ def main() -> int:
             and "sarif:semgrep:demo.no-eval@app.py:2#" in detail and tags(env, p) == ["v1.2.3-rc.1"],
             f"rc={rc} missing={res.get('missing')} tags={tags(env, p)}")
         p = make_project(env, "positionkey", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": "sarif:semgrep:demo.no-eval@app.py:2", "reason": "position only"}]})})
+            {"finding": "sarif:semgrep:demo.no-eval@app.py:2", "reason": "position only", "confirmed_by": "A. Person"}]})})
         expect_refused(env, "an exception naming only the rule and position (no content hash)", p,
                        "critical_findings", "sarif:semgrep:demo.no-eval@app.py:2#", sg_crit)
         p = make_project(env, "staleexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
-            {"finding": "sarif:gitleaks:generic-api-key@old.py:9", "reason": "removed last release"}]})})
+            {"finding": "sarif:gitleaks:generic-api-key@old.py:9", "reason": "removed last release", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p)
         rec("an exception that matches nothing is reported, not applied, and does not block a clean build",
             rc == 0 and res.get("checks", {}).get("exceptions", {}).get("unmatched")
@@ -3769,7 +3866,7 @@ def main() -> int:
         def budget(name: str) -> dict:
             return json.loads((ROOT / "tests/fixtures/review-budget" / f"kernel-{name}.json").read_text())["review_budget"]
         must = "open item S-1 (HIGH) blocks the run"
-        waive = {".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": "open_item:2:post_ciso:S-1", "reason": "later"}]})}
+        waive = {".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": "open_item:2:post_ciso:S-1", "reason": "later", "confirmed_by": "A. Person"}]})}
         for name, extra in (("0.5.0-repair-round", {}), ("0.5.0-must-fix", {}), ("0.5.0-must-fix", waive)):
             p = make_project(env, f"rb{name}{len(extra)}", state={"review_budget": budget(name)}, extra=extra)
             expect_refused(env, f"a must-fix ({name}{', with an exception' if extra else ''})", p, "review_budget", must)
@@ -3841,15 +3938,15 @@ def main() -> int:
         rec("unresolved HIGH findings of review rounds do not refuse: a note has their number and ids",
             rc == 0 and said.startswith("2 unresolved HIGH") and "F-2" in said and "F-3" in said and "\n" not in said and "F-4" not in said, f"rc={rc} {said}")
         both = {"id": "F-1", "severity": "CRITICAL", "status": "open", "phase": "3", "gate": "security_impl"}
-        rc, res = gate(env, rounds("honce", entry("F-1", "CRITICAL", False), items=(both,), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rc, res = gate(env, rounds("honce", entry("F-1", "CRITICAL", False), items=(both,), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up", "confirmed_by": "A. Person"}]}))
         rec("a finding that is an open item and in the history counts once: one exception is enough", rc == 0, f"rc={rc} {res.get('missing')}")
-        rc, res = gate(env, rounds("hexcept", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rc, res = gate(env, rounds("hexcept", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up", "confirmed_by": "A. Person"}]}))
         rec("a finding that is only in the history can be excepted by its short key, as in exceptions written before", rc == 0, f"rc={rc} {res.get('missing')}")
         # The key that the refusal prints is the one to enter; with the same id at two gates only that one is taken.
         gates = {g: {"phase": g[0], "gate": g[2:], "rounds_used": 1, "findings": [entry("F-1", "CRITICAL", False)]} for g in ("3:security_impl", "4:post_build")}
         def twice(name: str, *keys: str) -> tuple[int, dict]:
             return gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [], "cap_hits": [], "gates": gates}},
-                                          extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+                                          extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up", "confirmed_by": "A. Person"} for k in keys]})}))
         rc, res = twice("htwo")
         said = json.dumps(res.get("missing"))
         full = [k for k in ("open_item:3:security_impl:F-1", "open_item:4:post_build:F-1") if k in said]
@@ -3868,7 +3965,7 @@ def main() -> int:
         # An open item without a gate (written by hand) stands for its finding in one gate, not for the same id in several.
         def loose_item(name: str, where: dict, *keys: str) -> tuple[int, str]:
             rc, res = gate(env, make_project(env, name, state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "F-1", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": where}},
-                                             extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up"} for k in keys]})}))
+                                             extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{"finding": k, "reason": "made up", "confirmed_by": "A. Person"} for k in keys]})}))
             return rc, json.dumps(res.get("missing"))
         rc, said = loose_item("hnogate", gates, "open_item:F-1")
         rec("one exception for an open item without a gate does not waive the same id at two gates", rc == 1 and all(k in said for k in full) and "2 open CRITICAL" in said, f"rc={rc} {said}")
@@ -3878,22 +3975,22 @@ def main() -> int:
         for n, fid in enumerate(("app/[id]/page.tsx:3", "why? *", "a: b")):
             key = f"open_item:3:security_impl:{fid}"
             expect_refused(env, f"an unresolved CRITICAL finding with the id {fid}", rounds(f"hodd{n}", entry(fid, "CRITICAL", False)), "critical_findings", key)
-            rc, res = gate(env, rounds(f"hoddkey{n}", entry(fid, "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rc, res = gate(env, rounds(f"hoddkey{n}", entry(fid, "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up", "confirmed_by": "A. Person"}]}))
             rec(f"its whole key waives it ({fid})", rc == 0, f"rc={rc} {res.get('missing')}")
-            rc, res = gate(env, rounds(f"hoddother{n}", entry(fid, "CRITICAL", False), entry("F-9", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rc, res = gate(env, rounds(f"hoddother{n}", entry(fid, "CRITICAL", False), entry("F-9", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up", "confirmed_by": "A. Person"}]}))
             said = json.dumps(res.get("missing"))
             rec(f"and no other finding ({fid})", rc == 1 and "1 open CRITICAL" in said and "open_item:3:security_impl:F-9" in said, f"rc={rc} {said}")
         for n, key in enumerate(("open_item:*", "open_item:3:*:F-1", "open_item:*:security_impl:F-1", "open_item:3:security_impl:*")):
-            rc, res = gate(env, rounds(f"hwild{n}", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up"}]}))
+            rc, res = gate(env, rounds(f"hwild{n}", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": key, "reason": "made up", "confirmed_by": "A. Person"}]}))
             rec(f"a wildcard for review findings is still bad config ({key})", rc == 1 and {"config", "critical_findings"} <= {m["item"] for m in res["missing"]}, f"rc={rc} {res.get('missing')}")
         rc, res = gate(env, make_project(env, "hunnamed", state={"workflow_id": "made-up", "review_budget": {"open_items": [{"id": "a[1]", "severity": "CRITICAL", "status": "open"}], "cap_hits": [], "gates": {}}}))
         rec("a CRITICAL finding that no exception can name is said to be one", rc == 1 and "no exception can name open_item:a[1]" in json.dumps(res["missing"]), f"rc={rc} {res.get('missing')}")
         closes = 'until a later round of that review lists its id under "resolved"'
         rc, res = gate(env, rounds("hcloses", entry("F-1", "CRITICAL", False)))
         rec("the refusal says how a review finding is closed", closes in " ".join(m["detail"] for m in res["missing"]), f"{res.get('missing')}")
-        rc, res = gate(env, rounds("hshortnote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up"}]}))
+        rc, res = gate(env, rounds("hshortnote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:F-1", "reason": "made up", "confirmed_by": "A. Person"}]}))
         rec("a short key that is used is noted, with the whole key to replace it", rc == 0 and any("'open_item:F-1'" in n and "open_item:3:security_impl:F-1" in n and "replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
-        rc, res = gate(env, rounds("hwholenote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:3:security_impl:F-1", "reason": "made up"}]}))
+        rc, res = gate(env, rounds("hwholenote", entry("F-1", "CRITICAL", False), config={"exceptions": [{"finding": "open_item:3:security_impl:F-1", "reason": "made up", "confirmed_by": "A. Person"}]}))
         rec("a whole key is not", rc == 0 and not any("replace" in n for n in res["notes"]), f"rc={rc} {res.get('notes')}")
 
         # ---- unit checks: credential scrubbing and malformed coverage ----

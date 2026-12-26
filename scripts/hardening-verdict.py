@@ -5,7 +5,7 @@ it, and scripts/rc-gate.py imports its functions, so no agent and no second rule
   hardening-verdict.py check <repository> <repository as the scanner sees it> [--scan <id>]
       Reads the scan and every page of its findings, prints one JSON object with `result`, and records it under
       hardening.verdict in the repository's conductor-state.json. Without --scan it judges the last recorded scan
-      again when the code is still the code of that scan: a resumed run learns at once what is missing.
+      again: a resumed run learns at once what is missing. Either way the files must be those of the scanned commit.
   hardening-verdict.py propose <repository> <repository as the scanner sees it> --scan <id> --scanner <name> --rule <rule id> --reason <text>
       Writes a reason for each group of findings of that scanner and rule to proposed_exceptions in
       .conductor/rc-gate.json. For findings of the noisy scanners and about the whole repository only.
@@ -18,12 +18,18 @@ The rule, for findings of critical, high, medium or unknown severity, whatever s
   needsReason  from a scanner in NOISY_SCANNERS: does not pass without a written reason, proposed or confirmed
   repository   about the whole repository (no file): passes, but the release gate refuses it until it is fixed or a
                person listed an exception
-The score is shown and decides nothing.
-result: "pass"; "open" (exit 3): `missing` says what; "no_result" (exit 4): the scan failed, is of other code, or its
-findings do not add up, so it proves nothing.
+The score is shown and decides nothing. A reason holds for the findings its writer saw: their files, titles, lines and
+code. When a line only moves, the reason is asked for again; that is on purpose, because nothing shows that it is the same
+finding. A secret is excepted one by one. Every exception names the person who confirmed it (confirmed_by). Exceptions are
+read from the commit, as in the release gate; proposed reasons from the working tree, because they waive nothing there.
+`confirm` asks at a terminal, which keeps an agent that follows its instructions out. It is no proof of a person: a program
+can open a terminal of its own or write the file.
+result: "pass"; "open" (exit 3): `missing` says what; "no_result" (exit 4): the scan failed, is of other code, a project
+file is not committed, or its findings do not add up, so it proves nothing.
 """
 import argparse
 import datetime
+import functools
 import hashlib
 import importlib.util
 import json
@@ -46,12 +52,12 @@ SECRETS_SCANNERS = ("gitleaks", "trufflehog", "detect-secrets", "secretlint", "g
 QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")  # "unknown": the scan assessed nothing
 PAGE_SIZE = 5000
 SCAN_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-# codehardener-group:<scanner>:<rule>:<severity>:<count>#<hash of the files and titles>: a further or another finding
-# gives another key, so a reason never covers what its writer has not seen.
-GROUP_KEY = re.compile(r"codehardener-group:[A-Za-z0-9_.%~-]+:[A-Za-z0-9_.%~-]*:[a-z0-9_.%~-]+:[1-9][0-9]*#[0-9a-f]{16}")
-# What a run writes about itself: a change there is no change of the scanned code.
-RUN_FILES = (CONFIG_FILE, STATE_FILE, "conductor-last-status.txt", "claude_progress.txt")
-RUN_FOLDERS = (".conductor/runs/", ".conductor/rc/", ".conductor-cache/")
+# What an unknown scanner says about a secret: the weakness, or words for one that lies open. A bare "token" is none.
+SECRET_CWE = re.compile(r"(?i)(?:CWE-)?0*(?:259|321|798)")
+SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|private|secret|encryption)[\s_-]*keys?|(?:api|access|auth|bearer)[\s_-]*tokens?)"
+SAYS_SECRET = re.compile(rf"(?i)(?<![a-z])(?:hard[\s_-]*coded|exposed|leaked|committed|embedded)(?:[\s_-]+[a-z]+){{0,2}}?[\s_-]+{SECRET_WORDS}(?![a-z])"
+                         rf"|(?<![a-z]){SECRET_WORDS}[\s_-]+(?:was |were |is |are )?(?:detected|found|leak(?:ed)?|exposed|hard[\s_-]*coded|in[\s_-]+(?:the[\s_-]+)?(?:source|code))(?![a-z])"
+                         rf"|\A\s*(?:secrets?|credentials?)\s*\Z")
 SHOWN = 40  # rows of one list in the printed answer; the counts are always complete
 
 
@@ -81,20 +87,39 @@ def severity_of(row):
 
 
 def group_id(row):
-    return (str(row.get("scanner") or "unnamed").lower(), str(row.get("ruleId") or ""), severity_of(row) or "unknown")
+    return (str(row.get("scanner") or "unnamed").lower(), str(row.get("ruleId") or ""),
+            severity_of(row) if severity_of(row) in KNOWN_SEVERITIES else "unknown")
+
+
+def is_secret(row):
+    """Whether a finding is a secret, which only a person excepts, and one by one: every finding of SECRETS_SCANNERS, and one
+    of another scanner that stops the build and says so. The release gate asks here, too."""
+    scanner = str(row.get("scanner") or "").strip().lower()
+    if scanner in SECRETS_SCANNERS:
+        return True
+    if scanner in NOISY_SCANNERS or severity_of(row) in ("low", "info"):
+        return False
+    return bool(SECRET_CWE.fullmatch(str(row.get("cwe") or "").strip())
+                or any(SAYS_SECRET.search(str(row.get(k) or "")) for k in ("title", "ruleId", "category", "type")))
+
+
+def content_of(row):
+    """What tells a finding from another of the same rule: file, title, line and code; its text when it has neither of these."""
+    line, code = str(row.get("lineNumber") or ""), str(row.get("codeSnippet") or "")
+    return [re.sub(r"\A/scan-target/", "", str(row.get("filePath") or "")), str(row.get("title") or ""), line, code,
+            "" if line or code else str(row.get("description") or "")]
 
 
 def groups(rows):
-    """{key: rows}: the findings of one scanner, rule and severity, under a key that holds for exactly these findings,
-    also in a later scan, which gives every finding a new id."""
+    """{codehardener-group:<scanner>:<rule>:<severity>:<count>#<hash of their content>: rows}: the findings of one scanner,
+    rule and severity. A new scan gives every finding a new id; this key stays while the findings do."""
     by_id = {}
     for row in rows:
         by_id.setdefault(group_id(row), []).append(row)
     out = {}
     for (scanner, rule, severity), members in by_id.items():
-        seen = sorted([re.sub(r"\A/scan-target/", "", str(r.get("filePath") or "")), str(r.get("title") or "")] for r in members)
-        digest = hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
-        name = ":".join(quote(part, safe="") for part in (scanner, rule, severity))
+        digest = hashlib.sha256(json.dumps(sorted(map(content_of, members))).encode()).hexdigest()[:16]
+        name = ":".join(quote(part, safe="", errors="backslashreplace") for part in (scanner, rule, severity))
         out[f"codehardener-group:{name}:{len(members)}#{digest}"] = members
     return out
 
@@ -109,7 +134,7 @@ def kind_of(row, root, scanner_root):
     name = row.get("filePath")
     if host_file(name, root, scanner_root):
         return "fix"
-    if name in (None, "") and scanner and scanner not in SECRETS_SCANNERS:
+    if name in (None, "") and scanner and not is_secret(row):
         return "repository"
     return "unplaced"
 
@@ -120,7 +145,7 @@ def judge(rows, root, scanner_root, config):
     proposed = {e["finding"] for e in entries(config, "proposed_exceptions")}
     kinds = {"fix": [], "unplaced": [], "needsReason": [], "repository": []}
     out = {k: [] for k in kinds}
-    out.update(excepted=[], proposed=[])
+    out.update(excepted=[], proposed=[], used=set())
     for row in rows:
         kind = kind_of(row, root, scanner_root)
         if kind:
@@ -131,10 +156,13 @@ def judge(rows, root, scanner_root, config):
     for kind, members in kinds.items():
         for key in dict.fromkeys(key_of[id(r)] for r in members):
             group = [r for r in members if key_of[id(r)] == key]
-            secret = str(group[0].get("scanner") or "").lower() in SECRETS_SCANNERS  # a person looks at each secret
-            left = [r for r in group if (secret or key not in confirmed) and f"codehardener:{r.get('id')}" not in confirmed]
+            by = {id(r): key if key in confirmed and not is_secret(r) else f"codehardener:{r.get('id')}" for r in group}
+            left = [r for r in group if by[id(r)] not in confirmed]
+            out["used"] |= {by[id(r)] for r in group} & confirmed
             entry = {"key": key, "kind": kind, "severity": group_id(group[0])[2], "scanner": text(group[0].get("scanner")),
                      "rule": text(group[0].get("ruleId")), "title": text(group[0].get("title")), "count": len(left),
+                     "where": [text(r.get("filePath"), 200) + (f":{r['lineNumber']}" if type(r.get("lineNumber")) is int and r["lineNumber"] else "")
+                               for r in left[:SHOWN]],
                      "ids": [r.get("id") for r in left]}
             if not left:
                 out["excepted"].append({**entry, "count": len(group)})
@@ -148,12 +176,18 @@ def judge(rows, root, scanner_root, config):
 
 def entries(config, name):
     """The valid entries of a list in CONFIG_FILE. rc-gate.py refuses the others as bad config; here they waive nothing.
-    An exception for a group counts only with the name of the person who confirmed it."""
+    An exception counts only with the name of the person who confirmed it."""
     listed = config.get(name) if isinstance(config, dict) else None
     return [e for e in (listed if isinstance(listed, list) else [])
             if isinstance(e, dict) and isinstance(e.get("finding"), str) and isinstance(e.get("reason"), str) and e["reason"].strip()
-            and (name != "exceptions" or not e["finding"].startswith("codehardener-group:")
-                 or (isinstance(e.get("confirmed_by"), str) and e["confirmed_by"].strip()))]
+            and (name != "exceptions" or (isinstance(e.get("confirmed_by"), str) and e["confirmed_by"].strip()))]
+
+
+def used_exceptions(config, findings):
+    """What the verdict keeps of the exceptions it used: their findings, and a hash of the whole entries. The release gate
+    computes it again from the settings it reads, so an exception that was withdrawn or changed since then shows."""
+    used = sorted([e["finding"], e["reason"], e["confirmed_by"]] for e in entries(config, "exceptions") if e["finding"] in findings)
+    return {"findings": sorted({u[0] for u in used}), "digest": hashlib.sha256(json.dumps(used).encode()).hexdigest()}
 
 
 # ---------- the scan ----------
@@ -176,6 +210,12 @@ def count(value):
     return type(value) is int and value >= 0
 
 
+def nothing_ran(scan):
+    """Whether the scan lists its scanners and none of them succeeded."""
+    results = scan.get("scannerResults")
+    return isinstance(results, list) and results != [] and not any(isinstance(r, dict) and r.get("status") == "success" for r in results)
+
+
 def read_scan(scan_id):
     """(scan, every finding of it). NoResult when it is not complete."""
     scan = get(f"/api/v1/scans/{scan_id}").get("data")
@@ -187,6 +227,8 @@ def read_scan(scan_id):
         raise NoResult("the scan has no valid score")
     if scan.get("qualityLevel") not in QUALITY_LEVELS:
         raise NoResult("the scan has no known quality level, so nothing shows that it assessed the code")
+    if nothing_ran(scan):
+        raise NoResult("none of the scan's scanners succeeded, so it found nothing because it looked at nothing")
     rows, total, page = [], None, 1
     while total is None or len(rows) < total:
         answer = get(f"/api/v1/scans/{scan_id}/findings?status=all&limit={PAGE_SIZE}&page={page}")
@@ -220,17 +262,38 @@ def git(root, *args):
     return p.stdout.decode("utf-8", "surrogateescape") if p.returncode == 0 else None
 
 
-def changed_since(root, commit, uncommitted):
-    """The files that are not as in `commit`, without those that a run writes about itself; None when git cannot say."""
+@functools.lru_cache(maxsize=None)
+def gate_records():
+    return load("rc-gate").exempt
+
+
+def own_record(name):
+    """Whether a file is a record that a run writes about itself, so that a change there is no change of the scanned code.
+    The release gate's list, each file by name, and the settings with the exceptions, which are committed after the scan."""
+    return name in (CONFIG_FILE, "conductor-last-status.txt") or gate_records()(name)
+
+
+def changed_since(root, commit):
+    """The files under root that are not as in `commit`, committed or not, without own_record; None when git cannot say."""
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         return None
-    lists = [git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", commit, *([] if uncommitted else ["HEAD"]), "--")]
-    if uncommitted:
-        lists.append(git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    lists = [git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--relative", "--ignore-submodules=none", "-z", commit, "--"),
+             git(root, "ls-files", "--others", "--exclude-standard", "-z")]
     if None in lists:
         return None
-    names = {n for part in lists for n in part.split("\0") if n}
-    return sorted(n for n in names if n not in RUN_FILES and not n.startswith(RUN_FOLDERS))
+    return sorted(n for n in {n for part in lists for n in part.split("\0") if n} if not own_record(n))
+
+
+def committed_config(root):
+    """CONFIG_FILE of the commit, {} without one: the version that the release gate reads."""
+    raw = git(root, "show", f"HEAD:./{CONFIG_FILE}")
+    try:
+        data = json.loads(raw) if raw is not None else {}
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        sys.exit(f"hardening-verdict.py: the committed {CONFIG_FILE} is not a JSON object; repair it first")
+    return data
 
 
 def read_object(path, what):
@@ -249,12 +312,15 @@ def read_object(path, what):
 
 def write_object(path, data):
     path = os.path.realpath(path)
+    body = json.dumps(data, indent=2, ensure_ascii=False)
+    if re.search("[\ud800-\udfff]", body):  # half of a character: only its escape can be written
+        body = json.dumps(data, indent=2)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".hardening-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            f.write(body + "\n")
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
@@ -269,12 +335,12 @@ def record(root, verdict):
         return
     hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
     hardening["lastScanId"] = verdict["scanId"]
+    kept = {k: verdict[k] for k in ("result", "scanId", "reason", "commit", "score", "total", "missing", "exceptions") if k in verdict}
+    if verdict["result"] != "no_result":
+        kept.update(repository=[{k: e[k] for k in ("key", "severity", "title")} for e in verdict["repository"]],
+                    proposed=[{k: e[k] for k in ("key", "kind", "severity", "title")} for e in verdict["proposed"]])
     hardening["verdict"] = {
-        "result": verdict["result"], "scanId": verdict["scanId"], "commit": verdict["commit"], "score": verdict["score"],
-        "total": verdict["total"], "missing": verdict["missing"],
-        "repository": [{k: e[k] for k in ("key", "severity", "title")} for e in verdict["repository"]],
-        "proposed": [{k: e[k] for k in ("key", "kind", "severity", "title")} for e in verdict["proposed"]],
-        "checkedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        **kept, "checkedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     state["hardening"] = hardening
     write_object(path, state)
 
@@ -296,28 +362,37 @@ def scan_of_state(root):
 
 
 def check(a):
-    scan_id = a.scan or scan_of_state(a.repository)
+    scan_id = scan_of_state(a.repository) if a.scan is None else a.scan
     try:
         if not isinstance(scan_id, str) or not SCAN_ID.fullmatch(scan_id):
-            raise NoResult("no scan is recorded: a scan is needed" if not a.scan else "this is no scan id")
+            raise NoResult("no scan is recorded: a scan is needed" if a.scan is None else "this is no scan id")
+        if git(a.repository, "rev-parse", "--verify", "--quiet", "HEAD^{commit}") is None:
+            raise NoResult("the project is no git repository with a commit, and the hardening loop needs one to tie a scan to the code")
         scan, rows = read_scan(scan_id)
         commit = scan.get("commit")
-        changed = changed_since(a.repository, commit, uncommitted=not a.scan)
+        changed = changed_since(a.repository, commit)
         if changed is None:
             raise NoResult("the scan names no commit of this repository, so it is not tied to the code: a new scan is needed")
         if changed:
-            raise NoResult(f"{len(changed)} file(s) changed since the scan ({', '.join(text(n, 100) for n in changed[:5])}"
-                           f"{', ...' if len(changed) > 5 else ''}): a new scan is needed")
+            raise NoResult(f"{len(changed)} file(s) are not as in the scanned commit ({', '.join(text(n, 100) for n in changed[:5])}"
+                           f"{', ...' if len(changed) > 5 else ''}): commit or undo what is not committed; a new scan is needed for changed code")
     except NoResult as why:
-        print(json.dumps({"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) else None, "reason": str(why)}))
+        answer = {"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) else None, "reason": str(why)}
+        if a.scan is not None:  # a new scan ends what an older one proved; asking again about the old one does not
+            record(a.repository, answer)
+        print(json.dumps(answer))
         return 4
-    judged = judge(rows, a.repository, a.scanner_path, read_object(os.path.join(a.repository, CONFIG_FILE), CONFIG_FILE))
+    local, committed = read_object(os.path.join(a.repository, CONFIG_FILE), CONFIG_FILE), committed_config(a.repository)
+    config = {"exceptions": committed.get("exceptions"), "proposed_exceptions": local.get("proposed_exceptions")}
+    judged = judge(rows, a.repository, a.scanner_path, config)
     verdict = {"result": "pass" if judged["pass"] else "open", "scanId": scan_id, "commit": commit, "score": scan["score"],
                "total": len(rows), "missing": missing_of(judged),
                "beforeRelease": [f"fix, or have a person confirm an exception for, {sentence(e)}" for e in judged["repository"] + judged["proposed"]],
-               **{k: judged[k] for k in ("repository", "proposed", "excepted")}}
+               "exceptions": used_exceptions(config, judged["used"]), **{k: judged[k] for k in ("repository", "proposed", "excepted")}}
+    if not judged["pass"] and local.get("exceptions") != committed.get("exceptions"):
+        verdict["missing"].append(f"commit {CONFIG_FILE}: only the exceptions of the commit count, and this file has others")
     record(a.repository, verdict)
-    lists = {k: v for k, v in verdict.items() if isinstance(v, list)}
+    lists = {**{k: v for k, v in verdict.items() if isinstance(v, list)}, **{k: judged[k] for k in ("fix", "unplaced", "needsReason")}}
     shown = {k: [({x: y for x, y in e.items() if x != "ids"} if isinstance(e, dict) else e) for e in v[:SHOWN]] for k, v in lists.items()}
     print(json.dumps({**verdict, **shown, "counts": {
         **{k: sum(e["count"] for e in judged[k]) for k in ("fix", "unplaced", "needsReason", "repository", "proposed", "excepted")}}}))
@@ -325,6 +400,7 @@ def check(a):
 
 
 def propose(a):
+    a.rule = "" if a.rule == "(none)" else a.rule  # as sentence() shows a finding without one
     if not a.reason.strip():
         sys.exit("hardening-verdict.py: the reason is empty")
     try:
@@ -400,10 +476,15 @@ def main():
         if name == "propose":
             for option in ("--scanner", "--rule", "--reason"):
                 p.add_argument(option, required=True)
-    a = ap.parse_args()
-    if not os.path.isabs(a.repository) or not os.path.isdir(a.repository) or not os.path.isabs(getattr(a, "scanner_path", "/")):
-        ap.error("both paths must be absolute, and the repository a directory")
-    a.repository = a.repository.rstrip("/") or "/"
+    argv = sys.argv[1:]
+    for option in ("--scanner", "--rule", "--reason"):  # their values come from the scan and can begin with a dash
+        if option in argv[:-1]:
+            at = argv.index(option)
+            argv[at:at + 2] = [f"{option}={argv[at + 1]}"]
+    a = ap.parse_args(argv)
+    if not os.path.isdir(a.repository) or not os.path.isabs(getattr(a, "scanner_path", "/")):
+        ap.error("the repository must be a directory, and the path that the scanner sees absolute")
+    a.repository = os.path.abspath(a.repository)
     if hasattr(a, "scanner_path"):
         a.scanner_path = a.scanner_path.rstrip("/")
     sys.exit(a.run(a))

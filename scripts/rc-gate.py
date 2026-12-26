@@ -347,13 +347,14 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
 #       author, an e-mail, "requires login") that would match many findings.
 #   codehardener:<finding id>  a Code Hardener finding (ids are unique);
 #   codehardener-group:<scanner>:<rule>:<severity>:<count>#<hash>  all Code Hardener findings of one scanner, rule and severity
-#       (scripts/hardening-verdict.py, which also writes proposals for them). The hash covers their files and titles, so it holds in
-#       a later scan, and not for one finding more. It needs "confirmed_by", a person's name, and never waives a secret;
+#       (scripts/hardening-verdict.py, which also writes proposals for them). The hash covers their files, titles, lines and code, so it
+#       holds in a later scan while they stay the same, and not for one finding more. It never waives a secret;
 #   open_item:<phase>:<gate>:<id>  a review-budget open item in the run's state file, or a CRITICAL finding of a review
 #       round that no later round resolved. The short form open_item:<id> works while only one of them has that id.
 #   run_state:missing@<id>  no state file although the project shows a run: that one run was dropped on purpose. The
 #       refusal names the id; a later run has another.
-# An exception names one key, never a pattern, and gives a reason. An exception whose key matches more than one
+# An exception names one key, never a pattern, and gives a reason. For a critical, high or medium finding, or a secret, it also
+# needs "confirmed_by", the name of the person who decided it; without it it waives nothing. An exception whose key matches more than one
 # finding is refused as bad config (it could not waive just one), unless it is no secret and the key is listed once for
 # each of them (one CVE in two packages of one file; the key does not name the package); one that matches none is a note.
 #   suppression:<path>[:<line>]  a scanner suppression committed in the tagged tree (SUPPRESSION_FILES,
@@ -430,7 +431,8 @@ CH_NOT_APPLICABLE = {
     "no_k8s_manifests", "no_ci_config", "no_config_files", "no_package_manifest", "no_test_config", "no_verifiable_findings"}
 CH_QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
-# Code Hardener scanner names (its scan's scannerResults[].scanner) by category.
+# Code Hardener scanner names (its scan's scannerResults[].scanner) by category: which of them prove that a category was scanned.
+# Which findings are secrets is another question, and hardening-verdict.py's is_secret answers it, for more scanners than these.
 CH_CATEGORY = {
     "sast": {"opengrep", "semgrep", "bandit", "gosec", "eslint-security", "pmd", "codeql", "njsscan", "brakeman"},
     "secrets": {"gitleaks", "trufflehog", "detect-secrets"},
@@ -2233,6 +2235,8 @@ class Gate:
         find_file = scan_dir / "codehardener-findings.json"
         find_file.write_text(json.dumps(findings, indent=2, sort_keys=True), encoding="utf-8")
         self.byproducts.append(find_file)
+        if hardening_rule().nothing_ran(scan):
+            return {"used": False, "scan_id": scan_id, "reason": f"none of its scanners succeeded in scan {scan_id}"}
         results = scan.get("scannerResults") or []
         results = [s if isinstance(s, dict) else {} for s in (results if isinstance(results, list) else [None])]
         ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
@@ -2530,17 +2534,26 @@ class Gate:
         waived: set[int] = set()
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
         said: set[str] = set()
+        blocking = {id(f) for f in critical + high + secrets} | {id(f) for f in found if f.get("hardening")}
+        unsigned: list[str] = []
+        in_verdict = [] if ch.get("used") else self.verdict_exceptions()
         for e in exceptions:
             if e["finding"].startswith(CH_GROUP):
                 members = [f for f in found if f.get("group") == e["finding"] and not f.get("secrets")]
                 waived.update(id(f) for f in members)
-                if members or (not ch.get("used") and e["finding"] in self.recorded_groups()):
+                if members or (not ch.get("used") and (e["finding"] in self.recorded_groups() or e["finding"] in in_verdict)):
                     applied.append({**e, "kinds": members[0]["hardening"] if members else "recorded by the hardening loop"})
                 else:
                     unmatched.append(e)
                     self.notes.append(f"exception {e['finding']!r} in {CONFIG_FILE} matched no finding; it was not applied (remove it)")
                 continue
             matches = [f for f in found if f["key"] == e["finding"]] or [f for f in found if f.get("short") == e["finding"]]
+            if not e.get("confirmed_by") and any(id(f) in blocking for f in matches):
+                unsigned.append(printable(e["finding"]))
+                continue
+            if not matches and e["finding"] in in_verdict:
+                applied.append({**e, "kinds": "recorded by the hardening loop"})
+                continue
             if len(matches) > 1 and matches[0]["key"] != e["finding"]:
                 if e["finding"] not in said:
                     self.miss("config", f"exception {printable(e['finding'])!r} in {CONFIG_FILE} can mean {len(matches)} findings, so it waives none of them. "
@@ -2573,6 +2586,11 @@ class Gate:
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
 
+        if unsigned:
+            self.miss("config", f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
+                                "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
+                                "decided it. A person adds it to each entry and commits the file; earlier versions did not ask for it")
+
         def label(f: dict[str, Any]) -> str:
             return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
                 + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
@@ -2583,7 +2601,7 @@ class Gate:
         # The entries that are still missing for each HIGH finding: a shared key is listed once for every finding that has
         # it. The reason is empty, and an empty reason is refused.
         keys = sorted({f["key"] for f in high if id(f) not in waived})
-        entries = [{"finding": k, "reason": ""} for k in keys if EXCEPTION_KEY.match(k)
+        entries = [{"finding": k, "reason": "", "confirmed_by": ""} for k in keys if EXCEPTION_KEY.match(k)
                    for _ in range(sum(f["key"] == k for f in found) - listed.get(k, 0))]
         unnamed = [printable(k) for k in sorted({f["key"] for f in critical + high if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
         rounds = any(f["key"].startswith("open_item:") and id(f) not in waived for f in critical)
@@ -2596,12 +2614,12 @@ class Gate:
 
         if left_secrets:
             self.miss("secret_findings", f"{len(left_secrets)} secrets finding(s): {shown(left_secrets)}; remove the "
-                                         f"secret (and rotate it), or list the key with a reason under exceptions "
+                                         f"secret (and rotate it), or have a person list the key with a reason and confirmed_by under exceptions "
                                          f"in {CONFIG_FILE}" + same_scan(secrets))
         if left_critical:
             open_ones = sum(id(f) not in waived for f in critical + high)
             self.miss("critical_findings", f"{open_ones} open CRITICAL or HIGH finding(s): {shown(left_critical)}; "
-                                           f"fix them, or list each key with a reason under exceptions in "
+                                           f"fix them, or have a person list each key with a reason and confirmed_by under exceptions in "
                                            f"{CONFIG_FILE}"
                                            + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
                                            + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
@@ -2615,10 +2633,41 @@ class Gate:
 
     def recorded_groups(self) -> dict[str, str]:
         """{key: title} of what the hardening loop left to the release, from the state file."""
-        hardening = (self.state or self.state_other or {}).get("hardening")
-        verdict = hardening.get("verdict") if isinstance(hardening, dict) else None
-        lists = [verdict.get(k) for k in ("repository", "proposed")] if isinstance(verdict, dict) else []
+        lists = [self.recorded_verdict()[1].get(k) for k in ("repository", "proposed")]
         return {str(e.get("key")): str(e.get("title")) for part in lists for e in (part if isinstance(part, list) else []) if isinstance(e, dict)}
+
+    def recorded_verdict(self) -> tuple[Any, dict[str, Any]]:
+        """(the last scan's id, the verdict of the hardening loop) as the state file has them."""
+        hardening = (self.state or self.state_other or {}).get("hardening")
+        hardening = hardening if isinstance(hardening, dict) else {}
+        return hardening.get("lastScanId"), hardening["verdict"] if isinstance(hardening.get("verdict"), dict) else {}
+
+    def verdict_exceptions(self) -> list[str]:
+        """The findings that the recorded verdict let pass because of an exception."""
+        used = self.recorded_verdict()[1].get("exceptions")
+        listed = used.get("findings") if isinstance(used, dict) else None
+        return [k for k in listed if isinstance(k, str)] if isinstance(listed, list) else []
+
+    def verdict_problem(self) -> str | None:
+        """Why the recorded verdict does not show that the tagged commit passed; None when it does. It has to be a pass of the last
+        scan, for this very code (only what own_record names may differ), with exceptions that the tagged commit still has."""
+        scan_id, verdict = self.recorded_verdict()
+        if verdict.get("result") != "pass" or verdict.get("scanId") != scan_id:
+            return "does not say that it passed"
+        commit, rule = verdict.get("commit"), hardening_rule()
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            return "names no commit, so it is not tied to the code"
+        names = git_out(self.root, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", commit, str(self.commit))
+        if names is None:
+            return f"is about commit {commit[:12]}, which git cannot compare with the tagged one"
+        other = [n for n in names.split("\0") if n and not rule.own_record(n)]
+        if other:
+            return f"is about commit {commit[:12]}, and these files have changed since then: {shown(other)}"
+        if not isinstance(verdict.get("exceptions"), dict):
+            return "does not say which exceptions it used"
+        if rule.used_exceptions(self.config, set(self.verdict_exceptions())) != verdict["exceptions"]:
+            return f"used exceptions that the committed {CONFIG_FILE} does not have, or not in the same words: {shown(self.verdict_exceptions())}"
+        return None
 
     def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
         """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
@@ -2630,18 +2679,14 @@ class Gate:
             if others:
                 said.append(f"{len(others)} open MEDIUM finding(s): " + shown([f"{k} ({titles[k]})" for k in sorted({f['group'] for f in others})]))
         else:
-            hardening = (self.state or self.state_other or {}).get("hardening")
-            hardening = hardening if isinstance(hardening, dict) else {}
-            verdict = hardening.get("verdict")
             confirmed = {e["finding"] for e in self.config.get("exceptions") or []}
             titles = {k: v for k, v in self.recorded_groups().items() if k not in confirmed}
             if titles:
                 said.append(f"{len(titles)} group(s) of findings that the hardening loop left to the release: "
                             + shown([f"{printable(k)} ({printable(v)})" for k, v in sorted(titles.items())]))
-            if hardening.get("lastScanId") and not (isinstance(verdict, dict) and verdict.get("result") == "pass"
-                                                    and verdict.get("scanId") == hardening["lastScanId"]):
-                said.append(f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file does not "
-                            "say that it passed: scan again and run scripts/hardening-verdict.py check")
+            if self.recorded_verdict()[0] and (why := self.verdict_problem()):
+                said.append(f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file {why}: "
+                            "scan this commit and run scripts/hardening-verdict.py check")
         waiting = {e["finding"]: e["reason"] for e in self.config.get("proposed_exceptions") or [] if e["finding"] in titles}
         if waiting:
             said.append(f"{len(waiting)} proposed reason(s) that no person has confirmed: "
@@ -3800,7 +3845,7 @@ def with_hardening_rule(hits: list[dict[str, Any]], rows: Any, root: str) -> lis
 
 def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
     """Code Hardener's findings (every status): key codehardener:<id>; CRITICAL or HIGH by its severity, CRITICAL when the
-    severity is missing or not a severity word; a secrets finding when its scanner is a secrets scanner. A
+    severity is missing or not a severity word; a secrets finding when the hardening rule's is_secret says so. A
     finding without an id is refused before this (Gate._codehardener_findings)."""
     out = []
     for f in findings:
@@ -3809,7 +3854,7 @@ def codehardener_findings(findings: list[Any]) -> list[dict[str, Any]]:
             unknown = sev not in SEVERITY_WORDS
             out.append({"key": f"codehardener:{f['id']}", "critical": sev == "CRITICAL" or unknown,
                         "high": LEVEL_OF_WORD.get(sev) == "HIGH", "unknown": unknown, "status": str(f.get("status") or "open")[:40],
-                        "secrets": str(f.get("scanner", "")) in CH_CATEGORY["secrets"]})
+                        "secrets": hardening_rule().is_secret(f)})
     return out
 
 
@@ -3968,7 +4013,7 @@ def read_state(root: Path, commit: str) -> RunState:
 def lost_rounds(state: dict[str, Any] | None, root: Path) -> str | None:
     """What shows that the run had review rounds although its review_budget holds no gate; None when nothing does. The same
     rule as conductor-kernel scripts/review-budget.py: a run before its first review has no block either, so the phase history
-    (Phase 2 completed, in the domain dev and a tier with reviews) or a recorded design test of this run has to show it."""
+    (Phase 2 completed and not skipped, in the domain dev and a tier with reviews) or a recorded design test of this run has to show it."""
     rb = (state or {}).get("review_budget")
     if not state or (rb is not None and not isinstance(rb, dict)) or (isinstance(rb, dict) and rb.get("gates")):
         return None  # a block of another type is refused by review_budget_items
@@ -3987,7 +4032,7 @@ def lost_rounds(state: dict[str, Any] | None, root: Path) -> str | None:
     domain, history = state.get("domain"), state.get("phase_history")
     if state.get("tier") in ("STANDARD", "MAJOR", "CRITICAL") and (domain is None or str(domain).strip().lower() in ("", "dev")):
         for h in history if isinstance(history, list) else []:
-            if isinstance(h, dict) and h.get("completed_at") and re.fullmatch(r"2(\.[0-9]+)?", str(h.get("phase"))):
+            if isinstance(h, dict) and h.get("completed_at") and not str(h.get("status")).lower().startswith("skipped") and re.fullmatch(r"2(\.[0-9]+)?", str(h.get("phase"))):
                 return "the phase history says that Phase 2, which ends with reviews, was completed"
     return None
 
@@ -4506,7 +4551,7 @@ def render_text(result: dict[str, Any]) -> str:
         lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
         if entries := (result["checks"].get("exceptions") or {}).get("to_copy"):
             lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
-                      "  write the reason into it (an empty one is refused) and commit the file:",
+                      "  write the reason and the name of the person who decided it into it (empty ones are refused) and commit the file:",
                       ",\n".join("    " + json.dumps(e) for e in entries)]
         if result.get("evidence_dir"):
             lines.append(f"  evidence: {result['evidence_dir']}/gate-result.json")
