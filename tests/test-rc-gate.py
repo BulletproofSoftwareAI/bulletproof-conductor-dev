@@ -686,7 +686,7 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     none = "no Code Hardener scan took place"
     for name, hardening, why in (("absent", None, "no hardening loop is recorded"), ("operator", {"status": "skipped_operator_override"}, "skipped_operator_override"),
                                  ("skipped", {"status": "skipped_unavailable", "reason": "codehardener_unreachable"}, "codehardener_unreachable"),
-                                 ("override", {"status": "overridden", "reason": "a\nb"}, "overridden")):
+                                 ("override", {"status": "skipped_operator_override", "reason": "a\nb"}, "skipped_operator_override")):
         p = make_project(env, "hmnoscan" + name, state={"hardening": hardening} if hardening else {})
         rc, res = gate(env, p)
         message = git(env, p, "tag", "-l", "--format=%(contents)")
@@ -695,6 +695,73 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
             f"rc={rc} {res.get('missing')} {res.get('notes')} {message}")
     rc, res = gate(env, recorded("hmscanned", clean))
     rec("with a recorded scan it is not said", rc == 0 and none not in json.dumps(res), f"rc={rc} {res.get('missing')}")
+
+    # Without a scan id only the two documented skips say that no scan took place, and only when nothing else in the block shows one.
+    found = {"result": "open", "scanId": "scan-1", "missing": ["fix 1 high"]}
+    for name, hardening in (("overrideopen", {"status": "skipped_operator_override", "lastScanId": None, "verdict": found}),
+                            ("progressopen", {"status": "in_progress", "verdict": found}), ("completed", {"status": "completed"}), ("upper", {"status": "FAILED"}),
+                            ("pending", {"status": "pending"}), ("nostatus", {"iteration": 1}), ("othername", {"status": "overridden"}), ("text", "failed"), ("list", ["x"]),
+                            ("history", {"status": "skipped_unavailable", "scanHistory": [{"scanId": "scan-1", "openFindings": 1}]})):
+        p = make_project(env, "hmnoid" + name, state={"hardening": hardening})
+        expect_refused(env, f"no scan id, and no plain skip ({name})", p, "hardening_findings", "Scan this commit:")
+
+    # A scan finds a HIGH, the service stops, the loop is started again, the operator overrides: the finding is still open.
+    high = {"id": "m1", "severity": "high", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py"}
+    FakeCodeHardener.findings = [high]
+    p = make_project(env, "hmsequence", state={})
+    FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+    script = shlex.quote(str(GATE.parent / "hardening-verdict.py"))
+    done = as_printed(f"python3 {script} check {shlex.quote(str(p))} /host-code/hmsequence --scan scan-42")
+    (env.base / "loop.json").write_text(json.dumps({"args": {"projectName": "p", "projectPath": "/host-code/hmsequence", "hostPath": str(p), "nonce": "ab" * 16}, "scans": [None]}))
+    again = subprocess.run(["node", str(ROOT / "tests/lib/run-hardening-workflow.mjs"), str(ROOT / "workflows/hardening-loop.js"), str(env.base / "loop.json")], capture_output=True, text=True, timeout=60)
+    result = json.loads(again.stdout or "{}").get("result") or {}
+    state = json.loads((p / "conductor-state.json").read_text())
+    before = dict(state["hardening"])
+    state["hardening"].update({k: result[k] for k in ("lastScanId", "finalScore", "converged") if k in result}, status="skipped_operator_override", reason="codehardener_unreachable")
+    (p / "conductor-state.json").write_text(json.dumps(state))
+    rec("the loop, started again without the service, has no result and takes no scan id back", done.returncode == 3 and before.get("lastScanId") == "scan-42"
+        and (result.get("noResult") or {}).get("reason") and state["hardening"]["lastScanId"] == "scan-42", f"{done.stdout[-200:]} {done.stderr[-200:]} {again.stderr[-300:]} {result}")
+    expect_refused(env, "a HIGH, then no service, a new start and the operator's override", p, "hardening_findings", "does not say that it passed")
+
+    # The run's state in workflow-state.json: the verdict goes where the gate reads it.
+    FakeCodeHardener.findings = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
+    p = make_project(env, "hmworkflow", state={"workflow_id": "wf_demo", "hardening": {"status": "completed", "lastScanId": "scan-42"}})
+    git(env, p, "mv", "-f", "conductor-state.json", "workflow-state.json") if git(env, p, "ls-files", "conductor-state.json") else (p / "conductor-state.json").rename(p / "workflow-state.json")
+    git(env, p, "add", "-f", "--", "workflow-state.json")
+    git(env, p, "commit", "-qm", "state", "--allow-empty")
+    detail = told(p)
+    done = as_printed(printed(detail, "/api/v1/scans"))
+    rc, res = gate(env, p)
+    rec("a run kept in workflow-state.json: the printed command records the verdict there, and the gate passes", done.returncode == 0 and rc == 0
+        and not (p / "conductor-state.json").exists(), f"{detail[:300]} -> {done.returncode} {done.stderr[-300:]}; rc={rc} {res.get('missing')}")
+
+    # A reason has to say something, as the name has to.
+    FakeCodeHardener.findings = [high]
+    for n, reason in enumerate(("\u200b", "\u3164", ".", "-")):
+        p = ch_project(f"hmreason{n}")
+        settings(p, exceptions=[{**one, "reason": reason}])
+        expect_refused(env, f"the reason {ascii(reason)}", p, "config", "letter or digit", ch_env, also=("critical_findings",))
+
+    # An entry without a name while the scanner is off: the edit, the commit and the check that the refusal prints lead to a pass.
+    p = recorded("hmunsignedoff", {**clean, "result": "open", "missing": ["fix 1 high"]})
+    settings(p, exceptions=[{"finding": "codehardener:m1", "reason": "a demo reason"}])
+    FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+    detail = told(p)
+    edit = re.search(r'"confirmed_by": "<your name>"', detail)
+    if edit and str(p / conf) in detail:
+        (p / conf).write_text((p / conf).read_text().replace('"a demo reason"', '"a demo reason", ' + edit[0].replace("<your name>", "A. Person")))
+    steps = [as_printed(printed(detail, word)) for word in (" commit ", "hardening-verdict.py check")]
+    rc, res = gate(env, p)
+    rec("an entry without a name, scanner off: the printed edit and commands lead to a pass", bool(edit) and [s.returncode for s in steps] == [0, 0] and rc == 0,
+        f"{detail} -> {[s.stderr[-200:] for s in steps]}; rc={rc} {res.get('missing')}")
+
+    # A link that was committed under the name of a record after the pass is no record.
+    p = recorded("hmlink", clean)
+    (p / "claude_progress.txt").unlink(missing_ok=True)
+    (p / "claude_progress.txt").symlink_to("app.py")
+    git(env, p, "add", "-f", "--", "claude_progress.txt")
+    git(env, p, "commit", "-qm", "link")
+    expect_refused(env, "a link under the name of a record, committed after the pass", p, "hardening_findings", "claude_progress.txt")
 
     # A scan whose scanners all failed found nothing because it looked at nothing.
     FakeCodeHardener.findings = []
@@ -4402,6 +4469,8 @@ def main() -> int:
         prose = (GATE.parent.parent / name).read_text()
         rec(f"{name}: the candidate scan does not wait for CODEHARDENER_URL, and a release without a scan says so",
             "When `CODEHARDENER_URL` is set, then run" not in prose and "no Code Hardener scan took place" in prose, "")
+    rec("commands/conduct.md: a later start or a skip keeps the recorded scan id and verdict, where a skip and where the loop's result is recorded",
+        conduct.count("never overwrite or remove `lastScanId`, `scanHistory` or `verdict`") == 2, "")
     refusal = rcsec.split("**On refusal", 1)[-1].split("**On success", 1)[0]
     rec("commands/conduct.md: every re-run after a refusal scans the candidate again first",
         "re-running the candidate scan and then the gate" in refusal, "")

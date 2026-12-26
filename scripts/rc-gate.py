@@ -124,6 +124,7 @@ BUILD_TYPE = "https://bulletproofsoftware.ai/conductor-dev/rc-gate/v1"
 IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
 STATE_FILE = "conductor-state.json"
 STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel reads them
+SKIPPED = ("skipped_unavailable", "skipped_operator_override")  # hardening.status of a loop that did not run
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
@@ -1266,17 +1267,17 @@ class Gate:
             problems.append("exceptions must be a list")
         for i, e in enumerate(exc if isinstance(exc, list) else []):
             if not (isinstance(e, dict) and set(e) - {"confirmed_by"} == {"finding", "reason"} and isinstance(e["finding"], str)
-                    and EXCEPTION_KEY.match(e["finding"]) and isinstance(e["reason"], str) and e["reason"].strip()):
+                    and EXCEPTION_KEY.match(e["finding"]) and hardening_rule().named(e["reason"])):
                 problems.append(f"exceptions[{i}] must be {{\"finding\": one exact finding key (sarif:, codehardener: "
-                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a non-empty reason}")
+                                "or open_item:, no wildcard, or run_state:missing@<id>), \"reason\": a reason with at least one letter or digit}")
             elif ("confirmed_by" in e or e["finding"].startswith(CH_GROUP)) and not hardening_rule().named(e.get("confirmed_by")):
                 problems.append(f"exceptions[{i}] needs \"confirmed_by\": the name of the person who confirmed the reason "
                                 "(scripts/hardening-verdict.py confirm writes it)")
         proposed = data.get("proposed_exceptions")
         if proposed is not None and not (isinstance(proposed, list) and all(
-                isinstance(e, dict) and set(e) == {"finding", "reason"} and all(isinstance(v, str) and v.strip() for v in e.values())
+                isinstance(e, dict) and set(e) == {"finding", "reason"} and all(hardening_rule().named(v) for v in e.values())
                 for e in proposed)):
-            problems.append("proposed_exceptions must be a list of {\"finding\", \"reason\"}, as scripts/hardening-verdict.py propose writes it")
+            problems.append("proposed_exceptions must be a list of {\"finding\", \"reason\"}, the reason with at least one letter or digit, as scripts/hardening-verdict.py propose writes it")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -2587,10 +2588,7 @@ class Gate:
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
 
         if unsigned:
-            self.miss("config", f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
-                                "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
-                                f"decided it; earlier versions did not ask for it. That person adds `, \"confirmed_by\": \"<your name>\"` after the reason of each of these entries in "
-                                f"{printable(str(self.root / CONFIG_FILE))} and then runs" + git_line(self.root, f"commit -m 'exceptions: who decided them' -- {CONFIG_FILE}"))
+            self.miss("config", self.name_them(unsigned))
 
         def label(f: dict[str, Any]) -> str:
             return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
@@ -2632,6 +2630,12 @@ class Gate:
         if problems:
             self.miss("review_budget", "; ".join(problems))
 
+    def name_them(self, unsigned: list[str]) -> str:
+        return (f"{len(unsigned)} exception(s) in {CONFIG_FILE} do not say who decided them, so they waive nothing: {shown(unsigned)}. "
+                "An exception for a critical, high or medium finding or a secret needs \"confirmed_by\", the name of the person who "
+                f"decided it; earlier versions did not ask for it. That person adds `, \"confirmed_by\": \"<your name>\"` after the reason of each of these entries in "
+                f"{printable(str(self.root / CONFIG_FILE))} and then runs" + git_line(self.root, f"commit -m 'exceptions: who decided them' -- {CONFIG_FILE}"))
+
     def recorded_groups(self) -> dict[str, str]:
         """{key: title} of what the hardening loop left to the release, from the state file."""
         lists = [self.recorded_verdict()[1].get(k) for k in ("repository", "proposed")]
@@ -2661,10 +2665,11 @@ class Gate:
         commit, rule = verdict.get("commit"), hardening_rule()
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
             return "names no commit, so it is not tied to the code"
-        names = git_out(self.root, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", commit, str(self.commit))
+        names = git_out(self.root, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", commit, str(self.commit))
         if names is None:
             return f"is about commit {commit[:12]}, which git cannot compare with the tagged one"
-        other = [n for n in names.split("\0") if n and not rule.own_record(n)]
+        parts = names.split("\0")  # ":<old mode> <new mode> ...", then the name; a link is no record, except for the state file
+        other = [n for how, n in zip(parts[::2], parts[1::2]) if not rule.own_record(n) or (how.split()[1] == "120000" and n not in STATE_FILES)]
         if other:
             return f"is about commit {commit[:12]}, and these files have changed since then: {shown(other)}"
         if not isinstance(verdict.get("exceptions"), dict):
@@ -2692,13 +2697,17 @@ class Gate:
                         "> /dev/null && break; sleep 15; done && " + self.verdict_command(' --scan "$S"'))
 
     def no_scan(self) -> str | None:
-        """Without a recorded scan: what to refuse when one failed. When none took place, the release is told so, and None."""
+        """Without a scan id: what to refuse, unless there is no hardening block or a documented skip in which nothing else shows
+        a scan. Then no scan took place, the release is told so, and None."""
         hardening, verdict = self.recorded_hardening(), self.recorded_verdict()[1]
-        status = hardening.get("status")
+        status, block = hardening.get("status"), (self.state or self.state_other or {}).get("hardening")
         reason = printable(str(hardening.get("reason") or verdict.get("reason") or "no reason recorded")[:300])
         if status == "failed" or verdict.get("result") == "no_result":
             return f"the hardening loop ended without a scan that counts ({reason}). Scan this commit:" + self.scan_command()
-        why = f"{printable(str(status or 'no status')[:60])}: {reason}" if hardening else "no hardening loop is recorded"
+        if block and (status not in SKIPPED or verdict or hardening.get("scanHistory")):
+            return (f"hardening in the state file names no scan (lastScanId), and it does not say that none took place: status {printable(str(status)[:60])}, "
+                    f"verdict {printable(str(verdict.get('result'))[:60])}. Scan this commit:" + self.scan_command())
+        why = f"{printable(status)}: {reason}" if hardening else "no hardening loop is recorded"
         self.checks["hardening"] = {"scan": False, "reason": why}
         self.notes.append(f"no Code Hardener scan took place ({why})")
         return None
@@ -2721,7 +2730,8 @@ class Gate:
             if not self.recorded_verdict()[0]:
                 said += [why] if (why := self.no_scan()) else []
             elif why := self.verdict_problem():
-                said.append(f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file {why}: "
+                unsigned = [e["finding"] for e in self.config.get("exceptions") or [] if e["finding"].startswith("codehardener") and not e.get("confirmed_by")]
+                said.append((self.name_them(unsigned) + "After that: " if unsigned else "") + f"the recorded Code Hardener scan does not count ({ch.get('reason')}), and hardening.verdict in the state file {why}: "
                             f"when only {CONFIG_FILE} was committed since that scan, judge it again:" + own_line(self.verdict_command())
                             + "Otherwise scan this commit:" + self.scan_command())
         waiting = {e["finding"]: e["reason"] for e in self.config.get("proposed_exceptions") or [] if e["finding"] in titles}
@@ -4003,9 +4013,9 @@ def had_run(root: Path, commit: str) -> tuple[str, list[tuple[str, bytes]], str]
     return (HAD_RUN if signs + traces else NEVER_RUN), signs + traces, ""
 
 
-def read_state(root: Path, commit: str) -> RunState:
-    """The run's state: the one of STATE_FILES that names a run. Two are a problem: nobody knows whose findings count. Without one, a problem
-    unless the project never had a run (no commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
+def present_state(root: Path) -> RunState | None:
+    """The state file that is there: the one of STATE_FILES that names a run, else a STATE_FILE that names none (as `other`), else None.
+    Two runs are a problem: nobody knows whose findings count. hardening-verdict.py writes to the file that this names."""
     unnamed, runs = None, []
     for name in STATE_FILES:
         try:
@@ -4027,8 +4037,16 @@ def read_state(root: Path, commit: str) -> RunState:
         said = " and ".join(f"{name} names " + (f"the run {json.dumps([*i.values()][0][:80])}" if (i := run_ids(s)) else "a run without an id") for s, name in runs)
         return RunState(None, STATE_FILE, f"{said}, so nothing shows whose findings count. Move the state file of the finished run out of the "
                                           "project and commit that; if both are finished, keep the one of the run this release comes from; if it is one run, remove one of them")
-    if runs:
-        return RunState(*runs[0])
+    return RunState(*runs[0]) if runs else None if unnamed is None else RunState(None, STATE_FILE, other=unnamed)
+
+
+def read_state(root: Path, commit: str) -> RunState:
+    """The run's state, as present_state finds it. Without one that names a run, a problem unless the project never had a run (no
+    commit up to `commit` touches STATE_FILE, and no RUN_TRACES): its open findings are unknown."""
+    present = present_state(root)
+    if present and (present.state is not None or present.problem):
+        return present
+    unnamed = present.other if present else None
     absent = f"there is no {STATE_FILE}" if unnamed is None else f"{STATE_FILE} names no run"
     answer, signs, why = had_run(root, commit)
     if answer == UNKNOWN_RUN:  # no key, so no exception covers it

@@ -4,7 +4,7 @@ it, and scripts/rc-gate.py imports its functions, so no agent and no second rule
 
   hardening-verdict.py check <repository> <repository as the scanner sees it> [--scan <id>]
       Reads the scan and every page of its findings, prints one JSON object with `result`, and records it under
-      hardening.verdict in the repository's conductor-state.json. Without --scan it judges the last recorded scan
+      hardening.verdict in the state file that the release gate reads. Without --scan it judges the last recorded scan
       again: a resumed run learns at once what is missing. Either way the files must be those of the scanned commit.
   hardening-verdict.py propose <repository> <repository as the scanner sees it> --scan <id> --scanner <name> --rule <rule id> --reason <text>
       Writes a reason for each group of findings of that scanner and rule to proposed_exceptions in
@@ -24,6 +24,7 @@ finding. A secret is excepted one by one. Every exception names the person who c
 read from the commit, as in the release gate; proposed reasons from the working tree, because they waive nothing there.
 `confirm` asks at a terminal, which keeps an agent that follows its instructions out. It is no proof of a person: a program
 can open a terminal of its own or write the file.
+When there is no state file to record the verdict in, or two name a run, `check` says so and ends with exit 1.
 result: "pass"; "open" (exit 3): `missing` says what; "no_result" (exit 4): the scan failed, is of other code, a project
 file is not committed, or its findings do not add up, so it proves nothing.
 """
@@ -38,12 +39,12 @@ import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = ".conductor/rc-gate.json"
-STATE_FILE = "conductor-state.json"
 BLOCKING = ("critical", "high", "medium")
 KNOWN_SEVERITIES = BLOCKING + ("low", "info")
 # Heuristic scanners whose findings are mostly false alarms. They are never left out: each group needs a written reason.
@@ -58,7 +59,7 @@ SECRET_WORDS = r"(?:secrets?|credentials?|passwords?|passwd|(?:api|access|privat
 SAYS_SECRET = re.compile(rf"(?i)(?<![a-z])(?:hard[\s_-]*coded|exposed|leaked|committed|embedded)(?:[\s_-]+[a-z]+){{0,2}}?[\s_-]+{SECRET_WORDS}(?![a-z])"
                          rf"|(?<![a-z]){SECRET_WORDS}[\s_-]+(?:was |were |is |are )?(?:detected|found|leak(?:ed)?|exposed|hard[\s_-]*coded|in[\s_-]+(?:the[\s_-]+)?(?:source|code))(?![a-z])"
                          rf"|\A\s*(?:secrets?|credentials?)\s*\Z|\bsecrets\.(?:security|gitleaks)\."
-                         rf"|\A\s*(?!.*\b(?:no|missing|weak|unused|expired|invalid)\b)(?:[a-z0-9]+[\s_-]+){{1,4}}?(?:{SECRET_WORDS}|pat)\s*\Z|\A\s*private[\s_-]*key\s*\Z")
+                         rf"|\A\s*(?!.*\b(?:without|lacks|manage|reading)[\s_-]+{SECRET_WORDS}\s*\Z)(?!.*\b(?:no|missing|weak|unused|expired|invalid)\b)(?:[a-z0-9]+[\s_-]+){{1,4}}?(?:{SECRET_WORDS}|pat)\s*\Z|\A\s*private[\s_-]*key\s*\Z")
 SHOWN = 40  # rows of one list in the printed answer; the counts are always complete
 
 
@@ -105,7 +106,7 @@ def is_secret(row):
 
 
 def named(value):
-    """Whether confirmed_by names somebody: a letter or digit that can be seen. The four fillers count as letters, but show nothing."""
+    """Whether confirmed_by names somebody, or a reason says something: a letter or digit that can be seen. The four fillers count as letters, but show nothing."""
     return isinstance(value, str) and any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0" for c in value)
 
 
@@ -185,7 +186,7 @@ def entries(config, name):
     An exception counts only with the name of the person who confirmed it."""
     listed = config.get(name) if isinstance(config, dict) else None
     return [e for e in (listed if isinstance(listed, list) else [])
-            if isinstance(e, dict) and isinstance(e.get("finding"), str) and isinstance(e.get("reason"), str) and e["reason"].strip()
+            if isinstance(e, dict) and isinstance(e.get("finding"), str) and named(e.get("reason"))
             and (name != "exceptions" or named(e.get("confirmed_by")))]
 
 
@@ -269,14 +270,14 @@ def git(root, *args):
 
 
 @functools.lru_cache(maxsize=None)
-def gate_records():
-    return load("rc-gate").exempt
+def gate():
+    return load("rc-gate")
 
 
 def own_record(name):
     """Whether a file is a record that a run writes about itself, so that a change there is no change of the scanned code.
     The release gate's list, each file by name, and the settings with the exceptions, which are committed after the scan."""
-    return name in (CONFIG_FILE, "conductor-last-status.txt") or gate_records()(name)
+    return name in (CONFIG_FILE, "conductor-last-status.txt") or gate().exempt(name)
 
 
 def changed_since(root, commit):
@@ -294,7 +295,7 @@ def changed_since(root, commit):
         return None
     names = {n for part in lists for n in part.split("\0")} | (set(all_new.split("\0")) - set(ignored.split("\0")))
     names |= {e[2:] for e in flags.split("\0") if e[:1].islower() or e[:1] == "S"}
-    return sorted(n for n in names - {""} if not own_record(n) or (n != STATE_FILE and os.path.islink(os.path.join(root, n))))
+    return sorted(n for n in names - {""} if not own_record(n) or (n not in gate().STATE_FILES and os.path.islink(os.path.join(root, n))))
 
 
 def committed_config(root):
@@ -341,11 +342,20 @@ def write_object(path, data):
         raise
 
 
+def read_state(root):
+    """(file name, content) of the state file that the release gate reads, (None, {}) without one. The gate's own function chooses it."""
+    found = gate().present_state(Path(root))
+    if found and found.problem:
+        sys.exit(f"hardening-verdict.py: the verdict is not saved: {found.problem}")
+    return (found.file, found.state if found.state is not None else found.other) if found else (None, {})
+
+
 def record(root, verdict):
-    path = os.path.join(root, STATE_FILE)
-    state = read_object(path, STATE_FILE)
-    if not state:
-        return
+    name, state = read_state(root)
+    if name is None:
+        sys.exit(f"hardening-verdict.py: the verdict ({verdict['result']}) is not saved: there is no state file of a run. Copy the run's state file "
+                 "back, or, when the project never had a run, write a conductor-state.json with {} in it; then run this again")
+    path = os.path.join(root, name)
     hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
     hardening["lastScanId"] = verdict["scanId"]
     kept = {k: verdict[k] for k in ("result", "scanId", "reason", "commit", "score", "total", "missing", "exceptions") if k in verdict}
@@ -370,7 +380,7 @@ def missing_of(judged):
 
 
 def scan_of_state(root):
-    hardening = read_object(os.path.join(root, STATE_FILE), STATE_FILE).get("hardening")
+    hardening = read_state(root)[1].get("hardening")
     return hardening.get("lastScanId") if isinstance(hardening, dict) else None
 
 
@@ -393,9 +403,12 @@ def check(a):
                            "--no-skip-worktree <file> clears that) or listed in .git/info/exclude (list it in .gitignore instead)")
     except NoResult as why:
         answer = {"result": "no_result", "scanId": scan_id if isinstance(scan_id, str) else None, "reason": str(why)}
-        if a.scan is not None:  # a new scan ends what an older one proved; asking again about the old one does not
+        # A new scan ends what an older one proved. Asking again about the old one does not, and neither does a start that made no scan.
+        if a.scan is not None and (SCAN_ID.fullmatch(a.scan) or not scan_of_state(a.repository)):
+            print(json.dumps(answer), flush=True)
             record(a.repository, answer)
-        print(json.dumps(answer))
+        else:
+            print(json.dumps(answer))
         return 4
     local, committed = read_object(os.path.join(a.repository, CONFIG_FILE), CONFIG_FILE), committed_config(a.repository)
     config = {"exceptions": committed.get("exceptions"), "proposed_exceptions": local.get("proposed_exceptions")}
@@ -416,8 +429,8 @@ def check(a):
 
 def propose(a):
     a.rule = "" if a.rule == "(none)" else a.rule  # as sentence() shows a finding without one
-    if not a.reason.strip():
-        sys.exit("hardening-verdict.py: the reason is empty")
+    if not named(a.reason):
+        sys.exit("hardening-verdict.py: the reason needs at least one letter or digit")
     try:
         if not SCAN_ID.fullmatch(a.scan):
             raise NoResult("this is no scan id")
@@ -462,7 +475,7 @@ def confirm(a):
     if not named(name):
         sys.exit("hardening-verdict.py: no name, nothing was confirmed")
     done = []
-    hardening = read_object(os.path.join(a.repository, STATE_FILE), STATE_FILE).get("hardening")
+    hardening = read_state(a.repository)[1].get("hardening")
     verdict = hardening.get("verdict") if isinstance(hardening, dict) else None
     known = verdict.get("proposed") if isinstance(verdict, dict) else None
     titles = {str(k.get("key")): k.get("title") for k in (known if isinstance(known, list) else []) if isinstance(k, dict)}

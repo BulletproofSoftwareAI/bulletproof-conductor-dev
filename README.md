@@ -745,10 +745,10 @@ A secret always needs an exception of its own, whichever scanner names it. For a
 secrets, the script goes by the finding's CWE and words, so an unusual wording can be missed.
 
 A file that an index flag or `.git/info/exclude` hides from `git status` counts as uncommitted. Not checked are files
-that the project's `.gitignore` or your own exclude file names, and those in `.conductor/rc/<tag>/artifacts/`, where the
+that the project's `.gitignore` or only your own exclude file names, and those in `.conductor/rc/<tag>/artifacts/`, where the
 gate copies the build's artifacts.
 
-The release is refused when a scan failed or had no result. When none took place, because Code Hardener was not there or
+The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
 you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
 
 One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in

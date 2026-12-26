@@ -529,7 +529,8 @@ if (savedFiles.length > 0) log(`NOTE: files as they were before each commit are 
 const last = history[history.length - 1];
 return {
   history,
-  lastScanId,
+  // Left out when no scan was made: a null would replace the scan that an earlier start recorded.
+  ...(lastScanId === null ? {} : { lastScanId }),
   noResult,
   finalScore: last && !noResult ? last.score : null,
   converged: !noResult && passed,

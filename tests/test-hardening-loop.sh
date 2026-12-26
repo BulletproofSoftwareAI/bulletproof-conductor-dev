@@ -245,6 +245,10 @@ done
 raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.noResult == {iteration: 2, reason: "scan status: failed"} and .result.lastScanId == "s1"' \
     && ok "no result: a failed rescan does not fall back to the scan before the fixes" || bad "failed rescan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+raw '[null]'
+jqok "$OUT" '.result.noResult != null and (.result | has("lastScanId") | not)' \
+    && ok "no result: a start without a scan returns no scan id that could replace a recorded one" || bad "start without a scan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up") and contains("qualityLevel (string, exactly as in the same answer") and contains("null when it failed or was not run")] == [true]' \
     && ok "prompt: the scan agent has to return the status" || bad "prompt: the scan agent is not asked for the status"
 for path in / // '' host-code/repo /host-code/../.. ; do

@@ -249,6 +249,8 @@ def main():
         check(rc == 3 and shown.get("keploy", {}).get("where") == ["tests/test_a.py:7"], "the groups that need a reason are listed with file and line", v)
         rc, v = run("propose", "--scan", "scan-6", "--scanner", "keploy", "--rule", "(none)", "--reason", "x")
         check(rc == 0, "propose: a finding without a rule is named as it is shown", v)
+        rc, v = run("propose", "--scan", "scan-6", "--scanner", "typos", "--rule", "-x", "--reason", "\u3164")
+        check(rc == 1 and "reason" in v.get("stderr", ""), "propose: a reason that shows nothing is refused", v)
         rc, v = run("propose", "--scan", "scan-6", "--scanner", "typos", "--rule", "-x", "--reason", "-- a demo reason")
         check(rc == 0, "propose: a rule that begins with a dash", v)
         config({})
@@ -314,10 +316,33 @@ def main():
         scan([], scannerResults=[{"scanner": "opengrep", "status": "success"}, {"scanner": "gitleaks", "status": "error"}])
         check(run("check", "--scan", "scan-8")[0] == 0, "one scanner that ran is enough for a result")
         check(run("check", "--scan", "")[0] == 4, "an empty scan id does not fall back to the last scan")
+        check(verdict()["scanId"] == "scan-8" and json.loads(state.read_text())["hardening"]["lastScanId"] == "scan-8", "and takes no recorded scan and verdict back", verdict())
         run("check", "--scan", "scan-8")
         env["CODEHARDENER_URL"] = "http://127.0.0.1:9"
         check(run("check")[0] == 4 and verdict()["result"] == "pass", "resume: a scanner that does not answer takes no verdict back")
         env["CODEHARDENER_URL"] = f"http://127.0.0.1:{server.server_port}"
+
+        # ---- the state file is the one that the release gate reads; nothing saved is an error
+        other, kept = repo / "workflow-state.json", state.read_text()
+        run_state = json.dumps({"workflow_id": "wf_other"})
+        scan([])
+        for name, mine, theirs, rc_wanted, where in (("only workflow-state.json", None, run_state, 0, other), ("conductor-state.json names no run", "{}", run_state, 0, other),
+                                                     ("another tool's workflow-state.json", kept, '{"jobs": []}', 0, state), ("an empty conductor-state.json", "{}", None, 0, state),
+                                                     ("both name a run", kept, run_state, 1, None), ("no state file", None, None, 1, None), ("only another tool's file", None, '{"jobs": []}', 1, None)):
+            for path, body in ((state, mine), (other, theirs)):
+                path.unlink(missing_ok=True)
+                if body is not None:
+                    path.write_text(body)
+            old = {p: p.read_text() for p in (state, other) if p.exists()}
+            rc, v = run("check", "--scan", "scan-8")
+            new = {p: p.read_text() for p in (state, other) if p.exists()}
+            changed = [p for p in new if new[p] != old.get(p)]
+            check(rc == rc_wanted and changed == ([where] if where else []) and (where is None or json.loads(new[where])["hardening"]["verdict"]["result"] == "pass")
+                  and (rc == 0 or "not saved" in v.get("stderr", "")), f"state: {name}", (rc, v, [p.name for p in changed]))
+            if where:
+                check(run("check")[0] == 0, f"state: {name}: a resumed run finds the scan there")
+        other.unlink(missing_ok=True)
+        state.write_text(kept)
 
         # ---- the exceptions are those of the commit, as in the release gate, and the verdict says which it used
         row = finding(1, "high", "ruff", lineNumber=3, codeSnippet="open(x)")
@@ -330,6 +355,10 @@ def main():
         rc, v = run("check", "--scan", "scan-3")
         used = verdict().get("exceptions") or {}
         check(rc == 0 and used.get("findings") == [key] and re.fullmatch(r"[0-9a-f]{64}", used.get("digest") or ""), "committed: it passes, and the verdict names the used exception", used)
+        for reason in ("\u200b", "\u3164", ".", "-"):
+            config({"exceptions": [{**person(key), "reason": reason}]})
+            check(run("check", "--scan", "scan-3")[0] == 3, f"the reason {ascii(reason)} waives nothing")
+        config({"exceptions": [person(key), person("codehardener:other")]})
         for name, change in (("another line", {"lineNumber": 4}), ("other code", {"codeSnippet": "open(y)"})):
             scan([{**row, **change}])
             check(run("check", "--scan", "scan-3")[0] == 3, f"the exception does not cover another finding of the same rule, title and file: {name}")
@@ -353,7 +382,7 @@ def main():
                             ("t", {"ruleId": "github-pat"}), ("t", {"ruleId": "aws-access-key-id"})):
             check(rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"a secret by its words or CWE: {title} {more}")
         for title, more in (("Missing access token", {}), ("Weak private key", {}), ("CSRF token", {}), ("SQL injection", {"cwe": "CWE-89: 798 rows"}), ("t", {"cwe": "CWE-1321"}),
-                            ("t", {"cwe": "CWE-7980"}), ("Access token is not checked for its audience", {})):
+                            ("Manage secrets", {}), ("RBAC allows reading secrets", {}), ("Login form without password", {}), ("Cookie lacks access token", {}), ("t", {"cwe": "CWE-7980"}), ("Access token is not checked for its audience", {})):
             check(not rule.is_secret({**finding(1, "high", "newtool", title=title), **more}), f"no secret: {title} {more}")
         scan([finding(1, "medium", "scorecard", "TOKEN", "", "Token-Permissions: no CSRF token check, password field without autocomplete")])
         config({})
@@ -381,6 +410,7 @@ def main():
         git("checkout", "--", "src/demo/app.py")
         bare = Path(tmp) / "no-git"
         bare.mkdir()
+        (bare / "conductor-state.json").write_text("{}")
         rc, v = run("check", "--scan", "scan-3", at=bare)
         check(rc == 4 and "git repository" in v["reason"], "without git: it says that a git repository is needed", v)
 
