@@ -1009,15 +1009,11 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
     command = f"python3 {script} check {shlex.quote(str(p))} /host-code/hmnostate --scan scan-42"
     first = as_printed(command)
-    advice = re.search(r"write a (\S+) with (\S+) in it(?:, list that file in (\S+) and do not commit it)?; then run this again", first.stderr)
+    advice = re.search(r"write a (\S+) with (\S+) in it, list that file in the file that `git ([^`]+)` names and do not commit it; then run this again", first.stderr)
     if advice:
         (p / advice[1]).write_text(advice[2])
-        if advice[3]:
-            (p / advice[3]).open("a").write("\n" + advice[1] + "\n")
-        else:
-            git(env, p, "add", "-f", "--", advice[1])
-            git(env, p, "commit", "-qm", "state")
-            FakeCodeHardener.commit = git(env, p, "rev-parse", "HEAD").strip()
+        with (p / git(env, p, *advice[3].split()).strip()).open("a") as f:
+            f.write("\n" + advice[1] + "\n")
     done = as_printed(command)
     rc, res = gate(env, p)
     rec("no state file and never a run: the printed advice leads to a pass", first.returncode == 1 and bool(advice) and done.returncode == 0 and rc == 0,
