@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.10.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. It requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.11.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. It requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent validation** (Gemini or a separate Claude), BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 

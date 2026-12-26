@@ -3195,7 +3195,7 @@ class Gate:
             self.checks["second_review"] = {"open": list(open_steps.values())}
             self.miss("second_review", f"{len(open_steps)} step(s) whose independent validation ended without a verdict: {shown(list(open_steps.values()))}. "
                       + ("First write each phase and step that is a number with a decimal point as text, as in \"step\": \"4.10\", from the run's records: such a "
-                         "number counts as not recorded, because 4.10 is then read as 4.1. If a step is still open: "
+                         "number counts as not recorded, because 4.10 is then read as 4.1. If a step is still open, do this. "
                          if any(type(v.get(k)) is float for v in entries for k in ("phase", "step")) else "")
                       + f"Run conductor-kernel:gemini-validator again for each and append its result to gemini_validations in {self.state_file} with the "
                       "same agent_validated, phase and step, then run the gate again (/conduct rc does both). Only PASS, or PARTIAL with a completion_pct "

@@ -62,6 +62,10 @@ def git_tag(project_root):
         return ""
 
 
+# A state file with one of these names a run: the release gate's list (scripts/rc-gate.py)
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")
+
+
 def without_run_record(project_root, tag):
     """What the release gate wrote about a missing record of the run into the manifest of this release (its candidate has a tag on
     the same commit), or "". Only a manifest whose hash stands in the message of its tag counts."""
@@ -151,8 +155,9 @@ def main():
 
     # Who released without the record of the run: the release gate decides that, and its manifest says it. The newest tag can be
     # older than the run in the state file, so what a run recorded there comes first
-    if not any(state.get(k) for k in ("workflow_id", "initiated_at", "tier", "gemini_validations")):
-        reviewer_row = cell(without_run_record(project_root, git_tag(project_root))) or reviewer_row
+    if not any(state.get(k) not in (None, "") for k in RUN_KEYS):
+        nobody = cell(without_run_record(project_root, git_tag(project_root)))
+        reviewer_row = f"{nobody}; in the state file, of no named run: {reviewer_row}" if nobody and reviewer_row else nobody or reviewer_row
 
     # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
     settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))

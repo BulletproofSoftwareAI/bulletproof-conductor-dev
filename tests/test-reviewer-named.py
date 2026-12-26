@@ -6,6 +6,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -135,7 +136,8 @@ class Named(unittest.TestCase):
             "released": (said, {}, None, gone), "and an outcome in the state": (said, {}, {"release_candidate": {"status": "tagged"}}, gone),
             "nobody released without it": ({}, {}, None, none), "only the settings": (None, {}, None, none),
             "a later run that has validations": (said, {}, {"workflow_id": "w", "tier": "STANDARD", "gemini_validations": [AGY, AGY]}, "| Reviewer | agy, not reported by agy: 2 PASS |"),
-            "a later run without one yet": (said, {}, {"workflow_id": "w"}, none), "only validations": (said, {}, {"gemini_validations": [AGY]}, "| Reviewer | agy, not reported by agy: 1 PASS |"),
+            "a later run without one yet": (said, {}, {"workflow_id": "w"}, none), "only validations, of no run": (said, {}, {"gemini_validations": [AGY]}, gone[:-2] + "; in the state file, of no named run: agy, not reported by agy: 1 PASS |"),
+            **{f"a later run with only {key} {value!r}": (said, {}, {key: value}, none) for key, value in (("session_started_at", "x"), ("current_phase", 1), ("current_phase", 0), ("review_budget", {}))},
             "a run that only began": ({}, {}, {"session_started_at": "x", "current_phase": 1, "review_budget": {}}, none),
             "changed after the tag": ({}, said, None, none), "of another tag": ({**said, "tag": "v0.9.0-rc.1"}, {}, None, none), "no text": ({"run_record": {"a": 1}}, {}, None, none)}
         for name, (manifest, later, state, wanted) in cases.items():
@@ -160,6 +162,10 @@ class Named(unittest.TestCase):
                     r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), ""), wanted)
+
+    def test_compliance_prefill_and_gate_agree_on_what_names_a_run(self):
+        lists = [re.findall(r"^RUN_KEYS = .*$", (ROOT / rel).read_text(), re.MULTILINE) for rel in ("templates/conductor-prefill.py", "scripts/rc-gate.py")]
+        self.assertEqual((lists[0], len(lists[0])), (lists[1], 1))
 
     def test_compliance_prefill(self):
         row = self.row(CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
