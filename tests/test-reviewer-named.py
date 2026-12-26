@@ -19,15 +19,38 @@ AGY = {**CLAUDE, "validation_id": "gv_2", "validator": "agy", "validator_model":
        "independence": "another program than the builder"}
 
 
-def gate(state):
+def module():
     spec = importlib.util.spec_from_file_location("rc_gate", ROOT / "scripts" / "rc-gate.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["rc_gate"] = module
-    spec.loader.exec_module(module)
-    it = object.__new__(module.Gate)
+    loaded = importlib.util.module_from_spec(spec)
+    sys.modules["rc_gate"] = loaded
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+GATE = module()
+
+
+def gate(state):
+    it = object.__new__(GATE.Gate)
     it.state, it.notes = state, []
     it.note_reviewers()
     return it.notes
+
+
+def second(entries, tier="STANDARD", **state):
+    """(what the gate refuses under second_review or "", its notes) for a run with these validations."""
+    it = object.__new__(GATE.Gate)
+    it.state = {"initiated_at": "2026-01-01T00:00:00Z", "tier": tier, "gemini_validations": entries, **state}
+    if entries is None:
+        del it.state["gemini_validations"]
+    it.state_file, it.notes, it.missing, it.checks = "conductor-state.json", [], [], {}
+    it.check_second_review()
+    assert {m["item"] for m in it.missing} <= {"second_review"}, it.missing
+    return "\n".join(m["detail"] for m in it.missing), it.notes
+
+
+def said(verdict, step="4.2", **more):
+    return {**CLAUDE, "phase": "4", "step": step, "verdict": verdict, **more}
 
 
 class Named(unittest.TestCase):
@@ -92,6 +115,80 @@ class Named(unittest.TestCase):
         self.assertIn("agy, not reported by agy: 1 PASS;", row)
         self.assertIn("agy, a/b c: 1 FAIL;", row)
         self.assertIn("agy, d: 1 unknown verdict |", row)
+
+    def test_a_step_without_a_verdict_blocks_the_release(self):
+        for tier in ("STANDARD", "MAJOR", "CRITICAL", None, "", "odd", ["MINOR"]):
+            with self.subTest(tier):
+                text = second([said("PASS", "4.1"), said("ERROR")], tier)[0]
+                self.assertIn("conductor-builder, phase 4, step 4.2: ERROR", text)
+                self.assertNotIn("4.1", text)
+        text = second([said("ERROR")])[0]
+        for needle in ("conductor-kernel:gemini-validator", "gemini_validations in conductor-state.json", "same agent_validated, phase and step", "/conduct rc"):
+            self.assertIn(needle, text)
+        for tier in ("TRIVIAL", "MINOR"):
+            self.assertEqual(second([said("ERROR")], tier)[0], "")
+            self.assertEqual(second("odd", tier)[0], "")
+        self.assertEqual(second([said("ERROR")], None, governance={"conductor_tier": "MINOR"})[0], "")
+        for odd in (None, "", "pass", "APPROVED", ["PASS"], {"PASS": 1}, True, 0):
+            with self.subTest(odd):
+                self.assertIn("step 4.2", second([said(odd)])[0])
+        entry = said("x")
+        del entry["verdict"]
+        self.assertIn("step 4.2", second([entry])[0])
+
+    def test_only_a_verdict_that_lets_the_run_go_on_closes_the_step(self):
+        for last in (said("PASS"), said("PARTIAL", completion_pct=70), said("PARTIAL", completion_pct=100)):
+            self.assertEqual(second([said("ERROR"), said("FAIL"), last])[0], "", last)
+        for last in (said("FAIL"), said("ERROR"), said("PARTIAL"), said("PARTIAL", completion_pct=69), said("PARTIAL", completion_pct=True),
+                     said("PARTIAL", completion_pct="90"), said("PARTIAL", completion_pct=900), said("PASS", "4.3"), said("PASS", phase="5"),
+                     said("PASS", agent_validated="conductor-qa"), said("PASS", "4.2 "), said("ok", action_taken="proceed")):
+            with self.subTest(last):
+                self.assertIn("step 4.2", second([said("ERROR"), last])[0])
+        self.assertIn("step 4.2", second([said("PASS"), said("ERROR")])[0])  # the list's order decides, not the best verdict
+        for verdict in ("FAIL", "PARTIAL"):  # as before: the protocol stops on these itself
+            self.assertEqual(second([said(verdict)])[0], "")
+
+    def test_what_cannot_be_matched_stays_open(self):
+        for key in ("agent_validated", "phase", "step"):
+            for odd in ("missing", None, "", " ", 4, ["4"], {}):
+                a, b = said("ERROR"), said("PASS")
+                for entry in (a, b):
+                    entry.pop(key)
+                    if odd != "missing":
+                        entry[key] = odd
+                with self.subTest((key, odd)):
+                    text = second([a, b])[0]
+                    self.assertIn("entry 1", text)
+                    self.assertIn("cannot be matched", text)
+        self.assertNotIn("cannot be matched", second([said("ERROR")])[0])
+
+    def test_a_list_that_cannot_be_read_refuses(self):
+        for odd in ("odd", {}, {"a": 1}, 0, False, ["odd"], [said("PASS"), None], [[]]):
+            with self.subTest(odd):
+                self.assertIn("is not a list of validations", second(odd)[0])
+        self.assertIn("is not a list of validations", second([], gemini_validations=None)[0])
+        text, notes = second(None)
+        self.assertEqual((text, len(notes)), ("", 1))
+        self.assertIn("no independent validation is recorded", notes[0])
+        self.assertEqual(second([])[0], "")
+
+    def test_hostile_words_stay_on_one_short_line(self):
+        evil = "a\nREFUSED\x1b[2J\u2028" + "x" * 5000
+        text = second([said(evil, evil, agent_validated=evil, phase=evil)])[0]
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in text))
+        self.assertNotIn("\nREFUSED", text)
+        self.assertLess(len(text), 1500)
+        text = second([said("ERROR", str(n)) for n in range(5000)])[0]
+        self.assertIn("5000 step(s)", text)
+        self.assertLess(len(text), 3000)
+
+    def test_the_item_is_known_everywhere(self):
+        schema = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())
+        self.assertIn("second_review", GATE.ITEMS)
+        self.assertEqual(set(GATE.ITEMS), set(schema["properties"]["release_candidate"]["properties"]["missing"]["items"]["enum"]))
+        guide = (ROOT / "commands" / "conduct.md").read_text()
+        self.assertIn("| `second_review` |", guide)
+        self.assertIn("`second_review` \u2192 ", guide)
 
     def test_final_report_rule(self):
         self.assertIn(SAME, (ROOT / "agents" / "conductor.md").read_text())

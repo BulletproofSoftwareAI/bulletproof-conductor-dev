@@ -1481,11 +1481,11 @@
           },
           "phase": {
             "type": "string",
-            "description": "Conductor phase during which validation occurred"
+            "description": "Conductor phase during which validation occurred. A repeated validation has the same agent_validated, phase and step: the release gate matches them"
           },
           "step": {
             "type": "string",
-            "description": "Conductor step during which validation occurred"
+            "description": "Conductor step during which validation occurred, for example 4.2"
           },
           "raw_response_length": {
             "type": "integer",
@@ -3551,7 +3551,7 @@
         "manifest_sha256": {"type": ["string", "null"]},
         "missing": {
           "type": "array",
-          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "second_review", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
         },
         "checked_at": {"type": ["string", "null"]}
       },

@@ -16,6 +16,7 @@ all of these are present:
   secret_findings    no secrets finding, unless excepted;
   critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
   hardening_findings no open MEDIUM finding of Code Hardener, none about the whole repository and no unconfirmed reason;
+  second_review      no validated step of a STANDARD or MAJOR run whose independent validation ended without a verdict;
   review_budget      the review budget in conductor-state.json, if any, is readable, did not stop the run and holds
                      every review round the kernel recorded for the run (.conductor/runs/review-rounds.json);
   token_cap          the run is not paused at its token cap;
@@ -489,7 +490,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "second_review", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
@@ -824,6 +825,7 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
 
 # How a verdict of gemini_validations[] is named in the evidence; an ERROR is no validation.
 VERDICTS = {"PASS": "PASS", "PARTIAL": "PARTIAL", "FAIL": "FAIL", "ERROR": "no verdict (ERROR)"}
+STEP_KEYS = ("agent_validated", "phase", "step")  # a repeated validation has the same ones as the one it repeats
 UNKNOWN_VERDICT = "unknown verdict"
 
 
@@ -2746,6 +2748,7 @@ class Gate:
                               + (f" and {len(late) - 20} more" if len(late) > 20 else "") + ". The gate does not refuse on them: no later round listed them as resolved, "
                               "which can also mean that nobody recorded the fix. Look at them before you release")
         self.note_reviewers()
+        self.check_second_review()
         found += items + self.suppression_findings
         lost = {"key": self.state_missing, "critical": False}
         if self.state_missing:
@@ -3017,9 +3020,7 @@ class Gate:
         the tagged commit holds .conductor/design.json and the gate judges runs of this tier and domain. A run that was
         already past the design when the kernel got that gate ("older") has none. Without a state the review budget
         check has refused already, or the run was dropped on purpose. Otherwise only noted."""
-        state = self.state or {}
-        governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
-        tier = state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+        state, tier = self.state or {}, self.run_tier()
         domain = "".join(state["domain"].split()).lower() if isinstance(state.get("domain"), str) else ""
         there, seen = self.run_record(".conductor/runs/design-status.json")
         flows = seen.get("workflows") if isinstance(seen, dict) else None
@@ -3083,7 +3084,7 @@ class Gate:
 
     def note_reviewers(self) -> None:
         """Name the run's reviewers and count what each of them said. What a model wrote into the state is a statement, not a
-        check. Only noted: nothing here refuses a release, also not a validation that ended without a verdict."""
+        check. Only noted: check_second_review refuses."""
         entries = (self.state or {}).get("gemini_validations")
         who: dict[str, dict[str, int]] = {}
         for v in entries if isinstance(entries, list) else []:
@@ -3105,6 +3106,45 @@ class Gate:
             if groups[10:]:
                 parts.append(f"{len(groups) - 10} more reviewers: {counted([counts for _, counts in groups[10:]])}")
             self.notes.append("verdicts of the run's reviewers, as its state file records them: " + "; ".join(parts))
+
+    def run_tier(self) -> Any:
+        state = self.state or {}
+        governance = state.get("governance") if isinstance(state.get("governance"), dict) else {}
+        return state.get("tier") if state.get("tier") not in (None, False) else governance.get("conductor_tier")
+
+    def check_second_review(self) -> None:
+        """Refuse while a validated step has no verdict: its validation ended with ERROR (a time budget that ran out included) or
+        with a word that is no verdict, and no later entry of the same step let the run proceed. A FAIL alone is not looked at: the
+        protocol stops there. TRIVIAL and MINOR log an ERROR and proceed; any other tier, also one that is not known, is covered."""
+        if self.state is None or self.run_tier() in ("TRIVIAL", "MINOR"):
+            return
+        if "gemini_validations" not in self.state:
+            self.notes += [f"no independent validation is recorded in {self.state_file}"] if names_run(self.state) else []
+            return
+        entries = self.state["gemini_validations"]
+        if not isinstance(entries, list) or not all(isinstance(v, dict) for v in entries):
+            self.miss("second_review", f"gemini_validations in {self.state_file} is not a list of validations, so nothing shows which steps have a "
+                      "verdict. Put it back from the newest copy of the file that has it (a backup or git history)")
+            return
+        open_steps: dict[Any, str] = {}
+        for n, v in enumerate(entries, 1):
+            step = tuple(v.get(k) for k in STEP_KEYS)
+            matched = all(isinstance(s, str) and s.strip() for s in step)
+            verdict, done = v.get("verdict"), v.get("completion_pct")
+            if matched and (verdict == "PASS" or verdict == "PARTIAL" and type(done) in (int, float) and 70 <= done <= 100):
+                open_steps.pop(step, None)
+            elif verdict not in ("PASS", "PARTIAL", "FAIL"):
+                agent, phase, number = (one_line(s)[:60] if isinstance(s, str) and s.strip() else "not recorded" for s in step)
+                open_steps[step if matched else n] = (f"{agent}, phase {phase}, step {number}: {one_line(verdict)[:40]}"
+                                                      + ("" if matched else f" (entry {n}, which cannot be matched)"))
+        if open_steps:
+            self.checks["second_review"] = {"open": list(open_steps.values())}
+            self.miss("second_review", f"{len(open_steps)} step(s) whose independent validation ended without a verdict: {shown(list(open_steps.values()))}. "
+                      f"Run conductor-kernel:gemini-validator again for each and append its result to gemini_validations in {self.state_file} with the "
+                      "same agent_validated, phase and step, then run the gate again (/conduct rc does both). Only PASS, or PARTIAL with a completion_pct "
+                      "of 70 or more, closes a step"
+                      + ("" if all(isinstance(k, tuple) for k in open_steps) else ". No repeat closes an entry that cannot be matched: first complete its "
+                         "agent_validated, phase and step from the run's records"))
 
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which

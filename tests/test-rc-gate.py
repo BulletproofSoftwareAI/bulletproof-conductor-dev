@@ -1189,6 +1189,34 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     FakeCodeHardener.scanners = scanners
 
 
+def second_review_cases(env: Env) -> None:
+    """A validated step without a verdict refuses the release, until a later validation of the same step succeeds."""
+    env.fakes(*ALL_FAKES)
+
+    def said(verdict: str, **more) -> dict:
+        return {"validation_id": "gv_1", "agent_validated": "conductor-builder", "phase": "4", "step": "4.2", "validated_at": "2026-01-01T00:00:00Z",
+                "verdict": verdict, **more}
+
+    p = make_project(env, "srerror", state={"gemini_validations": [said("PASS", step="4.1"), said("ERROR", summary="exceeded its wall-clock budget")]})
+    expect_refused(env, "a validation without a verdict", p, "second_review", "conductor-builder, phase 4, step 4.2: ERROR")
+    state = json.loads((p / "conductor-state.json").read_text())
+    state["gemini_validations"].append(said("FAIL"))
+    (p / "conductor-state.json").write_text(json.dumps(state))
+    expect_refused(env, "the repeat ended with FAIL", p, "second_review", "step 4.2: ERROR")
+    state["gemini_validations"].append(said("PASS"))
+    (p / "conductor-state.json").write_text(json.dumps(state))
+    rc, res = gate(env, p)
+    rec("the repeat passed, recorded without a commit: tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+    p = make_project(env, "srmajor", state={"tier": "MAJOR", "gemini_validations": [said("ERROR")]})
+    expect_refused(env, "a validation without a verdict at MAJOR", p, "second_review", "step 4.2: ERROR")
+    p = make_project(env, "srodd", state={"gemini_validations": {"odd": 1}})
+    expect_refused(env, "a gemini_validations that is no list", p, "second_review", "is not a list of validations")
+    p = make_project(env, "srminor", state={"tier": "MINOR", "gemini_validations": [said("ERROR")]})
+    rc, res = gate(env, p)
+    rec("MINOR: tagged, and the notes count the verdict that is missing", rc == 0 and any("1 no verdict (ERROR)" in n for n in res.get("notes") or []),
+        f"rc={rc} {res.get('missing')} {res.get('notes')}")
+
+
 def main() -> int:
     try:
         import coverage  # noqa: F401
@@ -1281,6 +1309,8 @@ def main() -> int:
         rc2, res2 = gate(env, repo)
         rec("a second run on the same version tags v1.2.3-rc.2 (gate output does not dirty the tree)",
             rc2 == 0 and res2.get("tag") == "v1.2.3-rc.2", f"rc={rc2} missing={res2.get('missing')}")
+
+        second_review_cases(env)
 
         # ---- each missing item is refused, by name ----
         env.fakes(*ALL_FAKES)

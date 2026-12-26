@@ -291,6 +291,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
+- a verdict for every validated step (STANDARD and MAJOR): a validation that ended with ERROR or ran out of time does not
+  stop an unattended STANDARD build, but the release waits until a repeat of it succeeds. The run repeats it once before
+  the gate, `/conduct rc` does too, and no exception replaces it;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
   missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it

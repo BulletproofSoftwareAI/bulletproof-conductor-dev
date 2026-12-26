@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **A validation without a verdict blocks the release.** An unattended STANDARD run still finishes its build when an independent validation ends with ERROR or runs out of time, but `scripts/rc-gate.py` now refuses (new item `second_review`) until a later validation of the same agent, phase and step is a PASS or a PARTIAL of 70% or more. It covers every tier except TRIVIAL and MINOR. `agents/conductor.md` and `/conduct rc` tell the run to repeat each such validation once before the gate. A `gemini_validations` that is not a list of validations is refused; a state file without one is only noted. The gate reads what the run recorded and cannot tell whether a validation took place.
+
 ## 1.10.1 — 2026-12-26
 
 ### Fixed
