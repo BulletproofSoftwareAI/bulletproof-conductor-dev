@@ -160,7 +160,7 @@ Five-signal weighted matrix (scope 0.25 + type 0.20 + risk 0.20 + ambiguity 0.15
 | TRIVIAL   | 1.0–1.5 | analyze → builder(plan-and-implement) → verify |
 | MINOR     | 1.6–2.3 | analyze → builder(plan = readback) → spec-alignment → builder(implement) → ciso(advisory) → critic(advisory) → verify |
 | STANDARD  | 2.4–3.2 | Full Phase 0–7, advisory critic gates, **blocking** PRE-RELEASE + POST-PENTEST + COMPLETENESS + supply-chain + adversarial review |
-| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop to score 1000, dual-AI adversarial review |
+| MAJOR     | 3.3–4.0 | Full Phase 0–7, **all** critic gates blocking, hardening loop until no real finding is open, dual-AI adversarial review |
 
 Auto-escalation (guidance to the conductor agent in `agents/conductor.md`, not enforced by a hook; no hook reads the field): any task touching the `intent.hard_limits[]` should go to STANDARD minimum.
 
@@ -264,7 +264,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - a SAST, a secrets and a dependency scan ran and their reports are attached. The sources are
   Code Hardener's recorded scan when `CODEHARDENER_URL` is set, then local `semgrep`,
   `gitleaks` and `trivy`. The gate counts a Code Hardener scan only when it is of the commit
-  being tagged, so before every gate run the conductor commits what it still owes, scans `HEAD`,
+  being tagged, so before every gate run, when Code Hardener answers (with `CODEHARDENER_URL` unset, at
+  `http://localhost:4000`) or a scan is recorded, the conductor commits what it still owes, scans `HEAD`,
   waits for the scan and records it as `hardening.lastScanId` without another commit.
   **One exception:** a scan of an earlier commit still counts when every commit since then,
   merges included, changed nothing but `.conductor/rc-gate.json` (compared by content; it must
@@ -277,15 +278,21 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
   in the run's state file, a CRITICAL finding of any review round that no later round resolved included
   (an unresolved HIGH one of a review round is only noted, with its id), unless the
-  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason.
+  committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason and `confirmed_by`, the
+  name of the person who decided it. An entry without the name waives nothing, also one from an earlier version;
+  the refusal names it.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
   matching when different code is flagged at the same place. The hash covers only the flagged
   lines (at most 50) and the key holds the line number: a change elsewhere (a taint source above a
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
-  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
-- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). A
+  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
+- no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
+  reason that an agent proposed for a false alarm is listed and refused until a person confirms it
+  ([the hardening rule](#what-the-hardening-loop-lets-through));
+- a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
+  missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
   ([docs/UNATTENDED.md](docs/UNATTENDED.md#a-security-finding-that-stays-open));
 - one state file that names the run (`conductor-state.json` or `workflow-state.json`; with two, move the
@@ -726,6 +733,47 @@ path; any other value is refused and not printed. In `/conduct workflow hardenin
 and findings reach the script through an agent's answer, because a workflow script cannot run commands; the
 script checks their form and that every open finding is accounted for, but cannot prove that they were copied
 correctly.
+
+#### What the hardening loop lets through
+
+`scripts/hardening-verdict.py` decides, for both loops and for the release gate. No agent decides, and the score is
+shown but is no pass mark. The rule covers findings of critical, high, medium or unknown severity:
+
+| Finding | Build | Release |
+|---------|-------|---------|
+| In a file of the project | stops until fixed, or excepted by a person | the same |
+| From `deepeval`, `keploy`, `threatmodel`, `typos` or `selenium-gen`, which often raise false alarms | stops until fixed or a reason is written down; an agent may propose it | stops until a person confirms the reason |
+| About the whole repository, without a file | goes on | stops until fixed, or excepted by a person |
+
+A scan that failed, whose scanners all failed, that is of other code or whose findings do not add up to the stated
+total is never a pass, and it ends an older pass. The loop needs a git repository, because a scan is tied to a commit
+(it always did). An uncommitted file of the project is no pass either, and is named; only the run's own records may
+differ. The release gate counts a recorded pass only for exactly the commit it tags, with the same rule.
+
+A secret always needs an exception of its own, whichever scanner names it. For a scanner that does not only look for
+secrets, the script goes by the finding's CWE and words, so an unusual wording can be missed.
+
+A file that an index flag or `.git/info/exclude` hides from `git status` counts as uncommitted. Not checked are files
+that the project's `.gitignore` or only your own exclude file names, and those in `.conductor/rc/<tag>/artifacts/`, where the
+gate copies the build's artifacts.
+
+The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
+you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
+
+One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
+another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
+the line: the gate then asks again instead of guessing. Reasons are in the project's `.conductor/rc-gate.json`: `proposed_exceptions` from an
+agent, `exceptions` from a person, with the name, and only once they are committed. To confirm the proposed ones, run this in a terminal and commit that file:
+
+```bash
+python3 <plugin>/scripts/hardening-verdict.py confirm <project>
+```
+
+It refuses to run without a terminal and records the name you type. That is no proof of a person: a program can open a
+terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
+
+When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
+once what is missing, without an agent or a new scan.
 
 A scan counts only when Code Hardener gives it a quality level other than `unknown`. The loops do not check the
 result of each scanner: a scan in which one scanner did nothing, or Code Hardener could not list the files, can

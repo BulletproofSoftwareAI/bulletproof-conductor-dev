@@ -245,6 +245,10 @@ done
 raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '.result.converged == false and .result.finalScore == null and .result.noResult == {iteration: 2, reason: "scan status: failed"} and .result.lastScanId == "s1"' \
     && ok "no result: a failed rescan does not fall back to the scan before the fixes" || bad "failed rescan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+raw '[null]'
+jqok "$OUT" '.result.noResult != null and (.result | has("lastScanId") | not)' \
+    && ok "no result: a start without a scan returns no scan id that could replace a recorded one" || bad "start without a scan: $(printf '%s' "$OUT" | jq -c '{error, result}')"
+raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":[$F1]},{\"scanId\":\"s2\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '[.calls[] | select(.label == "scan:iter1") | .prompt | contains("status exactly as the last GET") and contains("never make one up") and contains("qualityLevel (string, exactly as in the same answer") and contains("null when it failed or was not run")] == [true]' \
     && ok "prompt: the scan agent has to return the status" || bad "prompt: the scan agent is not asked for the status"
 for path in / // '' host-code/repo /host-code/../.. ; do
@@ -254,7 +258,7 @@ for path in / // '' host-code/repo /host-code/../.. ; do
 done
 raw "[{\"scanId\":\"s1\",\"status\":\"failed\",\"score\":0,\"findings\":[]}]"
 jqok "$OUT" '.result.iterations == 1' && ok "no result: the failed attempt is counted" || bad "attempts: $(printf '%s' "$OUT" | jq -c '.result')"
-grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`.*or the score is not a number from 0 to 1000, or `qualityLevel` is not `excellent`, `good`, `moderate`, `poor` or `critical` .*, or step 4 cannot read the open findings (its command fails), there is no result: set `hardening.status` to `"failed"`.*leave the loop; it is never a pass\. Run step 4 before you decide\. If score = 1000' "$ROOT/commands/conduct.md" \
+grep -q '^3\. \*\*Check status, then score\*\*: If the status is not `completed`.*or the score is not a number from 0 to 1000, or `qualityLevel` is not `excellent`, `good`, `moderate`, `poor` or `critical` .*, or step 4 cannot read the open findings (its command fails), there is no result: set `hardening.status` to `"failed"`.*leave the loop; it is never a pass\. Run step 4 before you decide\. If `result` of `hardening-verdict.py`' "$ROOT/commands/conduct.md" \
     && ok "interactive loop: the status is checked before the score" || bad "interactive loop: the status is not checked"
 
 # ---------------------------------------------------------------- E. interactive loop: only files inside the repository
@@ -306,7 +310,7 @@ printf '%s' "$OUT" | jq -e '(.error | contains("codehardenerUrl")) and (.calls =
 raw "[{\"scanId\":\"s1\",\"status\":\"completed\",\"score\":700,\"qualityLevel\":\"moderate\",\"findings\":[$F1]}]"
 jqok "$OUT" "$FIX | length == 1 and all(.prompt | contains(\"resolve its real path and that of the repository root again\") and contains(\"or in a .git directory\"))" && grep -q '^   - Prompt: .*resolve its real path and that of the repository root again.*or in a `.git` directory' "$ROOT/commands/conduct.md" \
     && ok "both loops: the fix agent resolves the path again before it edits" || bad "both loops: no second look at the path"
-grep -q 'Run step 4 before you decide\. If score = 1000 and `total` of step 4 is 0' "$ROOT/commands/conduct.md" \
+grep -q 'Run step 4 before you decide\. If `result` of `hardening-verdict.py` in step 4 is `pass`' "$ROOT/commands/conduct.md" \
     && ok "interactive loop: the findings are read before the decision" || bad "interactive loop: decides before the findings are read"
 COMMIT_LINE="$(grep '^COMMIT=' "$ROOT/commands/conduct.md")"
 [ "$(bash -c "git() { [ \"\$*\" = '-C HOST_PATH rev-parse HEAD' ] && echo target; }; $COMMIT_LINE; echo \"\$COMMIT\"")" = target ] \
@@ -415,6 +419,30 @@ printf '%s' "$PRINTED" | jq -e '(.fix == []) and (.outside | length == 1)' >/dev
 jq --argjson c "$(jq -nc "[] | $SCRIPT_ANSWER")" --argjson f "$(jq -nc "[$F1] | $SCRIPT_ANSWER")" '.scans = [{scanId: "s", status: "completed", score: 900, qualityLevel: "good", findings: $f}] | .clean = $c' "$TMP/loop.json" > "$TMP/loop2.json"
 OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop2.json")"
 is "a fix and then a clean scan converge" '.result.converged and .result.iterations == 2 and .result.finalScore == 1000 and .result.lastScanId == "clean" and ([.calls[].label] | map(select(startswith("fix:"))) | length == 1)'
+
+# scripts/hardening-verdict.py alone decides: the workflow repeats what it said, and never passes without it.
+verdict() {  # <name> <findings of the scan> <verdict> <answer of the reasons agent> <jq test>
+    jq --argjson f "$(jq -nc "$2 | $SCRIPT_ANSWER")" --argjson v "$3" --argjson r "$4" \
+        '.scans = [{scanId: "s", status: "completed", score: 605, qualityLevel: "moderate", findings: $f, verdict: $v}] | .reasons = $r' "$TMP/loop.json" > "$TMP/verdict.json"
+    OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/verdict.json")"; is "verdict: $1" "$5"
+}
+OPEN_V='{"result":"open","scanId":"s","missing":["fix, or propose a reason for 56 medium"],"beforeRelease":[],"counts":{"needsReason":56}}'
+PASS_V='{"result":"pass","scanId":"s","missing":[],"beforeRelease":["a licence"]}'
+AGENTS='[.calls[].label]'
+verdict "score 605 passes when the script says so" '[]' "$PASS_V" null ".result.converged and .result.finalScore == 605 and .result.beforeRelease == [\"a licence\"] and $AGENTS == [\"scan:iter1\"]"
+verdict "no answer of the script is no result" '[]' null null '(.result.converged | not) and (.result.noResult.reason | contains("hardening-verdict.py"))'
+verdict "an answer about another scan is no result" '[]' '{"result":"pass","scanId":"other"}' null '(.result.converged | not) and .result.noResult != null'
+verdict "no_result is no pass" '[]' '{"result":"no_result","scanId":"s","reason":"2 pages"}' null '(.result.converged | not) and (.result.noResult.reason | contains("2 pages"))'
+verdict "open with nothing for a fix agent is no pass" '[]' '{"result":"open","scanId":"s","missing":["fix x"]}' null ".result.noResult == null and (.result.converged | not) and .result.missing == [\"fix x\"] and $AGENTS == [\"scan:iter1\"]"
+verdict "an agent proposes the reasons, without a new scan" '[]' "$OPEN_V" "{\"verdict\": $PASS_V}" ".result.converged and $AGENTS == [\"scan:iter1\", \"reasons:iter1\"]"
+verdict "the reasons agent fails" '[]' "$OPEN_V" null '(.result.converged | not) and (.result.missing | length == 1)'
+verdict "the reasons agent found a real one" '[]' "$OPEN_V" "{\"verdict\": $PASS_V, \"real\": [\"src/a.py:3\"]}" '(.result.converged | not) and .result.realAmongNoisy == ["src/a.py:3"]'
+verdict "a finding that a person excepted keeps no loop going" "[$F1]" "$PASS_V" null ".result.converged and $AGENTS == [\"scan:iter1\"]"
+REPO_WIDE='[range(5) | {id: ("s\(.)"), severity: "high", scanner: "scorecard", title: "OpenSSF Scorecard: License (0/10)", filePath: "", hostFile: null}]'
+jq --argjson w "$(jq -nc "$REPO_WIDE")" --argjson v "$PASS_V" --argjson f "$(jq -nc "[] | $SCRIPT_ANSWER")" \
+    '.scans = [{scanId: "s", status: "completed", score: 605, qualityLevel: "moderate", findings: ($f | .outside = $w | .total = ($w | length)), verdict: $v}]' "$TMP/loop.json" > "$TMP/verdict.json"
+OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/verdict.json")"
+is "verdict: five findings about the whole repository do not stop the build" ".result.converged and .result.droppedOutOfRoot == [] and $AGENTS == [\"scan:iter1\"]"
 
 # The checkpoint: both loops run scripts/hardening-checkpoint.py with the command as it is written.
 STEP6="$(awk '/^6\. \*\*Git checkpoint/{f=1} f&&b&&/^```$/{exit} f&&b{print} f&&/^```bash$/{b=1}' "$ROOT/commands/conduct.md")"

@@ -505,6 +505,8 @@ jobs:
         run: bash tests/test-gemini-review.sh
       - name: Hardening loop fences scanner findings and shell-quotes scanner-reported paths
         run: bash tests/test-hardening-loop.sh
+      - name: One script decides whether a Code Hardener scan passes
+        run: python3 tests/test-hardening-verdict.py
       - name: Session-start preflight
         run: bash tests/test-session-start-preflight.sh
       - name: Code Hardener requests send the API key (never X-User-Id with a key set, never the key in output)

@@ -3514,6 +3514,7 @@
         "unfixableFindings": {
           "type": "array"
         },
+        "verdict": {"type": "object", "description": "What scripts/hardening-verdict.py decided about lastScanId; only that script writes it."},
         "lastScanId": {
           "type": [
             "string",
@@ -3550,7 +3551,7 @@
         "manifest_sha256": {"type": ["string", "null"]},
         "missing": {
           "type": "array",
-          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
         },
         "checked_at": {"type": ["string", "null"]}
       },

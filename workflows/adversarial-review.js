@@ -1,7 +1,7 @@
 export const meta = {
   name: 'conductor-adversarial-review',
   description: 'Independent Claude review of a git diff plus an opt-in Gemini (agy) review, debate disputed findings, report consensus',
-  whenToUse: 'STANDARD/MAJOR dev workflows after hardening reaches score 1000; conductor supplies args.diff',
+  whenToUse: 'STANDARD/MAJOR dev workflows after the hardening loop passed; conductor supplies args.diff',
   phases: [
     { title: 'Review' },
     { title: 'Debate' },
