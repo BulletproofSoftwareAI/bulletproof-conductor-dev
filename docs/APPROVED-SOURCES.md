@@ -51,6 +51,9 @@ run's state file has. A removed or changed record is refused. It is the same run
 states has none, `workflow_id`. A state without either is taken for the same run, so a new run needs ids of its own. In a shallow clone
 the first commit may be missing, so a run with a record is refused there until `git fetch --unshallow` has run.
 
+A Code Hardener finding in an approved file is not fixed by the run: the fix agents are told to leave the file as it is. A person
+gives a written reason for the finding, or approves a corrected version and starts a new run with it.
+
 The same checks by hand, in the project folder:
 
 ```

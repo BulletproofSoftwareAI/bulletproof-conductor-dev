@@ -705,6 +705,9 @@ is "a finding whose title only contains those words is a fix" "$RATCHET | all(.p
 jq '.noFix = [] | .instructionOnly = [.args.hostPath + "/src/a.py"]' "$TMP/loop3.json" > "$TMP/loop4.json"; OUT="$(node "$HARNESS" "$WORKFLOW" "$TMP/loop4.json")"
 is "a report of instruction-like text is no fix" "$RATCHET | all(.prompt | contains(\"'open $REPO/src/a.py'\") and contains(\"'fixed $REPO/src/z.py'\"))"
 is "the workflow's fix agent gets one file, too" "$FIX | length > 0 and all(.prompt | contains(\"Edit ONLY the file in the\") and (contains(\"Edit ONLY files under that root\") | not))"
+is "the workflow's fix agent leaves an approved PRD or design alone" "$FIX | length > 0 and all(.prompt | contains(\"approved_sources in conductor-state.json\") and contains(\"do not change it\"))"
+grep -q '^   - Prompt: .*named under `approved_sources` in `conductor-state.json` at that root.*do not change it' "$ROOT/commands/conduct.md" \
+    && ok "interactive loop: the fix agent leaves an approved PRD or design alone" || bad "interactive loop: a fix agent may change an approved PRD or design"
 printf '%s' "$COMMAND" | grep -q "&& python3 .*hardening-checkpoint.py' '.*' --before\$" && printf '%s' "$STEP4" | grep -q 'hardening-checkpoint.py" ".*" --before$' \
     && ok "both loops: the state before the agents is taken with the findings" || bad "both loops: nothing takes the state before the agents"
 grep -q '^6\. \*\*Git checkpoint.*exit code is not 0.*stop.*instead of scanning again' "$ROOT/commands/conduct.md" && grep -q '`hardening`: the workflow returns `{[^}]*notCommitted' "$ROOT/commands/conduct.md" \
