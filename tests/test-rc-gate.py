@@ -1592,7 +1592,8 @@ def main() -> int:
             (p / ".conductor/runs/design-summary.json").write_text("{}")
             (p / what).chmod(0)
             if name == "folder":
-                expect_refused(env, f"a closed {what}", p, "clean_tree", "could not open directory", also=("design",))
+                # design-red.json in it could show a review round that the state file lacks
+                expect_refused(env, f"a closed {what}", p, "clean_tree", "could not open directory", also=("review_budget", "design"))
             else:
                 expect_refused(env, f"a closed {what}", p, "design", "cannot be read")
             (p / what).chmod(0o700)
@@ -2352,7 +2353,7 @@ def main() -> int:
                 (p / folder).chmod(0o755)
                 items = [m["item"] for m in res.get("missing", [])]
                 rec(f"a closed {folder} is refused with its reason, not with a crash ({name} a state file)", rc == 1 and "clean_tree" in items
-                    and ("review_budget" in items) == (name == "without" and folder.startswith(".conductor")) and tags(env, p) == [], f"rc={rc} {items or res}")
+                    and ("review_budget" in items) == (folder == ".conductor/runs" or (name == "without" and folder == ".conductor")) and tags(env, p) == [], f"rc={rc} {items or res}")
         if os.geteuid():
             closed = env.base / "closedparent"
             (closed / "project").mkdir(parents=True)
