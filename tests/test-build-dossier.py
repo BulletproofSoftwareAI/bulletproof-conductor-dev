@@ -1354,10 +1354,52 @@ check(attached(p, doc) == [] and "approved_sources" not in doc, "a run without a
 for name, given, there, words in (("other", sources, {**files, "docs/PRD.md": "# Another\n"}, "docs/PRD.md is not the approved version"),
                                   ("image", sources, {**files, "docs/design/links/home.png": "x"}, "with its images is not the approved version"),
                                   ("odd", ["x"], files, "is not what prd-intake.py printed"),
-                                  ("outside", {"prd": {"path": "../sources/docs/PRD.md", "sha256": brief["prd"]["sha256"]}}, files, "must be inside the project")):
+                                  ("outside", {"prd": {"path": "../sources/docs/PRD.md", "sha256": brief["prd"]["sha256"]}}, files, "not a plain path inside the project")):
     p = project(f"sources-{name}", junit=FULL, sources=given, files=there)
     rc, doc = build(p, env=SIGN)
     check(rc == 1 and attached(p, doc) == [] and gap(doc, "approved_sources", words), f"approved versions that the released commit does not hold are a gap ({name})", doc)
+
+# A path in the state never leads out of the folder the files are copied to, also when the project is a subfolder of its repository.
+def nested(name, path, more=None):
+    """A project two folders down, whose state names path as the PRD; what a wrong copy could write lands in spill."""
+    p, spill = TMP / f"nested-{name}", TMP / f"spill-{name}"
+    spill.mkdir()
+    sub = p / "a/b"
+    put(p / "escaped.md", "# PRD\n")
+    put(sub / "docs/PRD.md", "# PRD\n")
+    for rel, body in (more or {}).items():
+        put(sub / rel, body)
+    put(sub / "BRD-tracker.json", {"requirements": [{"id": "FR-1", "description": "thing"}]})
+    put(sub / "conductor-state.json", {"initiated_at": "2026-12-22T00:00:00Z", "release_candidate": {"status": "refused", "missing": ["git"]},
+                                       "approved_sources": {"prd": {"path": path.replace("ROOT", str(sub)), "sha256": digest("# PRD\n")}}})
+    git(TMP, "init", "-q", str(p))
+    git(p, "add", ".")
+    git(p, "commit", "-qm", "x")
+    rc, doc = build(sub, env={**SIGN, "TMPDIR": str(spill)})
+    return doc, sorted(f.name for f in spill.rglob("*.md"))
+
+
+for name, path in (("dots", "../../escaped.md"), ("inner", "docs/../../../escaped.md"), ("absolute", "ROOT/docs/PRD.md"), ("top", ":(top)escaped.md"),
+                   ("root", ":/escaped.md"), ("home", "~/escaped.md")):
+    doc, spilled = nested(name, path)
+    check(gap(doc, "approved_sources", "not a plain path inside the project") and "approved_sources" not in doc and spilled == [],
+          f"a path that leads out of the project is a gap by name, and nothing is written outside ({name})", (doc, spilled))
+doc, spilled = nested("wild", "docs/*.md")
+check(gap(doc, "approved_sources", "docs/*.md: no such file") and spilled == [], "a wildcard matches no other file", (doc, spilled))
+for name, path, more in (("plain", "docs/PRD.md", {}), ("star", "docs/P*.md", {"docs/P*.md": "# PRD\n", "docs/Pother.md": "x"})):
+    doc, spilled = nested(name, path, more)
+    check(doc.get("approved_sources") == {"prd": {"path": path, "sha256": digest("# PRD\n")}} and not gap(doc, "approved_sources") and spilled == [],
+          f"a path inside a project in a subfolder still passes ({name})", (doc, spilled))
+p = project("sources-link", junit=FULL, sources={"prd": sources["prd"]}, before_gate=None, files={"docs/real.md": "# PRD\n"})
+(p / "docs/PRD.md").symlink_to("real.md")
+git(p, "add", "docs/PRD.md")
+git(p, "commit", "-qm", "link")
+doc_state = json.loads((p / "conductor-state.json").read_text())
+doc_state.pop("release_candidate")
+put(p / "conductor-state.json", doc_state)
+shutil.rmtree(p / ".conductor")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "approved_sources", "docs/PRD.md") and "approved_sources" not in doc, "a link in the commit is not followed", doc)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"{sum(results)} passed, {len(results) - sum(results)} failed")

@@ -36,6 +36,9 @@ python3 <plugin>/scripts/prd-intake.py check --prd docs/PRD.md --expect-sha256 <
 python3 <plugin>/scripts/prd-intake.py sources
 ```
 
+The recorded path is a plain path inside the project. An absolute path, one with `..`, one that starts with `:` or `~`, or a link that has
+taken the place of the file is refused by name in all these checks.
+
 A newer approved version needs a new run. There is no option to swap it in a run that has started, and no exception in the gate.
 
 ## The hashes

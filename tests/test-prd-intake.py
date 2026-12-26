@@ -720,6 +720,21 @@ try:
                         ("a path that leads out", {"prd": {"path": "../outside/PRD.md", "sha256": P}})):
         (code, out, err), by_hand = again(dict(record, approved_sources=block))
         rec(f"a damaged record is refused, never taken for none ({name})", code == 2 and "Nothing was resumed" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    for path in (str(app / "PRD.md"), str((app / "PRD.md").resolve()), "docs/../PRD.md", "../approved/PRD.md", "./PRD.md", ":(top)PRD.md", ":/PRD.md", "~/PRD.md", "*.md", "PRD.md\nx"):
+        (code, out, err), by_hand = again({"approved_sources": {"prd": {"path": path, "sha256": P}}})
+        rec(f"a record whose path is no plain path in the project is refused by name ({path[-20:]!r})",
+            code == 2 and by_hand[0] == 1 and (path == "*.md" or "not a plain path inside the project" in err), f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again({"approved_sources": {"design": dict(want_design, path="docs/design/../design/shop.md")}})
+    rec("the same for a design", code == 2 and "not a plain path inside the project" in err, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").rename(app / "real.md")
+    (app / "PRD.md").symlink_to("real.md")
+    (code, out, err), by_hand = again({"approved_sources": {"prd": want_prd}})
+    rec("a PRD that became a link is refused, also with the same bytes", code == 2 and "not a plain path inside the project" in err, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").unlink()
+    (app / "real.md").rename(app / "PRD.md")
+    (app / ":odd.md").write_text(complete)
+    code, out, err = hook(NEW + f"--prd :odd.md --expect-sha256 {P}", app)
+    rec("a file name that could not be checked later is refused at the start", code == 2 and "rename" in err, f"rc={code} {out} {err}")
     (code, out, err), by_hand = again(dict(record, prd_intake={"path": "PRD.md", "sha256": WRONG}))
     rec("the two records of the PRD must agree", code == 2 and "different PRDs" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
     (code, out, err), by_hand = again("{")

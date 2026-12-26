@@ -654,6 +654,13 @@ def approved_sources_cases(env: Env) -> None:
     expect_refused(env, "a commit with another image than the approved design", p, "approved_sources", "docs/design/links.md with its images is not")
     p = make_project(env, "approvedgone", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {"prd": prd}})
     expect_refused(env, "a commit without the approved PRD", p, "approved_sources", "docs/PRD.md: no such file")
+    p = make_project(env, "approveddots", extra=files, state={"approved_sources": {"prd": dict(prd, path="docs/../docs/PRD.md")}})
+    expect_refused(env, "a record with .. in its path", p, "approved_sources", "not a plain path inside the project")
+    p = make_project(env, "approvedlink", extra={"docs/real.md": files["docs/PRD.md"]}, state={"approved_sources": {"prd": prd}})
+    (p / "docs" / "PRD.md").symlink_to("real.md")
+    git(env, p, "add", "docs/PRD.md")
+    git(env, p, "commit", "-qm", "link")
+    expect_refused(env, "a commit whose PRD is a link to a file with the same bytes", p, "approved_sources", "docs/PRD.md")
     p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
     expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
 

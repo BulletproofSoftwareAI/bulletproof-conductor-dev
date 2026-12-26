@@ -530,6 +530,12 @@ def read_design(path_arg: str, project_root: str) -> dict:
     return {"path": display, "sha256": design_sha256(text, images), "text_sha256": text, "images": images}
 
 
+def is_plain(path: str) -> bool:
+    """A relative path that every later check can use as it is: git reads a leading `:` as pathspec magic, `~` is a home
+    folder, and `..` can lead out of the project."""
+    return path.isprintable() and not path.startswith(("/", ":", "~")) and ".." not in path.split("/")
+
+
 def source_problems(state: dict, project_root: str) -> list:
     """Why the files in the project are not the approved versions this run was started from; [] when they are, or when
     the run was started without any. Used on resume, by scripts/rc-gate.py and by scripts/build-dossier.py."""
@@ -545,12 +551,20 @@ def source_problems(state: dict, project_root: str) -> list:
         if not isinstance(path, str) or not isinstance(sha, str) or not _SHA256.fullmatch(sha):
             problems.append(f"approved_sources.{kind} {unreadable}")
             continue
+        named = f"{ascii(path)} in approved_sources.{kind} is not a plain path inside the project"
+        if not is_plain(path):
+            problems.append(named)
+            continue
         try:
             if kind == "prd":
                 display, data = read_prd(path, project_root)
+                if display != path:  # what the start records is the file itself, so a link has taken its place
+                    raise Refused("PRD-SYMLINK", named + f"; it leads to {ascii(display)}")
                 _must_be(sha, hashlib.sha256(data).hexdigest(), display, "PRD-SHA256-MISMATCH")
             else:
                 now = read_design(path, project_root)
+                if now["path"] != path:
+                    raise Refused("DESIGN-SYMLINK", named + f"; it leads to {ascii(now['path'])}")
                 _must_be(sha, now["sha256"], now["path"] + " with its images", "DESIGN-SHA256-MISMATCH")
         except Refused as r:
             problems.append(r.message)
@@ -589,6 +603,9 @@ def run_intake(prd, expect, design, expect_design, project_root: str, sections_d
             sources["design"] = read_design(design, project_root)
             _must_be(expect_design, sources["design"]["sha256"], sources["design"]["path"] + " with its images",
                      "DESIGN-SHA256-MISMATCH")
+        for kind, entry in sources.items():
+            if not is_plain(entry["path"]):
+                raise Refused(f"{kind.upper()}-USAGE", f"{ascii(entry['path'])}: rename it; its path starts with `:` or `~`, or holds a control character")
     except Refused as r:
         return EXIT_REFUSED, {"template_id": sections_doc["template_id"], "result": "refused", "code": r.code, "message": r.message,
                               "prd_path": (design if r.code.startswith("DESIGN-") else prd) or "(no file)"}
