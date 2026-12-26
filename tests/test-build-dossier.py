@@ -1018,6 +1018,19 @@ p = project("designcheck", junit=FULL, before_gate=lambda p: recorder(p, "exec",
 (p / ".conductor/runs/design-lint.json").unlink()
 rc, doc = build(p, env=SIGN)
 check(gap(doc, "check", "design-lint"), "a check whose name starts with design- is named like any other", doc)
+# The kernel's own files there are no checks: the record of the review rounds, written by a real round, and the references of the rules.
+def reviewed(p):
+    put(p / "conductor-state.json", {"project_name": p.name, "initiated_at": "2026-12-22T00:00:00Z", "tier": "STANDARD"})
+    put(TMP / "none.json", "[]")
+    done = sh(p, sys.executable, str(Path(KERNEL) / "scripts/review-budget.py"), "round", "--state", "conductor-state.json", "--phase", "4",
+              "--gate", "pre_release", "--reviewer", "conductor-kernel:critic", "--findings", str(TMP / "none.json"))
+    check(done.returncode == 0 and (p / ".conductor/runs/review-rounds.json").is_file(), "control: the kernel recorded a round", done.stdout + done.stderr)
+    put(p / ".conductor/runs/design-refs.json", {"format": "bulletproof.design-refs.v1", "requirements": {}})
+
+
+p = project("rounds", junit=FULL, before_gate=reviewed)
+rc, doc = build(p, env=SIGN)
+check(rc == 0 and not gap(doc, "check", "review-rounds") and not gap(doc, "design_rule", "design-refs"), "the kernel's own files are not taken for checks", doc)
 p = project("newkernel", junit=FULL)
 put(p / ".conductor/runs/design-later.json", {"format": "bulletproof.design-later.v1"})
 seal(p)

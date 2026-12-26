@@ -53,6 +53,8 @@ from typing import Any
 
 OUT_ROOT = ".conductor-dossier"
 RUNS = ".conductor/runs"
+# The kernel's own files there: no check, and nothing in them is a result.
+KERNEL_FILES = ("gate-status", "review-rounds", "design-refs")
 EVIDENCE_DIR = re.compile(r"\.conductor/rc/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 UNMARKED = "law-references-without-a-mark.txt"  # bpc lists it by this name under "Other evidence"
 LAW = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
@@ -394,7 +396,7 @@ class Run:
         declared = as_dict(parsed(self.git("show", f"{self.commit}:./.conductor/checks.json")).get("checks"))
         declared = {k: as_dict(v).get("argv") for k, v in declared.items()}
         runs = self.root / RUNS
-        found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - {"gate-status"}
+        found = {p.relative_to(runs).as_posix()[:-5] for p in self.on_disk_or_listed(runs, ".json")} - set(KERNEL_FILES)
         found -= {f"design-{n}" for n in ("red", "green", "summary", "plans", "answers", "status")}  # the design gate's own
         unlisted = "says that it was declared, but the released .conductor/checks.json does not list it"
         for name in sorted(found | set(declared)):
@@ -860,7 +862,7 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         run.collect_design()
         # The net under the steps above: no listed result may vanish without a word.
         results = re.compile(rf"{re.escape(run.release.relative_to(root).as_posix() if run.release else '-')}/junit/.*\.xml"
-                             rf"|{re.escape(RUNS)}/(?!gate-status\.json).*\.json")
+                             rf"|{re.escape(RUNS)}/(?!(?:{'|'.join(KERNEL_FILES)})\.json).*\.json")
         lost = sorted(rel for rel in run.listed if results.fullmatch(rel) and rel not in run.settled)
         if lost:
             raise Stop(f"{', '.join(lost[:20])}: neither used nor left out for a stated reason", "report this as a fault of "

@@ -506,6 +506,7 @@ OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --
                       r"|update-index --no-skip-worktree --no-assume-unchanged <file>|config --local --remove-section <section>|update-index --chmod=\+x <file>)"
                       r"|python3 (?:'[^'\n]+/scripts/record-run\.py'|[^\s'`]+/scripts/record-run\.py) (?:design --green|record|gate --gate pre_release)"
                       r" --project (?:'[^'\n]+'|[^\s'`]+)"
+                      r"|python3 (?:'[^'\n]+/scripts/review-budget\.py'|[^\s'`]+/scripts/review-budget\.py) restore --state (?:'[^'\n]+'|[^\s'`]+)"
                       r"|git -C (?:'[^'\n]+'|[^\s'`]+) commit -m 'exceptions: who decided them' -- \.conductor/rc-gate\.json"
                       r"|(?:P=\$\(bash [^`\n]+ && S=\$\(bash [^`\n]+; done && )?python3 (?:'[^'\n]+/scripts/hardening-verdict\.py'|[^\s'`]+/scripts/hardening-verdict\.py)"
                       r" (?:check|confirm)(?: (?:'[^'\n]+'|[^\s'`]+)){1,2}(?: --scan \"\$S\")?"
@@ -734,6 +735,135 @@ def approved_sources_cases(env: Env) -> None:
         rec(f"a shallow clone with a record {name} is not tagged", rc != 0 and "fetch --unshallow" in str(missing), f"rc={rc} {res.get('missing')}")
     p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
     expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
+
+
+ROUNDS = ".conductor/runs/review-rounds.json"
+CRITICAL = [{"id": "C-1", "severity": "CRITICAL", "category": "security", "title": "open door"}]
+
+
+def review_rounds_cases(env: Env) -> None:
+    """The state file holds what conductor-kernel's review-budget.py recorded for the run. Every record here is the real script's."""
+    kernel = os.environ.get("CONDUCTOR_KERNEL_ROOT", "")
+    if not kernel:
+        print("NOT RUN  the review rounds that the real kernel recorded (set CONDUCTOR_KERNEL_ROOT)")
+        return
+    script, real = Path(kernel).resolve() / "scripts" / "review-budget.py", {"CONDUCTOR_KERNEL_ROOT": kernel}
+
+    def budget(p: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-B", str(script), *args, "--state", str(p / "conductor-state.json")],
+                              env=env.environ(), capture_output=True, text=True)
+
+    def review(p: Path, findings: list, want: int, gate_name: str = "pre_release") -> str:
+        """One real round; returns the state file as it was before it."""
+        before, listed = (p / "conductor-state.json").read_text(), p.parent / f"{p.name}-findings.json"
+        listed.write_text(json.dumps(findings))
+        done = budget(p, "round", "--phase", "4", "--gate", gate_name, "--reviewer", "conductor-kernel:critic", "--findings", str(listed))
+        rec(f"control: the kernel recorded a round ({p.name})", done.returncode == want and (p / ROUNDS).is_file(), done.stdout + done.stderr)
+        return before
+
+    def run(name: str, **state) -> Path:
+        return make_project(env, f"rounds {name}", state={"workflow_id": "w-1", "domain": "dev", **state})
+
+    def edit(p: Path, **change) -> None:
+        state = {**json.loads((p / "conductor-state.json").read_text()), **change}
+        (p / "conductor-state.json").write_text(json.dumps({k: v for k, v in state.items() if v is not None}))
+
+    def judge(p: Path, extra: dict[str, str] | None = None) -> tuple[int, str, dict]:
+        rc, res = gate(env, p, extra or real)
+        return rc, " ".join(m["detail"] for m in res.get("missing", []) if m["item"] == "review_budget"), res
+
+    def kernel_refuses(p: Path) -> str:
+        done = budget(p, "backlog", "check")
+        return done.stderr if done.returncode == 2 else ""
+
+    p = run("whole")
+    (p / "BRD-tracker.json").write_text(json.dumps({"requirements": [{"id": "FR-1", "description": "a thing"}]}))
+    git(env, p, "add", "BRD-tracker.json")
+    git(env, p, "commit", "-qm", "what was asked for")
+    review(p, [], 0)
+    rc, _, res = judge(p)
+    rec("a state with every recorded round is tagged", rc == 0 and not kernel_refuses(p), f"rc={rc} {res.get('missing')}")
+    if os.environ.get("BPC_BIN"):
+        edit(p, release_candidate=res["state_patch"]["release_candidate"])
+        done = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/build-dossier.py"), "--project", str(p), "--format", "json"],
+                              env=env.environ({**real, "BPC_BIN": os.environ["BPC_BIN"]}), capture_output=True, text=True)
+        doc = json.loads(done.stdout or "{}")
+        rec("and the dossier of that release does not take the kernel's record for a check", bool(doc.get("dossier"))
+            and not any("review-rounds" in g["detail"] for g in doc["gaps"]), f"rc={done.returncode} {done.stdout[:900]} {done.stderr[-300:]}")
+    else:
+        print("NOT RUN  the dossier of a release with recorded review rounds (set BPC_BIN)")
+    p = run("older")
+    review(p, [], 0, "post_qa")
+    before = review(p, CRITICAL, 10)
+    (p / "conductor-state.json").write_text(before)
+    rc, why, res = judge(p)
+    command = f"python3 {shlex.quote(str(script))} restore --state {shlex.quote(str(p.resolve() / 'conductor-state.json'))}"
+    rec("an older copy of the state is refused with the kernel's restore command", rc == 1 and tags(env, p) == [] and f"\n    {command}\n" in why
+        and "restore --state" in kernel_refuses(p) and "earlier copy" not in why, f"rc={rc} {why} | {kernel_refuses(p)}")
+    done = subprocess.run(["bash", "-c", command], env=env.environ(), capture_output=True, text=True)
+    rc, why, res = judge(p)
+    rec("that command works as printed, and the CRITICAL finding is open again", done.returncode == 0 and rc == 1
+        and [m["item"] for m in res["missing"]] == ["critical_findings"] and "C-1" in str(res["missing"]), f"{done.stderr} rc={rc} {res.get('missing')}")
+    for name, change in (("noblock", {"phase_history": [{"phase": "2", "status": "completed", "completed_at": "2026-12-11T01:00:00Z"}]}), ("nohistory", {})):
+        p = run(name)
+        review(p, [], 0)
+        edit(p, review_budget=None, **change)
+        rc, why, res = judge(p)
+        rec(f"a state without review_budget is refused ({name})", rc == 1 and "restore --state" in why and bool(kernel_refuses(p)), f"rc={rc} {why}")
+    p = run("newrun")
+    review(p, CRITICAL, 10)
+    edit(p, review_budget=None, initiated_at="2026-12-12T00:00:00Z")
+    git(env, p, "commit", "-qam", "a new run")
+    rc, _, res = judge(p)
+    rec("a new run in the folder of another is not held by its record", rc == 0 and not kernel_refuses(p), f"rc={rc} {res.get('missing')}")
+    p = run("resumed")
+    review(p, [], 0)
+    edit(p, session_started_at="2026-12-13T00:00:00Z")
+    rc, _, res = judge(p)
+    rec("a resumed run with its rounds is tagged", rc == 0, f"rc={rc} {res.get('missing')}")
+    p = run("ahead")
+    review(p, [], 0)
+    behind = (p / ROUNDS).read_text()
+    review(p, [], 0, "post_qa")
+    (p / ROUNDS).write_text(behind)
+    rc, _, res = judge(p)
+    rec("a state that is ahead of the record is tagged, as the kernel accepts it", rc == 0 and not kernel_refuses(p), f"rc={rc} {res.get('missing')}")
+    p = run("gone")
+    review(p, [], 0)
+    (p / ROUNDS).unlink()
+    rc, _, res = judge(p)
+    rec("without the record the gate says that it compared nothing", rc == 0 and any(ROUNDS in n and "not compared" in n for n in res["notes"]), f"rc={rc} {res}")
+    # A record that cannot be read refuses also where the state has rounds; the kernel would write it anew with the next one.
+    for name, damage in (("folder", lambda f: (f.unlink(), f.mkdir())), ("deadlink", lambda f: (f.unlink(), f.symlink_to("nowhere"))),
+                         ("pipe", lambda f: (f.unlink(), os.mkfifo(f))), ("text", lambda f: f.write_text("{")), ("deep", lambda f: f.write_text("[" * 200000)),
+                         ("norun", lambda f: f.write_text("{}")), ("nogates", lambda f: f.write_text(json.dumps({**json.loads(f.read_text()), "review_budget": {}}))),
+                         ("huge", lambda f: f.write_text(" " * 30_000_000 + "{")), *([("closed", lambda f: f.chmod(0))] if os.geteuid() else [])):
+        p = run(name)
+        review(p, [], 0)
+        damage(p / ROUNDS)
+        rc, why, res = judge(p)
+        rec(f"a record that cannot be read is refused ({name})", rc == 1 and f"{ROUNDS} cannot be read" in why and "put it back from a backup" in why, f"rc={rc} {why[:300]} {res.get('missing')}")
+    p = run("tracked")
+    review(p, [], 0)
+    git(env, p, "add", "-f", ROUNDS)
+    git(env, p, "commit", "-qm", "the record, by hand")
+    review(p, [], 0, "post_qa")
+    rc, _, res = judge(p)
+    rec("a record that somebody committed and a later round changed is no unclean tree", rc == 0, f"rc={rc} {res.get('missing')}")
+    p = run("nokernel")
+    review(p, [], 0)
+    old = env.base / "rounds-old" / "scripts" / "review-budget.py"
+    old.parent.mkdir(parents=True)
+    old.write_text("def lost_rounds(state, project):\n    return None, ''\n")
+    for name, root, needle in (("none", env.base / "none", "no conductor-kernel was found"), ("older", old.parents[1], "must be 0.6.0 or later")):
+        rc, why, _ = judge(p, {"CONDUCTOR_KERNEL_ROOT": str(root)})
+        rec(f"a record that no kernel can compare is refused ({name})", rc == 1 and needle in why, f"rc={rc} {why}")
+    p = run("nostate")
+    review(p, CRITICAL, 10)
+    (p / "conductor-state.json").unlink()
+    git(env, p, "commit", "-qam", "gone")
+    rc, why, _ = judge(p)
+    rec("a record without a state file is refused", rc == 1 and "had a Conductor run" in why, f"rc={rc} {why}")
 
 
 def printed(detail: str, word: str) -> str:
@@ -2806,7 +2936,7 @@ def main() -> int:
         rc, res = gate(env, p, {"PATH": f"{own.parent}{os.pathsep}{env.environ()['PATH']}"})
         rec("a git inside the project does not decide whether a run is lost", not mark.exists() and any(
             m["item"] == "review_budget" and "had a Conductor run" in m["detail"] for m in res.get("missing", [])), f"rc={rc} ran={mark.exists()} {res.get('missing')}")
-        for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json",
+        for n, trace in enumerate((".conductor/runs/gate-status.json", ".conductor/runs/design-green.json", ".conductor/runs/must-fix.json", ROUNDS,
                                    ".conductor/design.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
                                    ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-cache/phase_entered_6",
                                    ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json", ".conductor-audit-outbox.json")):
@@ -3168,6 +3298,7 @@ def main() -> int:
         rc, res = gate(env, p)
         rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
         approved_sources_cases(env)
+        review_rounds_cases(env)
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them", "confirmed_by": "A. Person"},
             {"finding": leak_key, "reason": "  ", "confirmed_by": "A. Person"}]})})

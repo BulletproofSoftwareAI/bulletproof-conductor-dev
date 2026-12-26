@@ -16,7 +16,8 @@ all of these are present:
   secret_findings    no secrets finding, unless excepted;
   critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
   hardening_findings no open MEDIUM finding of Code Hardener, none about the whole repository and no unconfirmed reason;
-  review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
+  review_budget      the review budget in conductor-state.json, if any, is readable, did not stop the run and holds
+                     every review round the kernel recorded for the run (.conductor/runs/review-rounds.json);
   token_cap          the run is not paused at its token cap;
   approved_sources   the commit holds the approved PRD and design the run was started from, if it was
                      started with their hashes (docs/APPROVED-SOURCES.md);
@@ -129,10 +130,11 @@ IN_TOTO_PAYLOAD = "application/vnd.in-toto+json"
 STATE_FILE = "conductor-state.json"
 STATE_FILES = (STATE_FILE, "workflow-state.json")  # in the order the kernel reads them
 SKIPPED = ("skipped_unavailable", "skipped_operator_override")  # hardening.status of a loop that did not run
+ROUNDS_FILE = ".conductor/runs/review-rounds.json"  # the review rounds as conductor-kernel (0.6.0 or later) last recorded them
 # What only a Conductor run leaves behind. Not the change log, which the plugin's hook writes on every edit, nor a recorded
 # check, .conductor/rc-gate.json or .conductor/checks.json: a project that uses only the gate can have those.
 RUN_TRACES = (".conductor/design.json", ".conductor/runs/design-*.json", ".conductor/runs/gate-status.json",
-              ".conductor/runs/must-fix.json", ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
+              ".conductor/runs/must-fix.json", ROUNDS_FILE, ".conductor-cache/conductor_run_phase", ".conductor-cache/conductor_last_phase", ".conductor-cache/two_runs",
               ".conductor-cache/phase_entered_*", ".conductor-cache/prior_state.json", ".conductor-cache/audit-outbox.json",
               ".conductor-cache/review-budget.lock", ".conductor-phase-not-saved", ".conductor-audit-outbox.json", "docs/OPEN-ITEMS.md")
 OPEN_ITEMS_HEAD = b"## Open items carried forward by the review budget"  # a line of the review-budget.py report; else the project's own list
@@ -773,6 +775,18 @@ def kernel_script(name: str) -> Path | None:
         return [int(n) for n in re.match(r"[0-9.]*", path.parents[1].name).group().split(".") if n]
     cached = sorted(plugins.glob(f"cache/*/conductor-kernel/*/scripts/{name}"), key=version, reverse=True)
     return next((p for p in (plugins / "local" / "conductor-kernel" / "scripts" / name, *cached) if p.is_file()), None)
+
+
+def load_script(name: str, path: Path) -> Any:
+    """A script of the kernel as a module; no bytecode is written beside it."""
+    written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = written
 
 
 def exempt(path: str) -> bool:
@@ -2716,10 +2730,13 @@ class Gate:
             self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
                                    "`resume --token-cap <n>`")
         items, problems = review_budget_items(self.state)
-        if lost_reviews := lost_rounds(self.state, self.root):
+        if less := self.less_than_recorded():
+            problems.append(less)
+        elif lost_reviews := lost_rounds(self.state, self.root):
             problems.append(f"review_budget in {self.state_file} holds no review round, but {lost_reviews}, so nothing shows which findings are open: "
-                            "put review_budget back from an earlier copy of the state file (git history, for example) and never write one by "
-                            "hand; without such a copy, start a new run")
+                            f"put review_budget back from the newest copy of the state file that has it (a backup or git history); there is no {ROUNDS_FILE} "
+                            "of this run to compare it with, so make sure that no later round is missing, and never write one by hand; without such a "
+                            "copy, start a new run")
         budget = (self.state or {}).get("review_budget")
         refused = [i["key"] for i in items if i.get("blocks")]  # these do refuse, so the note below leaves them out
         late = [json.dumps(str(fid)[:80]) for name, fid in unresolved_findings(budget.get("gates") if isinstance(budget, dict) else None, "HIGH")
@@ -3026,6 +3043,41 @@ class Gate:
         else:
             self.notes.append("design: no record of what a design gate judged in this run")
 
+    def less_than_recorded(self) -> str | None:
+        """Why the state cannot be shown to hold every review round that conductor-kernel recorded in ROUNDS_FILE, or None.
+        Which run the file is of and what counts as less is asked of the kernel's review-budget.py, in its own words. Unlike the
+        kernel, which writes a damaged file anew with the next round, the gate refuses one: no round follows a release."""
+        if self.state is None:
+            return None  # refused elsewhere, or the project never had a run
+        try:
+            there = look(self.root, ROUNDS_FILE)
+        except OSError as exc:
+            there, unread = b"", exc.strerror or str(exc)
+        else:
+            unread = "it is a folder" if isinstance(there, list) else ""
+        if there is None:
+            if names_run(self.state):
+                self.notes.append(f"the review rounds in {self.state_file} were not compared with the kernel's own record: there is no {ROUNDS_FILE}. "
+                                  "A run of a conductor-kernel before 0.6.0 has none, git does not hold it, and it can have been deleted")
+            return None
+        if not unread:
+            script = kernel_script("review-budget.py")
+            if script is None or not script.is_file():
+                return (f"{ROUNDS_FILE} holds review rounds, and no conductor-kernel was found to compare {self.state_file} with it; set "
+                        "CONDUCTOR_KERNEL_ROOT to the installed conductor-kernel (0.6.0 or later)")
+            try:
+                kernel = load_script("conductor_kernel_review_budget", script.resolve())
+                unread = kernel._read_mark(str(self.root), self.state)[1]
+                less = kernel.lost_message(self.state, str(self.root / self.state_file), 4)  # 4: past the ways out of Phase 2
+            except (Exception, SystemExit) as exc:
+                return (f"the conductor-kernel at {printable(str(script.resolve().parents[1]))} cannot compare {self.state_file} with "
+                        f"{ROUNDS_FILE} ({one_line(f'{type(exc).__name__}: {exc}')}); it must be 0.6.0 or later")
+            if not unread:
+                return re.sub(r" ?`(python3 [^`]+)` ?", lambda m: own_line(m[1]), printable(f"{self.state_file}: {less}")) if less else None
+        return (f"{ROUNDS_FILE} cannot be read ({one_line(unread)}), so nothing shows whether {self.state_file} holds every review round. Make it "
+                "readable or put it back from a backup. Only if it is damaged and there is no backup: make sure that the state file has the "
+                "last review round and every finding of it, then delete the damaged file")
+
     def note_reviewers(self) -> None:
         """Name the run's reviewers and count what each of them said. What a model wrote into the state is a statement, not a
         check. Only noted: nothing here refuses a release, also not a validation that ended without a verdict."""
@@ -3058,11 +3110,8 @@ class Gate:
         if script is None or not script.is_file():
             return None, ("no conductor-kernel found to compare the code with; set CONDUCTOR_KERNEL_ROOT to the installed "
                           "conductor-kernel")
-        written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
         try:
-            spec = importlib.util.spec_from_file_location("conductor_kernel_record_run", script)
-            kernel = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(kernel)
+            kernel = load_script("conductor_kernel_record_run", script)
             rc, out = git_io(self.root, "ls-tree", "-r", "-z", str(self.commit), errors="surrogateescape")
             if rc != 0:
                 return None, "git cannot list the files of the commit"
@@ -3074,8 +3123,6 @@ class Gate:
         except (Exception, SystemExit) as exc:
             return None, one_line(f"the conductor-kernel at {script.parents[1]} cannot be used to compare the code "
                                   f"({type(exc).__name__}: {exc}); it must be the one that judged the design")
-        finally:
-            sys.dont_write_bytecode = written
         text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in sorted(tree.items()))
         return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), ""
 
