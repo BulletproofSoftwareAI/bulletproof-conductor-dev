@@ -356,6 +356,19 @@ def pytest_runtest_protocol(item):
     item.ihook.pytest_runtest_logreport(report=pytest.TestReport(item.nodeid, item.location, {}, outcome, None, "call"))
     return True
 """
+# The two functions no test calls run in child processes only, which coverage.py measures with `concurrency = multiprocessing`.
+CHILD_COV = """import multiprocessing
+
+import app
+
+
+def test_children():
+    for target in (app.unused, app.unused_too):
+        child = multiprocessing.get_context("%s").Process(target=target)
+        child.start()
+        child.join()
+        assert child.exitcode == 0
+"""
 # pytest-cov registers itself as `_cov`, and a test marked no_cover pauses its measurement.
 PAUSED_COV = """import coverage
 import pytest
@@ -723,15 +736,46 @@ def main() -> int:
             again, res = gate(env, p)
             rec(f"... {name}: one data file is kept, and the next run is not refused for it",
                 left == [".coverage"] and again == 0, f"left={left} rc={again} missing={res.get('missing')}")
-        for name, conftest, needle in (("latecov", LATE_COV, "for a part of the tests"),
-                                       ("elsewhere", ELSEWHERE, "ran in other processes")):
-            rc, res = gate(env, make_project(env, "cov" + name, extra={"conftest.py": conftest}))
+        # What child processes ran counts, for the measurement that was active when they started, and the measurer's own
+        # settings file makes the report: (project files, app.py's percent, by).
+        children, most = "[run]\nconcurrency = multiprocessing\n", {".conductor/rc-gate.json": json.dumps({"min_coverage": 95})}
+        settings = {"app.py": OWN_APP, "cov.ini": "[report]\nexclude_lines =\n    def unused\n"}
+        for name, extra, percent, by in (
+                ("spawn", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", **most}, 100, gates),
+                ("spawnparallel", {".coveragerc": children + "parallel = true\n", "tests/test_mp.py": CHILD_COV % "spawn", **most}, 100, gates),
+                ("fork", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "fork", **most}, 100, gates),
+                ("forkparallel", {".coveragerc": children + "parallel = true\n", "tests/test_mp.py": CHILD_COV % "fork", **most}, 100, gates),
+                ("spawnside", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", "tests/test_side.py": SIDE_COV}, 100, gates),
+                ("ownspawn", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", "conftest.py": OWN_COV, **most}, 100, theirs),
+                ("ownfork", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "fork", "conftest.py": OWN_COV, **most}, 100, theirs),
+                ("ownsettings", {**settings, "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file="cov.ini"'), **most}, 100, theirs),
+                ("nosettings", {**settings, ".coveragerc": settings["cov.ini"],
+                                "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file=False')}, 66.67, theirs)):
+            p = make_project(env, "cov" + name, extra={"app.py": OWN_APP, **extra})
+            rc, res = gate(env, p)
+            suite = (res.get("checks", {}).get("tests") or [{}])[0]
+            report = p / str(suite.get("coverage_report"))
+            files = {Path(f).name: round(x["summary"]["percent_covered"], 2)
+                     for f, x in json.loads(report.read_text())["files"].items()} if report.is_file() else {}
+            rec(f"coverage of {name}: measured by {by}, app.py at {percent}%",
+                rc == 0 and suite.get("coverage_measured_by") == by and files.get("app.py") == percent and "side.py" not in files,
+                f"rc={rc} missing={res.get('missing')} files={files} suite={suite}")
+        for name, extra, needle in (
+                ("latecov", {"conftest.py": LATE_COV}, "for a part of the tests"),
+                ("elsewhere", {"conftest.py": ELSEWHERE}, "ran in other processes"),
+                # a program that a test starts is measured, too, and that says nothing about the tests
+                ("elsewherepatch", {"conftest.py": ELSEWHERE, ".coveragerc": "[run]\npatch = subprocess\n", "tests/test_program.py":
+                                    "import subprocess\nimport sys\n\n\ndef test_program():\n"
+                                    "    subprocess.run([sys.executable, '-c', 'x = 1'], check=True)\n"}, "ran in other processes"),
+                ("codesettings", {"conftest.py": OWN_COV.replace("    own.erase()", "    own.exclude('def unused')\n    own.erase()")},
+                 "excludes lines in its code")):
+            rc, res = gate(env, make_project(env, "cov" + name, extra=extra))
             suite = (res.get("checks", {}).get("tests") or [{}])[0]
             rec(f"coverage of {name}: nobody measured every test, so there is a note and no figure",
                 rc == 0 and "coverage_percent" not in suite and any(needle in n for n in res.get("notes", [])),
                 f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} suite={suite}")
             expect_refused(env, f"coverage of {name} with min_coverage", make_project(env, f"cov{name}min", extra={
-                "conftest.py": conftest, ".conductor/rc-gate.json": json.dumps({"min_coverage": 1})}), "coverage", needle)
+                **extra, ".conductor/rc-gate.json": json.dumps({"min_coverage": 1})}), "coverage", needle)
         expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
         expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
                        "characters of text")
