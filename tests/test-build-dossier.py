@@ -210,7 +210,8 @@ for name, listed, tagged, want in (("none", {}, True, True), ("untagged", {}, Fa
     rc, doc = build(p, env=SIGN)
     text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
     check(doc.get("law_references_without_origin") == (["FR-1"] if want else []) and ("origin not recorded" in text) == want
-          and not any("origin" in g["detail"] for g in doc["gaps"]) and rc == (1 if tagged else 3),
+          and not any("origin" in g["detail"] for g in doc["gaps"]) and rc == (1 if tagged and name != "odd" else 3)
+          and bool(gap(doc, "bpc", "legal_refs_proposed is not a list")) == (name == "odd"),  # bpc itself refuses the odd one
           f"law reference, list of proposals {name}: " + ("the output says that its origin is not recorded, and it is no gap" if want else "nothing to say"), doc)
 
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
