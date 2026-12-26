@@ -369,10 +369,13 @@ def compare(seeds):
     kernel.now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1.8e9 + next(clock) // 20))
     kernel._head_commit = lambda _state: f"{next(clock):040x}"
     kernel.run_emitter = lambda *_a, **_k: None
-    path, given = TMP / "sequence.json", TMP / "sequence-findings.json"
+    given = TMP / "sequence-findings.json"
     states, closed, wrong = 0, 0, []
     for seed in seeds:
         rnd = random.Random(seed)
+        # A folder per run: since 0.6.0 the kernel keeps a mark of each run beside its state.
+        path = TMP / f"sequence-{seed}" / "conductor-state.json"
+        path.parent.mkdir()
         put(path, {"project_name": "x", "tier": "STANDARD", "workflow_id": "w", "run_mode": {"mode": "unattended", "source": "--unattended"},
                    "current_phase": {"number": 2, "name": "Architecture"}})
         blocked, closer = set(), {}
