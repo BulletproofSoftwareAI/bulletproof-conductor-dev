@@ -44,7 +44,7 @@ claude plugin update conductor-dev@conductor-dev    # per-repo route
 
 then run `/reload-plugins` in any open session.
 
-Read [CHANGELOG.md](../CHANGELOG.md) before upgrading across a minor version: it lists the configuration a release expects you to change. Upgrade `conductor-kernel` and `conductor-dev` together — the version after 1.9.0 needs kernel 0.6.0 or a later 0.6.x (1.9.0 needed 0.5.0 or a later 0.5.x; 1.8.0 needed 0.4.0 or a later 0.4.x; 1.7.0 needed 0.3.0 or a later 0.3.x; 1.6.x and 1.5.0 needed 0.2.17 or a later 0.2.x; 1.4.x needed 0.2.16; 1.3.2 and 1.3.1 needed 0.2.15; 1.3.0 needed 0.2.14 or later; 1.2.x needed 0.2.x).
+Read [CHANGELOG.md](../CHANGELOG.md) before upgrading across a minor version: it lists the configuration a release expects you to change. Upgrade `conductor-kernel` and `conductor-dev` together — 1.10.0 needs kernel 0.6.0 or a later 0.6.x (1.9.0 needed 0.5.0 or a later 0.5.x; 1.8.0 needed 0.4.0 or a later 0.4.x; 1.7.0 needed 0.3.0 or a later 0.3.x; 1.6.x and 1.5.0 needed 0.2.17 or a later 0.2.x; 1.4.x needed 0.2.16; 1.3.2 and 1.3.1 needed 0.2.15; 1.3.0 needed 0.2.14 or later; 1.2.x needed 0.2.x).
 
 ## Local development
 

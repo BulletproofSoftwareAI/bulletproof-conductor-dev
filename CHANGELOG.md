@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.10.0 — 2026-12-26
 
 Now requires conductor-kernel 0.6.0 or a later 0.6.x (`^0.6.0`), which marks the law references an agent proposed and brings the Claude reviewer. Upgrade both plugins together.
 
