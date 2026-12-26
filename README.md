@@ -2,7 +2,7 @@
 
 > **v1.9.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. The version after 1.9.0 requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
-Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent Gemini validation**, BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
+Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent validation** (Gemini or a separate Claude), BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
 ![bulletproof-conductor-dev — overview](docs/media/infographic.png)
 
@@ -15,7 +15,7 @@ The Conductor classifies every request into a tier (TRIVIAL → MAJOR), then rou
 Key design properties:
 
 - **Strict sequencing** — no phase or step skipped or reordered (for STANDARD/MAJOR/CRITICAL tiers the PostToolUse hook reports an invalid transition as a block after the write and keeps re-blocking until the gates pass; see [Hooks](#hooks-programmatic-enforcement) for what it does not cover)
-- **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent Gemini validator (`conductor-kernel:gemini-validator`) after every agent dispatch. This is an orchestrator instruction, not a hook
+- **Independent verification** — agent self-reporting is not trusted; the orchestrator dispatches an independent validator (`conductor-kernel:gemini-validator`: Gemini through `agy` or, where `agy` is not installed, a separate Claude, which is of the same model family as the builder) after every agent dispatch. This is an orchestrator instruction, not a hook
 - **No placeholders** — every requirement must be fully implemented before it advances; stubs are rejected at the critic gate
 - **Audit trail by construction** — NHI tracking, handoff history, gate decisions and Gemini verdicts are recorded in `conductor-state.json` and optionally sent to an external SIEM. No code detects prohibited behaviour yet: the `prohibited_behavior` audit event is reserved and never emitted
 - **Tokens** — an estimate before the run, a count per phase from Claude Code's own transcripts, and a cap at which conductor-kernel's hook makes the run save its state and pause. The cap is on by default (a STANDARD run 120M tokens); `--token-cap 60M` at the end of the command sets another one, `--token-cap none` turns it off, and `/conduct resume --token-cap <n>` goes on with a paused run. No amounts of money. conductor-kernel `docs/TOKEN-BUDGET.md`
@@ -83,7 +83,7 @@ Verify both are enabled:
 | `conductor-kernel` | **Required** | Supplies the agents `/conduct` dispatches. |
 | `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
-| `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, Gemini steps are recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass — the workflow continues. |
+| `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, a separate Claude process does the validation and the record says so; the Gemini side of the adversarial review is recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass, and the workflow continues. |
 | Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
@@ -670,6 +670,12 @@ states plainly when one is missing rather than pretending the gate ran.
 Used for the Gemini side of the adversarial review (and, through
 conductor-kernel's `gemini-validator`, to validate agent output after a
 dispatch). `agy` is the CLI formerly published as `gemini`.
+
+**The validation works without `agy`.** Where it is not installed, a separate
+Claude process validates with your existing Claude sign-in, and the report says
+"same model family as the builder". If `agy` is installed but fails, that is an
+ERROR; start Claude Code with `CONDUCTOR_VALIDATOR=claude` to choose the Claude
+reviewer. See conductor-kernel's `docs/ADMINISTRATOR.md`.
 
 **The adversarial-review Gemini leg is off by default.** Its prompt is the diff
 under review, which is untrusted repository content, so it runs only when you

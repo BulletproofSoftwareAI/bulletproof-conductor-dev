@@ -349,7 +349,7 @@ For agent/service identities:
 
 For projects governed by the conductor plugin, every change traverses:
 - Tier classification → BRD extraction → architecture spec → spec alignment check → builder readback → CISO review → QA review → adversarial review → completeness validation
-- Each agent dispatch is independently validated by Gemini CLI
+- Each agent dispatch is sent for validation to {{ Gemini through agy | a separate Claude process, same model family as the builder }}. A validation that ended without a verdict (`ERROR`) validated nothing: {{ number of these, from the Reviewer row of the pre-fill, and what was done about them | none in this run }}
 - Phase transitions written with Write/Edit are checked by `hooks/scripts/post-state-write.sh`, which reports a block while a required gate is open (a state file written through Bash is not checked)
 
 ---
@@ -598,7 +598,7 @@ For projects governed by the conductor plugin, every change traverses:
 | LLM06 Sensitive info disclosure | {{ output redaction, DLP }} | {{ ... }} |
 | LLM07 Insecure plugin design | {{ tool least-privilege, NHI tracking }} | {{ ... }} |
 | LLM08 Excessive agency | {{ human-in-loop for elevated actions, kill switch on prohibited behaviors }} | {{ ... }} |
-| LLM09 Overreliance | {{ Gemini independent validation, critic gates }} | {{ ... }} |
+| LLM09 Overreliance | {{ independent validation (name the reviewer), critic gates }} | {{ ... }} |
 | LLM10 Model theft | N/A (no proprietary model weights) | — |
 
 ### 17.4 AI Governance Controls
