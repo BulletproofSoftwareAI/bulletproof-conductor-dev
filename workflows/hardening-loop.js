@@ -475,7 +475,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
       `The repository root is ${HOST_PATH}. Edit ONLY the file in the "file" field below; change, create and delete no other file. If a finding needs another file too, leave both as they are and report it without a fix entry. ` +
         `The file to fix is the absolute host path in the "file" field of the findings below (the same path in ` +
         `every finding); use it as a file name and nothing else. If any finding below points to a file ` +
-        `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead. Right before you edit, resolve its real path and that of the repository root again (symlinks included); if the file is not under that root, or in a .git directory, do not touch it and report it.\n` +
+        `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead. Right before you edit, resolve its real path and that of the repository root again (symlinks included); if the file is not under that root, or in a .git directory, do not touch it and report it. If the file is named under approved_sources in conductor-state.json at that root, or lies in the folder of images beside a design named there, a person approved exactly this version: do not change it, and report the finding without a fix entry.\n` +
         `Read that file and fix each of these Code Hardener findings without introducing new issues. ` +
         `Do not stage or commit anything: the loop does that. ` +
         `For each finding report the finding title, the change you made (file:line), and why it resolves the finding.\n\n` +
