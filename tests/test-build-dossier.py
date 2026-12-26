@@ -76,7 +76,7 @@ def seal(p):
     git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
 
 
-def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None):
+def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_gate=None, covered=None, tracker=None, budget=None, sources=None, files=None):
     """A finished run: a committed project, what before_gate(p) records (checks and rules run before the gate),
     and the release gate's evidence as rc-gate.py leaves it."""
     p = TMP / name
@@ -85,6 +85,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
     put(p / "BRD-tracker.json", tracker or {"requirements": [{"id": f"FR-{n}", "description": f"thing {n}"} for n in (1, 2, 3)]})
     if checks:
         put(p / ".conductor/checks.json", {"format": "bulletproof.checks.v1", "checks": checks})
+    for rel, body in (files or {}).items():
+        put(p / rel, body)
     git(TMP, "init", "-q", str(p))
     git(p, "add", ".")
     git(p, "commit", "-qm", "release")
@@ -95,6 +97,8 @@ def project(name, *, junit=JUNIT, gate=True, tagged=True, checks=None, before_ga
              "governance": {"audit_session_id": "build-1"}}
     if budget:
         state["review_budget"] = budget
+    if sources is not None:
+        state["approved_sources"] = sources
     if gate:
         out = p / RC
         for tool in ("semgrep", "gitleaks", "trivy"):
@@ -1324,6 +1328,81 @@ rc, doc = build(p, env=SIGN)
 listed = {r["id"]: r for r in doc.get("requirements", [])}
 check(rc == 3 and "SEC-1" in listed.get("FR-1", {}).get("has", "") and "passed" in listed.get("FR-2", {}).get("has", ""),
       "a refused release keeps its list, and an open rule shows in it", doc)
+
+# The approved PRD and design a run was started from (docs/APPROVED-SOURCES.md): in the dossier, compared with the released commit.
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+files = {"docs/PRD.md": "# PRD\n", "docs/design/links.md": "# Links\n", "docs/design/links/home.png": "picture"}
+whole = digest(f"bp-design/1\ntext {digest('# Links' + chr(10))}\nimage {digest('picture')} home.png\n")
+sources = {"prd": {"path": "docs/PRD.md", "sha256": digest("# PRD\n")},
+           "design": {"path": "docs/design/links.md", "sha256": whole, "text_sha256": digest("# Links\n"), "images": {"home.png": digest("picture")}}}
+brief = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
+
+
+def attached(p, doc):
+    return [json.loads(f.read_text())["approved_sources"] for f in (p / doc["dossier"]).rglob("*approved-sources.json")] if doc.get("dossier") else None
+
+
+p = project("sources", junit=FULL, sources=sources, files=files)
+rc, doc = build(p, env=SIGN)
+check(attached(p, doc) == [brief] and doc.get("approved_sources") == brief and not gap(doc, "approved_sources"),
+      "the dossier holds the approved PRD and design of the run and their hashes", doc)
+text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+check(f"Started from the approved prd: docs/PRD.md, SHA-256 {brief['prd']['sha256']}" in text and f"SHA-256 {whole}" in text, "the text output names them", text)
+p = project("nosources", junit=FULL)
+rc, doc = build(p, env=SIGN)
+check(attached(p, doc) == [] and "approved_sources" not in doc, "a run without approved versions gets no such file", doc)
+for name, given, there, words in (("other", sources, {**files, "docs/PRD.md": "# Another\n"}, "docs/PRD.md is not the approved version"),
+                                  ("image", sources, {**files, "docs/design/links/home.png": "x"}, "with its images is not the approved version"),
+                                  ("odd", ["x"], files, "is not what prd-intake.py printed"),
+                                  ("outside", {"prd": {"path": "../sources/docs/PRD.md", "sha256": brief["prd"]["sha256"]}}, files, "not a plain path inside the project")):
+    p = project(f"sources-{name}", junit=FULL, sources=given, files=there)
+    rc, doc = build(p, env=SIGN)
+    check(rc == 1 and attached(p, doc) == [] and gap(doc, "approved_sources", words), f"approved versions that the released commit does not hold are a gap ({name})", doc)
+
+# A path in the state never leads out of the folder the files are copied to, also when the project is a subfolder of its repository.
+def nested(name, path, more=None):
+    """A project two folders down, whose state names path as the PRD; what a wrong copy could write lands in spill."""
+    p, spill = TMP / f"nested-{name}", TMP / f"spill-{name}"
+    spill.mkdir()
+    sub = p / "a/b"
+    put(p / "escaped.md", "# PRD\n")
+    put(sub / "docs/PRD.md", "# PRD\n")
+    for rel, body in (more or {}).items():
+        put(sub / rel, body)
+    put(sub / "BRD-tracker.json", {"requirements": [{"id": "FR-1", "description": "thing"}]})
+    put(sub / "conductor-state.json", {"initiated_at": "2026-12-22T00:00:00Z", "release_candidate": {"status": "refused", "missing": ["git"]},
+                                       "approved_sources": {"prd": {"path": path.replace("ROOT", str(sub)), "sha256": digest("# PRD\n")}}})
+    git(TMP, "init", "-q", str(p))
+    git(p, "add", ".")
+    git(p, "commit", "-qm", "x")
+    rc, doc = build(sub, env={**SIGN, "TMPDIR": str(spill)})
+    return doc, sorted(f.name for f in spill.rglob("*.md"))
+
+
+for name, path in (("dots", "../../escaped.md"), ("inner", "docs/../../../escaped.md"), ("absolute", "ROOT/docs/PRD.md"), ("top", ":(top)escaped.md"),
+                   ("root", ":/escaped.md"), ("home", "~/escaped.md")):
+    doc, spilled = nested(name, path)
+    check(gap(doc, "approved_sources", "not a plain path inside the project") and "approved_sources" not in doc and spilled == [],
+          f"a path that leads out of the project is a gap by name, and nothing is written outside ({name})", (doc, spilled))
+doc, spilled = nested("wild", "docs/*.md")
+check(gap(doc, "approved_sources", "docs/*.md: no such file") and spilled == [], "a wildcard matches no other file", (doc, spilled))
+for name, path, more in (("plain", "docs/PRD.md", {}), ("star", "docs/P*.md", {"docs/P*.md": "# PRD\n", "docs/Pother.md": "x"})):
+    doc, spilled = nested(name, path, more)
+    check(doc.get("approved_sources") == {"prd": {"path": path, "sha256": digest("# PRD\n")}} and not gap(doc, "approved_sources") and spilled == [],
+          f"a path inside a project in a subfolder still passes ({name})", (doc, spilled))
+p = project("sources-link", junit=FULL, sources={"prd": sources["prd"]}, before_gate=None, files={"docs/real.md": "# PRD\n"})
+(p / "docs/PRD.md").symlink_to("real.md")
+git(p, "add", "docs/PRD.md")
+git(p, "commit", "-qm", "link")
+doc_state = json.loads((p / "conductor-state.json").read_text())
+doc_state.pop("release_candidate")
+put(p / "conductor-state.json", doc_state)
+shutil.rmtree(p / ".conductor")
+rc, doc = build(p, env=SIGN)
+check(gap(doc, "approved_sources", "docs/PRD.md") and "approved_sources" not in doc, "a link in the commit is not followed", doc)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"{sum(results)} passed, {len(results) - sum(results)} failed")

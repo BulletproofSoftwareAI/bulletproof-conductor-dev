@@ -29,9 +29,12 @@ Exit 0 = all pass.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -609,6 +612,435 @@ try:
         rec("prd_intake carries intent_to_ask or intent_to_derive, never both",
             valid(dict(good, intent_to_ask=["3.6"])) and valid(dict(good, intent_to_derive=["3.6"]))
             and not valid(dict(good, intent_to_ask=["3.6"], intent_to_derive=["3.6"])))
+
+    # ------------------------------------------------------------ approved versions (docs/APPROVED-SOURCES.md)
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def printed(out, key):
+        """The JSON object the hook prints on a line of its own as key=..., or None."""
+        return next((json.loads(line[len(key) + 1:]) for line in out.splitlines() if line.startswith(key + "=")), None)
+
+    app = work / "approved"
+    pics = app / "docs" / "design" / "shop"
+    pics.mkdir(parents=True)
+    (app / "PRD.md").write_text(complete)
+    text_file = app / "docs" / "design" / "shop.md"
+    text_file.write_text("# Shop\n\nOne blue button.\n")
+    (pics / "b-cart.png").write_bytes(b"cart")
+    (pics / "a-home.webp").write_bytes(b"home")
+    P, T = digest((app / "PRD.md").read_bytes()), digest(text_file.read_bytes())
+    # The contract, written out by hand: images sorted by name, every line ends with a newline.
+    D = digest(f"bp-design/1\ntext {T}\nimage {digest(b'home')} a-home.webp\nimage {digest(b'cart')} b-cart.png\n".encode())
+    WRONG = "0" * 64
+    NEW = "/conductor-dev:conduct new "
+    want_prd = {"path": "PRD.md", "sha256": P}
+    want_design = {"path": "docs/design/shop.md", "sha256": D, "text_sha256": T,
+                   "images": {"a-home.webp": digest(b"home"), "b-cart.png": digest(b"cart")}}
+    DESIGN = f"--design docs/design/shop.md --expect-design-sha256 {D}"
+
+    code, plain, err = hook(NEW + "--prd PRD.md a shop", app)
+    rec("without the options the hook records no approved version", code == 0 and "approved" not in plain.lower(), plain + err)
+    for name, prompt, want in (
+            ("a PRD with its hash", f"--prd PRD.md --expect-sha256 {P} a shop", {"prd": want_prd}),
+            ("a hash in capitals", f"--prd PRD.md --expect-sha256={P.upper()}", {"prd": want_prd}),
+            ("a token cap between them", f"--prd PRD.md --token-cap 5M --expect-sha256 {P} {DESIGN} a shop", {"prd": want_prd, "design": want_design}),
+            ("a PRD without a hash and a design", f"--prd PRD.md {DESIGN} a shop", {"design": want_design}),
+            ("a quoted path of a design", f"--prd PRD.md --expect-design-sha256 {D} --design 'docs/design/shop.md' a shop", {"design": want_design}),
+            ("a design without a PRD", f"{DESIGN} a shop", {"design": want_design})):
+        code, out, err = hook(NEW + prompt, app)
+        rec(f"approved versions, {name}: the hook lets it start and prints the record",
+            code == 0 and printed(out, "approved_sources") == want and (printed(out, "prd_intake") is not None) == ("--prd" in prompt), f"rc={code} {out} {err}")
+    for name, prompt, words in (
+            ("another PRD", f"--prd PRD.md --expect-sha256 {WRONG} a shop", ("PRD-SHA256-MISMATCH", P, WRONG, "PRD.md", "nothing was started")),
+            ("another design", f"--prd PRD.md --design docs/design/shop.md --expect-design-sha256 {WRONG} x", ("DESIGN-SHA256-MISMATCH", D, WRONG, "nothing was started")),
+            ("another design, no PRD", f"--design docs/design/shop.md --expect-design-sha256 {WRONG} x", ("DESIGN-SHA256-MISMATCH",)),
+            ("the hash of the design's text alone", f"--design docs/design/shop.md --expect-design-sha256 {T} x", ("DESIGN-SHA256-MISMATCH",)),
+            ("a hash that is none", "--prd PRD.md --expect-sha256 abc a shop", ("64 characters",)),
+            ("no value", "--prd PRD.md --expect-sha256", ("with a value",)),
+            ("an option as the value", f"--prd PRD.md --expect-sha256 {DESIGN}", ("with a value",)),
+            ("the same option twice", f"--prd PRD.md --expect-sha256 {P} --expect-sha256 {WRONG} x", ("given once",)),
+            ("a design without its hash", "--design docs/design/shop.md a shop", ("--expect-design-sha256",)),
+            ("the hash of a design without the design", f"--prd PRD.md --expect-design-sha256 {D} x", ("--design",)),
+            ("the hash of a PRD without the PRD", f"{DESIGN} --expect-sha256 {P} x", ("--prd",)),
+            ("no such design", f"--design docs/design/none.md --expect-design-sha256 {D} x", ("DESIGN-NOT-FOUND",)),
+            ("a design outside the project", f"--design ../outside/PRD.md --expect-design-sha256 {D} x", ("DESIGN-OUTSIDE-PROJECT",)),
+            ("the option after the description", f"--prd PRD.md a shop --expect-sha256 {P}", ("before the description",)),
+            ("a long dash", f"--prd PRD.md \u2014expect-sha256 {P}", ("two hyphens",)),
+            ("one hyphen", f"--prd PRD.md -expect-sha256 {P}", ("two hyphens",)),
+            ("a misspelt option", f"--prd PRD.md --expected-sha256 {P}", ("two hyphens",)),
+            ("the option after a plain description", f"a shop --expect-sha256 {P}", ("before the description",)),
+            ("a design after a plain description", f"a shop --design docs/design/shop.md --expect-design-sha256 {D}", ("before the description",))):
+        code, out, err = hook(NEW + prompt, app)
+        rec(f"approved versions, {name}: refused before anything starts", code == 2 and not out and all(w in err for w in words), f"rc={code} {out} {err}")
+    for text in (f"--prd PRD.md --expect_sha256 {WRONG} x", f"--prd PRD.md --sha256 {WRONG} x", f"--prd PRD.md --expect\u2011sha256 {WRONG} x",
+                 f"--prd PRD.md tea,--expect-sha256 {WRONG}", f'--prd PRD.md tea "--expect-sha256" {WRONG}', "a tea shop --design docs/design/shop",
+                 "--prd PRD.md tea shop --design=docs/design/shop/", f"--prd PRD.md \u2212\u2212expect-sha256 {WRONG}", "a tool with a --design flag",
+                 "shop ---design docs/x.md", "shop )--design docs/x.md", "shop \u2014-design docs/x.md"):
+        code, out, err = hook(NEW + text, app)
+        rec(f"approved versions, an option in another spelling or place is refused and the way out is named ({ascii(text)[:60]})",
+            code == 2 and not out and "without the hyphens" in err, f"rc={code} {out} {err}")
+    for text in ("a tool with a design flag and expect-sha256 checks", "a tea-design shop\u2014design matters", "use the --design-system option",
+                 "a shop--design it in blue", "improve notes/plan--design.md", "fix the class card__design",
+                 "a --designer tool with --design-tokens", "a (co)-design tool"):
+        code, out, err = hook(NEW + text, app)
+        rec(f"a description without the options passes ({ascii(text)[:40]})", code == 0 and not out and not err, f"rc={code} {out} {err}")
+    code, out, err = hook(NEW + f"{DESIGN} --prd PRD.md x", app)
+    rec("a design before the PRD: the refusal shows the right order with the new options",
+        code == 2 and "new --prd <path> [--expect-sha256 <hash>] [--design <path> --expect-design-sha256 <hash>]" in err, f"rc={code} {out} {err}")
+
+    def design_now(change, undo, word):
+        change()
+        code, out, err = hook(NEW + DESIGN + " x", app)
+        undo()
+        return code == 2 and word in err, f"rc={code} {out} {err}"
+
+    extra = pics / "c-new.png"
+    rec("an added image is another design", *design_now(lambda: extra.write_bytes(b"new"), extra.unlink, "DESIGN-SHA256-MISMATCH"))
+    rec("a changed image is another design", *design_now(lambda: (pics / "b-cart.png").write_bytes(b"other"),
+                                                         lambda: (pics / "b-cart.png").write_bytes(b"cart"), "DESIGN-SHA256-MISMATCH"))
+    rec("a renamed image is another design", *design_now(lambda: (pics / "b-cart.png").rename(extra),
+                                                         lambda: extra.rename(pics / "b-cart.png"), "DESIGN-SHA256-MISMATCH"))
+    rec("a file that is no image stops it", *design_now(lambda: (pics / "Notes.txt").write_text("x"), (pics / "Notes.txt").unlink, "DESIGN-UNEXPECTED-FILE"))
+    rec("a link among the images is not followed", *design_now(lambda: extra.symlink_to(pics / "b-cart.png"), extra.unlink, "DESIGN-UNREADABLE"))
+    rec("a folder among the images stops it", *design_now(extra.mkdir, extra.rmdir, "DESIGN-NOT-A-FILE"))
+    many = [pics / f"m-{n}.png" for n in range(11)]
+    rec("more than 12 images stop it", *design_now(lambda: [m.write_bytes(b"m") for m in many], lambda: [m.unlink() for m in many], "DESIGN-TOO-LARGE"))
+    (app / "bare.md").write_text("# Bare\n")
+    bare = digest(f"bp-design/1\ntext {digest(b'# Bare' + bytes([10]))}\n".encode())
+    code, out, err = hook(NEW + f"--design bare.md --expect-design-sha256 {bare} x", app)
+    rec("a design without a folder has no images", code == 0 and (printed(out, "approved_sources") or {}).get("design", {}).get("images") == {}, f"rc={code} {out} {err}")
+
+    # On resume, and by hand: the files are compared with the record again.
+    state_file = app / "conductor-state.json"
+    record = {"prd_intake": {"path": "PRD.md", "sha256": P}, "approved_sources": {"prd": want_prd, "design": want_design}}
+
+    def again(state):
+        state_file.write_text(state if isinstance(state, str) else json.dumps(state))
+        return hook("/conductor-dev:conduct resume", app), run(["sources", "--project-root", str(app)], work)
+
+    (code, out, err), by_hand = again(record)
+    rec("resume with the approved files goes on and names them", code == 0 and P in out and D in out and by_hand[0] == 0, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").write_text(complete + "\nOne more wish.\n")
+    (code, out, err), by_hand = again(record)
+    rec("resume with a changed PRD is refused", code == 2 and "PRD.md" in err and P in err and "Nothing was resumed" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again({"prd_intake": record["prd_intake"]})
+    rec("resume of a run without an approved version is as before", code == 0 and not out and not err and by_hand[0] == 0, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").write_text(complete)
+    (pics / "b-cart.png").write_bytes(b"other")
+    (code, out, err), by_hand = again(record)
+    rec("resume with a changed image is refused", code == 2 and "docs/design/shop.md" in err and D in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (pics / "b-cart.png").write_bytes(b"cart")
+    for name, block in (("empty", {}), ("a list", ["x"]), ("an unknown kind", {"other": want_prd}), ("no hash", {"prd": {"path": "PRD.md"}}),
+                        ("a path that leads out", {"prd": {"path": "../outside/PRD.md", "sha256": P}})):
+        (code, out, err), by_hand = again(dict(record, approved_sources=block))
+        rec(f"a damaged record is refused, never taken for none ({name})", code == 2 and "Nothing was resumed" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    for path in (str(app / "PRD.md"), str((app / "PRD.md").resolve()), "docs/../PRD.md", "../approved/PRD.md", "./PRD.md", ":(top)PRD.md", ":/PRD.md", "~/PRD.md", "*.md", "PRD.md\nx"):
+        (code, out, err), by_hand = again({"approved_sources": {"prd": {"path": path, "sha256": P}}})
+        rec(f"a record whose path is no plain path in the project is refused by name ({path[-20:]!r})",
+            code == 2 and by_hand[0] == 1 and (path == "*.md" or "not a plain path inside the project" in err), f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again({"approved_sources": {"design": dict(want_design, path="docs/design/../design/shop.md")}})
+    rec("the same for a design", code == 2 and "not a plain path inside the project" in err, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").rename(app / "real.md")
+    (app / "PRD.md").symlink_to("real.md")
+    (code, out, err), by_hand = again({"approved_sources": {"prd": want_prd}})
+    rec("a PRD that became a link is refused, also with the same bytes", code == 2 and "not a plain path inside the project" in err, f"rc={code} {out} {err} {by_hand}")
+    (app / "PRD.md").unlink()
+    (app / "real.md").rename(app / "PRD.md")
+    (app / ":odd.md").write_text(complete)
+    code, out, err = hook(NEW + f"--prd :odd.md --expect-sha256 {P}", app)
+    rec("a file name that could not be checked later is refused at the start", code == 2 and "rename" in err, f"rc={code} {out} {err}")
+    again({"approved_sources": {"prd": dict(want_prd, sha256=WRONG)}})
+    for prompt in ("/conduct --token-cap 5M resume", '/conduct "resume"', "/conduct --unattended --token-cap=5M resume"):
+        code, out, err = hook(prompt, app)
+        rec(f"every form of resume compares ({prompt})", code == 2 and "Nothing was resumed" in err, f"rc={code} {out} {err}")
+    state_file.write_bytes(b"\xef\xbb\xbf" + state_file.read_bytes())
+    (code, out, err), by_hand = hook("/conduct resume", app), run(["sources", "--project-root", str(app)], work)
+    rec("a state with a byte order mark is compared too", code == 2 and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    if (app / "prd.md").exists():  # a disk that takes one name for the other
+        code, out, err = hook(NEW + f"--prd prd.md --expect-sha256 {P}", app)
+        rec("the record has the name as it is on disk", printed(out, "approved_sources") == {"prd": want_prd}, f"rc={code} {out} {err}")
+        (code, out, err), by_hand = again({"approved_sources": {"prd": dict(want_prd, path="prd.md")}})
+        rec("a record with another case than the disk is refused", code == 2 and "PRD.md" in err, f"rc={code} {out} {err}")
+        pics.rename(pics.with_name("Shop"))
+        code, out, err = hook(NEW + DESIGN, app)
+        rec("a folder of images in another case is refused at the start", code == 2 and "Shop" in err, f"rc={code} {out} {err}")
+        pics.with_name("Shop").rename(pics)
+    else:
+        skip("names in another case", "this disk tells them apart")
+
+    # What git would keep must be what was approved, or the release gate can never find it.
+    def git(*args):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=kept, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    kept = work / "kept"
+    (kept / "docs/design/shop").mkdir(parents=True)
+    crlf = complete.replace("\n", "\r\n").encode()
+    (kept / "PRD.md").write_bytes(crlf)
+    (kept / "docs/design/shop.md").write_text("# Shop\n")
+    (kept / "docs/design/shop/a.png").write_bytes(b"a")
+    ds = digest(f"bp-design/1\ntext {digest(b'# Shop' + bytes([10]))}\nimage {digest(b'a')} a.png\n".encode())
+    git("init", "-q")
+    start_prd, start_design = NEW + f"--prd PRD.md --expect-sha256 {digest(crlf)}", NEW + f"--design docs/design/shop.md --expect-design-sha256 {ds}"
+    rec("files git keeps as they are may start, also before they are committed", hook(start_prd, kept)[0] == 0 and hook(start_design, kept)[0] == 0,
+        f"{hook(start_prd, kept)} {hook(start_design, kept)}")
+    git("add", "PRD.md")
+    git("commit", "-qm", "as it is")
+    (kept / ".gitattributes").write_text("* text=auto\n")
+    rec("a file that git already holds as it is may start", hook(start_prd, kept)[0] == 0, str(hook(start_prd, kept)))
+    git("rm", "-q", "--cached", "PRD.md")
+    git("commit", "-qm", "gone")
+    code, out, err = hook(start_prd, kept)
+    rec("line endings git would change are named at the start, with the remedy", code == 2 and "text=auto" in err and "-text -filter -ident !working-tree-encoding" in err and ".gitattributes" in err, f"rc={code} {out} {err}")
+    git("add", "PRD.md")
+    git("commit", "-qm", "converted")
+    (kept / "conductor-state.json").write_text(json.dumps({"approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(crlf)}}}))
+    code, out, err = hook("/conduct resume", kept)
+    rec("the same on resume", code == 2 and "-text -filter -ident !working-tree-encoding" in err, f"rc={code} {out} {err}")
+    (kept / ".gitattributes").write_text('* text=auto\n"PRD.md" -text -filter -ident\n')
+    git("add", "--renormalize", "PRD.md")
+    git("commit", "-qm", "remedy")
+    rec("the remedy works: git holds the approved bytes", hook("/conduct resume", kept)[0] == 0
+        and subprocess.run(["git", "show", "HEAD:PRD.md"], cwd=kept, capture_output=True).stdout == crlf, str(hook("/conduct resume", kept)))
+    git("config", "filter.big.clean", "echo pointer")
+    (kept / ".gitattributes").write_text("*.png filter=big\n")
+    code, out, err = hook(start_design, kept)
+    rec("an image that a filter such as Git LFS would replace is named", code == 2 and "docs/design/shop/a.png" in err and "filter=big" in err, f"rc={code} {out} {err}")
+    (kept / ".gitattributes").unlink()
+    (kept / ".gitignore").write_text("docs/design/\n")
+    code, out, err = hook(start_design, kept)
+    rec("a file git ignores is named at the start", code == 2 and "ignored by git" in err and "git add -f" in err, f"rc={code} {out} {err}")
+    (kept / ".gitignore").unlink()
+
+    # What the refusal says in words is true wherever the rule stands: unset there, the next start passes and git holds the bytes.
+    def fresh(name, path, data):
+        global kept
+        kept = work / name
+        (kept / path).parent.mkdir(parents=True)
+        (kept / path).write_bytes(data)
+        git("init", "-q")
+        return NEW + f'--prd "{path}" --expect-sha256 {digest(data)} x'
+
+    unset = "-text -filter -ident !working-tree-encoding"
+    latin = complete.replace("Real", "R\u00e9al").encode() + "\u00e9\n".encode()
+    for n, (name, path, data, rules, rule, its) in enumerate((
+            ("a folder's .gitattributes", "docs/PRD.md", crlf, "docs/.gitattributes", "* text=auto", "PRD.md"),
+            (".git/info/attributes", "docs/PRD.md", crlf, ".git/info/attributes", "* text=auto", "docs/PRD.md"),
+            ("a name with brackets", "docs/PRD [v2].md", crlf, ".gitattributes", "* text=auto", '"docs/PRD \\\\[v2].md"'),
+            ("working-tree-encoding", "docs/PRD.md", latin, ".gitattributes", "*.md working-tree-encoding=ISO-8859-1", "docs/PRD.md"),
+            ("core.autocrlf", "docs/PRD.md", crlf, ".gitattributes", "", "docs/PRD.md"))):
+        prompt = fresh(f"rules{n}", path, data)
+        if not rule:
+            git("config", "core.autocrlf", "true")
+        (kept / rules).write_text(rule + "\n")
+        code, out, err = hook(prompt, kept)
+        shown = rule.split()[-1] if rule else "core.autocrlf"
+        rec(f"bytes git would change ({name}): the refusal names the rule and prints no line that may fail",
+            code == 2 and path in err and shown in err and "add the line" not in err and "in the same file" in err, f"rc={code} {out} {err}")
+        (kept / rules).write_text(f"{rule}\n{its} {unset}\n")
+        git("add", path)
+        git("commit", "-qm", "unset")
+        held = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=kept, capture_output=True).stdout
+        rec(f"bytes git would change ({name}): what the refusal says to do works", hook(prompt, kept)[0] == 0 and held == data, str(hook(prompt, kept)))
+
+    # Accented names: the record has the name git stores, which the gate looks for.
+    intake = runpy.run_path(str(SCRIPT))["source_problems"]
+    apart, whole = "e\u0301tude", "\u00e9tude"
+    for n, setting in enumerate(("true", "false")):
+        for kind, path in (("file", f"docs/{apart}.md"), ("folder", f"{apart}/PRD.md")):
+            prompt = fresh(f"accent{n}{kind}", path, complete.encode())
+            git("config", "core.precomposeunicode", setting)
+            code, out, err = hook(prompt, kept)
+            sources = printed(out, "approved_sources") or {}
+            state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": sources}
+            (kept / "conductor-state.json").write_text(json.dumps(state))
+            git("add", path, "conductor-state.json")
+            git("commit", "-qm", "accent")
+            stored = [f for f in git("ls-files", "-z").split("\0") if f.endswith(".md")]
+            rec(f"a {kind} with a decomposed accent, core.precomposeunicode={setting}: recorded as git stores it, and resume and the gate find it",
+                code == 0 and [sources["prd"]["path"]] == stored and hook("/conduct resume", kept)[0] == 0 and intake(state, str(kept), "HEAD") == [],
+                f"rc={code} {ascii(sources)} {ascii(stored)} {ascii(intake(state, str(kept), 'HEAD'))} {err}")
+    design_text = b"# Studies\n"
+    whole_design = digest(f"bp-design/1\ntext {digest(design_text)}\nimage {digest(b'a')} a.png\n".encode())
+    fresh("accentdesign", f"docs/{apart}.md", design_text)
+    (kept / f"docs/{apart}").mkdir()
+    (kept / f"docs/{apart}/a.png").write_bytes(b"a")
+    code, out, err = hook(NEW + f"--design docs/{whole if (kept / f'docs/{whole}.md').exists() else apart}.md --expect-design-sha256 {whole_design} x", kept)
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+    git("add", f"docs/{apart}.md", f"docs/{apart}/a.png")
+    git("commit", "-qm", "design")
+    rec("the same for a design and the folder of its images", code == 0 and state["approved_sources"] and intake(state, str(kept), "HEAD") == [],
+        f"rc={code} {ascii(state)} {err}")
+
+    # Names git holds in another case, and files that no commit of this project can hold: refused at the start, with a remedy that works.
+    def follow(err):
+        """Run the commands that the refusal prints, each on a line of its own, and commit."""
+        lines = [x.strip() for x in err.splitlines() if x.startswith("    git mv")]
+        done = [subprocess.run(shlex.split(x), cwd=kept, capture_output=True, text=True).returncode for x in lines]
+        git("commit", "-qm", "names", "--allow-empty")
+        return len(lines), set(done)
+
+    one = digest(f"bp-design/1\ntext {digest(b'# Shop' + bytes([10]))}\nimage {digest(b'a')} a.png\n".encode())
+    shop = {"docs/shop.md": b"# Shop\n", "docs/shop/a.png": b"a"}
+    prd_start = NEW + f"--prd 'docs/PRD v2.md' --expect-sha256 {digest(complete.encode())} x"
+    design_start = NEW + f"--design docs/shop.md --expect-design-sha256 {one} x"
+    if (app / "prd.md").exists():
+        for n, (name, files, old, new, prompt, moves) in enumerate((
+                ("a PRD", {"docs/prd v2.md": complete.encode()}, "docs/prd v2.md", "docs/PRD v2.md", prd_start, 1),
+                ("the folder of a PRD", {"Docs/PRD v2.md": complete.encode()}, "Docs", "docs", prd_start, 1),
+                ("a PRD in a folder with a two-part accent", {"e\u0301tudes/prd v2.md": complete.encode()}, "e\u0301tudes/prd v2.md", "e\u0301tudes/PRD v2.md",
+                 prd_start.replace("docs/PRD", "e\u0301tudes/PRD"), 1),
+                ("an image", {"docs/shop.md": b"# Shop\n", "docs/shop/A.png": b"a"}, "docs/shop/A.png", "docs/shop/a.png", design_start, 1),
+                ("the folder of the images", {"docs/shop.md": b"# Shop\n", "docs/Shop/a.png": b"a"}, "docs/Shop", "docs/shop", design_start, 1),
+                ("the folder of a design", {k.replace("docs", "Docs"): v for k, v in shop.items()}, "Docs", "docs", design_start, 2))):
+            fresh(f"case{n}", "README.md", b"x")
+            git("add", "README.md")
+            for path, data in files.items():
+                (kept / path).parent.mkdir(parents=True, exist_ok=True)
+                (kept / path).write_bytes(data)
+                git("add", path)
+            git("commit", "-qm", "old name")
+            (kept / old).rename(kept / new)
+            clean = git("status", "--short")
+            code, out, err = hook(prompt, kept)
+            rec(f"{name} renamed only in case, which git does not notice: refused at the start", code == 2 and not clean and "git mv" in err, f"rc={code} {clean} {out} {err}")
+            did = follow(err)
+            code, out, err = hook(prompt, kept)
+            state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+            (kept / "conductor-state.json").write_text(json.dumps(state))
+            git("add", "conductor-state.json")
+            git("commit", "-qm", "state")
+            rec(f"{name} renamed only in case: the printed command makes the start, resume and the commit pass",
+                did == (moves, {0}) and code == 0 and hook("/conduct resume", kept)[0] == 0 and intake(state, str(kept), "HEAD") == [],
+                f"{did} rc={code} {err} {intake(state, str(kept), 'HEAD')}")
+    else:
+        skip("names renamed only in case", "this disk tells them apart")
+    fresh("inner", "docs/PRD v2.md", complete.encode())
+    git("add", "docs/PRD v2.md")
+    git("commit", "-qm", "inner")
+    inner = kept
+    fresh("outer", "README.md", b"x")
+    git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", inner.as_uri(), "sub")
+    shutil.copytree(inner, kept / "other")
+    for name, folder in (("a submodule", "sub"), ("another repository", "other")):
+        code, out, err = hook(prd_start.replace("docs/PRD", f"{folder}/docs/PRD"), kept)
+        rec(f"a PRD in {name} is refused at the start with the true reason", code == 2 and "copy it to a folder of the project" in err and "git mv" not in err, f"rc={code} {out} {err}")
+    shutil.copytree(kept / "sub/docs", kept / "docs")
+    rec("a copy in a folder that git does not know yet may start", hook(prd_start, kept)[0] == 0, str(hook(prd_start, kept)))
+    (kept / ".gitignore").write_text("docs/\n")
+    code, out, err = hook(prd_start, kept)
+    rec("an ignored one is called ignored", code == 2 and "ignored by git" in err and "submodule" not in err, f"rc={code} {out} {err}")
+    (work / "nogit/docs").mkdir(parents=True)
+    (work / "nogit/docs/PRD v2.md").write_text(complete)
+    rec("a project without git may start", hook(prd_start, work / "nogit")[0] == 0, str(hook(prd_start, work / "nogit")))
+    kept = work / "nogit"
+    (kept / "docs/é.md").write_text(complete)
+    code, out, err = hook(prd_start.replace("PRD v2", "é"), kept)
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": printed(out, "approved_sources")}
+    git("init", "-q")
+    git("add", "docs")
+    git("commit", "-qm", "first")
+    rec("a name that git stores in another Unicode form is not called a file of a submodule", code == 0 and "submodule" not in str(intake(state, str(kept), "HEAD")), str(intake(state, str(kept), "HEAD")))
+
+    # A design approved without images: a link, or a file, in the place of their folder is refused in the commit as on disk.
+    fresh("nopics", "docs/shop.md", b"# Shop\n")
+    alone = digest(b"# Shop\n")
+    state = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": {"design": {
+        "path": "docs/shop.md", "sha256": digest(f"bp-design/1\ntext {alone}\n".encode()), "text_sha256": alone, "images": {}}}}
+    (kept / "conductor-state.json").write_text(json.dumps(state))
+    git("add", "docs/shop.md", "conductor-state.json")
+    git("commit", "-qm", "no images")
+    rec("a design without images passes in the commit", intake(state, str(kept), "HEAD") == [], str(intake(state, str(kept), "HEAD")))
+    for name, make in (("link", lambda at: at.symlink_to("../other")), ("file", lambda at: at.write_text("x"))):
+        make(kept / "docs/shop")
+        git("add", "docs/shop")
+        git("commit", "-qm", name)
+        found = intake(state, str(kept), "HEAD")
+        rec(f"a {name} in the place of the images' folder is refused in the commit, as on resume",
+            "docs/shop is no folder in the commit" in str(found) and hook("/conduct resume", kept)[0] == 2, str(found))
+        (kept / "docs/shop").unlink()
+    kept = work / "kept"
+
+    # The record itself is compared with the first one this run committed.
+    def saved(state, commit=True):
+        (kept / "conductor-state.json").write_text(json.dumps(state))
+        if commit:
+            git("add", "conductor-state.json")
+            git("commit", "-qm", "state", "--allow-empty")
+        return hook("/conduct resume", kept)
+
+    good = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(crlf)}}}
+    rec("a committed record that is still there goes on", saved(good)[0] == 0, str(saved(good)))
+    for name, state in (("removed", {"initiated_at": good["initiated_at"]}), ("changed", dict(good, approved_sources={"prd": {"path": "PRD.md", "sha256": WRONG}}))):
+        for commit in (False, True):
+            code, out, err = saved(state, commit)
+            rec(f"a record that was {name} is refused ({'committed' if commit else 'not committed'})", code == 2 and "first committed" in err, f"rc={code} {out} {err}")
+    code, out, err = saved({"initiated_at": "2026-12-23T00:00:00Z"})
+    rec("a new run in the same project owes nothing to the record of the old one", code == 0 and not out and not err, f"rc={code} {out} {err}")
+
+    # Which state is the same run: the first of initiated_at and workflow_id that both have decides.
+    old_prd, new_prd = b"# PRD\n\nOld.\n", b"# PRD\n\nNew.\n"
+    T1, T2 = "2026-12-22T00:00:00Z", "2026-12-23T00:00:00Z"
+    for n, (name, first, second, same) in enumerate((
+            ("a state that lost its ids", {"initiated_at": T1, "workflow_id": "w"}, {}, True),
+            ("a state without ids after one without any", {}, {}, True),
+            ("a state that lost initiated_at", {"initiated_at": T1, "workflow_id": "w"}, {"workflow_id": "w"}, True),
+            ("another id than the first one had", {"workflow_id": "w"}, {"initiated_at": T1}, True),
+            ("the same initiated_at with another workflow_id", {"initiated_at": T1, "workflow_id": "w"}, {"initiated_at": T1, "workflow_id": "x"}, True),
+            ("a used workflow_id with a new initiated_at", {"initiated_at": T1, "workflow_id": "w"}, {"initiated_at": T2, "workflow_id": "w"}, False),
+            ("a run with ids after one without any", {}, {"initiated_at": T2, "workflow_id": "x"}, False),
+            ("a run with both ids after one with a workflow_id", {"workflow_id": "w"}, {"initiated_at": T2, "workflow_id": "x"}, False))):
+        fresh(f"run{n}", "PRD.md", old_prd)
+        git("add", "PRD.md")
+        saved(dict(first, approved_sources={"prd": {"path": "PRD.md", "sha256": digest(old_prd)}}))
+        (kept / "PRD.md").write_bytes(new_prd)
+        git("add", "PRD.md")
+        code, out, err = saved(dict(second, approved_sources={"prd": {"path": "PRD.md", "sha256": digest(new_prd)}}))
+        rec(f"{name}: {'the same run, so another record is refused' if same else 'a new run, with a record of its own'}",
+            code == 2 and "an initiated_at and a workflow_id of its own" in err if same else code == 0 and digest(new_prd) in out, f"rc={code} {out} {err}")
+
+    # A shallow clone does not have the first record, so nothing can be compared with it.
+    fresh("deep", "PRD.md", old_prd)
+    git("add", "PRD.md")
+    saved({"initiated_at": T1, "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(old_prd)}}})
+    (kept / "PRD.md").write_bytes(new_prd)
+    git("add", "PRD.md")
+    saved({"initiated_at": T1, "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(new_prd)}}})
+    deep, kept = kept, work / "shallow"
+    kept.mkdir()
+    git("clone", "-q", "--depth", "1", deep.as_uri(), ".")
+    code, out, err = hook("/conduct resume", kept)
+    rec("a shallow clone with a swapped record is refused, with the way out", code == 2 and "git fetch --unshallow" in err, f"rc={code} {out} {err}")
+    git("fetch", "-q", "--unshallow")
+    code, out, err = hook("/conduct resume", kept)
+    rec("with the whole history the swap itself is named", code == 2 and "first committed" in err, f"rc={code} {out} {err}")
+    kept = work / "kept"
+    (code, out, err), by_hand = again(dict(record, prd_intake={"path": "PRD.md", "sha256": WRONG}))
+    rec("the two records of the PRD must agree", code == 2 and "different PRDs" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    (code, out, err), by_hand = again("{")
+    rec("a state that cannot be read: the hook leaves it to the command, a call by hand says so", code == 0 and by_hand[0] == 2
+        and "conductor-state.json cannot be read" in by_hand[2], f"rc={code} {out} {err} {by_hand}")
+
+    code, out, err = run(["check", "--prd", "PRD.md", "--expect-sha256", P, "--json"], app)
+    rec("check --expect-sha256 passes the approved PRD", code == 0 and json.loads(out).get("approved_sources") == {"prd": want_prd}, f"rc={code} {out[:300]} {err}")
+    code, out, err = run(["check", "--prd", "PRD.md", "--expect-sha256", WRONG], app)
+    rec("check --expect-sha256 refuses another", code == 2 and "PRD-SHA256-MISMATCH" in err, f"rc={code} {out} {err}")
+    code, out, err = run(["check"], app)
+    rec("check without a file is refused in words", code == 2 and "name a file with --prd or --design" in err, f"rc={code} {out} {err}")
+    try:
+        import jsonschema as js
+        known = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())["properties"]
+        block = known.get("approved_sources")
+        rec("the state schema knows a refusal for the token cap", "token_cap" in json.dumps(known["release_candidate"]))
+        rec("the state schema knows approved_sources", block is not None)
+        if block:
+            js.validate(record["approved_sources"], block)
+            for bad in ({}, {"other": want_prd}, {"prd": {"path": "PRD.md", "sha256": "abc"}}):
+                rec(f"the state schema refuses {bad}", not js.Draft202012Validator(block).is_valid(bad))
+    except ImportError:
+        skip("the state schema of approved_sources", "no jsonschema")
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

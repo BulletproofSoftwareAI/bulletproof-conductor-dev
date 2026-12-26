@@ -143,6 +143,8 @@ is missing report SKIP rather than failing.
 
 `/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. The one exception is Section 3.6 (Intent Engineering): a missing or empty 3.6 part only warns (`PRD-INTENT-MISSING`), and the conductor derives it in an unattended run or asks the operator for it in an interactive one ([docs/UNATTENDED.md](docs/UNATTENDED.md)). Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
 
+To build only from the version a person approved, add its hash: `--expect-sha256 <hash>` for the PRD, `--design <path> --expect-design-sha256 <hash>` for a design with its images. A file with another hash is refused at the start, on resume and by the release candidate gate. What this does not prove is in [docs/APPROVED-SOURCES.md](docs/APPROVED-SOURCES.md).
+
 ```bash
 python3 scripts/prd-intake.py check --prd PRD.md --json
 ```
@@ -200,7 +202,7 @@ As of v1.1.0, conductor-dev exports **no skills directly**. All 14 skills (conte
 Detects active `conductor-state.json` and writes a status summary to `conductor-last-status.txt` for `/conduct status` to display. Silent if no workflow is active. For STANDARD/MAJOR workflows it also runs the Code Hardener preflight (see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)).
 
 ### `UserPromptSubmit`
-Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. Every other prompt passes through unchanged.
+Runs `scripts/prd-intake.py hook` on each prompt. It acts only on `/conductor-dev:conduct new --prd <path>` (or `/conduct new --prd`): a PRD that fails the section check or is refused blocks the prompt, so no model turn runs; a passing one adds its result and SHA-256 to the context. It also checks the approved versions of `new` and `resume` (`docs/APPROVED-SOURCES.md`). Every other prompt passes through unchanged.
 
 ### `PreToolUse` (AskUserQuestion)
 `ask-guard.sh` refuses the question in an unattended conductor workflow and points the agent at the ask-point table in [`docs/UNATTENDED.md`](docs/UNATTENDED.md). Outside a workflow, and in interactive runs, questions pass through. It fails open.
@@ -535,6 +537,7 @@ Covers:
 
 - Tier classification + signals + override tracking
 - PRD intake: the PRD path, SHA-256 and template a `--prd` workflow started from (`prd_intake`)
+- Approved versions: the paths and hashes of the approved PRD and design a workflow was started from, when they were given (`approved_sources`)
 - NHI (Non-Human Identity) registry — every agent dispatch tracked with spawn/terminate times, parent lineage, tool usage, token consumption
 - Handoff history — source/target/expected/received deliverables/checkpoint IDs/rollback status
 - Gemini validations — verdicts, completion %, per-finding RESOLVED/UNRESOLVED/REGRESSED status, attempt counts, aggregate stats

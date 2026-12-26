@@ -40,6 +40,31 @@
       ],
       "description": "Type of workflow being executed"
     },
+    "approved_sources": {
+      "type": "object",
+      "description": "The approved versions this workflow was started from (--expect-sha256; --design with --expect-design-sha256), as scripts/prd-intake.py printed them. Written once, at init. Absent when no version was given. The hash of a design covers its text and images (contract bp-design/1). What it proves and what not: docs/APPROVED-SOURCES.md.",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "prd": {
+          "type": "object",
+          "required": ["path", "sha256"],
+          "additionalProperties": false,
+          "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+        },
+        "design": {
+          "type": "object",
+          "required": ["path", "sha256", "text_sha256", "images"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "text_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "images": {"type": "object", "maxProperties": 12, "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+          }
+        }
+      }
+    },
     "prd_intake": {
       "type": "object",
       "description": "The PRD this workflow was started from with `/conduct new --prd <path>`, as checked by scripts/prd-intake.py before the state file was created. Written once, at init. Absent when the workflow was started from a description.",
@@ -3525,7 +3550,7 @@
         "manifest_sha256": {"type": ["string", "null"]},
         "missing": {
           "type": "array",
-          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
+          "items": {"enum": ["git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets", "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs", "compliance_report", "artifacts", "provenance", "tag"]}
         },
         "checked_at": {"type": ["string", "null"]}
       },

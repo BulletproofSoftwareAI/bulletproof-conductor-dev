@@ -643,6 +643,84 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def approved_sources_cases(env: Env) -> None:
+    """A run started from approved versions is tagged only when the commit holds them (docs/APPROVED-SOURCES.md)."""
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    env.fakes(*ALL_FAKES)
+    files = {"docs/PRD.md": "# PRD\n\nA short link.\n", "docs/design/links.md": "# Links\n", "docs/design/links/home.png": "picture"}
+    text = digest(files["docs/design/links.md"])
+    whole = digest(f"bp-design/1\ntext {text}\nimage {digest('picture')} home.png\n")
+    prd = {"path": "docs/PRD.md", "sha256": digest(files["docs/PRD.md"])}
+    design = {"path": "docs/design/links.md", "sha256": whole, "text_sha256": text, "images": {"home.png": digest("picture")}}
+    state = {"approved_sources": {"prd": prd, "design": design}}
+    p = make_project(env, "approvedsame", extra=files, state=state)
+    rc, res = gate(env, p)
+    rec("a commit with the approved PRD and design is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+    message = git(env, p, "tag", "-l", "--format=%(contents)")
+    rec("its tag names both and their hashes", f"approved prd: docs/PRD.md sha256 {prd['sha256']}" in message
+        and f"approved design: docs/design/links.md sha256 {whole}" in message, message)
+    rec("its result names them", (res.get("checks") or {}).get("approved_sources") == {
+        "prd": prd, "design": {"path": design["path"], "sha256": whole}}, str((res.get("checks") or {}).get("approved_sources")))
+    p = make_project(env, "approvedprd", extra={**files, "docs/PRD.md": "# PRD\n\nAnother wish.\n"}, state=state)
+    expect_refused(env, "a commit with another PRD than the approved one", p, "approved_sources", "docs/PRD.md is not the approved version")
+    p = make_project(env, "approvedimage", extra={**files, "docs/design/links/home.png": "another"}, state=state)
+    expect_refused(env, "a commit with another image than the approved design", p, "approved_sources", "docs/design/links.md with its images is not")
+    p = make_project(env, "approvedgone", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {"prd": prd}})
+    expect_refused(env, "a commit without the approved PRD", p, "approved_sources", "docs/PRD.md: no such file")
+    p = make_project(env, "approveddots", extra=files, state={"approved_sources": {"prd": dict(prd, path="docs/../docs/PRD.md")}})
+    expect_refused(env, "a record with .. in its path", p, "approved_sources", "not a plain path inside the project")
+    p = make_project(env, "approvedlink", extra={"docs/real.md": files["docs/PRD.md"]}, state={"approved_sources": {"prd": prd}})
+    (p / "docs" / "PRD.md").symlink_to("real.md")
+    git(env, p, "add", "docs/PRD.md")
+    git(env, p, "commit", "-qm", "link")
+    expect_refused(env, "a commit whose PRD is a link to a file with the same bytes", p, "approved_sources", "docs/PRD.md")
+    changed = {**files, "docs/PRD.md": "# PRD\n\nAnother wish.\n"}
+    for name, block in (("removed", None), ("swapped", {"prd": dict(prd, sha256=digest(changed["docs/PRD.md"]))})):
+        for commit in (False, True):
+            p = make_project(env, f"approved{name}{int(commit)}", extra=changed, state={"approved_sources": {"prd": prd}})
+            at = p / "conductor-state.json"
+            at.write_text(json.dumps({**json.loads(at.read_text()), "approved_sources": block}))
+            if commit:
+                git(env, p, "commit", "-qam", "state")
+            expect_refused(env, f"a record {name} {'and committed' if commit else 'in the folder only'}", p, "approved_sources", "first committed with")
+    crlf = files["docs/PRD.md"].replace("\n", "\r\n")
+    p = make_project(env, "approvedcrlf", extra={"docs/PRD.md": crlf, ".gitattributes": "* text=auto\n"},
+                     state={"approved_sources": {"prd": dict(prd, sha256=digest(crlf))}})
+    expect_refused(env, "a PRD that git holds with other line endings", p, "approved_sources", "-text -filter -ident !working-tree-encoding")
+    p = make_project(env, "approvedignored", extra={"docs/PRD.md": files["docs/PRD.md"], ".gitignore": "docs/PRD.md\n"}, state={"approved_sources": {"prd": prd}})
+    detail = str(gate(env, p)[1].get("missing"))
+    rec("an ignored PRD: the gate says so and names no temporary folder", "ignored by git" in detail and "commit it" in detail
+        and "no such file in /" not in detail, detail)
+    p = make_project(env, "approvedcase", extra={"docs/prd.md": files["docs/PRD.md"]}, state={"approved_sources": {"prd": prd}})
+    if (p / "docs" / "PRD.md").exists():  # a disk that takes one name for the other
+        (p / "docs" / "prd.md").rename(p / "docs" / "PRD.md")
+        expect_refused(env, "a PRD that git holds under a name in another case", p, "approved_sources", "\n    git mv -- docs/prd.md docs/PRD.md\nand commit")
+        git(env, p, "mv", "--", "docs/prd.md", "docs/PRD.md")
+        git(env, p, "commit", "-qm", "name")
+        rc, res = gate(env, p)
+        rec("after the printed command and a commit it is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+    p = make_project(env, "approvednopics", extra={"docs/design/links.md": files["docs/design/links.md"]}, state={"approved_sources": {
+        "design": {"path": design["path"], "sha256": digest(f"bp-design/1\ntext {text}\n"), "text_sha256": text, "images": {}}}})
+    (p / "docs" / "design" / "links").symlink_to("../other")
+    git(env, p, "add", "docs/design/links")
+    git(env, p, "commit", "-qm", "link")
+    expect_refused(env, "a link in the place of the images of a design approved without any", p, "approved_sources", "docs/design/links is no folder in the commit")
+    for name, block in (("removed", None), ("swapped", {"prd": dict(prd, sha256=digest(changed["docs/PRD.md"]))})):
+        p = make_project(env, f"approveddeep{name}", extra=changed, state={"approved_sources": {"prd": prd}})
+        at = p / "conductor-state.json"
+        at.write_text(json.dumps({**json.loads(at.read_text()), "approved_sources": block}))
+        git(env, p, "commit", "-qam", "state")
+        clone = p.parent / f"shallow{name}"
+        git(env, p, "clone", "-q", "--depth", "1", p.as_uri(), str(clone))
+        rc, res = gate(env, clone)
+        missing = [m for m in res.get("missing") or [] if name == "removed" or m.get("item") == "approved_sources"]
+        rec(f"a shallow clone with a record {name} is not tagged", rc != 0 and "fetch --unshallow" in str(missing), f"rc={rc} {res.get('missing')}")
+    p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
+    expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
+
+
 def main() -> int:
     try:
         import coverage  # noqa: F401
@@ -2727,6 +2805,7 @@ def main() -> int:
         note.unlink()
         rc, res = gate(env, p)
         rec("a run that was resumed after its token cap is tagged", rc == 0, f"rc={rc} missing={res.get('missing')}")
+        approved_sources_cases(env)
         p = make_project(env, "globexception", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [
             {"finding": "sarif:gitleaks:*", "reason": "all of them"},
             {"finding": leak_key, "reason": "  "}]})})

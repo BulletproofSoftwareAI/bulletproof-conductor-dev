@@ -17,6 +17,8 @@ all of these are present:
   critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
   review_budget      the review budget in conductor-state.json, if any, is readable and did not stop the run;
   token_cap          the run is not paused at its token cap;
+  approved_sources   the commit holds the approved PRD and design the run was started from, if it was
+                     started with their hashes (docs/APPROVED-SOURCES.md);
   readme             a README with real content;
   api_docs           API docs, when the project is an API;
   compliance_report  `bpc report` (bulletproof-compliance) produced its report.
@@ -98,6 +100,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -480,7 +483,7 @@ LOCAL_DRIVERS = r"^(filter\..+\.(smudge|clean|process)|diff\..+\.textconv)$"  # 
 GATE_SECRETS = ("CONDUCTOR_RC_SIGNING_KEY_PASSPHRASE", "CODEHARDENER_API_KEY")
 
 ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sast", "scan_secrets",
-         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "design", "readme", "api_docs",
+         "scan_dependencies", "secret_findings", "critical_findings", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
 # every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
@@ -2916,6 +2919,21 @@ class Gate:
         text = "tree\n" + "\n".join(f"{k}\0{v}" for k, v in sorted(tree.items()))
         return "sha256:" + hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest(), ""
 
+    def check_sources(self) -> None:
+        """The approved PRD and design this run was started from (approved_sources in its state) are what the commit holds."""
+        if self.state is None:
+            return  # refused elsewhere: nothing shows which run this is
+        sources = self.state.get("approved_sources")
+        try:
+            check = runpy.run_path(str(Path(__file__).resolve().parent / "prd-intake.py"))["source_problems"]
+            problems = check(self.state, str(self.root), self.commit)
+        except Exception as exc:  # a check that did not run is no pass
+            problems = [f"prd-intake.py beside this script could not check them: {type(exc).__name__}: {exc}"]
+        for problem in problems:
+            self.miss("approved_sources", f"compared with the commit to tag: {problem}")
+        if sources and not problems:
+            self.checks["approved_sources"] = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
+
     def check_design(self) -> None:
         """conductor-kernel's record of what its design gate judged (record-run.py), when this run has one: the files
         it judged must be the ones here now, and the code it judged must be the commit's."""
@@ -4458,6 +4476,7 @@ def execute(gate: Gate) -> dict[str, Any]:
     gate.check_scans()
     gate.check_findings()
     gate.check_docs()
+    gate.check_sources()
     gate.check_design()
     gate.recheck_tree("test run and scans")
     bpc = gate.check_bpc_available()
@@ -4562,6 +4581,8 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
         for told in ([f"  partly read: {printable(p)} ({n}% of its lines unread)" for p, n in (res.get("partly_read") or {}).items()],
                      [f"  dependencies not checked: {printable(p)}" for p in res.get("not_checked") or []]):
             lines += told[:TAG_LIST_MAX] + ([f"  and {len(told) - TAG_LIST_MAX} more, see gate-result.json"] if len(told) > TAG_LIST_MAX else [])
+    lines += [f"approved {kind}: {printable(s['path'])} sha256 {s['sha256']}"
+              for kind, s in sorted((gate.checks.get("approved_sources") or {}).items(), reverse=True)]
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))
