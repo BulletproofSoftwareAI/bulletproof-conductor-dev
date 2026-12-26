@@ -671,8 +671,18 @@ try:
             ("a design after a plain description", f"a shop --design docs/design/shop.md --expect-design-sha256 {D}", ("before the description",))):
         code, out, err = hook(NEW + prompt, app)
         rec(f"approved versions, {name}: refused before anything starts", code == 2 and not out and all(w in err for w in words), f"rc={code} {out} {err}")
-    code, out, err = hook("/conduct a tool with a --design flag that reads page.md", app)
-    rec("a description may speak of a --design flag", code == 0 and not out and not err, f"rc={code} {out} {err}")
+    for text in (f"--prd PRD.md --expect_sha256 {WRONG} x", f"--prd PRD.md --sha256 {WRONG} x", f"--prd PRD.md --expect\u2011sha256 {WRONG} x",
+                 f"--prd PRD.md tea,--expect-sha256 {WRONG}", f'--prd PRD.md tea "--expect-sha256" {WRONG}', "a tea shop --design docs/design/shop",
+                 "--prd PRD.md tea shop --design=docs/design/shop/", f"--prd PRD.md \u2212\u2212expect-sha256 {WRONG}", "a tool with a --design flag"):
+        code, out, err = hook(NEW + text, app)
+        rec(f"approved versions, an option in another spelling or place is refused and the way out is named ({ascii(text)[:60]})",
+            code == 2 and not out and "without the hyphens" in err, f"rc={code} {out} {err}")
+    for text in ("a tool with a design flag and expect-sha256 checks", "a tea-design shop\u2014design matters", "use the --design-system option"):
+        code, out, err = hook(NEW + text, app)
+        rec(f"a description without the options passes ({ascii(text)[:40]})", code == 0 and not out and not err, f"rc={code} {out} {err}")
+    code, out, err = hook(NEW + f"{DESIGN} --prd PRD.md x", app)
+    rec("a design before the PRD: the refusal shows the right order with the new options",
+        code == 2 and "new --prd <path> [--expect-sha256 <hash>] [--design <path> --expect-design-sha256 <hash>]" in err, f"rc={code} {out} {err}")
 
     def design_now(change, undo, word):
         change()
@@ -735,6 +745,86 @@ try:
     (app / ":odd.md").write_text(complete)
     code, out, err = hook(NEW + f"--prd :odd.md --expect-sha256 {P}", app)
     rec("a file name that could not be checked later is refused at the start", code == 2 and "rename" in err, f"rc={code} {out} {err}")
+    again({"approved_sources": {"prd": dict(want_prd, sha256=WRONG)}})
+    for prompt in ("/conduct --token-cap 5M resume", '/conduct "resume"', "/conduct --unattended --token-cap=5M resume"):
+        code, out, err = hook(prompt, app)
+        rec(f"every form of resume compares ({prompt})", code == 2 and "Nothing was resumed" in err, f"rc={code} {out} {err}")
+    state_file.write_bytes(b"\xef\xbb\xbf" + state_file.read_bytes())
+    (code, out, err), by_hand = hook("/conduct resume", app), run(["sources", "--project-root", str(app)], work)
+    rec("a state with a byte order mark is compared too", code == 2 and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
+    if (app / "prd.md").exists():  # a disk that takes one name for the other
+        code, out, err = hook(NEW + f"--prd prd.md --expect-sha256 {P}", app)
+        rec("the record has the name as it is on disk", printed(out, "approved_sources") == {"prd": want_prd}, f"rc={code} {out} {err}")
+        (code, out, err), by_hand = again({"approved_sources": {"prd": dict(want_prd, path="prd.md")}})
+        rec("a record with another case than the disk is refused", code == 2 and "PRD.md" in err, f"rc={code} {out} {err}")
+        pics.rename(pics.with_name("Shop"))
+        code, out, err = hook(NEW + DESIGN, app)
+        rec("a folder of images in another case is refused at the start", code == 2 and "Shop" in err, f"rc={code} {out} {err}")
+        pics.with_name("Shop").rename(pics)
+    else:
+        skip("names in another case", "this disk tells them apart")
+
+    # What git would keep must be what was approved, or the release gate can never find it.
+    def git(*args):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=kept, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    kept = work / "kept"
+    (kept / "docs/design/shop").mkdir(parents=True)
+    crlf = complete.replace("\n", "\r\n").encode()
+    (kept / "PRD.md").write_bytes(crlf)
+    (kept / "docs/design/shop.md").write_text("# Shop\n")
+    (kept / "docs/design/shop/a.png").write_bytes(b"a")
+    ds = digest(f"bp-design/1\ntext {digest(b'# Shop' + bytes([10]))}\nimage {digest(b'a')} a.png\n".encode())
+    git("init", "-q")
+    start_prd, start_design = NEW + f"--prd PRD.md --expect-sha256 {digest(crlf)}", NEW + f"--design docs/design/shop.md --expect-design-sha256 {ds}"
+    rec("files git keeps as they are may start, also before they are committed", hook(start_prd, kept)[0] == 0 and hook(start_design, kept)[0] == 0,
+        f"{hook(start_prd, kept)} {hook(start_design, kept)}")
+    git("add", "PRD.md")
+    git("commit", "-qm", "as it is")
+    (kept / ".gitattributes").write_text("* text=auto\n")
+    rec("a file that git already holds as it is may start", hook(start_prd, kept)[0] == 0, str(hook(start_prd, kept)))
+    git("rm", "-q", "--cached", "PRD.md")
+    git("commit", "-qm", "gone")
+    code, out, err = hook(start_prd, kept)
+    rec("line endings git would change are named at the start, with the remedy", code == 2 and '"PRD.md" -text -filter -ident' in err and ".gitattributes" in err, f"rc={code} {out} {err}")
+    git("add", "PRD.md")
+    git("commit", "-qm", "converted")
+    (kept / "conductor-state.json").write_text(json.dumps({"approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(crlf)}}}))
+    code, out, err = hook("/conduct resume", kept)
+    rec("the same on resume", code == 2 and "-text -filter -ident" in err, f"rc={code} {out} {err}")
+    (kept / ".gitattributes").write_text('* text=auto\n"PRD.md" -text -filter -ident\n')
+    git("add", "--renormalize", "PRD.md")
+    git("commit", "-qm", "remedy")
+    rec("the remedy works: git holds the approved bytes", hook("/conduct resume", kept)[0] == 0
+        and subprocess.run(["git", "show", "HEAD:PRD.md"], cwd=kept, capture_output=True).stdout == crlf, str(hook("/conduct resume", kept)))
+    git("config", "filter.big.clean", "echo pointer")
+    (kept / ".gitattributes").write_text("*.png filter=big\n")
+    code, out, err = hook(start_design, kept)
+    rec("an image that a filter such as Git LFS would replace is named", code == 2 and "docs/design/shop/a.png" in err and "-filter" in err, f"rc={code} {out} {err}")
+    (kept / ".gitattributes").unlink()
+    (kept / ".gitignore").write_text("docs/design/\n")
+    code, out, err = hook(start_design, kept)
+    rec("a file git ignores is named at the start", code == 2 and "ignored by git" in err and "git add -f" in err, f"rc={code} {out} {err}")
+    (kept / ".gitignore").unlink()
+
+    # The record itself is compared with the first one this run committed.
+    def saved(state, commit=True):
+        (kept / "conductor-state.json").write_text(json.dumps(state))
+        if commit:
+            git("add", "conductor-state.json")
+            git("commit", "-qm", "state", "--allow-empty")
+        return hook("/conduct resume", kept)
+
+    good = {"initiated_at": "2026-12-22T00:00:00Z", "approved_sources": {"prd": {"path": "PRD.md", "sha256": digest(crlf)}}}
+    rec("a committed record that is still there goes on", saved(good)[0] == 0, str(saved(good)))
+    for name, state in (("removed", {"initiated_at": good["initiated_at"]}), ("changed", dict(good, approved_sources={"prd": {"path": "PRD.md", "sha256": WRONG}}))):
+        for commit in (False, True):
+            code, out, err = saved(state, commit)
+            rec(f"a record that was {name} is refused ({'committed' if commit else 'not committed'})", code == 2 and "first committed" in err, f"rc={code} {out} {err}")
+    code, out, err = saved({"initiated_at": "2026-12-23T00:00:00Z"})
+    rec("a new run in the same project owes nothing to the record of the old one", code == 0 and not out and not err, f"rc={code} {out} {err}")
     (code, out, err), by_hand = again(dict(record, prd_intake={"path": "PRD.md", "sha256": WRONG}))
     rec("the two records of the PRD must agree", code == 2 and "different PRDs" in err and by_hand[0] == 1, f"rc={code} {out} {err} {by_hand}")
     (code, out, err), by_hand = again("{")
@@ -749,7 +839,9 @@ try:
     rec("check without a file is refused in words", code == 2 and "name a file with --prd or --design" in err, f"rc={code} {out} {err}")
     try:
         import jsonschema as js
-        block = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())["properties"].get("approved_sources")
+        known = json.loads((ROOT / "schemas" / "conductor-state.schema.json").read_text())["properties"]
+        block = known.get("approved_sources")
+        rec("the state schema knows a refusal for the token cap", "token_cap" in json.dumps(known["release_candidate"]))
         rec("the state schema knows approved_sources", block is not None)
         if block:
             js.validate(record["approved_sources"], block)

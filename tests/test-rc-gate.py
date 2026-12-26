@@ -661,6 +661,23 @@ def approved_sources_cases(env: Env) -> None:
     git(env, p, "add", "docs/PRD.md")
     git(env, p, "commit", "-qm", "link")
     expect_refused(env, "a commit whose PRD is a link to a file with the same bytes", p, "approved_sources", "docs/PRD.md")
+    changed = {**files, "docs/PRD.md": "# PRD\n\nAnother wish.\n"}
+    for name, block in (("removed", None), ("swapped", {"prd": dict(prd, sha256=digest(changed["docs/PRD.md"]))})):
+        for commit in (False, True):
+            p = make_project(env, f"approved{name}{int(commit)}", extra=changed, state={"approved_sources": {"prd": prd}})
+            at = p / "conductor-state.json"
+            at.write_text(json.dumps({**json.loads(at.read_text()), "approved_sources": block}))
+            if commit:
+                git(env, p, "commit", "-qam", "state")
+            expect_refused(env, f"a record {name} {'and committed' if commit else 'in the folder only'}", p, "approved_sources", "first committed with")
+    crlf = files["docs/PRD.md"].replace("\n", "\r\n")
+    p = make_project(env, "approvedcrlf", extra={"docs/PRD.md": crlf, ".gitattributes": "* text=auto\n"},
+                     state={"approved_sources": {"prd": dict(prd, sha256=digest(crlf))}})
+    expect_refused(env, "a PRD that git holds with other line endings", p, "approved_sources", "-text -filter -ident")
+    p = make_project(env, "approvedignored", extra={"docs/PRD.md": files["docs/PRD.md"], ".gitignore": "docs/PRD.md\n"}, state={"approved_sources": {"prd": prd}})
+    detail = str(gate(env, p)[1].get("missing"))
+    rec("an ignored PRD: the gate says so and names no temporary folder", "ignored by git" in detail and "commit it" in detail
+        and "no such file in /" not in detail, detail)
     p = make_project(env, "approvedodd", extra=files, state={"approved_sources": {}})
     expect_refused(env, "a damaged record of approved versions", p, "approved_sources", "is not what prd-intake.py printed")
 

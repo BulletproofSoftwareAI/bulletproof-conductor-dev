@@ -72,6 +72,7 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECTIONS_FILE = os.path.join(PLUGIN_ROOT, "schemas", "prd-v1.sections.json")
@@ -437,7 +438,7 @@ def read_prd(path_arg: str, project_root: str, what: str = "PRD"):
         raise Refused("PRD-NOT-A-FILE", f"{path_arg}: is the project directory, not a file")
     if not os.path.lexists(real):
         raise Refused("PRD-NOT-FOUND", f"{path_arg}: no such file in {root_real}")
-    display = os.path.relpath(real, root_real)
+    display = _as_on_disk(root_real, os.path.relpath(real, root_real))
 
     suffix = os.path.splitext(path_arg)[1].lower()
     if suffix in CONVERTIBLE_SUFFIXES:
@@ -488,7 +489,7 @@ def _expected(value: str, option: str) -> str:
 
 def _must_be(expected: str, actual: str, display: str, code: str) -> None:
     if actual != expected:
-        raise Refused(code, f"{display} is not the approved version: approved is SHA-256 {expected}, the project has {actual}. "
+        raise Refused(code, f"{display} is not the approved version: approved is SHA-256 {expected}, this is {actual}. "
                             "Put the approved version back, or start a new run with the version that is approved now")
 
 
@@ -498,36 +499,135 @@ def design_sha256(text_sha256: str, images: dict) -> str:
     return hashlib.sha256(("\n".join(lines) + "\n").encode("ascii")).hexdigest()
 
 
-def read_design(path_arg: str, project_root: str) -> dict:
-    """What approved_sources.design records of the design as it is in the project now. Raises Refused."""
-    display = path_arg
+def _git(root: str, *args: str, given: bytes | None = None):
+    """What git prints, or None when it fails or is not there."""
     try:
-        display, data = read_prd(path_arg, project_root, "design")
-        decode_prd(display, data, "design")
-        root, folder, images = os.path.realpath(project_root), os.path.splitext(display)[0], {}
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, input=given, capture_output=True,
+                           timeout=10, env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _as_on_disk(root: str, rel: str) -> str:
+    """rel with the names the disk has: some disks take docs/prd.md for docs/PRD.md, and git does not."""
+    def same(name):
+        return unicodedata.normalize("NFC", name).casefold()
+    real = []
+    for part in rel.split(os.sep):
         try:
-            fd = _open_inside(root, folder.split(os.sep))
-        except FileNotFoundError:
-            names = []  # a design without images
+            names = os.listdir(os.path.join(root, *real))
+        except OSError:
+            names = []
+        real.append(part if part in names else next((n for n in names if same(n) == same(part)), part))
+    return os.sep.join(real)
+
+
+def _from_commit(root: str, commit: str, path: str):
+    """(the bytes of the file path, {name: bytes or None for no file} of the folder of its images), as the commit holds them."""
+    folder, found = os.path.splitext(path)[0] + "/", {}
+    for item in filter(None, os.fsdecode(_git(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path, folder) or b"").split("\0")):
+        meta, _, name = item.partition("\t")
+        mode, _, oid = meta.split()
+        found[name] = _git(root, "cat-file", "blob", oid) if mode.startswith("100") else None
+    if found.get(path) is None:
+        raise Refused("PRD-NOT-FOUND", f"{path}: no such file in the commit (a link does not count); commit it")
+    return found[path], {n[len(folder):]: data for n, data in found.items() if n.startswith(folder)}
+
+
+def _from_disk(root: str, display: str) -> dict:
+    """The images of the design display, as they are in the project."""
+    folder = os.path.splitext(display)[0]
+    if _as_on_disk(root, folder) != folder:
+        raise Refused("PRD-UNEXPECTED-FILE", f"{_as_on_disk(root, folder)}/ must be named exactly like {display}")
+    try:
+        fd = _open_inside(root, folder.split(os.sep))
+    except FileNotFoundError:
+        return {}  # a design without images
+    try:
+        names = sorted(os.listdir(fd))
+    finally:
+        os.close(fd)
+    _check_names(folder, names)
+    return {n: _read_regular(_open_inside(root, [*folder.split(os.sep), n]), f"{folder}/{n}") for n in names}
+
+
+def _check_names(folder: str, names) -> None:
+    for name in names:
+        if not _IMAGE.fullmatch(name):
+            raise Refused("PRD-UNEXPECTED-FILE", f"{folder}/ holds {ascii(name)}, which is no image of a design; move it elsewhere")
+    if len(names) > MAX_IMAGES:
+        raise Refused("PRD-TOO-LARGE", f"{folder}/ holds {len(names)} images; the limit is {MAX_IMAGES}")
+
+
+def read_source(kind: str, path_arg: str, project_root: str, commit: str | None = None) -> dict:
+    """What approved_sources records of a PRD or design, as it is in the project now or in a commit. Raises Refused."""
+    root, display = os.path.realpath(project_root), path_arg
+    try:
+        if commit:
+            data, images = _from_commit(root, commit, path_arg)
         else:
-            try:
-                names = sorted(os.listdir(fd))
-            finally:
-                os.close(fd)
-        for name in names:
-            if not _IMAGE.fullmatch(name):
-                raise Refused("PRD-UNEXPECTED-FILE", f"{folder}/ holds {ascii(name)}, which is no image of a design; move it elsewhere")
-        if len(names) > MAX_IMAGES:
-            raise Refused("PRD-TOO-LARGE", f"{folder}/ holds {len(names)} images; the limit is {MAX_IMAGES}")
-        for name in names:
-            fd = _open_inside(root, [*folder.split(os.sep), name])
-            images[name] = hashlib.sha256(_read_regular(fd, f"{folder}/{name}")).hexdigest()
+            display, data = read_prd(path_arg, project_root, "PRD" if kind == "prd" else kind)
+        sha = hashlib.sha256(data).hexdigest()
+        if kind == "prd":
+            return {"path": display, "sha256": sha}
+        decode_prd(display, data, kind)
+        if commit:
+            _check_names(os.path.splitext(display)[0], images)
+        else:
+            images = _from_disk(root, display)
+        if None in images.values():
+            raise Refused("PRD-NOT-A-FILE", f"the images of {display}: one is not a regular file in the commit")
     except Refused as r:
-        raise Refused(r.code.replace("PRD-", "DESIGN-", 1), r.message)
+        raise Refused(r.code.replace("PRD-", f"{kind.upper()}-", 1), r.message)
     except OSError as exc:
         raise Refused("DESIGN-UNREADABLE", f"the images of {display}: {exc.strerror} (a link is not followed)")
-    text = hashlib.sha256(data).hexdigest()
-    return {"path": display, "sha256": design_sha256(text, images), "text_sha256": text, "images": images}
+    images = {n: hashlib.sha256(d).hexdigest() for n, d in images.items()}
+    return {"path": display, "sha256": design_sha256(sha, images), "text_sha256": sha, "images": images}
+
+
+def _files(entry: dict) -> list:
+    return [entry["path"], *(f"{os.path.splitext(entry['path'])[0]}/{n}" for n in entry.get("images", {}))]
+
+
+def not_kept(root: str, names: list) -> list:
+    """Why a commit would not hold these files as they are here, so that no release gate could find the approved version."""
+    raw, kept = _git(root, "hash-object", "--no-filters", "--", *names), _git(root, "hash-object", "--", *names)
+    if raw is None:
+        return []  # no git, or a file is not there, which the other checks name
+    ignored = os.fsdecode(_git(root, "check-ignore", "-z", "--stdin", given=os.fsencode("\0".join(names))) or b"").split("\0")
+    held = os.fsdecode(_git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *names) or b"").split("\0")
+    raw, kept, problems = raw.decode().split(), (kept or b"").decode().split() or [""] * len(names), []
+    for name, a, b in zip(names, raw, kept):
+        if name in ignored:
+            problems.append(f"{name} is ignored by git, so no release could hold it: commit it with `git add -f`")
+        elif a != b and not any(h.endswith(f" {a}\t{name}") for h in held):
+            line = json.dumps(name, ensure_ascii=False) + " -text -filter -ident"
+            problems.append(f"git would store {name} with other bytes than the approved ones (line endings, or a filter such as Git LFS): add the "
+                            f"line `{line}` at the end of .gitattributes, then run `git add` and `git add --renormalize` on both files and commit")
+    return problems
+
+
+def first_record(root: str, commit: str, state: dict):
+    """(approved_sources, commit) of the first commit up to `commit` in which the state of this same run has them, or (None, "").
+    The state is a file an agent can write; what it was committed with is harder to change unseen."""
+    commits = (_git(root, "rev-list", "--reverse", "--topo-order", "--full-history", commit, "--", "conductor-state.json") or b"").decode().split()
+    out = _git(root, "cat-file", "--batch", given="".join(f"{c}:./conductor-state.json\n" for c in commits).encode()) or b"" if commits else b""
+    for c in commits:
+        head, _, out = out.partition(b"\n")
+        if not head.split()[-1:] or not head.split()[-1].isdigit():
+            continue  # this commit removed the file
+        size = int(head.split()[-1])
+        data, out = out[:size], out[size + 1:]
+        try:
+            old = json.loads(data.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(old, dict) and old.get("approved_sources") is not None:
+            shared = [old[k] == state[k] for k in ("workflow_id", "initiated_at") if old.get(k) and state.get(k)]
+            if any(shared) or not shared:  # a state that lost its ids is not taken for a new run
+                return old["approved_sources"], c
+    return None, ""
 
 
 def is_plain(path: str) -> bool:
@@ -536,10 +636,14 @@ def is_plain(path: str) -> bool:
     return path.isprintable() and not path.startswith(("/", ":", "~")) and ".." not in path.split("/")
 
 
-def source_problems(state: dict, project_root: str) -> list:
-    """Why the files in the project are not the approved versions this run was started from; [] when they are, or when
-    the run was started without any. Used on resume, by scripts/rc-gate.py and by scripts/build-dossier.py."""
+def source_problems(state: dict, project_root: str, commit: str | None = None) -> list:
+    """Why the files in the project (or in a commit) are not the approved versions this run was started from; [] when they
+    are, or when it was started without any. Used on resume, by scripts/rc-gate.py and by scripts/build-dossier.py."""
     block = state.get("approved_sources")
+    first, where = first_record(project_root, commit or "HEAD", state)
+    if first is not None and block != first:
+        return [f"approved_sources in the state of this run is not what it was first committed with ({where[:12]}): put that back "
+                f"(`git show {where[:12]}:./conductor-state.json`), or start a new run"]
     if block is None:
         return []
     unreadable = "in the state of the run is not what prd-intake.py printed at its start"
@@ -555,19 +659,16 @@ def source_problems(state: dict, project_root: str) -> list:
         if not is_plain(path):
             problems.append(named)
             continue
+        names = [path]
         try:
-            if kind == "prd":
-                display, data = read_prd(path, project_root)
-                if display != path:  # what the start records is the file itself, so a link has taken its place
-                    raise Refused("PRD-SYMLINK", named + f"; it leads to {ascii(display)}")
-                _must_be(sha, hashlib.sha256(data).hexdigest(), display, "PRD-SHA256-MISMATCH")
-            else:
-                now = read_design(path, project_root)
-                if now["path"] != path:
-                    raise Refused("DESIGN-SYMLINK", named + f"; it leads to {ascii(now['path'])}")
-                _must_be(sha, now["sha256"], now["path"] + " with its images", "DESIGN-SHA256-MISMATCH")
+            now = read_source(kind, path, project_root, commit)
+            if now["path"] != path:  # what the start records is the file itself, so a link has taken its place
+                raise Refused("PRD-SYMLINK", f"{named}; on this disk it is {ascii(now['path'])}")
+            names = _files(now)
+            _must_be(sha, now["sha256"], path + (" with its images" if kind == "design" else ""), "PRD-SHA256-MISMATCH")
+            problems += [] if commit else not_kept(project_root, names)
         except Refused as r:
-            problems.append(r.message)
+            problems.append("; ".join([r.message, *(not_kept(project_root, names) if commit else [])]))
     intake = state.get("prd_intake")
     if "prd" in block and not problems and isinstance(intake, dict) and intake.get("sha256") != block["prd"]["sha256"]:
         problems.append("prd_intake and approved_sources.prd in the state of the run name different PRDs")
@@ -600,12 +701,14 @@ def run_intake(prd, expect, design, expect_design, project_root: str, sections_d
             if expect is not None:
                 sources["prd"] = {"path": result["prd_path"], "sha256": expect}
         if design is not None:
-            sources["design"] = read_design(design, project_root)
+            sources["design"] = read_source("design", design, project_root)
             _must_be(expect_design, sources["design"]["sha256"], sources["design"]["path"] + " with its images",
                      "DESIGN-SHA256-MISMATCH")
         for kind, entry in sources.items():
             if not is_plain(entry["path"]):
                 raise Refused(f"{kind.upper()}-USAGE", f"{ascii(entry['path'])}: rename it; its path starts with `:` or `~`, or holds a control character")
+            if lost := not_kept(project_root, _files(entry)):
+                raise Refused(f"{kind.upper()}-NOT-KEPT", "; ".join(lost))
     except Refused as r:
         return EXIT_REFUSED, {"template_id": sections_doc["template_id"], "result": "refused", "code": r.code, "message": r.message,
                               "prd_path": (design if r.code.startswith("DESIGN-") else prd) or "(no file)"}
@@ -715,12 +818,10 @@ _PROMPT_NO_PATH = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+--prd=?\s*
 _PROMPT_PRD_LATER = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s.*?(?<!\S)--prd", re.S | re.I)
 _PATH_TOKEN = re.compile(r"^(?:\"([^\"]*)\"|'([^']*)'|(\S+))")
 _PROMPT_DESIGN = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+new\s+(?=--design(?:[=\s]|\Z))", re.I)
-_PROMPT_RESUME = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+resume(?=\s|\Z)", re.I)
+_PROMPT_RESUME = re.compile(r"\s*/(?:conductor-dev:)?conduct\s+(?:--token-cap(?:=|\s+)\S+\s+)*[\"']?resume(?=[\"'\s]|\Z)", re.I)
 _SOURCE_OPTION = re.compile(r"--(expect-sha256|design|expect-design-sha256|token-cap)(?:=|\s+|\Z)", re.I)
-# One of these options where it is not read, also with the long dash an editor makes of two hyphens: refused, so a run
-# never starts without a check that was asked for. A description may still speak of "a --design flag".
-_SOURCE_ELSEWHERE = re.compile(r"(?<!\S)[-\u2010-\u2015\u2212]{1,2}(?:expect[a-z0-9-]*sha|design(?:=|\s+)"
-                               r"(?:\"[^\"\n]{0,4096}|'[^'\n]{0,4096}|\S{0,4096})\.(?:md|markdown)\b)", re.I)
+# One of these options where it is not read. no_source_option first makes every kind of dash and `_` a hyphen and drops quotes.
+_SOURCE_ELSEWHERE = re.compile(r"(?:--|(?<![\w)])-)(?:expect|sha-?256|design(?![\w-]))", re.I)
 _CONDUCT_CMD = re.compile(r"\s*/(?:conductor-dev:)?conduct(?=\s|\Z)", re.I)
 _MODE_FLAG = re.compile(r"(?<!\S)--(unattended|interactive)(?!\S)", re.I)
 
@@ -770,9 +871,12 @@ def parse_prd_prompt(prompt: str):
 
 
 def no_source_option(text: str) -> None:
+    text = "".join("-" if unicodedata.category(c) == "Pd" or c in "_\u2212" else c for c in text
+                   if unicodedata.category(c) != "Cf" and c not in "\"'`")
     if _SOURCE_ELSEWHERE.search(text):
         raise Refused("PRD-USAGE", "--expect-sha256 <hash>, --design <path> and --expect-design-sha256 <hash> come right after `new`, or "
-                                   "after the path of --prd, and before the description; type each with two hyphens")
+                                   "after the path of --prd, and before the description; type each with two hyphens. In a description, name such an option "
+                                   "without the hyphens (`a design option`)")
 
 
 def take_options(text: str) -> dict:
@@ -793,17 +897,18 @@ def take_options(text: str) -> dict:
 def resume_check(cwd: str) -> int:
     """On `resume`: the approved versions this run was started from must still be the files in the project."""
     try:
-        with open(os.path.join(cwd, "conductor-state.json"), encoding="utf-8") as fh:
+        with open(os.path.join(cwd, "conductor-state.json"), encoding="utf-8-sig") as fh:
             state = json.load(fh)
     except (OSError, ValueError, RecursionError):
         return 0  # commands/conduct.md says what a missing or damaged state means
-    if not isinstance(state, dict) or state.get("approved_sources") is None:
+    if not isinstance(state, dict):
         return 0
     problems = source_problems(state, cwd)
     if problems:
         sys.stderr.write("".join(f"APPROVED-SOURCE-CHANGED {p}\n" for p in problems) + "Nothing was resumed.\n")
         return 2
-    sys.stdout.write(format_sources(state["approved_sources"]) + "\n")
+    if state.get("approved_sources"):
+        sys.stdout.write(format_sources(state["approved_sources"]) + "\n")
     return 0
 
 
@@ -823,7 +928,8 @@ def hook_main() -> int:
     path_arg, rest = parse_prd_prompt(prompt)
     if path_arg == "":
         sys.stderr.write("PRD-USAGE --prd must come right after `new` and name a path: "
-                         "use /conductor-dev:conduct new --prd <path> [description]\n")
+                         "use /conductor-dev:conduct new --prd <path> [--expect-sha256 <hash>] "
+                         "[--design <path> --expect-design-sha256 <hash>] [description]\n")
         return 2
     options, design, command = {}, _PROMPT_DESIGN.match(prompt), _CONDUCT_CMD.match(prompt)
     try:
@@ -896,7 +1002,7 @@ def main(argv=None) -> int:
     if args.cmd == "sources":
         root = args.project_root or os.getcwd()
         try:
-            with open(os.path.join(root, "conductor-state.json"), encoding="utf-8") as fh:
+            with open(os.path.join(root, "conductor-state.json"), encoding="utf-8-sig") as fh:
                 state = json.load(fh)
             if not isinstance(state, dict):
                 raise ValueError("not a JSON object")

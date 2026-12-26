@@ -40,6 +40,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -567,36 +568,14 @@ class Run:
     def collect_sources(self, state: dict[str, Any]) -> None:
         """The approved PRD and design the run was started from (docs/APPROVED-SOURCES.md), compared with the released commit."""
         sources = state.get("approved_sources")
-        if sources is None:
-            return
-        folder = self.work / "sources"
-        folder.mkdir()
-        problems, inside = [], folder.resolve()
-        for path in [p for v in as_dict(sources).values() if isinstance(p := as_dict(v).get("path"), str)]:
-            # The state is a file an agent can write. In a subfolder project git itself lists `../x` and `:(top)x`, so such a path
-            # never reaches git, and each name git returns is looked at again before it is written. A link comes as a plain file.
-            if not path.isprintable() or path.startswith(("/", ":", "~")) or ".." in path.split("/"):
-                problems.append(f"{ascii(path)} in approved_sources is not a plain path inside the project")
-                continue
-            try:
-                names = self.git("--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", self.commit, "--", path, os.path.splitext(path)[0])
-                for name in filter(None, os.fsdecode(names or b"").split("\0")):
-                    target = (inside / name).resolve()
-                    if not target.is_relative_to(inside) or target == inside:
-                        problems.append(f"{ascii(name)}, listed for {ascii(path)}, is outside the project")
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(self.git("show", f"{self.commit}:./{name}") or b"")
-            except (OSError, ValueError) as exc:
-                problems.append(f"{ascii(path)} could not be copied from it: {exc}")
-        (folder / "conductor-state.json").write_text(json.dumps(state))
-        r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "prd-intake.py"), "sources", "--json",
-                            "--project-root", str(folder)], capture_output=True, text=True)
-        found = parsed(r.stdout.encode()).get("problems")
-        problems = problems or (found if isinstance(found, list) else [f"the approved versions could not be checked: {r.stderr.strip()[-300:]}"])
+        try:
+            check = runpy.run_path(str(Path(__file__).resolve().parent / "prd-intake.py"))["source_problems"]
+            problems = check(state, str(self.root), self.commit)
+        except Exception as exc:  # a check that did not run is no pass
+            problems = [f"prd-intake.py beside this script could not check them: {type(exc).__name__}: {exc}"]
         for problem in problems:
-            self.gap("approved_sources", f"in the released commit: {problem}", "put the approved version back, then /conduct rc")
-        if not problems:
+            self.gap("approved_sources", f"compared with the released commit: {problem}", "put the approved version back, then /conduct rc")
+        if sources and not problems:
             self.sources = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
             self.add("--attach", "approved-sources.json", json.dumps({"format": "conductor-dev.approved-sources/v1",
                                                                       "approved_sources": self.sources}, indent=1).encode())

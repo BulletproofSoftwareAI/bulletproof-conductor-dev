@@ -12,9 +12,13 @@ sure that a run starts from that version and from no other.
 
 - `--expect-sha256 <hash>` belongs to `--prd`.
 - `--design <path>` and `--expect-design-sha256 <hash>` go together. A design can also come without a PRD: `new --design ...`.
-- The options stand after the path of `--prd` (or after `new`) and before the description. Anywhere else they are refused, also when
-  an editor has made one long dash of the two hyphens, so a run never starts without a check you asked for.
-- Without these options nothing changes.
+- The options stand after the path of `--prd` (or after `new`) and before the description.
+- Anywhere else in a `/conduct` command, a word that starts with `--expect`, `--sha256` or `--design` (as a whole word) blocks the prompt.
+  Other dashes, one dash, `_` for `-` and quotes make no difference. Another misspelling is not noticed and becomes part of the
+  description: look for the `APPROVED-SOURCE` line at the start.
+- So a description that mentions such an option is blocked too, also in a run without approved versions. Write its name without the
+  hyphens: "a tool with a design option".
+- Without these options there is no other change to a run.
 
 ## What is checked, and when
 
@@ -28,6 +32,14 @@ sure that a run starts from that version and from no other.
 The run keeps the paths and hashes in `conductor-state.json` as `approved_sources`. The message of the tag, `gate-result.json` and the
 dossier (`approved-sources.json`) repeat them, so a reviewer can compare them with the hash that was approved. The files must be
 committed, or the gate does not find them.
+
+The start and resume also ask git whether a commit would hold the same bytes. If not, they refuse and name the remedy, because the gate
+could never pass: a file that git ignores must be committed with `git add -f`; one whose line endings git changes, or that a filter such
+as Git LFS replaces, needs a line `"docs/PRD.md" -text -filter -ident` in `.gitattributes`. The path is recorded as the disk writes it, also
+on a disk that takes `docs/prd.md` for `docs/PRD.md`. In a folder without git these questions are left out.
+
+The record itself is compared too, on resume, in the gate and in the dossier: `approved_sources` must be what the first commit of this
+run's state file (same `workflow_id` or `initiated_at`) has. A removed or changed record is refused.
 
 The same checks by hand, in the project folder:
 
@@ -68,9 +80,11 @@ a new name in the first line.
 - **That the build meets them.** Tests, critics and your own look at the result are for that.
 - **That a person approved the version, or that the approval still stands.** The plugin compares a file with the hash it was given.
   Who approved that hash, and whether it was withdrawn since, is known only where it was approved.
-- **That nobody changed the record.** `conductor-state.json` is a file the agents of the run can write. The Conductor is told never to
-  touch `approved_sources`, but a removed record looks like a run that never had one. Compare the hash in the dossier with the one you
-  approved; if the dossier names none, the run was not tied to a version.
+- **That the record was written, or that nobody changed it.** The Conductor writes `conductor-state.json`, and the agents of the run can
+  write it too. A change is noticed once the record was committed. It is not noticed before that, when the history is rewritten, or when
+  the state is given out as another run. If the Conductor never wrote the record, nothing later reports it: the hook that saw the
+  options keeps nothing. Compare the hash in the tag or the dossier with the one you approved; if they name none, the run was not
+  tied to a version.
 - **That the file was the same at every moment between two checks.** A file that is changed and put back in between is not noticed.
 - On a machine without `python3` the hook does not run. The command then tells the Conductor to run the check itself, which is an
   instruction and not a lock.

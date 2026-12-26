@@ -100,6 +100,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -2867,23 +2868,17 @@ class Gate:
 
     def check_sources(self) -> None:
         """The approved PRD and design this run was started from (approved_sources in its state) are what the commit holds."""
-        sources = (self.state or {}).get("approved_sources")
-        if sources is None:
-            return
+        if self.state is None:
+            return  # refused elsewhere: nothing shows which run this is
+        sources = self.state.get("approved_sources")
         try:
-            spec = importlib.util.spec_from_file_location("prd_intake", Path(__file__).resolve().parent / "prd-intake.py")
-            intake = importlib.util.module_from_spec(spec)
-            written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-            try:
-                spec.loader.exec_module(intake)
-            finally:
-                sys.dont_write_bytecode = written
-            problems = intake.source_problems(self.state, str(self.work))
+            check = runpy.run_path(str(Path(__file__).resolve().parent / "prd-intake.py"))["source_problems"]
+            problems = check(self.state, str(self.root), self.commit)
         except Exception as exc:  # a check that did not run is no pass
             problems = [f"prd-intake.py beside this script could not check them: {type(exc).__name__}: {exc}"]
         for problem in problems:
-            self.miss("approved_sources", f"in the commit to tag: {problem}")
-        if not problems:
+            self.miss("approved_sources", f"compared with the commit to tag: {problem}")
+        if sources and not problems:
             self.checks["approved_sources"] = {k: {"path": v["path"], "sha256": v["sha256"]} for k, v in sources.items()}
 
     def check_design(self) -> None:
