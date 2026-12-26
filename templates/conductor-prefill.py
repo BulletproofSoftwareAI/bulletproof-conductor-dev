@@ -113,12 +113,13 @@ def main():
     validations = state.get("gemini_validations")
     for v in validations if isinstance(validations, list) else []:
         v = v if isinstance(v, dict) else {}
-        who = str(v.get("validator") or "(not recorded)")
+        validator = str(v.get("validator") or "(not recorded)").strip()
+        who = validator
         if v.get("validator_model"):
             who += f", {v['validator_model']}"
-        if who.startswith("claude"):
-            who += ", same model family as the builder"
         who = " ".join(who.replace("|", "/").split())[:200]
+        if "claude" in validator.lower():
+            who += ", same model family as the builder"
         said = next((text for verdict, text in verdicts.items() if v.get("verdict") == verdict), "unknown verdict")
         counts = reviewers.setdefault(who, dict.fromkeys([*verdicts.values(), "unknown verdict"], 0))
         counts[said] += 1

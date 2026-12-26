@@ -68,14 +68,26 @@ class Named(unittest.TestCase):
         text = gate({"gemini_validations": many})[0]
         self.assertTrue(text.endswith("; 3 more reviewers: 2 PASS, 1 FAIL"), text)
 
-    def test_compliance_prefill(self):
+    def row(self, *entries):
         with tempfile.TemporaryDirectory() as folder:
-            Path(folder, "conductor-state.json").write_text(json.dumps({"gemini_validations": [
-                CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
-                {**AGY, "validator_model": "d", "verdict": "ok | PASS"}]}))
+            Path(folder, "conductor-state.json").write_text(json.dumps({"gemini_validations": entries}))
             r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        row = next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), "")
+        return next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), "")
+
+    def test_the_family_is_named_however_the_reviewer_is_written(self):
+        for name in ("claude", "Claude", " claude", "CLAUDE\n", "anthropic-claude", "x" * 300 + "-claude"):
+            for model in ("claude-test-1", "m" * 300):
+                entry = {**CLAUDE, "validator": name, "validator_model": model}
+                with self.subTest((name[-20:], model[:9])):
+                    self.assertTrue(gate({"gemini_validations": [entry]})[0].endswith(f", {SAME}: 1 PASS"))
+                    self.assertTrue(self.row(entry).endswith(f", {SAME}: 1 PASS |"), self.row(entry))
+        self.assertNotIn(SAME, gate({"gemini_validations": [AGY]})[0] + self.row(AGY))
+        self.assertIn(f"| claude, claude-test-1, {SAME}: 2 PASS |", self.row(CLAUDE, {**CLAUDE, "validator": " claude "}))
+
+    def test_compliance_prefill(self):
+        row = self.row(CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
+                       {**AGY, "validator_model": "d", "verdict": "ok | PASS"})
         self.assertIn(f"claude, claude-test-1, {SAME}: 1 PASS, 1 no verdict (ERROR);", row)
         self.assertIn("agy, not reported by agy: 1 PASS;", row)
         self.assertIn("agy, a/b c: 1 FAIL;", row)

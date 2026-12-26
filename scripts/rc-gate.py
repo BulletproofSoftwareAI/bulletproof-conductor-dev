@@ -2674,7 +2674,7 @@ class Gate:
             v = v if isinstance(v, dict) else {}
             name = one_line(v.get("validator") or "a reviewer that is not recorded")[:40]
             name += f" ({one_line(v['validator_model'])[:80]})" if v.get("validator_model") else ""
-            name += ", same model family as the builder" if name.startswith("claude") else ""
+            name += ", same model family as the builder" if "claude" in str(v.get("validator")).lower() else ""
             said = next((text for verdict, text in VERDICTS.items() if v.get("verdict") == verdict), UNKNOWN_VERDICT)
             counts = who.setdefault(name, {})
             counts[said] = counts.get(said, 0) + 1
