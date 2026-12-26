@@ -42,21 +42,44 @@ class Named(unittest.TestCase):
     def test_release_evidence(self):
         notes = gate({"gemini_validations": [CLAUDE, CLAUDE, AGY, {"verdict": "PASS"}, "odd"]})
         self.assertEqual(len(notes), 1)
-        self.assertIn(f"2 by claude (claude-test-1), {SAME}", notes[0])
-        self.assertIn("1 by agy (not reported by agy)", notes[0])
-        self.assertIn("1 by a reviewer that is not recorded", notes[0])
+        self.assertIn(f"claude (claude-test-1), {SAME}: 2 PASS;", notes[0])
+        self.assertIn("agy (not reported by agy): 1 PASS;", notes[0])
+        self.assertIn("a reviewer that is not recorded: 1 PASS, 1 unknown verdict", notes[0])
         self.assertEqual(notes[0].count(SAME), 1)
         for state in (None, {}, {"gemini_validations": "odd"}, {"gemini_validations": []}):
             self.assertEqual(gate(state), [])
 
+    def test_release_evidence_counts_each_verdict(self):
+        def note(*verdicts):
+            return gate({"gemini_validations": [{**CLAUDE, "verdict": v} for v in verdicts]})[0]
+        self.assertTrue(note("ERROR", "ERROR").endswith(f"{SAME}: 2 no verdict (ERROR)"), note("ERROR", "ERROR"))
+        self.assertTrue(note("FAIL").endswith(f"{SAME}: 1 FAIL"), note("FAIL"))
+        mixed = note("ERROR", "PASS", "FAIL", "PARTIAL", "PASS")
+        self.assertTrue(mixed.endswith(": 2 PASS, 1 PARTIAL, 1 FAIL, 1 no verdict (ERROR)"), mixed)
+        for odd in (None, "", "pass", "APPROVED", ["PASS"], {"PASS": 1}, True):
+            with self.subTest(odd):
+                self.assertTrue(note(odd).endswith(": 1 unknown verdict"), note(odd))
+                self.assertNotIn("PASS", note(odd))
+        for text in (note("ERROR"), note("FAIL"), mixed):
+            self.assertNotIn("independent validation", text)
+
+    def test_release_evidence_leaves_no_reviewer_out_unsaid(self):
+        many = [{**CLAUDE, "validator_model": f"m{n}"} for n in range(12)] + [{**AGY, "verdict": "FAIL", "validator_model": "a\nb"}]
+        text = gate({"gemini_validations": many})[0]
+        self.assertTrue(text.endswith("; 3 more reviewers: 2 PASS, 1 FAIL"), text)
+
     def test_compliance_prefill(self):
         with tempfile.TemporaryDirectory() as folder:
-            Path(folder, "conductor-state.json").write_text(json.dumps({"gemini_validations": [CLAUDE, AGY, {**AGY, "validator_model": "a|b\nc"}]}))
+            Path(folder, "conductor-state.json").write_text(json.dumps({"gemini_validations": [
+                CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
+                {**AGY, "validator_model": "d", "verdict": "ok | PASS"}]}))
             r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         row = next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), "")
-        self.assertIn(f"claude, claude-test-1, {SAME}: 1", row)
-        self.assertIn("agy, a/b c: 1", row)
+        self.assertIn(f"claude, claude-test-1, {SAME}: 1 PASS, 1 no verdict (ERROR);", row)
+        self.assertIn("agy, not reported by agy: 1 PASS;", row)
+        self.assertIn("agy, a/b c: 1 FAIL;", row)
+        self.assertIn("agy, d: 1 unknown verdict |", row)
 
     def test_final_report_rule(self):
         self.assertIn(SAME, (ROOT / "agents" / "conductor.md").read_text())

@@ -640,6 +640,11 @@ def write_new(root: Path, path: Path, data: bytes) -> None:
         fh.write(data)
 
 
+# How a verdict of gemini_validations[] is named in the evidence; an ERROR is no validation.
+VERDICTS = {"PASS": "PASS", "PARTIAL": "PARTIAL", "FAIL": "FAIL", "ERROR": "no verdict (ERROR)"}
+UNKNOWN_VERDICT = "unknown verdict"
+
+
 def one_line(value: Any) -> str:
     """Foreign text for one line of a message: printable characters only, at most 200."""
     text = " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
@@ -2661,18 +2666,29 @@ class Gate:
             self.notes.append("design: no record of what a design gate judged in this run")
 
     def note_reviewers(self) -> None:
-        """Name who did the run's independent validations. What a model wrote into the state is a statement, not a check."""
+        """Name the run's reviewers and count what each of them said. What a model wrote into the state is a statement, not a
+        check. Only noted: nothing here refuses a release, also not a validation that ended without a verdict."""
         entries = (self.state or {}).get("gemini_validations")
-        who: dict[str, int] = {}
+        who: dict[str, dict[str, int]] = {}
         for v in entries if isinstance(entries, list) else []:
-            if isinstance(v, dict):
-                name = str(v.get("validator") or "a reviewer that is not recorded")[:40]
-                name += f" ({str(v['validator_model'])[:80]})" if v.get("validator_model") else ""
-                name += ", same model family as the builder" if name.startswith("claude") else ""
-                who[name] = who.get(name, 0) + 1
+            v = v if isinstance(v, dict) else {}
+            name = one_line(v.get("validator") or "a reviewer that is not recorded")[:40]
+            name += f" ({one_line(v['validator_model'])[:80]})" if v.get("validator_model") else ""
+            name += ", same model family as the builder" if name.startswith("claude") else ""
+            said = next((text for verdict, text in VERDICTS.items() if v.get("verdict") == verdict), UNKNOWN_VERDICT)
+            counts = who.setdefault(name, {})
+            counts[said] = counts.get(said, 0) + 1
+
+        def counted(groups: list[dict[str, int]]) -> str:
+            sums = {text: sum(g.get(text, 0) for g in groups) for text in (*VERDICTS.values(), UNKNOWN_VERDICT)}
+            return ", ".join(f"{n} {text}" for text, n in sums.items() if n)
+
         if who:
-            self.notes.append("independent validations, as the run's state file records them: "
-                              + "; ".join(f"{n} by {name}" for name, n in list(who.items())[:10]))
+            groups = list(who.items())
+            parts = [f"{name}: {counted([counts])}" for name, counts in groups[:10]]
+            if groups[10:]:
+                parts.append(f"{len(groups) - 10} more reviewers: {counted([counts for _, counts in groups[10:]])}")
+            self.notes.append("verdicts of the run's reviewers, as its state file records them: " + "; ".join(parts))
 
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which

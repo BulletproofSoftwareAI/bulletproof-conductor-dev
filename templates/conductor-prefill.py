@@ -108,16 +108,21 @@ def main():
 
     # Gemini validation stats
     gv_stats = state.get("gemini_validation_stats", {})
+    verdicts = {"PASS": "PASS", "PARTIAL": "PARTIAL", "FAIL": "FAIL", "ERROR": "no verdict (ERROR)"}
     reviewers = {}
-    for v in state.get("gemini_validations") or []:
-        if isinstance(v, dict):
-            who = str(v.get("validator") or "(not recorded)")
-            if v.get("validator_model"):
-                who += f", {v['validator_model']}"
-            if who.startswith("claude"):
-                who += ", same model family as the builder"
-            who = " ".join(who.replace("|", "/").split())[:200]
-            reviewers[who] = reviewers.get(who, 0) + 1
+    validations = state.get("gemini_validations")
+    for v in validations if isinstance(validations, list) else []:
+        v = v if isinstance(v, dict) else {}
+        who = str(v.get("validator") or "(not recorded)")
+        if v.get("validator_model"):
+            who += f", {v['validator_model']}"
+        if who.startswith("claude"):
+            who += ", same model family as the builder"
+        who = " ".join(who.replace("|", "/").split())[:200]
+        said = next((text for verdict, text in verdicts.items() if v.get("verdict") == verdict), "unknown verdict")
+        counts = reviewers.setdefault(who, dict.fromkeys([*verdicts.values(), "unknown verdict"], 0))
+        counts[said] += 1
+    reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
@@ -181,7 +186,7 @@ def main():
 
 | Metric | Value |
 |--------|-------|
-| Reviewer | {'; '.join(f'{who}: {n}' for who, n in reviewers.items()) or '(not recorded)'} |
+| Reviewer | {reviewer_row or '(not recorded)'} |
 | Total validations run | {gv_stats.get('total_validations', 0)} |
 | Pass | {gv_stats.get('pass_count', 0)} |
 | Fail | {gv_stats.get('fail_count', 0)} |

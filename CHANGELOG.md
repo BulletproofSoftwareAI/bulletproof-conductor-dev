@@ -5,7 +5,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 ## Unreleased
 
 - **The independent validation no longer needs Google's `agy`.** With the matching conductor-kernel, a separate Claude process validates where `agy` is not installed. An installed `agy` that fails is still an ERROR; `CONDUCTOR_VALIDATOR=claude` chooses the Claude reviewer.
-- **Reports name the reviewer.** The state schema has `validator` `agy` and `claude`, `validator_model` and `independence`; `scripts/rc-gate.py` notes in the release evidence who validated, and the compliance pre-fill lists it. For Claude they say "same model family as the builder".
+- **Reports name the reviewer.** The state schema has `validator` `agy` and `claude`, `validator_model` and `independence`; `scripts/rc-gate.py` notes in the release evidence who validated and what each reviewer said (a validation without a verdict is named as such), and the compliance pre-fill lists it. For Claude they say "same model family as the builder".
 - The schema accepted only `gemini-cli` as `validator`, although the validator writes `agy`; now it accepts both.
 
 ## 1.9.0 — 2026-12-25
