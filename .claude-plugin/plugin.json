@@ -9,6 +9,6 @@
   "license": "Apache-2.0",
   "keywords": ["orchestration", "multi-agent", "sdlc", "quality-gates"],
   "dependencies": [
-    { "name": "conductor-kernel", "version": "^0.5.0" }
+    { "name": "conductor-kernel", "version": "^0.6.0" }
   ]
 }

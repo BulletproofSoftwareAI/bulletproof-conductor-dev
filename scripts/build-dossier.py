@@ -702,6 +702,14 @@ def cited_laws(project: Path) -> list[str]:
     return sorted(law for law in laws if LAW.fullmatch(law))[:100]  # far more than there are, and short enough for any command line
 
 
+def unrecorded_origin(project: Path) -> list[str]:
+    """The requirements with legal_refs and no legal_refs_proposed list: the kernel (from 0.6.0) keeps that list for what an
+    agent proposed, so without it nothing shows whether an agent or a person chose the references."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    return [str(q.get("id")) for q in map(as_dict, as_list(data.get("requirements") if isinstance(data, dict) else data))
+            if as_list(q.get("legal_refs")) and not isinstance(q.get("legal_refs_proposed"), list)]
+
+
 def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: Path) -> bool:
     rc, text = call(bpc, "dossier", "build", "--path", str(project), "--out", str(out), "--commit", run.commit,
                     *(["--fingerprint", run.fingerprint] if run.fingerprint else []),
@@ -809,12 +817,13 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
     keys = signing(root)
     run = Run(root, work)
     result: dict[str, Any] = {"status": "not_built", "headline": "NO DOSSIER", "dossier": None, "signed": False,
-                              "gaps": run.gaps}
+                              "law_references_without_origin": [], "gaps": run.gaps}
     folder = None
     try:
         gate = run.find_release()
         run.fingerprint = run.released_fingerprint()
         project = run.released_project()
+        result["law_references_without_origin"] = unrecorded_origin(project)
         run.collect_tests()
         run.collect_scans(gate)
         run.collect_checks()
@@ -882,6 +891,9 @@ def render(result: dict[str, Any]) -> str:
         lines += ["Findings that blocked the release until a review closed them:", *(
             f"  - {json.dumps(m['id'])} ({m['severity']}): " + (", ".join(filter(None, ("open", m.get("reason")))) if m["status"] == "open" else
             f"closed by {m['closed_by']}, commit {m['commit'][:12] if m['commit'] else 'not recorded'}") for m in result["must_fixes"])]
+    if ids := result["law_references_without_origin"]:
+        lines.append(f"Law references of {', '.join(ids[:10])}{f' and {len(ids) - 10} more' if ids[10:] else ''}: origin not recorded. The dossier shows them "
+                     "without a mark, but nothing shows that a person confirmed them.")
     lines.append(f"Missing ({len(result['gaps'])}):" if result["gaps"] else "Nothing is missing.")
     seen = Counter()
     for g in result["gaps"]:

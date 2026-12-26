@@ -611,8 +611,8 @@ def kernel_script(name: str) -> Path | None:
 def exempt(path: str) -> bool:
     """True for a file the clean-tree check ignores: a state file, a file the gate writes, or a file of the
     conductor's cache, each by name. Any other file in IGNORED_DIRS counts like a file anywhere else."""
-    return path in IGNORED_FILES or bool(GATE_OUTPUT.match(path) or CONDUCTOR_CACHE.match(path)
-                                         or RECORDED_RUNS.match(path))
+    return path in IGNORED_FILES or bool(GATE_OUTPUT.fullmatch(path) or CONDUCTOR_CACHE.fullmatch(path)
+                                         or RECORDED_RUNS.fullmatch(path))
 
 
 def inside(root: Path, path: Path) -> bool:

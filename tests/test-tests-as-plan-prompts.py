@@ -267,6 +267,7 @@ LAWS = {
         "If the app will hold personal data, first run the command under **Law list** below",
         "on `NO LAW LIST` say that there is none, and nothing is cited",
         "If a rule in `.conductor/design.json` has `legal_refs`, run the **Law list** command again",
+        'Otherwise run `"${BPC_BIN:-bpc}" laws --check --path <project>`',
         "On `NO LAW LIST` have the architect take every `legal_refs` out of the rules before step 9",
         "No agent writes `legal_refs` or `legal_refs_proposed` into `BRD-tracker.json`",
     ],

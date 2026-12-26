@@ -4,9 +4,11 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ## Unreleased
 
+Now requires conductor-kernel 0.6.0 or a later 0.6.x (`^0.6.0`), which marks the law references an agent proposed. Upgrade both plugins together.
+
 ### Added
 
-- **A build with personal data shows its evidence beside the GDPR.** The architect may name the GDPR entries that a design rule's test gives evidence for, the post-architect critic checks each pair, and the dossier of the finished run (`scripts/build-dossier.py`) adds the table of every law the requirements cite. An agent proposes the references, and the dossier says so until a person confirms them. This needs conductor-kernel 0.6.0, which marks the references, and the next release of bulletproof-compliance, which has `bpc laws`: the conductor checks for both, and without either the run cites nothing. The table is evidence, not a legal opinion.
+- **A build with personal data shows its evidence beside the GDPR.** The architect may name the GDPR entries that a design rule's test gives evidence for, the post-architect critic checks each pair, and the dossier of the finished run (`scripts/build-dossier.py`) adds the table of every law the requirements cite. An agent proposes the references, and the dossier says so until a person confirms them; for references with no record of who chose them, the script's output says "origin not recorded". This needs conductor-kernel 0.6.0, which marks the references, and the next release of bulletproof-compliance, which has `bpc laws`: the conductor checks for both, and without either the run cites nothing. The table is evidence, not a legal opinion.
 
 ## 1.9.0 — 2026-12-25
 

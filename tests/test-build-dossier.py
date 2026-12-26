@@ -201,6 +201,17 @@ p = project("cites-list", tracker=cites["requirements"])
 rc, doc = build(p, env=SIGN)
 check(bool(doc.get("dossier")) and [x["id"] for x in model(p, doc).get("laws", [])] == [law],
       "a tracker that is a plain list of requirements gets the table, too", doc)
+# Who chose a reference: the kernel marks what an agent proposed (legal_refs_proposed). Without that list nobody knows.
+ref = f"{law}:Art.17.1"
+for name, listed, tagged, want in (("none", {}, True, True), ("untagged", {}, False, True), ("odd", {"legal_refs_proposed": "yes"}, True, True),
+                                   ("confirmed", {"legal_refs_proposed": []}, True, False), ("proposed", {"legal_refs_proposed": [ref]}, True, False)):
+    p = project(f"origin-{name}", tagged=tagged, tracker={"requirements": [
+        {"id": "FR-1", "description": "thing 1", "legal_refs": [ref], **listed}, {"id": "FR-2", "description": "thing 2"}, {"id": "FR-3", "description": "thing 3"}]})
+    rc, doc = build(p, env=SIGN)
+    text = sh(TMP, sys.executable, str(SCRIPT), "--project", str(p), env={**os.environ, "BPC_BIN": BPC, **SIGN}).stdout
+    check(doc.get("law_references_without_origin") == (["FR-1"] if want else []) and ("origin not recorded" in text) == want
+          and not any("origin" in g["detail"] for g in doc["gaps"]) and rc == (1 if tagged else 3),
+          f"law reference, list of proposals {name}: " + ("the output says that its origin is not recorded, and it is no gap" if want else "nothing to say"), doc)
 
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
 p = project("unsigned")

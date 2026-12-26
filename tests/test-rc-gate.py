@@ -1180,6 +1180,14 @@ def main() -> int:
             (p / ".conductor-cache").mkdir()
             (p / ".conductor-cache" / name).write_text("")
             expect_stray(f"a file there named nearly like the list of law entries, {name}", p, f".conductor-cache/{name}")
+        for what, name in (("the gate's own evidence", ".conductor/rc/v1.2.3-rc.1/gate-result.json\n"), ("the conductor's cache", ".conductor-cache/gdpr-2016-679.txt\n"),
+                           ("a recorded run", ".conductor/runs/design-red.json\n")):
+            p = make_project(env, "newline" + name.split("/")[-1].split(".")[0])
+            (p / name).parent.mkdir(parents=True)
+            (p / name).write_text("import os\n")
+            rc, res = gate(env, p)
+            rec(f"a file whose name is one of {what} plus a line break is not exempt",
+                rc == 1 and any(m.get("item") == "clean_tree" for m in res.get("missing", [])), f"rc={rc} missing={res.get('missing')}")
         p = make_project(env, "linebreak")
         (p / "x\n    echo made up").write_text("")
         rc, res = gate(env, p)
