@@ -546,7 +546,7 @@ GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
 # never decides: "error" is not a severity. HIGH is found the same way: a security-severity of 7.0 or more, or the
 # word HIGH, or ERROR, which is semgrep's older word for it. So is MEDIUM: 4.0 or more, the word MEDIUM or MODERATE,
-# or semgrep's WARNING. A security-severity that is no number from 0 to 10 states nothing. A SAST or dependency result whose severity none of these states
+# or semgrep's WARNING. A security-severity that is no number, or a negative one, states nothing; more than 10 is CRITICAL. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
 SECURITY_SEVERITY = {"CRITICAL": 9.0, "HIGH": 7.0, "MEDIUM": 4.0}
 LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH", "MEDIUM": "MEDIUM", "MODERATE": "MEDIUM", "WARNING": "MEDIUM"}
@@ -841,9 +841,10 @@ def one_line(value: Any) -> str:
 
 
 def step_text(value: Any, numbers: bool) -> str:
-    """A part of STEP_KEYS as text, so that 4 and "4" are the same phase; "" for what names none."""
-    if numbers and type(value) in (int, float) and (type(value) is int or math.isfinite(value)):
-        return str(int(value) if value == int(value) else value)
+    """A part of STEP_KEYS as text, so that 4 and "4" are the same phase; "" for what names none. So does a number with a
+    decimal point: JSON reads step 4.10 as 4.1, which is another step."""
+    if numbers and type(value) is int:
+        return str(value)
     return value if isinstance(value, str) and value.strip() else ""
 
 
@@ -3197,7 +3198,9 @@ class Gate:
                       "same agent_validated, phase and step, then run the gate again (/conduct rc does both). Only PASS, or PARTIAL with a completion_pct "
                       "of 70 or more, closes a step"
                       + ("" if all(isinstance(k, tuple) for k in open_steps) else ". No repeat closes an entry that cannot be matched: first complete its "
-                         "agent_validated, phase and step from the run's records"))
+                         "agent_validated, phase and step from the run's records")
+                      + (". A phase or step that is a number with a decimal point counts as not recorded, because 4.10 is then read as 4.1: write each phase and "
+                         "step as text, as in \"step\": \"4.10\", from the run's records" if any(type(v.get(k)) is float for v in entries for k in ("phase", "step")) else ""))
 
     def released_code(self) -> tuple[str | None, str]:
         """(the commit's code fingerprint as conductor-kernel's record-run.py computes it, why there is none). Which
@@ -4158,13 +4161,16 @@ def runner_passed(output: str) -> tuple[int | None, str | None]:
 
 
 def _score(props: dict[str, Any]) -> float | None:
-    """The security-severity when it is a number from 0 to 10, else None: "nan", -1 or true states no severity."""
+    """The security-severity when it is a number from 0 up, else None: "nan", -1 or true states no severity. More than 10
+    is no valid score, but it counts as the highest, never as nothing."""
     value = props.get("security-severity")
     try:
         score = float(value) if not isinstance(value, bool) else math.nan
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError):
         return None
-    return score if 0 <= score <= 10 else None
+    except OverflowError:  # a whole number too large for a float
+        score = math.inf if value > 0 else -math.inf
+    return score if score >= 0 else None
 
 
 def _level(props: list[Any]) -> str:

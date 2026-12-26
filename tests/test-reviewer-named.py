@@ -3,6 +3,7 @@
 
     python3 tests/test-reviewer-named.py     # offline; the schema test needs jsonschema
 """
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -126,20 +127,37 @@ class Named(unittest.TestCase):
         self.assertEqual(self.scan_row({"status": "completed", "lastScanId": "s-1"}, said), "| Code Hardener | scan s-1, completed |")
         self.assertEqual(self.scan_row({"status": "failed"}, said), "| Code Hardener | no scan that counts, failed |")
 
-    def test_compliance_prefill_names_who_released_without_the_record_of_the_run(self):
-        entry = {"finding": "run_state:missing@0123456789ab", "reason": "a|b\nc\u202e", "confirmed_by": "C. Person"}
-        none = "| Reviewer | (not recorded) |"
-        gone = "| Reviewer | No validation record exists: the record of the run is missing, and C. Person released without it: a/b c |"
-        for state, listed, wanted in ((None, [entry], gone), ("{}", [entry], gone), ('{"tier": "MAJOR"}', [entry], none), (None, [{**entry, "confirmed_by": 1}], none),
-                                      (None, [{**entry, "finding": "open_item:x"}], none), (None, "x", none), (None, [1], none), (None, None, none)):
-            with self.subTest((state, listed)), tempfile.TemporaryDirectory() as folder:
-                Path(folder, ".conductor").mkdir()
-                Path(folder, ".conductor/rc-gate.json").write_text(json.dumps({"exceptions": listed}))
-                if state:
-                    Path(folder, "conductor-state.json").write_text(state)
-                r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), ""), wanted)
+    def test_compliance_prefill_takes_a_missing_record_from_the_manifest_of_the_release(self):
+        entry = {"finding": "run_state:missing@0123456789ab", "reason": "again", "confirmed_by": "C. Person"}
+        none, gone = "| Reviewer | (not recorded) |", "| Reviewer | the record is missing, and C. Person released without it: a/b c |"
+        said = {"run_record": "the record is missing, and C. Person released without it: a|b\nc\u202e"}
+        cases = {  # name: (the manifest, what is changed after the tag, the state file, the row)
+            "released": (said, {}, None, gone), "and an outcome in the state": (said, {}, {"release_candidate": {"status": "tagged"}}, gone),
+            "nobody released without it": ({}, {}, None, none), "only the settings": (None, {}, None, none),
+            "a run that only began": ({}, {}, {"session_started_at": "x", "current_phase": 1, "review_budget": {}}, none),
+            "changed after the tag": ({}, said, None, none), "of another tag": ({**said, "tag": "v0.9.0-rc.1"}, {}, None, none), "no text": ({"run_record": {"a": 1}}, {}, None, none)}
+        for name, (manifest, later, state, wanted) in cases.items():
+            for final in (False, True):
+                with self.subTest(name, final=final), tempfile.TemporaryDirectory() as folder:
+                    def git(*args):
+                        subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "tag.gpgSign=false",
+                                        "-c", "commit.gpgSign=false", *args], check=True, capture_output=True)
+                    out = Path(folder, ".conductor/rc/v1.0.0-rc.1")
+                    out.mkdir(parents=True)
+                    Path(folder, ".conductor/rc-gate.json").write_text(json.dumps({"exceptions": [entry]}))
+                    git("init", "-q")
+                    git("commit", "-q", "--allow-empty", "-m", "c")
+                    raw = json.dumps({"tag": "v1.0.0-rc.1", **(manifest or {})}).encode()
+                    if manifest is not None:
+                        (out / "rc-manifest.json").write_bytes(json.dumps({"tag": "v1.0.0-rc.1", **later}).encode() if later else raw)
+                    git("tag", "-a", "v1.0.0-rc.1", "-m", f"x\n\nmanifest: m sha256 {hashlib.sha256(raw).hexdigest()}")
+                    if final:
+                        git("tag", "-a", "v1.0.0", "-m", "final")
+                    if state is not None:
+                        Path(folder, "conductor-state.json").write_text(json.dumps(state))
+                    r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(next((x for x in r.stdout.splitlines() if x.startswith("| Reviewer |")), ""), wanted)
 
     def test_compliance_prefill(self):
         row = self.row(CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
@@ -183,7 +201,7 @@ class Named(unittest.TestCase):
 
     def test_what_cannot_be_matched_stays_open(self):
         for key in ("agent_validated", "phase", "step"):
-            for odd in ("missing", None, "", " ", True, float("nan"), float("inf"), ["4"], {}, *([4] if key == "agent_validated" else [])):
+            for odd in ("missing", None, "", " ", True, 4.2, 4.0, float("nan"), float("inf"), ["4"], {}, *([4] if key == "agent_validated" else [])):
                 a, b = said("ERROR"), said("PASS")
                 for entry in (a, b):
                     entry.pop(key)

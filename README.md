@@ -791,6 +791,10 @@ python3 <plugin>/scripts/hardening-verdict.py confirm <project>
 Both forms of `confirm` refuse to run without a terminal and record the name you type. A name in a file is a statement and no proof of a person: a program can open a
 terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
 
+The rules about a verdict for every validated step and about a release without a scan have the same limit. The gate takes the level of the run (`tier`) and the list of its validations from the state file as it stands.
+Lowering the level to MINOR turns both rules off, emptying the list turns the first one off, and a state file that git ignores and that was deleted can leave no trace of the
+run. So whoever can edit the project's files can get around these rules. They guard against forgetting, not against intent.
+
 When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
 once what is missing, without an agent or a new scan.
 

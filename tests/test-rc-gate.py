@@ -1316,7 +1316,7 @@ def second_review_cases(env: Env) -> None:
     expect_refused(env, "a validation without a verdict at MAJOR", p, "second_review", "step 4.2: ERROR")
     p = make_project(env, "srodd", state={"gemini_validations": {"odd": 1}})
     expect_refused(env, "a gemini_validations that is no list", p, "second_review", "is not a list of validations")
-    for n, (first, repeat) in enumerate((((4, 4.2), ("4", "4.2")), (("4", "4.2"), (4, 4.2)), ((4, 4), (4.0, "4")))):
+    for n, (first, repeat) in enumerate((((4, "4.2"), ("4", "4.2")), (("4", "4.2"), (4, "4.2")), ((4, 4), ("4", "4")))):
         p = make_project(env, f"srnumber{n}", state={"gemini_validations": [said("ERROR", phase=first[0], step=first[1])]})
         expect_refused(env, f"a phase and a step as numbers or text ({n})", p, "second_review", f"phase 4, step {first[1]}: ERROR")
         detail = str(gate(env, p)[1].get("missing"))
@@ -1326,6 +1326,17 @@ def second_review_cases(env: Env) -> None:
         (p / "conductor-state.json").write_text(json.dumps(state))
         rc, res = gate(env, p)
         rec(f"and the repeat closes it ({n})", rc == 0, f"rc={rc} {res.get('missing')}")
+    text = "write each phase and step as text"
+    for n, (first, repeat) in enumerate((("4.10", "4.1"), ("4.1", "4.10"), ('"4.10"', "4.1"), ("4.1", '"4.1"'), ("4.0", '"4"'), ('"4"', "4.0"))):  # as written in the file
+        p = make_project(env, f"srfraction{n}", state={"gemini_validations": [said("ERROR", step="FIRST"), said("PASS", step="REPEAT")]})
+        raw = (p / "conductor-state.json").read_text()
+        (p / "conductor-state.json").write_text(raw.replace('"FIRST"', first).replace('"REPEAT"', repeat))
+        expect_refused(env, f"a PASS of step {repeat} does not close an ERROR of step {first}", p, "second_review", text)
+    p = make_project(env, "srfractionphase", state={"gemini_validations": [said("ERROR", phase=4.5), said("PASS", phase=4.5)]})
+    expect_refused(env, "a phase with a fraction", p, "second_review", text)
+    p = make_project(env, "srtext", state={"gemini_validations": [said("ERROR", step="4.10"), said("PASS", step="4.1")]})
+    expect_refused(env, "step 4.1 and step 4.10 as text are two steps", p, "second_review", "step 4.10: ERROR")
+    rec("and that refusal does not speak of numbers", text not in str(gate(env, p)[1].get("missing")))
     for n, odd in enumerate((True, float("nan"), float("inf"), [4], None, " ")):
         p = make_project(env, f"sroddstep{n}", state={"gemini_validations": [said("ERROR", step=odd), said("PASS", step=odd)]})
         expect_refused(env, f"a step that is neither a text nor a finite number ({odd!r})", p, "second_review", "step not recorded: ERROR (entry 1, which cannot be matched)")
@@ -1369,6 +1380,18 @@ def dropped_run_cases(env: Env) -> None:
             and shown["finding"].startswith("run_state:missing@") and shown["reason"] == shown["confirmed_by"] == "", detail)
         entry = {"finding": next((w.strip('",') for w in detail.split() if w.strip('",').startswith("run_state:missing@")), "?"), "reason": "started again from nothing"}
         named = {**entry, "confirmed_by": "C. Person"}
+        if name == "removed":
+            other = {**named, "finding": "run_state:missing@" + "".join("1" if c == "0" else "0" for c in entry["finding"].split("@")[1])}
+            settings(p, exceptions=[other], **NO_SCAN)
+            expect_refused(env, "the exception of another run", p, "review_budget", "had a Conductor run")
+            rec("and the notes say that it was not applied", any(other["finding"] in n and "matched no finding" in n for n in gate(env, p)[1]["notes"]))
+            git(env, p, "rm", "-q", conf)
+            git(env, p, "commit", "-qm", "no settings")
+            (p / ".conductor").mkdir(exist_ok=True)
+            (p / conf).write_text(json.dumps({"exceptions": [named], **NO_SCAN}))
+            expect_refused(env, "the exception in a file that is not committed", p, "clean_tree", conf, also=("review_budget",))
+            git(env, p, "add", "--", conf)
+            expect_refused(env, "the exception in a file that is only staged", p, "clean_tree", conf, also=("review_budget",))
         settings(p, exceptions=[entry], **NO_SCAN)
         expect_refused(env, f"the exception without a name ({name})", p, "config", "do not say who decided them", also=("review_budget",))
         rec(f"and that refusal prints the whole entry, too ({name})", json.dumps({**entry, "reason": "", "confirmed_by": ""}) in refusal(p, "review_budget"))
@@ -1387,6 +1410,10 @@ def dropped_run_cases(env: Env) -> None:
         listed = json.loads((p / res["evidence_dir"] / "rc-manifest.json").read_text()) if rc == 0 else {}
         rec(f"the manifest, the notes and the result say the same ({name})", rc == 0 and [listed.get("run_record")] == told and told[0] in res["notes"]
             and res["checks"]["run_record"].get("released_by") == "C. Person" and "Skipped by A. Person" in str(listed.get("code_hardener")), f"{listed} {res.get('notes')}")
+
+        filled = subprocess.run([sys.executable, str(GATE.parent.parent / "templates" / "conductor-prefill.py"), str(p)], env=env.environ(), capture_output=True, text=True)
+        row = next((x for x in filled.stdout.splitlines() if x.startswith("| Reviewer |")), filled.stderr)
+        rec(f"the compliance pre-fill takes it from the release's manifest ({name})", len(told) == 1 and " ".join(told[0].split()) in row, row)
 
     settings(p, exceptions=[{**named, "confirmed_by": "C.\nPerson\u202e\x1b[2J" + "w" * 5000}], **NO_SCAN)
     rc, res = gate(env, p)
@@ -5098,7 +5125,8 @@ def main() -> int:
                  ({"severity": "moderate"}, "MEDIUM"), ({"tags": ["LOW"]}, ""), ({"tags": ["LOW"], "security-severity": "5.0"}, "MEDIUM"),
                  ({"tags": ["MEDIUM"], "security-severity": "7.5"}, "HIGH"), ({"tags": ["MEDIUM CONFIDENCE"], "severity": "INFO"}, ""),
                  *(({"security-severity": x}, "CRITICAL") for x in ("nan", "-1", "10.1", "inf", "-inf", True, False, float("nan"), -0.1, 11, 10 ** 400, "high", None)),
-                 *(({"security-severity": x, "severity": "LOW"}, "") for x in ("nan", "-1", True)), ({"security-severity": "nan", "tags": ["HIGH"]}, "HIGH"),
+                 *(({"security-severity": x, "severity": "LOW"}, "CRITICAL") for x in ("10.1", 11, "11", "inf", float("inf"), "1e999", 10 ** 400)),
+                 *(({"security-severity": x, "severity": "LOW"}, "") for x in ("nan", "-1", True, "-inf", -(10 ** 400))), ({"security-severity": "nan", "tags": ["HIGH"]}, "HIGH"),
                  ({"security-severity": 0}, ""), ({"security-severity": "10"}, "CRITICAL"), ({"security-severity": 10.0}, "CRITICAL")]
         levels = env.base / "levels.sarif"
         levels.write_text(json.dumps({"runs": [{"results": [{"ruleId": "R", "properties": props} for props, _ in ranks]}]}))

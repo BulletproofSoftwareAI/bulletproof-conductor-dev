@@ -11,6 +11,7 @@ Outputs the modified template content to stdout. The scaffolder pipes this in.
 Read-only on the source state files; write happens in the scaffolder.
 """
 
+import hashlib
 import json
 import re
 import sys
@@ -59,6 +60,24 @@ def git_tag(project_root):
         ).strip()
     except Exception:
         return ""
+
+
+def without_run_record(project_root, tag):
+    """What the release gate wrote about a missing record of the run into the manifest of this release (its candidate has a tag on
+    the same commit), or "". Only a manifest whose hash stands in the message of its tag counts."""
+    def git(*args):
+        return subprocess.run(["git", "-C", project_root, *args], capture_output=True, text=True, errors="replace").stdout
+    for name in git("tag", "--sort=-creatordate", "--points-at", tag + "^{commit}").split() if tag else []:
+        try:
+            raw = Path(project_root, ".conductor", "rc", name, "rc-manifest.json").read_bytes()
+            manifest = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        hashes = re.findall(r"^manifest: .* sha256 (\S+)$", git("cat-file", "tag", "refs/tags/" + name), re.MULTILINE)
+        if hashes[-1:] == [hashlib.sha256(raw).hexdigest()] and isinstance(manifest, dict) and manifest.get("tag") == name:
+            said = manifest.get("run_record")
+            return said if isinstance(said, str) else ""
+    return ""
 
 
 def cell(text):
@@ -130,15 +149,11 @@ def main():
         counts[said] += 1
     reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
-    # Who released without the record of the run (.conductor/rc-gate.json, which the release gate checks)
-    settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))
-    listed = settings.get("exceptions") if isinstance(settings, dict) else None
-    if not any(state.get(k) for k in ("workflow_id", "initiated_at", "tier", "gemini_validations")):
-        for e in listed if isinstance(listed, list) else []:
-            if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("finding", "reason", "confirmed_by")) and e["finding"].startswith("run_state:missing@"):
-                reviewer_row = cell(f"No validation record exists: the record of the run is missing, and {e['confirmed_by']} released without it: {e['reason']}")
+    # Who released without the record of the run: the release gate decides that, and its manifest says it
+    reviewer_row = cell(without_run_record(project_root, git_tag(project_root))) or reviewer_row
 
-    # Code Hardener: the last scan, or who released without one (the same file)
+    # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
+    settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))
     hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
     skip = settings.get("no_scan") if isinstance(settings, dict) else None
     status = hardening.get("status")
