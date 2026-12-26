@@ -11,6 +11,9 @@ it, and scripts/rc-gate.py imports its functions, so no agent and no second rule
       .conductor/rc-gate.json. For findings of the noisy scanners and about the whole repository only.
   hardening-verdict.py confirm <repository>
       For a person at a terminal: shows every proposed reason and moves the confirmed ones to exceptions.
+  hardening-verdict.py confirm <repository> --no-scan <X.Y.Z>
+      For a person at a terminal: asks who releases exactly this version without a Code Hardener scan, and why, and
+      writes that as no_scan. The release gate then says so in the release. It waives no finding.
 
 The rule, for findings of critical, high, medium or unknown severity, whatever status Code Hardener gives them:
   fix          in a file of the repository: the build does not pass until it is fixed, or a person listed an exception
@@ -482,6 +485,8 @@ def confirm(a):
         sys.exit("hardening-verdict.py: confirm is for a person at a terminal; an agent never runs it. Nothing was confirmed")
     path = os.path.join(a.repository, CONFIG_FILE)
     config = read_object(path, CONFIG_FILE)
+    if a.no_scan is not None:
+        return confirm_no_scan(a.no_scan, path, config)
     proposed = entries(config, "proposed_exceptions")
     if not proposed:
         print("No reason is proposed.")
@@ -506,6 +511,21 @@ def confirm(a):
     return 0
 
 
+def confirm_no_scan(version, path, config):
+    if not gate().SEMVER.fullmatch(version):
+        sys.exit("hardening-verdict.py: --no-scan takes the exact version of the release, X.Y.Z. Nothing was written")
+    print(f"Release {version} without a Code Hardener scan. The release will say so, with your name and your reason.")
+    name = input("Your name: ").strip()
+    if not named(name):
+        sys.exit("hardening-verdict.py: no name, nothing was written")
+    reason = input("Why no scan takes place: ").strip()
+    if not named(reason):
+        sys.exit("hardening-verdict.py: no reason, nothing was written")
+    write_object(path, {**config, "no_scan": {"version": version, "reason": reason, "confirmed_by": name}})
+    print(f"\nWritten. Commit {CONFIG_FILE} and run the release gate again.")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="Decide whether a Code Hardener scan passes")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -516,6 +536,8 @@ def main():
         if name != "confirm":
             p.add_argument("scanner_path")
             p.add_argument("--scan", required=name == "propose")
+        else:
+            p.add_argument("--no-scan", metavar="X.Y.Z")
         if name == "propose":
             for option in ("--scanner", "--rule", "--reason"):
                 p.add_argument(option, required=True)

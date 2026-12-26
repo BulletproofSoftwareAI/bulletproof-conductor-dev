@@ -125,6 +125,21 @@ def main():
         counts[said] += 1
     reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
+    # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
+    hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
+    settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))
+    skip = settings.get("no_scan") if isinstance(settings, dict) else None
+    status = hardening.get("status")
+    if hardening.get("lastScanId"):
+        scan_row = f"scan {hardening['lastScanId']}, {status or 'status not recorded'}"
+    elif status not in (None, "skipped_unavailable", "skipped_operator_override"):
+        scan_row = f"no scan that counts, {status}"
+    elif isinstance(skip, dict) and all(isinstance(skip.get(k), str) for k in ("version", "reason", "confirmed_by")):
+        scan_row = f"No Code Hardener scan took place. For version {skip['version']} skipped by {skip['confirmed_by']}: {skip['reason']}"
+    else:
+        scan_row = "No Code Hardener scan took place. No person's reason is recorded"
+    scan_row = " ".join("".join(c if c.isprintable() else " " for c in scan_row).replace("|", "/").split())[:600]
+
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
     reqs_by_status = {}
@@ -180,6 +195,7 @@ def main():
 | Gate | Status |
 |------|--------|
 {chr(10).join(f'| {k} | {v or "(not run)"} |' for k, v in vs.items()) if vs else '| (no verification_status data) | — |'}
+| Code Hardener | {scan_row} |
 
 **Summary:** {len(gates_passed)} passed, {len(gates_advisory)} advisory, {len(gates_failed)} failed, {len([k for k,v in vs.items() if v == 'pending'])} pending.
 

@@ -123,6 +123,7 @@ with `dossier.md`. Anyone with your public key can check the folder offline:
 `bpc dossier verify <folder> --anchor <public key>`.
 
 The list of gaps is about proof: a missing, failing or unbound test, check, rule or scan. How many findings a scan has
-and what the gates of the run decided stands in the dossier itself and is not a gap.
+and what the gates of the run decided stands in the dossier itself and is not a gap. A release without a Code Hardener scan is
+one: the list says who skipped the scan and why, as the tagged `rc-manifest.json` does.
 
 Exit codes: 0 built and checked with nothing missing, 1 built and checked with gaps, 2 usage error, 3 no dossier.

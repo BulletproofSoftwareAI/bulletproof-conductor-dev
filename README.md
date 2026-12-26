@@ -84,7 +84,7 @@ Verify both are enabled:
 | `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, a separate Claude process does the validation and the record says so; the Gemini side of the adversarial review is recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass, and the workflow continues. |
-| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
+| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded, and a release without a scan needs a person's name and reason. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
 `agy` and Code Hardener are not bundled. Code Hardener is an **optional service
@@ -99,7 +99,8 @@ unreachable, a `WARNING` naming the variable when it is not configured.
 To proceed deliberately without it, override the gate with
 `/conduct workflow hardening --allow-unavailable` (recorded as
 `status: "skipped_operator_override"` — a skipped gate is never recorded as a pass) and set
-`CONDUCTOR_SKIP_HARDENING` to silence the session-start preflight. See
+`CONDUCTOR_SKIP_HARDENING` to silence the session-start preflight. The release then still needs a
+person's name and reason ([below](#what-the-hardening-loop-lets-through)). See
 [Optional integrations](#optional-integrations) for the full degradation matrix.
 
 ### Verify the install
@@ -291,6 +292,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
+- a Code Hardener scan of a STANDARD or MAJOR run, or the name and reason of the person who releases exactly this version
+  without one (`no_scan`, same section);
 - a verdict for every validated step (STANDARD and MAJOR): a validation that ended with ERROR or ran out of time does not
   stop an unattended STANDARD build, but the release waits until a repeat of it succeeds. The run repeats it once before
   the gate, `/conduct rc` does too, and no exception replaces it;
@@ -761,7 +764,17 @@ that the project's `.gitignore` or only your own exclude file names, and those i
 gate copies the build's artifacts.
 
 The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
-you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
+you overrode the gate, a STANDARD or MAJOR release is refused until a person takes that decision for exactly this version. Run this in a terminal, answer the two
+questions (your name, and why no scan takes place) and commit `.conductor/rc-gate.json`:
+
+```bash
+python3 <plugin>/scripts/hardening-verdict.py confirm <project> --no-scan <X.Y.Z>
+```
+
+It writes one entry, `"no_scan": {"version": "X.Y.Z", "reason": "...", "confirmed_by": "<name>"}`, which holds for every candidate of that version and for no other
+version. The tag message, `rc-manifest.json`, the gate's output, the proof dossier's list of gaps and the compliance pre-fill then say that no Code Hardener scan
+took place, who skipped it and why. The entry waives no finding: `semgrep`, `gitleaks` and `trivy` still run. For TRIVIAL and MINOR, and without a Conductor run, no entry is
+needed; the notes and the tag message say that no scan took place.
 
 One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
 another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
@@ -772,7 +785,7 @@ agent, `exceptions` from a person, with the name, and only once they are committ
 python3 <plugin>/scripts/hardening-verdict.py confirm <project>
 ```
 
-It refuses to run without a terminal and records the name you type. That is no proof of a person: a program can open a
+Both forms of `confirm` refuse to run without a terminal and record the name you type. A name in a file is a statement and no proof of a person: a program can open a
 terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
 
 When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at

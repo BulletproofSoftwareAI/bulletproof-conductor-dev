@@ -108,6 +108,24 @@ class Named(unittest.TestCase):
         self.assertNotIn(SAME, gate({"gemini_validations": [AGY]})[0] + self.row(AGY))
         self.assertIn(f"| claude, claude-test-1, {SAME}: 2 PASS |", self.row(CLAUDE, {**CLAUDE, "validator": " claude "}))
 
+    def scan_row(self, hardening, said=None, tier="STANDARD"):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "conductor-state.json").write_text(json.dumps({"tier": tier, "hardening": hardening}))
+            Path(folder, ".conductor").mkdir()
+            Path(folder, ".conductor/rc-gate.json").write_text(json.dumps({"no_scan": said}) if said != "broken" else "{")
+            r = subprocess.run([sys.executable, str(ROOT / "templates" / "conductor-prefill.py"), folder], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return next((x for x in r.stdout.splitlines() if x.startswith("| Code Hardener |")), "")
+
+    def test_compliance_prefill_says_that_no_scan_took_place(self):
+        said = {"version": "1.2.3", "reason": "a|b\nc\u202e", "confirmed_by": "B. Person"}
+        self.assertEqual(self.scan_row(None, said), "| Code Hardener | No Code Hardener scan took place. For version 1.2.3 skipped by B. Person: a/b c |")
+        for odd in (None, "broken", [], "x", {**said, "reason": 1}, {"version": "1.2.3"}):
+            with self.subTest(odd):
+                self.assertEqual(self.scan_row({"status": "skipped_operator_override"}, odd), "| Code Hardener | No Code Hardener scan took place. No person's reason is recorded |")
+        self.assertEqual(self.scan_row({"status": "completed", "lastScanId": "s-1"}, said), "| Code Hardener | scan s-1, completed |")
+        self.assertEqual(self.scan_row({"status": "failed"}, said), "| Code Hardener | no scan that counts, failed |")
+
     def test_compliance_prefill(self):
         row = self.row(CLAUDE, AGY, {**CLAUDE, "verdict": "ERROR"}, {**AGY, "validator_model": "a|b\nc", "verdict": "FAIL"},
                        {**AGY, "validator_model": "d", "verdict": "ok | PASS"})

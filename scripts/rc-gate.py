@@ -61,7 +61,9 @@ Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
    "min_coverage": 80, "api": true, "build_command": ["argv", ...],
    "artifacts": ["dist/*.whl", ...], "extra_tools": ["jq", "make", ...]}
-and the exceptions (EXCEPTION_KEY below) and proposed_exceptions, reasons that wait for a person.
+and the exceptions (EXCEPTION_KEY below), proposed_exceptions, reasons that wait for a person, and
+  "no_scan": {"version": "X.Y.Z", "reason": "...", "confirmed_by": "<name>"}
+the person who releases exactly this version of a STANDARD or MAJOR run without a Code Hardener scan, and why.
 The tests, the scans and the build run in a fresh checkout of the commit being
 tagged (a git worktree outside the project, every file written from the raw
 committed object so no filter runs, removed afterwards and on SIGTERM, SIGINT or
@@ -1455,6 +1457,11 @@ class Gate:
                 isinstance(e, dict) and set(e) == {"finding", "reason"} and all(hardening_rule().named(v) for v in e.values())
                 for e in proposed)):
             problems.append("proposed_exceptions must be a list of {\"finding\", \"reason\"}, the reason with at least one letter or digit, as scripts/hardening-verdict.py propose writes it")
+        skip = data.get("no_scan")
+        if skip is not None and not (isinstance(skip, dict) and set(skip) == {"version", "reason", "confirmed_by"} and isinstance(skip["version"], str)
+                                     and SEMVER.fullmatch(skip["version"]) and all(hardening_rule().named(skip[k]) for k in ("reason", "confirmed_by"))):
+            problems.append("no_scan must be {\"version\": the exact release version X.Y.Z, \"reason\", \"confirmed_by\"}, the reason and the name with at least "
+                            "one letter or digit, as scripts/hardening-verdict.py confirm --no-scan writes it")
         mc = data.get("min_coverage")
         if mc is not None and (isinstance(mc, bool) or not isinstance(mc, (int, float)) or not 0 <= mc <= 100):
             problems.append("min_coverage must be a number from 0 to 100")
@@ -2923,8 +2930,8 @@ class Gate:
                         "> /dev/null && break; sleep 15; done && " + self.verdict_command(' --scan "$S"'))
 
     def no_scan(self) -> str | None:
-        """Without a scan id: what to refuse, unless there is no hardening block or a documented skip in which nothing else shows
-        a scan. Then no scan took place, the release is told so, and None."""
+        """Without a scan id: what to refuse. With no hardening block, or a documented skip in which nothing else shows a scan, no scan
+        took place: a STANDARD or MAJOR run needs a person's no_scan entry for this version, and the release says who skipped the scan."""
         hardening, verdict = self.recorded_hardening(), self.recorded_verdict()[1]
         status, block = hardening.get("status"), (self.state or self.state_other or {}).get("hardening")
         reason = printable(str(hardening.get("reason") or verdict.get("reason") or "no reason recorded")[:300])
@@ -2934,9 +2941,22 @@ class Gate:
             return (f"hardening in the state file names no scan (lastScanId), and it does not say that none took place: status {printable(str(status)[:60])}, "
                     f"verdict {printable(str(verdict.get('result'))[:60])}. Scan this commit:" + self.scan_command())
         why = f"{printable(status)}: {reason}" if hardening else "no hardening loop is recorded"
-        self.checks["hardening"] = {"scan": False, "reason": why}
-        self.notes.append(f"no Code Hardener scan took place ({why})")
+        said, entry = f"no Code Hardener scan took place ({why})", self.config.get("no_scan")
+        if entry and entry["version"] == self.version:
+            name = one_line(entry["confirmed_by"])
+            said += f". Skipped by {name}: {one_line(entry['reason'])}"
+            self.checks["hardening"] = {"scan": False, "reason": why, "skipped_by": name, "said": said}
+        elif names_run(self.state) and self.run_tier() not in ("TRIVIAL", "MINOR"):
+            other = f" The no_scan entry in {CONFIG_FILE} is for version {entry['version']}, not {self.version}." if entry else ""
+            return (f"{said}.{other} Scan this commit:" + self.scan_command() + "Or a person decides to release this version without a scan, gives a name and a "
+                    "reason in a terminal:" + own_line(f"{self.confirm_command()} --no-scan {self.version or 'X.Y.Z'}") + f"and commits only {CONFIG_FILE}")
+        else:
+            self.checks["hardening"] = {"scan": False, "reason": why, "said": said}
+        self.notes.append(said)
         return None
+
+    def confirm_command(self) -> str:
+        return f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} confirm {shlex.quote(str(self.root))}"
 
     def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
         """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
@@ -2964,10 +2984,11 @@ class Gate:
         if waiting:
             said.append(f"{len(waiting)} proposed reason(s) that no person has confirmed: "
                         + shown([f"{printable(k)}: {printable(r)}" for k, r in sorted(waiting.items())]))
+        if self.config.get("no_scan") and (ch.get("used") or self.recorded_verdict()[0]):
+            self.notes.append(f"no_scan in {CONFIG_FILE} is not used: a scan is recorded, and that decides")
         if said:
-            confirm = f"python3 {shlex.quote(str(PLUGIN_ROOT / 'scripts/hardening-verdict.py'))} confirm {shlex.quote(str(self.root))}"
             self.miss("hardening_findings", "; ".join(said) + ("" if not titles else ". Fix the findings, or have a person confirm the proposed reasons in a "
-                      "terminal:" + own_line(confirm) + f"or write an entry with \"confirmed_by\" under exceptions in {CONFIG_FILE}; then commit only that file"))
+                      "terminal:" + own_line(self.confirm_command()) + f"or write an entry with \"confirmed_by\" under exceptions in {CONFIG_FILE}; then commit only that file"))
 
     def _commits(self, *which: str) -> set[str]:
         return set((git_out(self.root, "-c", "core.commitGraph=false", "rev-list", *which) or "").split())
@@ -4861,6 +4882,8 @@ def write_manifest(gate: Gate, att: Path) -> dict[str, Any]:
             files.append({"path": rel(gate.root, p), "sha256": sha256_file(p), "bytes": p.stat().st_size})
     doc = {"schema": MANIFEST_SCHEMA, "tag": gate.tag, "version": gate.version, "commit": gate.commit,
            "created_at": now(), "slsa_build_level": 1, "files": files}
+    if (gate.checks.get("hardening") or {}).get("skipped_by"):
+        doc["code_hardener"] = gate.checks["hardening"]["said"]
     path = gate.out / "rc-manifest.json"
     path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"path": rel(gate.root, path), "sha256": sha256_file(path), "files": len(files)}
@@ -4887,7 +4910,7 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     lines += [f"approved {kind}: {printable(s['path'])} sha256 {s['sha256']}"
               for kind, s in sorted((gate.checks.get("approved_sources") or {}).items(), reverse=True)]
     if "hardening" in gate.checks:
-        lines.append(f"no Code Hardener scan took place ({gate.checks['hardening']['reason']})")
+        lines.append(gate.checks["hardening"]["said"])
     docs = gate.checks.get("docs") or {}
     lines.append(f"docs: {docs.get('readme', {}).get('path')}"
                  + (f"; API docs {', '.join(docs['api'].get('docs') or [])}" if docs.get("api", {}).get("is_api") else ""))

@@ -65,14 +65,14 @@ def put(path, data):
     path.write_text(data if isinstance(data, str) else json.dumps(data))
 
 
-def seal(p):
+def seal(p, **more):
     """What the gate does last: the manifest of the evidence as it is now, and the tag that names its hash."""
     out = p / RC
     commit = json.loads((out / "gate-result.json").read_text())["commit"]
     files = [{"path": f.relative_to(p).as_posix(), "sha256": sha(f), "bytes": f.stat().st_size}
              for f in [*sorted(out.rglob("*")), *sorted((p / ".conductor/runs").glob("*.json"))]
              if f.is_file() and f.name not in ("gate-result.json", "rc-manifest.json")]
-    put(out / "rc-manifest.json", {"schema": "conductor-dev.rc-manifest/v1", "commit": commit, "files": files})
+    put(out / "rc-manifest.json", {"schema": "conductor-dev.rc-manifest/v1", "commit": commit, "files": files, **more})
     git(p, "tag", "-f", "-a", "v1.0.0-rc.1", "-m", f"rc\nmanifest: x sha256 {sha(out / 'rc-manifest.json')}", commit)
 
 
@@ -644,6 +644,12 @@ check(rc == 3 and gap(doc, "release_evidence", "another commit"), "state and gat
 p = project("complete", junit=FULL)
 rc, doc = build(p, env=SIGN)
 check(rc == 0 and doc["gaps"] == [] and doc["headline"] == "3 of 3 requirements proven", "nothing missing: exit 0", doc)
+told = "no Code Hardener scan took place (no hardening loop is recorded). Skipped by B. Person: the host is down"
+p = project("noscan", junit=FULL)
+seal(p, code_hardener=told)
+rc, doc = build(p, env=SIGN)
+check(rc == 1 and [(g["item"], g["detail"]) for g in doc["gaps"]] == [("scan", told)] and told in everything(p, doc),
+      "a release without a Code Hardener scan: the list of gaps and the tagged manifest in the dossier say who skipped it and why", doc)
 p = project("trackeredit", junit=FULL.replace("test_FR_3_ok", "test_other"))
 data = json.loads((p / "BRD-tracker.json").read_text())
 data["requirements"][2]["test_files"] = ["tests/test_app.py"]

@@ -34,6 +34,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import pty
 import re
 import shlex
 import shutil
@@ -466,9 +467,14 @@ def pytest_sessionfinish(session):
 """
 
 
+# What a person writes for a STANDARD or MAJOR release without a Code Hardener scan. make_project commits it by default, for all cases
+# that are about something else.
+NO_SCAN = {"no_scan": {"version": "1.2.3", "reason": "a fixture has no scanner", "confirmed_by": "A. Person"}}
+
+
 def make_project(env: Env, name: str, *, api: bool = True, version: str | None = "1.2.3", failing: bool = False,
                  tests: bool = True, readme: str | None = README, api_doc: bool = True,
-                 state: dict | None = None, extra: dict[str, str] | None = None) -> Path:
+                 state: dict | None = None, extra: dict[str, str] | None = None, no_scan: bool = True) -> Path:
     repo = env.base / name
     (repo / "tests").mkdir(parents=True)
     deps = '"fastapi>=0.110"' if api else '"rich>=13"'
@@ -494,6 +500,12 @@ def make_project(env: Env, name: str, *, api: bool = True, version: str | None =
     for rel, body in (extra or {}).items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(body)
+    if no_scan and version and not st.get("hardening") and st["tier"] not in ("TRIVIAL", "MINOR"):
+        conf = repo / ".conductor/rc-gate.json"
+        conf.parent.mkdir(exist_ok=True)
+        if not tests and "package.json" in (extra or {}):  # a node project: the caller removes pyproject.toml
+            version = json.loads(extra["package.json"]).get("version", version)
+        conf.write_text(json.dumps({"no_scan": {**NO_SCAN["no_scan"], "version": version}, **(json.loads(conf.read_text()) if conf.is_file() else {})}))
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], env=env.environ(), check=True)
     git(env, repo, "add", "-A")
     git(env, repo, "commit", "-qm", "fixture")
@@ -509,7 +521,7 @@ OWN_LINE = re.compile(r"    (?:git -C .+ (?:fetch --unshallow|fetch --refetch --
                       r"|python3 (?:'[^'\n]+/scripts/review-budget\.py'|[^\s'`]+/scripts/review-budget\.py) restore --state (?:'[^'\n]+'|[^\s'`]+)"
                       r"|git -C (?:'[^'\n]+'|[^\s'`]+) commit -m 'exceptions: who decided them' -- \.conductor/rc-gate\.json"
                       r"|(?:P=\$\(bash [^`\n]+ && S=\$\(bash [^`\n]+; done && )?python3 (?:'[^'\n]+/scripts/hardening-verdict\.py'|[^\s'`]+/scripts/hardening-verdict\.py)"
-                      r" (?:check|confirm)(?: (?:'[^'\n]+'|[^\s'`]+)){1,2}(?: --scan \"\$S\")?"
+                      r" (?:check|confirm)(?: (?:'[^'\n]+'|[^\s'`]+)){1,2}(?: --scan \"\$S\"| --no-scan [\w.]+)?"
                       r"|conda deactivate|yarn install|python3 .+ --before)")
 
 
@@ -1078,22 +1090,21 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     settings(p, exceptions=[{**one, "confirmed_by": "\u200b"}])
     rec("an invisible name is refused", "confirmed_by" in told(p, ch_env) and tags(env, p) == ["v1.2.3-rc.1"], told(p, ch_env))
 
-    # Without a scan id: a scan that failed is refused; without any scan the release says so.
+    # Without a scan id: a scan that failed is refused. Without any scan: no_scan_cases.
     for name, hardening in (("failed", {"status": "failed", "reason": "scanner refused"}), ("noresult", {"verdict": {"result": "no_result", "reason": "scanner refused"}})):
         p = make_project(env, "hmnoid" + name, state={"hardening": hardening})
         expect_refused(env, f"a hardening loop without a scan id ({name})", p, "hardening_findings", "scanner refused")
     none = "no Code Hardener scan took place"
-    for name, hardening, why in (("absent", None, "no hardening loop is recorded"), ("operator", {"status": "skipped_operator_override"}, "skipped_operator_override"),
-                                 ("skipped", {"status": "skipped_unavailable", "reason": "codehardener_unreachable"}, "codehardener_unreachable"),
-                                 ("override", {"status": "skipped_operator_override", "reason": "a\nb"}, "skipped_operator_override")):
-        p = make_project(env, "hmnoscan" + name, state={"hardening": hardening} if hardening else {})
-        rc, res = gate(env, p)
-        message = git(env, p, "tag", "-l", "--format=%(contents)")
-        rec(f"no scan ({name}): tagged, and the output and the tag message say it with the reason", rc == 0
-            and len([x for x in message.splitlines() if none in x and why in x]) == 1 and any(none in n and why in n for n in res.get("notes") or []),
-            f"rc={rc} {res.get('missing')} {res.get('notes')} {message}")
-    rc, res = gate(env, recorded("hmscanned", clean))
+    p = recorded("hmscanned", clean)
+    rc, res = gate(env, p)
     rec("with a recorded scan it is not said", rc == 0 and none not in json.dumps(res), f"rc={rc} {res.get('missing')}")
+    settings(p, **NO_SCAN)
+    rc, res = gate(env, p)
+    rec("a no_scan entry beside a scan that counts: only noted, and no output says that there was no scan", rc == 0 and none not in json.dumps(res)
+        and any("no_scan in " in n and "is not used" in n for n in res.get("notes") or []), f"rc={rc} {res.get('missing')} {res.get('notes')}")
+    p = recorded("hmopen", {**clean, "result": "open", "missing": ["fix 1 high"]})
+    settings(p, **NO_SCAN)
+    expect_refused(env, "a no_scan entry beside a scan that left something open", p, "hardening_findings", "does not say that it passed")
 
     # Without a scan id only the two documented skips say that no scan took place, and only when nothing else in the block shows one.
     found = {"result": "open", "scanId": "scan-1", "missing": ["fix 1 high"]}
@@ -1187,6 +1198,87 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     judged(env, p, result="no_result")
     expect_refused(env, "a scan whose scanners all failed", p, "hardening_findings", "none of its scanners succeeded", ch_env)
     FakeCodeHardener.scanners = scanners
+
+
+def no_scan_cases(env: Env) -> None:
+    """A STANDARD or MAJOR release without a Code Hardener scan needs the name and the reason of a person, for exactly this version."""
+    env.fakes(*ALL_FAKES)
+    conf, none = ".conductor/rc-gate.json", "no Code Hardener scan took place"
+    entry = {"version": "1.2.3", "reason": "the scanner host is down", "confirmed_by": "B. Person"}
+    skips = (("absent", {}, "no hardening loop is recorded"), ("operator", {"hardening": {"status": "skipped_operator_override"}}, "skipped_operator_override"),
+             ("skipped", {"hardening": {"status": "skipped_unavailable", "reason": "codehardener_unreachable"}}, "codehardener_unreachable"),
+             ("major", {"tier": "MAJOR", "hardening": {"status": "skipped_operator_override", "reason": "a\nb"}}, "skipped_operator_override"),
+             ("tierless", {"tier": None}, "no hardening loop is recorded"))
+
+    def project(name: str, state: dict, *said) -> Path:
+        return make_project(env, "ns" + name, state=state, no_scan=False, extra={conf: json.dumps({"no_scan": said[0]})} if said else None)
+
+    def message(p: Path) -> list[str]:
+        return git(env, p, "tag", "-l", "--format=%(contents)").splitlines()
+
+    for name, state, why in skips:
+        expect_refused(env, f"no scan and no person ({name})", project(name + "0", state), "hardening_findings", why)
+        p = project(name + "1", state, entry)
+        rc, res = gate(env, p)
+        told = [x for x in message(p) if none in x]
+        rec(f"no scan, with a person's name and reason ({name}): tagged, and the tag message says so in one line", rc == 0 and len(told) == 1 and why in told[0]
+            and told[0].endswith("). Skipped by B. Person: the scanner host is down"), f"rc={rc} {res.get('missing')} {message(p)}")
+        listed = json.loads((p / res["evidence_dir"] / "rc-manifest.json").read_text()) if rc == 0 else {}
+        rec(f"no scan ({name}): the manifest, the notes and the result say the same", rc == 0 and [listed.get("code_hardener")] == told and told[0] in res["notes"]
+            and res["checks"]["hardening"].get("skipped_by") == "B. Person", f"{listed} {res.get('notes')} {(res.get('checks') or {}).get('hardening')}")
+    text = subprocess.run([sys.executable, str(GATE), "--project", str(p)], env=env.environ(), capture_output=True, text=True, timeout=600)
+    rec("no scan: the text output says it", text.returncode == 0 and "Skipped by B. Person: the scanner host is down" in text.stdout, text.stdout + text.stderr)
+    for name, state in (("minor", {"tier": "MINOR", "hardening": {"status": "skipped_unavailable"}}), ("trivial", {"tier": "TRIVIAL"})):
+        p = project(name, state)
+        rc, res = gate(env, p)
+        rec(f"no scan ({name}): tagged without an entry, and said", rc == 0 and any(none in x for x in message(p)) and any(none in n for n in res["notes"]), f"rc={rc} {res.get('missing')}")
+
+    p = project("older", {}, {**entry, "version": "1.2.2"})
+    expect_refused(env, "a no_scan entry for another version", p, "hardening_findings", "is for version 1.2.2, not 1.2.3")
+    for name, odd in (("reason", {k: v for k, v in entry.items() if k != "reason"}), ("name", {k: v for k, v in entry.items() if k != "confirmed_by"}),
+                      ("blank", {**entry, "reason": " . "}), ("invisible", {**entry, "confirmed_by": "\u3164"}), ("types", {**entry, "reason": 1, "confirmed_by": ["x"]}),
+                      ("extra", {**entry, "until": "x"}), ("list", [entry]), ("text", "yes"), ("true", True), ("all", {**entry, "version": "*"}),
+                      ("newline", {**entry, "version": "1.2.3\n"}), ("number", {**entry, "version": 1.2})):
+        expect_refused(env, f"a malformed no_scan entry ({name})", project("odd" + name, {}, odd), "config", "no_scan must be", also=("hardening_findings",))
+    for name, hardening, needle in (("failed", {"status": "failed", "reason": "scanner refused"}, "ended without a scan that counts"),
+                                    ("history", {"status": "skipped_unavailable", "scanHistory": [{"scanId": "s", "openFindings": 1}]}, "names no scan")):
+        expect_refused(env, f"a no_scan entry does not replace a scan that did not count ({name})", project(name, {"hardening": hardening}, entry), "hardening_findings", needle)
+    leak = json.dumps([{"ruleId": "generic-api-key", "level": "error", "message": {"text": "secret"},
+                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"}, "region": {"startLine": 2}}}]}])
+    expect_refused(env, "a no_scan entry waives no finding of the local scanners", project("leak", {}, entry), "secret_findings", "app.py", {"FAKE_GITLEAKS_RESULTS": leak})
+
+    p = project("hostile", {}, {**entry, "confirmed_by": "B.\nPerson\u202e\x1b[2J", "reason": "r\nmanifest: x sha256 " + "0" * 64 + "\r\u2028" + "w" * 5000})
+    rc, res = gate(env, p)
+    lines, told = message(p), [x for x in message(p) if none in x]
+    rec("a hostile name and reason stay in one short line of the tag message", rc == 0 and len(told) == 1 and len(told[0]) < 600 and all(c.isprintable() for x in lines for c in x)
+        and len([x for x in lines if x.startswith("manifest: ")]) == 1 and all(n.isprintable() for n in res["notes"] if none in n), f"rc={rc} {res.get('missing')} {lines}")
+
+    # What the refusal prints, done by a person at a terminal, leads to a pass.
+    p = project("confirm", {})
+    _, res = gate(env, p)
+    command = next((x.strip() for m in res.get("missing") or [] for x in m["detail"].split("\n") if " confirm " in x), "false")
+    argv = shlex.split(command)
+    alone = subprocess.run(argv, env=env.environ(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    rec("the printed command needs a terminal", command.endswith(" --no-scan 1.2.3") and alone.returncode == 1 and "for a person at a terminal" in alone.stderr
+        and not (p / conf).exists(), f"{command} {alone.stderr}")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(argv[0], argv, env.environ())
+    os.write(fd, b"B. Person\nthe scanner host is down\n")
+    shown = b""
+    try:
+        while part := os.read(fd, 4096):
+            shown += part
+    except OSError:  # Linux: the terminal is gone with the process
+        pass
+    os.waitpid(pid, 0)
+    os.close(fd)
+    if (p / conf).is_file():
+        git(env, p, "add", "--", conf)
+        git(env, p, "commit", "-qm", "who skipped the scan")
+    rc, res = gate(env, p)
+    rec("the printed command, a person's answers and a commit of that file lead to a pass", rc == 0 and (p / conf).is_file() and json.loads((p / conf).read_text()) == {"no_scan": entry},
+        f"{command} -> {shown.decode(errors='replace')[-400:]}; rc={rc} {res.get('missing')}")
 
 
 def second_review_cases(env: Env) -> None:
@@ -1311,6 +1403,7 @@ def main() -> int:
             rc2 == 0 and res2.get("tag") == "v1.2.3-rc.2", f"rc={rc2} missing={res2.get('missing')}")
 
         second_review_cases(env)
+        no_scan_cases(env)
 
         # ---- each missing item is refused, by name ----
         env.fakes(*ALL_FAKES)
@@ -1497,7 +1590,8 @@ def main() -> int:
                        "characters of text")
         expect_refused(env, "API without API docs", make_project(env, "noapidoc", api_doc=False), "api_docs",
                        "depends on fastapi")
-        expect_refused(env, "no version", make_project(env, "nover", version=None), "version", "no version")
+        expect_refused(env, "no version", make_project(env, "nover", version=None), "version", "no version",
+                       also=("hardening_findings",))  # no person can name a version that is not there
         dirty = make_project(env, "dirty")
         (dirty / "app.py").write_text("def shorten(url):\n    return url[:8]  # edited\n")
         expect_refused(env, "uncommitted change", dirty, "clean_tree", "app.py")
@@ -1966,7 +2060,7 @@ def main() -> int:
         git(env, p, "commit", "-qam", "only skipped tests")
         expect_refused(env, "a suite whose every test is skipped", p, "tests", "no test passed")
         p = make_project(env, "dirtyconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 99.5})})
-        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"min_coverage": 0}))
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({**NO_SCAN, "min_coverage": 0}))
         expect_refused(env, "an uncommitted edit to .conductor/rc-gate.json", p, "clean_tree", "rc-gate.json",
                        also=("coverage",))
 
@@ -2234,7 +2328,7 @@ def main() -> int:
                              "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"},
                                                                  "region": {"startLine": 2}}}]}])
         p = make_project(env, "flagconfig", extra={".conductor/rc-gate.json": json.dumps({"min_coverage": 0})})
-        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [
+        (p / ".conductor" / "rc-gate.json").write_text(json.dumps({**NO_SCAN, "exceptions": [
             {"finding": ckey("sarif:gitleaks:generic-api-key@app.py:2", "return url[:8]"), "reason": "local only", "confirmed_by": "A. Person"}]}))
         git(env, p, "update-index", "--skip-worktree", ".conductor/rc-gate.json")
         expect_refused(env, "an exception added to the config only in a skip-worktree working copy", p, "clean_tree",
@@ -2617,7 +2711,7 @@ def main() -> int:
                 rc == 1 and [e.get("reason") for e in entries] == [""] * count and tags(env, p) == [], f"rc={rc} {entries}")
             for label, reason, want in (("as printed, without a reason", "", 1), ("with a reason", "no fixed version yet", 0)):
                 (p / ".conductor").mkdir(exist_ok=True)
-                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": reason, "confirmed_by": "A. Person"} for e in entries]}))
+                (p / ".conductor" / "rc-gate.json").write_text(json.dumps({**NO_SCAN, "exceptions": [{**e, "reason": reason, "confirmed_by": "A. Person"} for e in entries]}))
                 git(env, p, "add", ".conductor/rc-gate.json")
                 git(env, p, "commit", "-qm", label, "--allow-empty")
                 rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
@@ -2635,7 +2729,7 @@ def main() -> int:
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
         more = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
         for extra_entries, want in ((more, 0), (more * 2, 1)):
-            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({"exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in entries[:1] + extra_entries]}))
+            (p / ".conductor" / "rc-gate.json").write_text(json.dumps({**NO_SCAN, "exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in entries[:1] + extra_entries]}))
             git(env, p, "add", ".conductor/rc-gate.json")
             git(env, p, "commit", "-qm", "entries", "--allow-empty")
             rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
@@ -2648,7 +2742,7 @@ def main() -> int:
         both = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
         put_conf = p / ".conductor" / "rc-gate.json"
         put_conf.parent.mkdir(exist_ok=True)
-        put_conf.write_text(json.dumps({"exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in both]}))
+        put_conf.write_text(json.dumps({**NO_SCAN, "exceptions": [{**e, "reason": "r", "confirmed_by": "A. Person"} for e in both]}))
         git(env, p, "add", ".conductor/rc-gate.json")
         git(env, p, "commit", "-qm", "entries")
         rc2, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
@@ -3213,7 +3307,7 @@ def main() -> int:
         rec("the reader reads files only through look() and runs git only through ask_git()", set(calls) == {*known, "look", "ask_git"} and not extra, f"{sorted(calls)} {extra}")
         # Through the whole gate: a trace of a lost run in a folder that cannot be opened.
         for n, trace in enumerate((status, ".conductor-cache/conductor_last_phase") if os.geteuid() else ()):
-            p = make_project(env, f"closed{n}", extra={".gitignore": ".conductor/\n.conductor-cache/\nconductor-state.json\n"})
+            p = make_project(env, f"closed{n}", no_scan=False, extra={".gitignore": ".conductor/\n.conductor-cache/\nconductor-state.json\n"})
             (p / "conductor-state.json").unlink()  # it was never committed
             put(p / trace, "file")
             (p / trace).parent.chmod(0)
@@ -3261,7 +3355,7 @@ def main() -> int:
         (own / "git").chmod(0o755)
         expect_refused(env, "git cannot tell whether there was a run", p, "review_budget", "could not find out", {"PATH": f"{own}{os.pathsep}{env.environ()['PATH']}"})
         for n, (key, value) in enumerate(settings[:4]):
-            p = make_project(env, f"lostset{n}", state=blocked)
+            p = make_project(env, f"lostset{n}", state=blocked, no_scan=False)
             git(env, p, "rm", "-q", "conductor-state.json")
             git(env, p, "commit", "-qm", "gone")
             git(env, p, "config", key, value)
@@ -3714,7 +3808,7 @@ def main() -> int:
         (live / ".venv" / "bin").mkdir(parents=True)
         (live / ".venv" / "bin" / "pytest").write_text("#!/bin/sh\nexit 0\n")
         (live / ".venv" / "bin" / "pytest").chmod(0o755)
-        (live / ".conductor" / "rc-gate.json").write_text(json.dumps({
+        (live / ".conductor" / "rc-gate.json").write_text(json.dumps({**NO_SCAN,
             "test_command": [str(live / ".venv" / "bin" / "pytest")], "coverage_report": "cov/lcov.info"}))
         git(env, live, "commit", "-qam", "test_command into the working tree")
         expect_refused(env, "a test_command whose executable is in the working tree", live, "tests", "resolves to")
@@ -3779,7 +3873,7 @@ def main() -> int:
             "install", {}).get("extra_tools", {}).get("rcg-jq-zz9") == str(jqdir / "rcg-jq-zz9"), f"rc={rc} {res.get('missing')}")
         expect_refused(env, "an extra_tools entry with a slash", make_project(
             env, "jqslash", tests=False, extra=jqcfg(["bin/rcg-jq-zz9"])), "config", "extra_tools must be", jqpath,
-            also=("tests",))
+            also=("tests", "hardening_findings"))  # of a refused file the gate reads nothing, no_scan neither
         jqvenv = env.base / "jq-active-venv"
         (jqvenv / "bin").mkdir(parents=True)
         (jqvenv / "pyvenv.cfg").write_text("home = /usr/bin\n")
@@ -3929,7 +4023,7 @@ def main() -> int:
             f"rc={rc} {res.get('missing')} archive={arch}")
         expect_refused(env, "an extra_tools name starting with '-'", make_project(
             env, "jqdash", tests=False, extra=jqcfg(["-rf"])), "config", "extra_tools must be", jqpath,
-            also=("tests",))
+            also=("tests", "hardening_findings"))  # of a refused file the gate reads nothing, no_scan neither
         # A virtualenv on PATH but not activated (no VIRTUAL_ENV): its executables are refused as a test_command.
         shg = {**bare, ".conductor/rc-gate.json": json.dumps({
             "test_command": [f"{opv}/bin/pytest", "-q", "-p", "no:cacheprovider"], "coverage_report": "cov/lcov.info"})}
@@ -4277,7 +4371,7 @@ def main() -> int:
         (n / "package.json").write_text("[1]\n")
         git(env, n, "commit", "-qam", "package.json not an object")
         rc, res = gate(env, n, {"TMPDIR": str(top / "tmp"), "XDG_CACHE_HOME": str(top / "cache")},
-                       "--version", "1.2.3")  # such a package.json has no version
+                       "--version", "0.4.0")  # such a package.json has no version
         detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == "tests")
         rec("a package.json that is not a JSON object: a parent .npmrc is refused, naming it", rc == 1
             and [m.get("item") for m in res.get("missing", [])] == ["tests"]

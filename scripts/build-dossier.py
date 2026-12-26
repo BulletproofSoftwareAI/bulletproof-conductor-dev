@@ -290,7 +290,10 @@ class Run:
         # the gate's own line, its last: other lines quote foreign text, which could hold another file's hash
         if re.findall(r"^manifest: .* sha256 ([0-9a-f]{64})$", message, re.MULTILINE)[-1:] != [sha(raw)]:
             raise Stop("rc-manifest.json changed after the release was tagged")
-        self.listed = {str(f.get("path")): str(f.get("sha256")) for f in map(as_dict, as_list(parsed(raw).get("files")))}
+        manifest = parsed(raw)
+        self.listed = {str(f.get("path")): str(f.get("sha256")) for f in map(as_dict, as_list(manifest.get("files")))}
+        if manifest.get("code_hardener"):  # who released without a scan, and why
+            self.gap("scan", str(manifest["code_hardener"]))
         self.bound = True
         self.add("--attach", "rc-manifest.json", raw)
 
