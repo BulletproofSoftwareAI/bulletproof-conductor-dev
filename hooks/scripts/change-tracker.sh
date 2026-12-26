@@ -86,6 +86,8 @@ if [[ ! -f "${HELPERS}" ]]; then
   echo "change-tracker: WARNING: helpers not found at ${HELPERS}" >&2
   exit 0
 fi
+# On a line of its own: in an inherited POSIX mode, bash before 5.1 cannot parse the `< <(...)` in the helpers.
+set +o posix
 # shellcheck source=./lib/change-tracker-helpers.sh
 source "${HELPERS}"
 

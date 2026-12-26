@@ -299,6 +299,8 @@ jobs:
         run: python3 tests/test-one-run-hook.py
       - name: A hook whose script is gone blocks nothing and says what was not checked
         run: python3 tests/test-hooks-missing-scripts.py
+      - name: The change log stays valid when the hook inherits POSIX mode
+        run: python3 tests/test-change-tracker.py
       - name: The audit destination comes from the operator-owned config, never the state file
         run: python3 tests/test-audit-sink-trust.py
       - name: Adopting or updating existing software defaults to tier MINOR; only the operator raises it
