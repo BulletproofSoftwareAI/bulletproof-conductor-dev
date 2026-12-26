@@ -275,8 +275,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
-- no secrets finding, no open CRITICAL or HIGH finding (from the attached scans and every page of Code
-  Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
+- no secrets finding, no open CRITICAL, HIGH or MEDIUM finding (from the attached scans and every page of Code
+  Hardener's findings; `semgrep`'s ERROR counts as HIGH and its WARNING as MEDIUM; a MEDIUM one of Code Hardener is refused under `hardening_findings`) and no CRITICAL open item of the review budget
   in the run's state file, a CRITICAL finding of any review round that no later round resolved included
   (an unresolved HIGH one of a review round is only noted, with its id), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason and `confirmed_by`, the
@@ -288,7 +288,7 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
-  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
+  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH or MEDIUM finding of a scan prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
@@ -463,7 +463,7 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
 - `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
   code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
   does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in `gate-result.json` and the tag message (at most 50 files of a list there); it refuses
-  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH finding in an unread part is not seen; a note of the gate names these files (the ten with the largest unread share; `gate-result.json` has them all).
+  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH or MEDIUM finding in an unread part is not seen; a note of the gate names these files (the ten with the largest unread share; `gate-result.json` has them all).
 - `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
   shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
   --refetch --no-filter`). A finding of a merge is not counted when a commit that the merge brought in has it too; the

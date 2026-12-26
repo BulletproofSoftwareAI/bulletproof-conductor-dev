@@ -84,7 +84,7 @@ out = None
 for flag in ("--output", "--report-path"):
     if flag in args:
         out = args[args.index(flag) + 1]
-results = [{"ruleId": "demo", "level": "warning", "message": {"text": "demo finding"}, "locations": [{"physicalLocation": {
+results = [{"ruleId": "demo", "level": "note", "message": {"text": "demo finding"}, "locations": [{"physicalLocation": {
     "artifactLocation": {"uri": "README.md"}, "region": {"startLine": 1}}}]}] if name == "semgrep" else []
 if opt("FAKE_" + name.upper() + "_RESULTS"):
     results = json.loads(opt("FAKE_" + name.upper() + "_RESULTS"))
@@ -107,7 +107,7 @@ if side:
         return str((ph.get("artifactLocation") or {}).get("uri") or ""), (ph.get("region") or {}).get("startLine") or 0
     with open(side[0], "w") as fh:
         json.dump({"results": [{"check_id": r["ruleId"], "path": where(r)[0], "start": {"line": where(r)[1]},
-                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "WARNING")}} for r in results],
+                                "extra": {"severity": opt("FAKE_SEMGREP_SEVERITY", "INFO")}} for r in results],
                    "errors": [{"code": 3, "level": "warn", "type": "Syntax error", "path": "app.py"}] if opt("FAKE_SEMGREP_UNREAD") else [],
                    "paths": {"scanned": ["app.py"], "skipped": []}}, fh)
 ''' + ('# What the gitleaks binary embeds: its default config, with a global allowlist the gate leaves out.\n'
@@ -2695,19 +2695,22 @@ def main() -> int:
         for score, name in (("7.0", "highsarif"), ("8.9", "highsarif2")):
             expect_refused(env, f"a HIGH trivy finding (security-severity {score})", make_project(env, name),
                            "critical_findings", "(HIGH)", {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", score)})
-        p = make_project(env, "mediumsarif")
-        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", "6.9")})
-        rec("a trivy finding below HIGH (security-severity 6.9) does not refuse", rc == 0, f"rc={rc} {res.get('missing')}")
-        # The way out of a HIGH finding: the entry as printed, with a reason, in the committed config.
+        for score, name in (("6.9", "mediumsarif"), ("4.0", "mediumsarif2")):
+            expect_refused(env, f"a MEDIUM trivy finding (security-severity {score})", make_project(env, name),
+                           "critical_findings", "(MEDIUM)", {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", score)})
+        p = make_project(env, "lowsarif")
+        rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": vuln.replace("9.8", "3.9")})
+        rec("a trivy finding below MEDIUM (security-severity 3.9) does not refuse", rc == 0, f"rc={rc} {res.get('missing')}")
+        # The way out of a HIGH or MEDIUM finding: the entry as printed, with a reason, in the committed config.
         high = vuln.replace("9.8", "7.5")
         route = "app/[id]/page.tsx"
         paths = {route: "export default 1\n"}
-        for name, results, count in (("highway", high.replace("pyproject.toml", route), 1),
+        for name, results, count in (("mediumway", vuln.replace("9.8", "5.0").replace("pyproject.toml", route), 1), ("highway", high.replace("pyproject.toml", route), 1),
                                      ("hightwins", json.dumps([{**r, "message": {"text": f"Package: {x}"}} for r in json.loads(high) for x in "ab"]), 2)):
             p = make_project(env, name, extra=paths)
             rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
             entries = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
-            rec(f"{name}: a HIGH finding refuses, with an entry to copy for each finding",
+            rec(f"{name}: the finding refuses, with an entry to copy for each finding",
                 rc == 1 and [e.get("reason") for e in entries] == [""] * count and tags(env, p) == [], f"rc={rc} {entries}")
             for label, reason, want in (("as printed, without a reason", "", 1), ("with a reason", "no fixed version yet", 0)):
                 (p / ".conductor").mkdir(exist_ok=True)
@@ -2718,12 +2721,12 @@ def main() -> int:
                 rec(f"{name}: the entry {label}: {'refused' if want else 'tagged'}", rc == want, f"rc={rc} {res.get('missing')}")
             msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1")
             rec(f"{name}: the tag names each exception with its reason",
-                msg.count(f"exception (high): {entries[0]['finding'] if entries else '?'}: no fixed version yet") == count, msg)
+                msg.count(f"exception ({'medium' if name == 'mediumway' else 'high'}): {entries[0]['finding'] if entries else '?'}: no fixed version yet") == count, msg)
         p = make_project(env, "highonce", extra={".conductor/rc-gate.json": json.dumps({"exceptions": entries[:1] and [{**entries[0], "reason": "one of two", "confirmed_by": "A. Person"}]})})
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
         rec("a key that two HIGH findings share, listed once, waives none", rc == 1 and "list it once for each" in str(res.get("missing"))
             and len(res["checks"]["exceptions"]["to_copy"]) == 1, f"rc={rc} {res.get('missing')}")
-        rec("the refusal counts both findings of a shared key", "2 open CRITICAL or HIGH" in str(res.get("missing")) and "(x2)" in str(res.get("missing")), str(res.get("missing")))
+        rec("the refusal counts both findings of a shared key", "2 open CRITICAL, HIGH or MEDIUM" in str(res.get("missing")) and "(x2)" in str(res.get("missing")), str(res.get("missing")))
         # One is listed already: only the missing entry is printed, and with it the gate passes.
         p = make_project(env, "highmore", extra={".conductor/rc-gate.json": json.dumps({"exceptions": [{**entries[0], "reason": "one of two", "confirmed_by": "A. Person"}] if entries else []})})
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": results})
@@ -2736,7 +2739,7 @@ def main() -> int:
             rec(f"a shared key listed {1 + len(extra_entries)} times for 2 findings: {'refused, with how many to remove, and no entry to copy' if want else 'tagged'}",
                 len(more) == 1 and rc == want and (not want or ("remove 1" in str(res.get("missing")) and not res["checks"]["exceptions"].get("to_copy"))), f"rc={rc} {more} {res.get('missing')}")
         # A HIGH and a lower finding share a key: an exception has to be listed for each of them.
-        pair = json.dumps([{**json.loads(high)[0], "properties": {"security-severity": x}} for x in ("7.5", "5.0")])
+        pair = json.dumps([{**json.loads(high)[0], "properties": {"security-severity": x}} for x in ("7.5", "3.9")])
         p = make_project(env, "highlow")
         rc, res = gate(env, p, {"FAKE_TRIVY_RESULTS": pair})
         both = res.get("checks", {}).get("exceptions", {}).get("to_copy", [])
@@ -2754,7 +2757,7 @@ def main() -> int:
             rc == 0 and any("app.py (100% unread)" in n for n in res.get("notes") or []) and "partly read: app.py (100%" in msg, f"rc={rc} {res.get('notes')} {msg}")
         text = gate(env, make_project(env, "hightext"), {"FAKE_TRIVY_RESULTS": high}, "--format", "text")[1].get("_stdout", "")
         rec("the text output says that fixing comes first and prints the entry",
-            "Fix each HIGH finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": "", "confirmed_by": ""}' in text, text[-900:])
+            "Fix each finding first." in text and '    {"finding": "sarif:trivy:CVE-2026-0001@pyproject.toml:1#' in text and '"reason": "", "confirmed_by": ""}' in text, text[-900:])
         expect_refused(env, "an open CRITICAL review-budget item in conductor-state.json", make_project(
             env, "critopen", state={"review_budget": {"open_items": [
                 {"id": "post_architect-r3-0", "severity": "CRITICAL", "status": "open"},
@@ -3462,11 +3465,16 @@ def main() -> int:
         expect_refused(env, "a semgrep finding of a severity CRITICAL rule (only in its JSON)",
                        make_project(env, "sgcrit"), "critical_findings", "sarif:semgrep:demo.os-system@app.py:2",
                        {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": "CRITICAL"})
-        for sev in ("HIGH", "ERROR"):
-            expect_refused(env, f"a semgrep finding of a severity {sev} rule (only in its JSON)",
-                           make_project(env, "sg" + sev.lower()), "critical_findings",
-                           "sarif:semgrep:demo.os-system@app.py:2",
-                           {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": sev})
+        for sev, called in (("HIGH", "HIGH"), ("ERROR", "HIGH"), ("MEDIUM", "MEDIUM"), ("WARNING", "MEDIUM")):
+            p = make_project(env, "sg" + sev.lower())
+            expect_refused(env, f"a semgrep finding of a severity {sev} rule (only in its JSON)", p, "critical_findings",
+                           "sarif:semgrep:demo.os-system@app.py:2", {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": sev})
+            shown = json.loads((p / ".conductor/rc/v1.2.3-rc.1/gate-result.json").read_text())["missing"]
+            rec(f"and it is called {called}", f"({called})" in str(shown), str(shown))
+        for sev in ("LOW", "INFO"):
+            p = make_project(env, "sg" + sev.lower())
+            rc, res = gate(env, p, {"FAKE_SEMGREP_RESULTS": sast, "FAKE_SEMGREP_SEVERITY": sev})
+            rec(f"a semgrep finding of a severity {sev} rule does not refuse", rc == 0, f"rc={rc} {res.get('missing')}")
         expect_refused(env, "a trivy finding with no stated severity (counted as CRITICAL)",
                        make_project(env, "trivyunknown"), "critical_findings", "severity not stated",
                        {"FAKE_TRIVY_RESULTS": json.dumps([{"ruleId": "CVE-X", "message": {"text": "x"},
@@ -4998,6 +5006,13 @@ def main() -> int:
             [(f["key"], f["critical"], f.get("high")) for f in got_f]
             == [("sarif:trivy:R1@a:3#e3b0c44298fc1c14", True, False),
                 ("sarif:trivy:R2@:0#e3b0c44298fc1c14", False, True)], f"{got_f}")
+        ranks = [({"security-severity": "6.9"}, "MEDIUM"), ({"security-severity": "4.0"}, "MEDIUM"), ({"security-severity": "3.9"}, ""), ({"tags": ["MEDIUM"]}, "MEDIUM"),
+                 ({"severity": "moderate"}, "MEDIUM"), ({"tags": ["LOW"]}, ""), ({"tags": ["LOW"], "security-severity": "5.0"}, "MEDIUM"),
+                 ({"tags": ["MEDIUM"], "security-severity": "7.5"}, "HIGH"), ({"tags": ["MEDIUM CONFIDENCE"], "severity": "INFO"}, "")]
+        levels = env.base / "levels.sarif"
+        levels.write_text(json.dumps({"runs": [{"results": [{"ruleId": "R", "properties": props} for props, _ in ranks]}]}))
+        got_l = [next((k.upper() for k in ("critical", "high", "medium") if f.get(k)), "") for f in mod.sarif_findings(levels, "trivy")]
+        rec("sarif_findings: MEDIUM is a score from 4.0 to 6.9 or the word, and the higher of several sources wins", got_l == [want for _, want in ranks], str(got_l))
         bare = env.base / "bare.sarif"
         bare.write_text(json.dumps({"runs": [{"results": [
             {"ruleId": "R3", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "b"},

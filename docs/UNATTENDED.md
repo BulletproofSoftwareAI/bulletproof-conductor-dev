@@ -67,6 +67,8 @@ A finding of critical, high or medium severity in the project's files has to be 
 
 A STANDARD or MAJOR release for which no Code Hardener scan took place is refused, too, until a person gives a name and a reason for exactly that version (`hardening-verdict.py confirm <project> --no-scan <X.Y.Z>`, at a terminal). An agent never writes that entry.
 
+Where Code Hardener did not cover a category, the release gate's own scanners (`semgrep`, `gitleaks`, `trivy`) decide by the same severities: an open critical, high or medium finding refuses the release until it is fixed or a person lists an exception with a reason and a name.
+
 ## Ask points
 
 Each place in the prompts where the conductor or an agent would ask, confirm with, escalate to or wait for a person is listed in a table. For conductor-dev the table is `data/unattended-ask-points.json`; the kernel's own points are in conductor-kernel `lib/unattended-ask-points.json`. Each entry has one of three behaviours:

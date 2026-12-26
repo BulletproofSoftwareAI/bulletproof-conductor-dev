@@ -14,7 +14,7 @@ all of these are present:
   scan_secrets       a secrets scan ran and its results are attached;
   scan_dependencies  a dependency scan ran and its results are attached;
   secret_findings    no secrets finding, unless excepted;
-  critical_findings  no open CRITICAL or HIGH finding and no open CRITICAL review item, unless excepted;
+  critical_findings  no open CRITICAL, HIGH or MEDIUM finding and no open CRITICAL review item, unless excepted;
   hardening_findings no open MEDIUM finding of Code Hardener, none about the whole repository and no unconfirmed reason;
   second_review      no validated step of a STANDARD or MAJOR run whose independent validation ended without a verdict;
   review_budget      the review budget in conductor-state.json, if any, is readable, did not stop the run and holds
@@ -495,7 +495,7 @@ ITEMS = ("git", "clean_tree", "version", "config", "tests", "coverage", "scan_sa
          "scan_dependencies", "secret_findings", "critical_findings", "hardening_findings", "second_review", "review_budget", "token_cap", "approved_sources", "design", "readme", "api_docs",
          "compliance_report", "artifacts", "provenance", "tag")
 # Findings the gate refuses on unless the tracked .conductor/rc-gate.json lists an exception for each one:
-# every secrets finding, every open CRITICAL or HIGH finding, every open CRITICAL review item. Each finding has one key, printed in
+# every secrets finding, every open CRITICAL, HIGH or MEDIUM finding, every open CRITICAL review item. Each finding has one key, printed in
 # the refusal, built from a stable identity of its source:
 #   sarif:<tool>:<ruleId>@<path>:<line>[:<column>][@<commit>]#<content>  a local scanner's SARIF result: the
 #       rule and the exact position identify it in the tagged tree; <commit> (gitleaks' commitSha) tells copies
@@ -543,10 +543,11 @@ GITLEAKS_DEFAULT_TITLE = b'title = "gitleaks config"'
 # score GitHub code scanning reads) is 9.0 or more, when a `severity` property or a tag says CRITICAL, or when
 # semgrep's own JSON output (extra.severity, which its SARIF drops) says CRITICAL. The SARIF `level` alone
 # never decides: "error" is not a severity. HIGH is found the same way: a security-severity of 7.0 or more, or the
-# word HIGH, or ERROR, which is semgrep's older word for it. A SAST or dependency result whose severity none of these states
+# word HIGH, or ERROR, which is semgrep's older word for it. So is MEDIUM: 4.0 or more, the word MEDIUM or MODERATE,
+# or semgrep's WARNING. A SAST or dependency result whose severity none of these states
 # counts as CRITICAL (fail-safe); a secrets result is refused as a secret anyway.
-SECURITY_SEVERITY = {"CRITICAL": 9.0, "HIGH": 7.0}
-LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH"}
+SECURITY_SEVERITY = {"CRITICAL": 9.0, "HIGH": 7.0, "MEDIUM": 4.0}
+LEVEL_OF_WORD = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "ERROR": "HIGH", "MEDIUM": "MEDIUM", "MODERATE": "MEDIUM", "WARNING": "MEDIUM"}
 # The review_budget.open_items statuses the review budget writes (conductor-kernel scripts/review-budget.py;
 # "reopened" and "resolved" since 0.2.16, for an extra round the operator authorized). None of them closes an
 # item by itself: an item is closed only when its gate's per-finding history (review_budget.gates
@@ -2687,7 +2688,7 @@ class Gate:
         return d
 
     def _semgrep_may_refuse(self, exe: str, config: str, report: Any, env: dict[str, str]) -> bool:
-        """True when the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH rule does not count: common
+        """True when the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH or MEDIUM rule does not count: common
         rulesets have some, semgrep cannot read many ordinary files in full, and for an unread file there is no exception;
         it is named in a note. The report does not tell CRITICAL from ERROR, so semgrep prints the rules; their number must match."""
         rules = [x for r in report["runs"] for x in ((r.get("tool") or {}).get("driver") or {}).get("rules") or []]
@@ -2699,7 +2700,7 @@ class Gate:
     # ---------- docs ----------
 
     def check_findings(self) -> None:
-        """Refuse on every secrets finding, open CRITICAL or HIGH finding and open CRITICAL review item that the tracked
+        """Refuse on every secrets finding, open CRITICAL, HIGH or MEDIUM finding and open CRITICAL review item that the tracked
         config does not except, one by one; refuse when the review budget cannot be read or stopped the run.
         An exception must match exactly one finding: more is a config refusal (but see the comment above EXCEPTION_KEY),
         none is a note."""
@@ -2734,7 +2735,7 @@ class Gate:
         elif ch.get("findings_error"):
             self.miss("critical_findings", f"Code Hardener scan {ch.get('scan_id')}: its open findings could not all "
                                            f"be read ({ch['findings_error']}), so the gate cannot show that none is "
-                                           "a secret, CRITICAL or HIGH")
+                                           "a secret, CRITICAL, HIGH or MEDIUM")
         if os.path.lexists(self.root / ".conductor-cache" / "TOKEN-CAP-PAUSED.txt"):  # conductor-kernel's token cap
             self.miss("token_cap", "the run is paused at its token cap, so it is not finished; the user resumes it with "
                                    "`resume --token-cap <n>`")
@@ -2761,14 +2762,15 @@ class Gate:
         if self.state_missing:
             found.append(lost)
         critical = [f for f in found if f["critical"]]
-        high = [f for f in found if f.get("high") and not any(f is s for s in secrets)]  # a secret is refused as one
+        high, medium = ([f for f in found if f.get(k) and not any(f is s for s in secrets)] for k in ("high", "medium"))  # a secret is refused as one
+        rated = critical + high + medium
         exceptions = self.config.get("exceptions") or []
         applied: list[dict[str, str]] = []
         unmatched: list[dict[str, str]] = []
         waived: set[int] = set()
         listed = {e["finding"]: sum(x["finding"] == e["finding"] for x in exceptions) for e in exceptions}
         said: set[str] = set()
-        blocking = {id(f) for f in critical + high + secrets} | {id(f) for f in found if f.get("hardening")}
+        blocking = {id(f) for f in rated + secrets} | {id(f) for f in found if f.get("hardening")}
         unsigned: list[str] = []
         in_verdict = [] if ch.get("used") else self.verdict_exceptions()
         for e in exceptions:
@@ -2815,7 +2817,7 @@ class Gate:
                 if f["key"] != e["finding"]:
                     self.notes.append(f"exception {printable(e['finding'])!r} in {CONFIG_FILE} was used for {printable(f['key'])}. A later finding with the same id "
                                       "would be waived, too: replace the short key with the whole one")
-                kinds = ",".join(k for k, group in (("critical", critical), ("high", high), ("secret", secrets), ("missing state", [lost]),
+                kinds = ",".join(k for k, group in (("critical", critical), ("high", high), ("medium", medium), ("secret", secrets), ("missing state", [lost]),
                                                     ("suppression", self.suppression_findings))
                                  if any(g is f for g in group))
                 applied.append({"finding": f["key"], "reason": e["reason"], "kinds": kinds or "none"})
@@ -2824,21 +2826,21 @@ class Gate:
             self.miss("config", self.name_them(unsigned))
 
         def label(f: dict[str, Any]) -> str:
-            return f["key"] + (" (HIGH)" if f.get("high") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
+            return f["key"] + (" (HIGH)" if f.get("high") else " (MEDIUM)" if f.get("medium") else "") + (" (severity not stated: counted as CRITICAL)" if f.get("unknown") else "") \
                 + (f" (Code Hardener status {f['status']}: not a waiver)" if f.get("status", "open") != "open" else "")
 
         left_secrets = [label(f) for f in secrets if id(f) not in waived]
-        left_critical = [x + (f" (x{n})" if n > 1 else "") for group in (critical, high)
+        left_critical = [x + (f" (x{n})" if n > 1 else "") for group in (critical, high, medium)
                          for x, n in sorted(Counter(label(f) for f in group if id(f) not in waived).items())]
-        # The entries that are still missing for each HIGH finding: a shared key is listed once for every finding that has
+        # The entries that are still missing for each HIGH or MEDIUM finding: a shared key is listed once for every finding that has
         # it. The reason is empty, and an empty reason is refused.
-        keys = sorted({f["key"] for f in high if id(f) not in waived})
+        keys = sorted({f["key"] for f in high + medium if id(f) not in waived})
         entries = [{"finding": k, "reason": "", "confirmed_by": ""} for k in keys if EXCEPTION_KEY.match(k)
                    for _ in range(sum(f["key"] == k for f in found) - listed.get(k, 0))]
-        unnamed = [printable(k) for k in sorted({f["key"] for f in critical + high if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
+        unnamed = [printable(k) for k in sorted({f["key"] for f in rated if id(f) not in waived}) if not EXCEPTION_KEY.match(k)]
         rounds = any(f["key"].startswith("open_item:") and id(f) not in waived for f in critical)
         self.checks["exceptions"] = {"applied": applied, "unmatched": unmatched, **({"to_copy": entries} if entries else {})}
-        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical), "high": len(high)}
+        self.checks["findings"] = {"secrets": len(secrets), "critical": len(critical), "high": len(high), "medium": len(medium)}
         def same_scan(findings: list[dict[str, Any]]) -> str:
             return (f"; for an exception to a codehardener: finding commit only {CONFIG_FILE}, not the state file, and do not scan again: "
                     "a new scan gives every finding a new id"
@@ -2849,15 +2851,15 @@ class Gate:
                                          f"secret (and rotate it), or have a person list the key with a reason and confirmed_by under exceptions "
                                          f"in {CONFIG_FILE}" + same_scan(secrets))
         if left_critical:
-            open_ones = sum(id(f) not in waived for f in critical + high)
-            self.miss("critical_findings", f"{open_ones} open CRITICAL or HIGH finding(s): {shown(left_critical)}; "
+            open_ones = sum(id(f) not in waived for f in rated)
+            self.miss("critical_findings", f"{open_ones} open CRITICAL, HIGH or MEDIUM finding(s): {shown(left_critical)}; "
                                            f"fix them, or have a person list each key with a reason and confirmed_by under exceptions in "
                                            f"{CONFIG_FILE}"
-                                           + (" (checks.exceptions.to_copy has the missing entry of each HIGH finding)" if entries else "")
+                                           + (" (checks.exceptions.to_copy has the missing entry of each HIGH or MEDIUM finding)" if entries else "")
                                            + (f"; no exception can name {shown(unnamed)}, so fix it" if unnamed else "")
                                            + ("; a fixed open_item: finding stays open until a later round of that review lists its id under \"resolved\"" if rounds else "")
-                                           + same_scan(critical + high))
-        self.check_hardening([f for f in found if f.get("hardening") and id(f) not in waived], critical + high + secrets, ch)
+                                           + same_scan(rated))
+        self.check_hardening([f for f in found if f.get("hardening") and id(f) not in waived], rated + secrets, ch)
         if self.state_problem and id(lost) not in waived:
             problems.insert(0, self.state_problem)
         if problems:
@@ -4126,7 +4128,7 @@ def runner_passed(output: str) -> tuple[int | None, str | None]:
 
 
 def _level(props: list[Any]) -> str:
-    """CRITICAL, HIGH or "" (neither is stated); the highest that any of the properties states."""
+    """CRITICAL, HIGH, MEDIUM or "" (none is stated); the highest that any of the properties states."""
     found = set()
     for p in props:
         if not isinstance(p, dict):
@@ -4145,7 +4147,7 @@ def _level(props: list[Any]) -> str:
 def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] | None = None,
                    content: Any = None,
                    unknown_is_critical: bool = True) -> list[dict[str, Any]]:
-    """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL or HIGH and whether its
+    """Every result of a SARIF report: its key (see EXCEPTION_KEY), whether it is CRITICAL, HIGH or MEDIUM and whether its
     severity was unknown (see SECURITY_SEVERITY). `side` maps (ruleId, path, line) to a severity the
     tool reported elsewhere (semgrep's JSON). `content(uri, start, end, commit[, most])` returns the flagged source
     lines, for the key's content hash and for "text", the hash of all of them; without it, or when it has none, the result's snippet, else its message, is
@@ -4193,7 +4195,7 @@ def sarif_findings(path: Path, tool: str, side: dict[tuple[str, str, int], str] 
             if stated:
                 known, level = True, _level([{"severity": level}, {"severity": stated}])
             unknown = not known and unknown_is_critical
-            out.append({"key": key, "critical": level == "CRITICAL" or unknown, "high": level == "HIGH", "unknown": unknown,
+            out.append({"key": key, "critical": level == "CRITICAL" or unknown, "high": level == "HIGH", "medium": level == "MEDIUM", "unknown": unknown,
                         "text": hashlib.sha256(whole.encode("utf-8", "surrogateescape")).hexdigest() if whole is not None else None})
     return out
 
@@ -4970,7 +4972,7 @@ def render_text(result: dict[str, Any]) -> str:
         lines = [f"REFUSED: {what} not tagged. Missing ({len(result['missing'])}):"]
         lines += [f"  - {m['item']}: {m['detail']}" for m in result["missing"]]
         if entries := (result["checks"].get("exceptions") or {}).get("to_copy"):
-            lines += [f"  Fix each HIGH finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
+            lines += [f"  Fix each finding first. Only for one that you cannot fix now, copy its entry into \"exceptions\" in {CONFIG_FILE},",
                       "  write the reason and the name of the person who decided it into it (empty ones are refused) and commit the file:",
                       ",\n".join("    " + json.dumps(e) for e in entries)]
         if result.get("evidence_dir"):
