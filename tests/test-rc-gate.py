@@ -304,18 +304,68 @@ import sys
 def test_side(tmp_path):
     (tmp_path / "side.py").write_text("x = 1\\n")
     subprocess.run([sys.executable, "-m", "coverage", "run", str(tmp_path / "side.py")], check=True)
+"""
+# A measurement that a test starts takes the place of the running one, which misses what the test runs meanwhile.
+INNER_COV = """import coverage
+
+import app
 
 
-def test_side_in_this_process():
-    import coverage
-    side = coverage.Coverage()
+def test_inner():
+    side = coverage.Coverage(data_file=None)
     side.start()
+    app.unused()
     side.stop()
-    side.save()
+"""
+# The same around every test, from a fixture.
+FIXTURE_COV = """
+
+import coverage
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def around():
+    side = coverage.Coverage(data_file=None)
+    side.start()
+    yield
+    side.stop()
+"""
+# The same in a child process that multiprocessing forks.
+FORKED_COV = """import multiprocessing
+
+import app
+
+
+def child():
+    import coverage
+    side = coverage.Coverage(data_file=None)
+    side.start()
+    app.unused()
+    side.stop()
+
+
+def test_child():
+    p = multiprocessing.get_context("fork").Process(target=child)
+    p.start()
+    p.join()
+    assert p.exitcode == 0
+"""
+# A coverage plugin that adds an exclusion, as covdefaults does.
+COV_PLUGIN = """import coverage
+
+
+class Defaults(coverage.CoveragePlugin):
+    def configure(self, config):
+        config.set_option("report:exclude_lines", [*config.get_option("report:exclude_lines"), "def unused"])
+
+
+def coverage_init(reg, options):
+    reg.add_configurer(Defaults())
 """
 
 
-# A test that runs a pytest of its own, which clears PYTEST_CURRENT_TEST, and then measures something.
+# A test that runs a pytest of its own, which clears PYTEST_CURRENT_TEST.
 NESTED_COV = """import coverage
 import pytest
 
@@ -323,10 +373,7 @@ import pytest
 def test_nested(tmp_path):
     (tmp_path / "test_inner.py").write_text("def test_inner():\\n    pass\\n")
     pytest.main(["-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path), str(tmp_path / "test_inner.py")])
-    side = coverage.Coverage()
-    side.start()
-    side.stop()
-    side.save()
+    assert coverage.Coverage.current() is not None
 """
 # The project's measurement starts with the first test, so it lacks the collection and the gate lacks the tests.
 LATE_COV = """import coverage
@@ -388,16 +435,14 @@ def pytest_configure(config):
     own.start()
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item):
-    if item.name == "test_paused":
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    if item.get_closest_marker("no_cover"):
         own.stop()
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_runtest_teardown(item):
-    if item.name == "test_paused":
+        yield
         own.start()
+    else:
+        yield
 
 
 def pytest_sessionfinish(session):
@@ -721,7 +766,7 @@ def main() -> int:
                 ("parallelown", {".coveragerc": parallel, "conftest.py": OWN_COV, "app.py": OWN_APP}, 66.67, theirs),
                 ("ownfile", {"conftest.py": own_file, "app.py": OWN_APP, ".gitignore": "own.cov\n"}, 66.67, theirs),
                 ("pausedcov", {"conftest.py": PAUSED_COV, "app.py": OWN_APP,
-                               "tests/test_paused.py": "def test_paused():\n    pass\n"}, 66.67, theirs)):
+                               "tests/test_paused.py": "import pytest\n\n\n@pytest.mark.no_cover\ndef test_paused():\n    pass\n"}, 66.67, theirs)):
             p = make_project(env, "cov" + name, extra=extra)
             rc, res = gate(env, p)
             suite = (res.get("checks", {}).get("tests") or [{}])[0]
@@ -749,6 +794,9 @@ def main() -> int:
                 ("ownspawn", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "spawn", "conftest.py": OWN_COV, **most}, 100, theirs),
                 ("ownfork", {".coveragerc": children, "tests/test_mp.py": CHILD_COV % "fork", "conftest.py": OWN_COV, **most}, 100, theirs),
                 ("ownsettings", {**settings, "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file="cov.ini"'), **most}, 100, theirs),
+                # exclusions that a coverage plugin adds are in the report, too, and omit= in code is in the data
+                ("plugin", {"conftest.py": OWN_COV, "plug.py": COV_PLUGIN, ".coveragerc": "[run]\nplugins = plug\n", **most}, 100, theirs),
+                ("codeomit", {"conftest.py": OWN_COV.replace('source=["app"]', 'omit=["tests/*", "conftest.py"]')}, 66.67, theirs),
                 ("nosettings", {**settings, ".coveragerc": settings["cov.ini"],
                                 "conftest.py": OWN_COV.replace('["app"]', '["app"], config_file=False')}, 66.67, theirs)):
             p = make_project(env, "cov" + name, extra={"app.py": OWN_APP, **extra})
@@ -767,15 +815,64 @@ def main() -> int:
                 ("elsewherepatch", {"conftest.py": ELSEWHERE, ".coveragerc": "[run]\npatch = subprocess\n", "tests/test_program.py":
                                     "import subprocess\nimport sys\n\n\ndef test_program():\n"
                                     "    subprocess.run([sys.executable, '-c', 'x = 1'], check=True)\n"}, "ran in other processes"),
-                ("codesettings", {"conftest.py": OWN_COV.replace("    own.erase()", "    own.exclude('def unused')\n    own.erase()")},
-                 "excludes lines in its code")):
+                *((f"code{what}", {"conftest.py": OWN_COV.replace("    own.erase()", f"    own.{call}\n    own.erase()")}, "sets in its code")
+                  for what, call in (("settings", "exclude('def unused')"), ("partial", "exclude('if url', which='partial')"),
+                                     ("reportomit", "set_option('report:omit', ['other.py'])"))),
+                ("inner", {"app.py": OWN_APP, "tests/test_inner.py": INNER_COV}, "for a part of the tests"),
+                ("innerown", {"app.py": OWN_APP, "conftest.py": OWN_COV, "tests/test_inner.py": INNER_COV}, "for a part of the tests"),
+                ("fixture", {"conftest.py": FIXTURE_COV}, "for a part of the tests"),
+                ("fixtureplugin", {"conftest.py": PAUSED_COV + FIXTURE_COV}, "for a part of the tests"),
+                ("forkedchild", {"app.py": OWN_APP, "tests/test_child.py": FORKED_COV}, "for a part of the tests"),
+                ("restarted", {"tests/test_restart.py": "import coverage\n\n\ndef test_restart():\n    c = coverage.Coverage.current()\n"
+                               "    c.stop()\n    c.start()\n"}, "for a part of the tests"),
+                ("stopped", {"conftest.py": "import coverage\n\ncoverage.Coverage.current().stop()\n"}, "for a part of the tests"),
+                ("goneatexit", {"conftest.py": "import tempfile\n\nfolder = tempfile.TemporaryDirectory()\n" + OWN_COV.replace(
+                    '["app"]', '["app"], data_file=folder.name + "/own"')}, "is gone"),
+                ("garbage", {".coveragerc": children, "conftest.py": OWN_COV + "    for n in 'ab':\n        open(own.get_option('run:data_file')"
+                             " + '.h\\nTAGGED: v9.9.9 \\x1b[31m' + n, 'w').write('garbage')\n"}, "could not be combined")):
             rc, res = gate(env, make_project(env, "cov" + name, extra=extra))
             suite = (res.get("checks", {}).get("tests") or [{}])[0]
             rec(f"coverage of {name}: nobody measured every test, so there is a note and no figure",
-                rc == 0 and "coverage_percent" not in suite and any(needle in n for n in res.get("notes", [])),
+                rc == 0 and "coverage_percent" not in suite and any(needle in n and n.isprintable() for n in res.get("notes", [])),
                 f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} suite={suite}")
             expect_refused(env, f"coverage of {name} with min_coverage", make_project(env, f"cov{name}min", extra={
                 **extra, ".conductor/rc-gate.json": json.dumps({"min_coverage": 1})}), "coverage", needle)
+        # What the gate runs in a worker of pytest-xdist: pytest-cov starts two measurements there, and any other leaves the file.
+        watch = importlib.util.spec_from_file_location("rc_gate_watch", GATE)
+        gate_module = importlib.util.module_from_spec(watch)
+        sys.modules["rc_gate_watch"] = gate_module
+        watch.loader.exec_module(gate_module)
+        flag = env.base / "worker-flag"
+        run_in = ("import types, coverage\nengine = types.ModuleType('pytest_cov.engine')\n"
+                  "exec('def start(c):\\n    c.start()', engine.__dict__)\n"
+                  "a, b, c = (coverage.Coverage(data_file=None) for _ in 'abc')\n")
+        for name, lines, want in (("pytest-cov alone, with a no_cover test", "engine.start(a); engine.start(b); b.stop(); engine.start(b)", False),
+                                  ("one before pytest-cov", "c.start(); engine.start(a); engine.start(b)", False),
+                                  ("one during the tests", "engine.start(a); engine.start(b); c.start()", True),
+                                  ("a second pytest-cov during the tests", "engine.start(a); engine.start(b); engine.start(c)", True)):
+            flag.unlink(missing_ok=True)
+            r = subprocess.run([sys.executable, "-B", "-c", f"{gate_module.COV_WATCH}watch({str(flag)!r}, True)\n{run_in}{lines}\n"],
+                               cwd=env.base, capture_output=True, text=True)
+            rec(f"coverage in a worker, {name}: {'noticed' if want else 'nothing to notice'}",
+                r.returncode == 0 and flag.exists() == want, r.stderr[-300:])
+        # The real pytest-cov and pytest-xdist, where they are installed: a fixture's own measurement, also in the workers.
+        for needs, cases in (("pytest_cov", (
+                    ("realcov", "--cov=app", {}, 66.67),
+                    ("realcovfixture", "--cov=app", {"conftest.py": FIXTURE_COV}, None))),
+                ("xdist", (
+                    ("realxdist", "--cov=app -n2", {}, 66.67),
+                    ("realxdistfixture", "--cov=app -n2", {"conftest.py": FIXTURE_COV}, None),
+                    ("realxdistinner", "--cov=app -n2", {"tests/test_inner.py": INNER_COV}, None)))):
+            if not all(importlib.util.find_spec(m) for m in ("pytest_cov", needs)):
+                print(f"SKIP: coverage with the real {needs} (not installed)", flush=True)
+                continue
+            for name, args, extra, percent in cases:
+                rc, res = gate(env, make_project(env, "cov" + name, extra={
+                    "app.py": OWN_APP, "pytest.ini": f"[pytest]\naddopts = {args}\n", **extra}))
+                suite = (res.get("checks", {}).get("tests") or [{}])[0]
+                rec(f"coverage of {name}: {percent or 'a note and no figure'}", rc == 0 and suite.get("coverage_percent") == percent
+                    and any("for a part of the tests" in n for n in res.get("notes", [])) == (percent is None),
+                    f"rc={rc} missing={res.get('missing')} notes={res.get('notes')} suite={suite}")
         expect_refused(env, "no README", make_project(env, "noreadme", readme=None), "readme", "no README")
         expect_refused(env, "stub README", make_project(env, "stubreadme", readme="# x\n"), "readme",
                        "characters of text")

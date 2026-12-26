@@ -204,7 +204,8 @@ check(bool(doc.get("dossier")) and [x["id"] for x in model(p, doc).get("laws", [
 # Who chose a reference: the kernel marks what an agent proposed (legal_refs_proposed). Without that list nobody knows.
 ref = f"{law}:Art.17.1"
 for name, listed, tagged, want in (("none", {}, True, True), ("untagged", {}, False, True), ("odd", {"legal_refs_proposed": "yes"}, True, True),
-                                   ("confirmed", {"legal_refs_proposed": []}, True, False), ("proposed", {"legal_refs_proposed": [ref]}, True, False)):
+                                   ("confirmed", {"legal_refs_proposed": []}, True, False), ("proposed", {"legal_refs_proposed": [ref]}, True, False),
+                                   ("mixed", {"legal_refs": [f"{law}:Art.5.1.c", ref], "legal_refs_proposed": [ref]}, True, False)):
     p = project(f"origin-{name}", tagged=tagged, tracker={"requirements": [
         {"id": "FR-1", "description": "thing 1", "legal_refs": [ref], **listed}, {"id": "FR-2", "description": "thing 2"}, {"id": "FR-3", "description": "thing 3"}]})
     rc, doc = build(p, env=SIGN)
@@ -213,6 +214,15 @@ for name, listed, tagged, want in (("none", {}, True, True), ("untagged", {}, Fa
           and not any("origin" in g["detail"] for g in doc["gaps"]) and rc == (1 if tagged and name != "odd" else 3)
           and bool(gap(doc, "bpc", "legal_refs_proposed is not a list")) == (name == "odd"),  # bpc itself refuses the odd one
           f"law reference, list of proposals {name}: " + ("the output says that its origin is not recorded, and it is no gap" if want else "nothing to say"), doc)
+    # In the dossier itself: a signed file that says it, whenever a reference has no mark, also beside a proposed one.
+    if doc.get("dossier"):
+        told = [f.read_text() for f in (p / doc["dossier"]).rglob("*law-references-without-a-mark.txt")]
+        check(len(told) == (name != "proposed") and all(
+                  t.startswith("References without a mark: no record shows whether a person confirmed them.\n") and "FR-1: " in t
+                  and f"{law}:Art.5.1.c" * (name == "mixed") in t and (ref in t) == (name != "mixed") for t in told)
+              and ("law-references-without-a-mark.txt" in (p / doc["dossier"] / "dossier.md").read_text()) == bool(told)
+              and sh(TMP, BPC, "dossier", "verify", str(p / doc["dossier"]), "--anchor", PUB).returncode == 0,
+              f"law reference, list of proposals {name}: the dossier says whether references have no mark, and bpc verifies it", told)
 
 # 2. No key: unsigned, says so first, and how to set one up. Nothing makes a key.
 p = project("unsigned")

@@ -53,6 +53,7 @@ from typing import Any
 OUT_ROOT = ".conductor-dossier"
 RUNS = ".conductor/runs"
 EVIDENCE_DIR = re.compile(r"\.conductor/rc/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+UNMARKED = "law-references-without-a-mark.txt"  # bpc lists it by this name under "Other evidence"
 LAW = re.compile(r"[a-z0-9][a-z0-9.-]{0,63}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_BYTES = 64 * 1024 * 1024
@@ -710,6 +711,14 @@ def unrecorded_origin(project: Path) -> list[str]:
             if as_list(q.get("legal_refs")) and not isinstance(q.get("legal_refs_proposed"), list)]
 
 
+def unmarked_references(project: Path) -> str:
+    """The lines of UNMARKED: each requirement with its references that are not listed as proposed by an agent."""
+    data = json.loads((project / "BRD-tracker.json").read_bytes())
+    rows = [(q.get("id"), [r for r in as_list(q.get("legal_refs")) if r not in as_list(q.get("legal_refs_proposed"))])
+            for q in map(as_dict, as_list(data.get("requirements") if isinstance(data, dict) else data))]
+    return "".join(f"{one_line(str(q))}: {', '.join(one_line(str(r)) for r in refs)}\n" for q, refs in rows if refs)
+
+
 def make(run: Run, bpc: str, keys: tuple[str, str] | None, project: Path, out: Path) -> bool:
     rc, text = call(bpc, "dossier", "build", "--path", str(project), "--out", str(out), "--commit", run.commit,
                     *(["--fingerprint", run.fingerprint] if run.fingerprint else []),
@@ -824,6 +833,9 @@ def execute(root: Path, work: Path) -> dict[str, Any]:
         run.fingerprint = run.released_fingerprint()
         project = run.released_project()
         result["law_references_without_origin"] = unrecorded_origin(project)
+        if unmarked := unmarked_references(project):
+            run.add("--attach", UNMARKED, f"References without a mark: no record shows whether a person confirmed them.\n\n{unmarked}"
+                    .encode("utf-8", "replace"))
         run.collect_tests()
         run.collect_scans(gate)
         run.collect_checks()
