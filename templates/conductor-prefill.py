@@ -11,6 +11,7 @@ Outputs the modified template content to stdout. The scaffolder pipes this in.
 Read-only on the source state files; write happens in the scaffolder.
 """
 
+import hashlib
 import json
 import re
 import sys
@@ -59,6 +60,33 @@ def git_tag(project_root):
         ).strip()
     except Exception:
         return ""
+
+
+# A state file with one of these names a run: the release gate's list (scripts/rc-gate.py)
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")
+
+
+def without_run_record(project_root, tag):
+    """What the release gate wrote about a missing record of the run into the manifest of this release (its candidate has a tag on
+    the same commit), or "". Only a manifest whose hash stands in the message of its tag counts."""
+    def git(*args):
+        return subprocess.run(["git", "-C", project_root, *args], capture_output=True, text=True, errors="replace").stdout
+    for name in git("tag", "--sort=-creatordate", "--points-at", tag + "^{commit}").split() if tag else []:
+        try:
+            raw = Path(project_root, ".conductor", "rc", name, "rc-manifest.json").read_bytes()
+            manifest = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        hashes = re.findall(r"^manifest: .* sha256 (\S+)$", git("cat-file", "tag", "refs/tags/" + name), re.MULTILINE)
+        if hashes[-1:] == [hashlib.sha256(raw).hexdigest()] and isinstance(manifest, dict) and manifest.get("tag") == name:
+            said = manifest.get("run_record")
+            return said if isinstance(said, str) else ""
+    return ""
+
+
+def cell(text):
+    """Foreign text for one cell of a table."""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).replace("|", "/").split())[:600]
 
 
 def main():
@@ -125,6 +153,27 @@ def main():
         counts[said] += 1
     reviewer_row = "; ".join(f"{who}: " + ", ".join(f"{n} {text}" for text, n in counts.items() if n) for who, counts in reviewers.items())
 
+    # Who released without the record of the run: the release gate decides that, and its manifest says it. The newest tag can be
+    # older than the run in the state file, so what a run recorded there comes first
+    if not any(state.get(k) not in (None, "") for k in RUN_KEYS):
+        nobody = cell(without_run_record(project_root, git_tag(project_root)))
+        reviewer_row = f"{nobody}; in the state file, of no named run: {reviewer_row}" if nobody and reviewer_row else nobody or reviewer_row
+
+    # Code Hardener: the last scan, or who released without one (.conductor/rc-gate.json, which the release gate checks)
+    settings = load(os.path.join(project_root, ".conductor", "rc-gate.json"))
+    hardening = state.get("hardening") if isinstance(state.get("hardening"), dict) else {}
+    skip = settings.get("no_scan") if isinstance(settings, dict) else None
+    status = hardening.get("status")
+    if hardening.get("lastScanId"):
+        scan_row = f"scan {hardening['lastScanId']}, {status or 'status not recorded'}"
+    elif status not in (None, "skipped_unavailable", "skipped_operator_override"):
+        scan_row = f"no scan that counts, {status}"
+    elif isinstance(skip, dict) and all(isinstance(skip.get(k), str) for k in ("version", "reason", "confirmed_by")):
+        scan_row = f"No Code Hardener scan took place. For version {skip['version']} skipped by {skip['confirmed_by']}: {skip['reason']}"
+    else:
+        scan_row = "No Code Hardener scan took place. No person's reason is recorded"
+    scan_row = cell(scan_row)
+
     # BRD requirements summary
     total_reqs = brd.get("total_requirements", 0) if isinstance(brd, dict) else 0
     reqs_by_status = {}
@@ -180,6 +229,7 @@ def main():
 | Gate | Status |
 |------|--------|
 {chr(10).join(f'| {k} | {v or "(not run)"} |' for k, v in vs.items()) if vs else '| (no verification_status data) | — |'}
+| Code Hardener | {scan_row} |
 
 **Summary:** {len(gates_passed)} passed, {len(gates_advisory)} advisory, {len(gates_failed)} failed, {len([k for k,v in vs.items() if v == 'pending'])} pending.
 

@@ -1,6 +1,6 @@
 # conductor-dev (Dev Domain Orchestrator) for Claude Code
 
-> **v1.10.1:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. It requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
+> **v1.11.0:** This is the dev-domain plugin built on top of `conductor-kernel`. It supplies architect, builder, QA, devops, and 14 other software-development agents. All orchestration primitives (tier classification, validation, gate enforcement, state persistence) and 19 kernel agents (critic, ciso, gemini-validator, completeness-validator, etc.) live in the sibling plugin `conductor-kernel`. It requires `conductor-kernel` 0.6.0 or a later 0.6.x (declared as a plugin dependency, `^0.6.0`): the two plugins share the gate contract (`schemas/gate-contract.json`), so they must be upgraded together.
 
 Multi-agent workflow orchestrator with **programmatic phase-gate enforcement**, **independent validation** (Gemini or a separate Claude), BRD requirement tracking, and persistent state. Built for compliance-grade software development workflows that need a verifiable audit trail.
 
@@ -84,7 +84,7 @@ Verify both are enabled:
 | `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, a separate Claude process does the validation and the record says so; the Gemini side of the adversarial review is recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass, and the workflow continues. |
-| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
+| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded, and a release without a scan needs a person's name and reason. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
 `agy` and Code Hardener are not bundled. Code Hardener is an **optional service
@@ -99,7 +99,8 @@ unreachable, a `WARNING` naming the variable when it is not configured.
 To proceed deliberately without it, override the gate with
 `/conduct workflow hardening --allow-unavailable` (recorded as
 `status: "skipped_operator_override"` — a skipped gate is never recorded as a pass) and set
-`CONDUCTOR_SKIP_HARDENING` to silence the session-start preflight. See
+`CONDUCTOR_SKIP_HARDENING` to silence the session-start preflight. The release then still needs a
+person's name and reason ([below](#what-the-hardening-loop-lets-through)). See
 [Optional integrations](#optional-integrations) for the full degradation matrix.
 
 ### Verify the install
@@ -274,8 +275,8 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   `gitleaks` reads every new version of that file; without `gitleaks`, or when a version is not plain UTF-8 text, the scan does not count;
 - a README, plus API docs when the project is an API;
 - the compliance report from `bpc report` (bulletproof-compliance);
-- no secrets finding, no open CRITICAL or HIGH finding (from the attached scans and every page of Code
-  Hardener's findings; `semgrep`'s ERROR counts as HIGH) and no CRITICAL open item of the review budget
+- no secrets finding, no open CRITICAL, HIGH or MEDIUM finding (from the attached scans and every page of Code
+  Hardener's findings; `semgrep`'s ERROR counts as HIGH and its WARNING as MEDIUM; a MEDIUM one of Code Hardener is refused under `hardening_findings`) and no CRITICAL open item of the review budget
   in the run's state file, a CRITICAL finding of any review round that no later round resolved included
   (an unresolved HIGH one of a review round is only noted, with its id), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason and `confirmed_by`, the
@@ -287,10 +288,16 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   flagged sink) keeps the exception, and an edit above the finding moves it, so the exception stops
   matching and must be renewed (it fails closed). An exception that would match more
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
-  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH finding prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
+  file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH or MEDIUM finding of a scan prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
   reason that an agent proposed for a false alarm is listed and refused until a person confirms it
   ([the hardening rule](#what-the-hardening-loop-lets-through));
+- a Code Hardener scan of a STANDARD or MAJOR run, or the name and reason of the person who releases exactly this version
+  without one (`no_scan`, same section). A run whose record is missing counts as one, because its tier is unknown;
+- a verdict for every validated step (STANDARD and MAJOR): a validation that ended with ERROR or ran out of time does not
+  stop an unattended STANDARD build, but the release waits until a repeat of it succeeds. The run repeats it once before
+  the gate, `/conduct rc` does too. No exception waives a single step; only the exception for a missing record of the whole
+  run (below) releases without its verdicts, and the release then says that no validation record exists, and who decided it;
 - a review budget that is readable and did not stop the run (no `stopped`, no `blocks_run` item). One that is
   missing although the run had reviews is refused, too. A
   `blocks_run` item of a run that went on is a must-fix: only a closing review closes it
@@ -301,7 +308,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Conductor run: any commit in its history that touches `conductor-state.json`, `.conductor/design.json`,
   the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
   findings are open, so the gate says where to get it back. A run dropped on purpose needs the
-  exception the refusal names, with a reason; another commit that touches the file ends the exception.
+  exception that the refusal prints, with a reason and `confirmed_by`, the name of the person who decided it, and a
+  scan that counts or `no_scan`. The tag message, `rc-manifest.json`, the notes and the proof dossier's list of gaps
+  name that person. Another commit that touches the file ends the exception.
   Without a state file that names a run the gate also refuses when it cannot tell whether there was
   one: git cannot show the whole history, as in a shallow clone (`git fetch --unshallow`), or a record
   cannot be read. It does not look for a `workflow-state.json` that an earlier commit had, because
@@ -457,7 +466,7 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
 - `semgrep` says that it succeeded, its two reports name the same findings, and it scanned a file when the commit has source
   code. A rule that does not finish within `CONDUCTOR_RC_SEMGREP_RULE_TIMEOUT` (600 seconds) for one file refuses, and so
   does a skipped file, unless no rule is for its language. A file it could only partly parse is listed with the share of unread lines, in `gate-result.json` and the tag message (at most 50 files of a list there); it refuses
-  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH finding in an unread part is not seen; a note of the gate names these files (the ten with the largest unread share; `gate-result.json` has them all).
+  when more than 10% is unread and the ruleset has a CRITICAL rule, or its rules cannot be listed. A HIGH or MEDIUM finding in an unread part is not seen; a note of the gate names these files (the ten with the largest unread share; `gate-result.json` has them all).
 - `gitleaks` logged no error and scanned every commit that holds text, merges included, and its log and report agree. A
   shallow clone refuses (run `git fetch --unshallow`), and so does a partial clone with missing files (run `git fetch
   --refetch --no-filter`). A finding of a merge is not counted when a commit that the merge brought in has it too; the
@@ -758,7 +767,17 @@ that the project's `.gitignore` or only your own exclude file names, and those i
 gate copies the build's artifacts.
 
 The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
-you overrode the gate, the release goes on, and its notes and tag message say "no Code Hardener scan took place" with the reason.
+you overrode the gate, a STANDARD or MAJOR release is refused until a person takes that decision for exactly this version. Run this in a terminal, answer the two
+questions (your name, and why no scan takes place) and commit `.conductor/rc-gate.json`:
+
+```bash
+python3 <plugin>/scripts/hardening-verdict.py confirm <project> --no-scan <X.Y.Z>
+```
+
+It writes one entry, `"no_scan": {"version": "X.Y.Z", "reason": "...", "confirmed_by": "<name>"}`, which holds for every candidate of that version and for no other
+version. The tag message, `rc-manifest.json`, the gate's output, the proof dossier's list of gaps and the compliance pre-fill then say that no Code Hardener scan
+took place, who skipped it and why. The entry waives no finding: `semgrep`, `gitleaks` and `trivy` still run. For TRIVIAL and MINOR, and without a Conductor run, no entry is
+needed; the notes and the tag message say that no scan took place.
 
 One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
 another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
@@ -769,8 +788,12 @@ agent, `exceptions` from a person, with the name, and only once they are committ
 python3 <plugin>/scripts/hardening-verdict.py confirm <project>
 ```
 
-It refuses to run without a terminal and records the name you type. That is no proof of a person: a program can open a
+Both forms of `confirm` refuse to run without a terminal and record the name you type. A name in a file is a statement and no proof of a person: a program can open a
 terminal of its own, or write the file directly. So look at the file's history before a release. Likewise, whoever replaces the `hardening` block of the state file by hand hides an earlier scan from the gate; if the state file is committed, the git history still shows it.
+
+The rules about a verdict for every validated step and about a release without a scan have the same limit. The gate takes the level of the run (`tier`) and the list of its validations from the state file as it stands.
+Lowering the level to MINOR turns both rules off, emptying the list turns the first one off, and a state file that git ignores and that was deleted can leave no trace of the
+run. So whoever can edit the project's files can get around these rules. They guard against forgetting, not against intent.
 
 When a run stopped here, `/conduct resume` first judges the recorded scan again. If the code did not change, it says at
 once what is missing, without an agent or a new scan.

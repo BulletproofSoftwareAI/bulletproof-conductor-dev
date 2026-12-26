@@ -492,21 +492,37 @@ def main():
         rc, v = run("confirm")
         check(rc not in (0, 2) and "for a person at a terminal" in v["stderr"] and len(json.loads((repo / CONFIG).read_text())["exceptions"]) == 1,
               "confirm: refused without a terminal", v)
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.execve(sys.executable, [sys.executable, str(SCRIPT), "confirm", str(repo)], env)
-        os.write(fd, b"A. Person\nyes\n")
-        out = b""
-        try:
-            while part := os.read(fd, 4096):
-                out += part
-        except OSError:  # Linux: the terminal is gone with the process
-            pass
-        os.waitpid(pid, 0)
-        os.close(fd)
-        data = json.loads((repo / CONFIG).read_text())
+        def at_terminal(typed, *args):
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execve(sys.executable, [sys.executable, str(SCRIPT), "confirm", str(repo), *args], env)
+            os.write(fd, typed)
+            out = b""
+            try:
+                while part := os.read(fd, 4096):
+                    out += part
+            except OSError:  # Linux: the terminal is gone with the process
+                pass
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            os.close(fd)
+            return code, out, json.loads((repo / CONFIG).read_text())
+
+        out, data = at_terminal(b"A. Person\nyes\n")[1:]
         check(data["min_coverage"] == 80 and data["proposed_exceptions"] == [] and data["exceptions"][1]["confirmed_by"] == "A. Person"
               and data["exceptions"][1]["reason"] == "test code", "confirm: a person at a terminal moves the reason to the exceptions", (data, out))
+        # ---- who releases without a scan
+        before = data
+        p = subprocess.run([sys.executable, str(SCRIPT), "confirm", str(repo), "--no-scan", "1.2.3"], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(p.returncode == 1 and "for a person at a terminal" in p.stderr and json.loads((repo / CONFIG).read_text()) == before,
+              "confirm --no-scan: refused without a terminal, nothing written", p.stderr)
+        for typed, args, why in ((b"\n", ("--no-scan", "1.2.3"), "no name"), (b"A. Person\n . \n", ("--no-scan", "1.2.3"), "no reason"),
+                                 (b"A. Person\nx\n", ("--no-scan", "v1.2"), "X.Y.Z"), (b"A. Person\nx\n", ("--no-scan", "1.2.3-rc.1"), "X.Y.Z")):
+            code, out, data = at_terminal(typed, *args)
+            check(code == 1 and why.encode() in out and data == before, f"confirm --no-scan: {args[1]} with {typed!r} writes nothing", (code, out, data))
+        for version in ("1.2.3", "1.2.4"):
+            code, out, data = at_terminal("A. P\u00e9rson\nthe host is down\n".encode(), "--no-scan", version)
+            check(code == 0 and data == {**before, "no_scan": {"version": version, "reason": "the host is down", "confirmed_by": "A. P\u00e9rson"}},
+                  f"confirm --no-scan {version}: one entry with the name and the reason, the other settings unchanged", (code, out, data))
         p = subprocess.run([sys.executable, str(SCRIPT), "confirm", "."], cwd=repo, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         check("for a person at a terminal" in p.stderr, "confirm: takes the path `.`", p.stderr)
         (repo / CONFIG).write_text("{broken")

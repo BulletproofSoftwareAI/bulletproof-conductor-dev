@@ -319,7 +319,7 @@
       "anchor": "STANDARD: pause for the operator",
       "asks": "A decision when Gemini validation errors (STANDARD pauses, MAJOR/CRITICAL blocks).",
       "unattended": "default",
-      "behaviour": "Do not pause. Record the verdict as ERROR (never a pass). STANDARD continues with the error listed in the final report; at MAJOR/CRITICAL the step stays blocked and is reported like a failed gate."
+      "behaviour": "Do not pause. Record the verdict as ERROR (never a pass). STANDARD continues with the error listed in the final report, and the release waits: before the release gate the run repeats each such validation once, and the gate refuses (`second_review`) while one has no verdict; at MAJOR/CRITICAL the step stays blocked and is reported like a failed gate."
     },
     {
       "id": "remediation-attempt-3",
