@@ -317,6 +317,18 @@ def test_inner():
     app.unused()
     side.stop()
 """
+# A test that stops the measurement that is running, and one that starts it again afterwards.
+STOP_COV = """import coverage
+
+import app
+
+
+def test_stop():
+    running = coverage.Coverage.current()
+    running.stop()
+    app.unused()
+"""
+RESTART_COV = STOP_COV + "    running.start()\n"
 # The same around every test, from a fixture.
 FIXTURE_COV = """
 
@@ -421,6 +433,8 @@ PAUSED_COV = """import coverage
 import pytest
 
 own = coverage.Coverage(source=["app"])
+engine = {"__name__": "pytest_cov.engine"}
+exec("def pause(c):\\n    c.stop()\\n\\n\\ndef resume(c):\\n    c.start()\\n", engine)
 
 
 class Plugin:
@@ -438,9 +452,9 @@ def pytest_configure(config):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     if item.get_closest_marker("no_cover"):
-        own.stop()
+        engine["pause"](own)
         yield
-        own.start()
+        engine["resume"](own)
     else:
         yield
 
@@ -825,11 +839,14 @@ def main() -> int:
                 ("forkedchild", {"app.py": OWN_APP, "tests/test_child.py": FORKED_COV}, "for a part of the tests"),
                 ("restarted", {"tests/test_restart.py": "import coverage\n\n\ndef test_restart():\n    c = coverage.Coverage.current()\n"
                                "    c.stop()\n    c.start()\n"}, "for a part of the tests"),
+                *((f"{what}plugin", {"app.py": OWN_APP, "conftest.py": PAUSED_COV, "tests/test_stop.py": text}, "for a part of the tests")
+                  for what, text in (("stop", STOP_COV), ("restart", RESTART_COV),
+                                     ("importstop", RESTART_COV.replace("def test_stop():\n", "if True:\n") + "\n\ndef test_x():\n    pass\n"))),
                 ("stopped", {"conftest.py": "import coverage\n\ncoverage.Coverage.current().stop()\n"}, "for a part of the tests"),
                 ("goneatexit", {"conftest.py": "import tempfile\n\nfolder = tempfile.TemporaryDirectory()\n" + OWN_COV.replace(
                     '["app"]', '["app"], data_file=folder.name + "/own"')}, "is gone"),
                 ("garbage", {".coveragerc": children, "conftest.py": OWN_COV + "    for n in 'ab':\n        open(own.get_option('run:data_file')"
-                             " + '.h\\nTAGGED: v9.9.9 \\x1b[31m' + n, 'w').write('garbage')\n"}, "could not be combined")):
+                             " + '.h\\nTAGGED: v9.9.9 \\x1b[31m' + n, 'w').write('garbage')\n"}, "could not be combined (run it again")):
             rc, res = gate(env, make_project(env, "cov" + name, extra=extra))
             suite = (res.get("checks", {}).get("tests") or [{}])[0]
             rec(f"coverage of {name}: nobody measured every test, so there is a note and no figure",
@@ -844,11 +861,14 @@ def main() -> int:
         watch.loader.exec_module(gate_module)
         flag = env.base / "worker-flag"
         run_in = ("import types, coverage\nengine = types.ModuleType('pytest_cov.engine')\n"
-                  "exec('def start(c):\\n    c.start()', engine.__dict__)\n"
+                  "exec('def start(c):\\n    c.start()\\ndef stop(c):\\n    c.stop()', engine.__dict__)\n"
                   "a, b, c = (coverage.Coverage(data_file=None) for _ in 'abc')\n")
-        for name, lines, want in (("pytest-cov alone, with a no_cover test", "engine.start(a); engine.start(b); b.stop(); engine.start(b)", False),
+        for name, lines, want in (("pytest-cov alone, with a no_cover test", "engine.start(a); engine.start(b); engine.stop(b); engine.start(b)", False),
                                   ("one before pytest-cov", "c.start(); engine.start(a); engine.start(b)", False),
                                   ("one during the tests", "engine.start(a); engine.start(b); c.start()", True),
+                                  ("a test that stops it", "engine.start(a); engine.start(b); b.stop()", True),
+                                  ("a test that erases it", "engine.start(a); engine.start(b); b.erase()", True),
+                                  ("a test that starts and stops nothing that runs", "engine.start(a); engine.start(b); c.stop()", False),
                                   ("a second pytest-cov during the tests", "engine.start(a); engine.start(b); engine.start(c)", True)):
             flag.unlink(missing_ok=True)
             r = subprocess.run([sys.executable, "-B", "-c", f"{gate_module.COV_WATCH}watch({str(flag)!r}, True)\n{run_in}{lines}\n"],
@@ -858,9 +878,15 @@ def main() -> int:
         # The real pytest-cov and pytest-xdist, where they are installed: a fixture's own measurement, also in the workers.
         for needs, cases in (("pytest_cov", (
                     ("realcov", "--cov=app", {}, 66.67),
+                    ("realcovstop", "--cov=app", {"tests/test_stop.py": STOP_COV}, None),
+                    ("realcovrestart", "--cov=app", {"tests/test_stop.py": RESTART_COV}, None),
+                    ("realcovpaused", "--cov=app --cov-context=test", {"tests/test_no_cover.py":
+                     "import app\n\n\ndef test_no_cover(no_cover):\n    app.unused()\n"}, 66.67),
                     ("realcovfixture", "--cov=app", {"conftest.py": FIXTURE_COV}, None))),
                 ("xdist", (
                     ("realxdist", "--cov=app -n2", {}, 66.67),
+                    ("realxdiststop", "--cov=app -n2", {"tests/test_stop.py": STOP_COV}, None),
+                    ("realxdistrestart", "--cov=app -n2", {"tests/test_stop.py": RESTART_COV}, None),
                     ("realxdistfixture", "--cov=app -n2", {"conftest.py": FIXTURE_COV}, None),
                     ("realxdistinner", "--cov=app -n2", {"tests/test_inner.py": INNER_COV}, None)))):
             if not all(importlib.util.find_spec(m) for m in ("pytest_cov", needs)):

@@ -209,19 +209,22 @@ def live(p):
     r = os.path.realpath(p or '.')
     return r == L or r.startswith(L + os.sep)
 """
-# Notes every start of a coverage.Coverage: while a second one runs, the first misses what the tests run. In the gate's own
-# test process the starts are listed for measured(). In a process that this one forked, and in a pytest-xdist worker once
-# pytest-cov measures there, a start of any other leaves the file `flag`.
+# Notes every start of a coverage.Coverage: while a second one runs, the first misses what the tests run. Notes, too, when
+# anything but pytest-cov or coverage.py stops or erases the one that runs. In the gate's own test process both are listed for
+# measured(). In a pytest-xdist worker once pytest-cov measures there, either leaves the file `flag`; so does a start of any
+# other in a process that this one forked (a child may stop its measurement to save it before it ends).
 COV_WATCH = """\
 import coverage, os, sys
 def watch(flag, worker):
-    starts, here, begin = [], os.getpid(), coverage.Coverage.start
-    def start(self):
-        by = sys._getframe(1)
+    starts, stops, here, begin = [], [], os.getpid(), coverage.Coverage.start
+    def caller(by):  # is it pytest-cov, and is it neither that nor coverage.py itself?
         name = by.f_globals.get('__name__') or ''
         plugin = name.startswith('pytest_cov.')
+        return plugin, not plugin and (not name.startswith('coverage.') or by.f_code.co_name == 'collect')
+    def start(self):
+        plugin, foreign = caller(sys._getframe(1))
         if os.getpid() != here:
-            other = not plugin and (not name.startswith('coverage.') or by.f_code.co_name == 'collect')
+            other = foreign
         else:
             if (plugin or not worker) and self not in (starts if worker else ()):
                 starts.append(self)
@@ -229,16 +232,26 @@ def watch(flag, worker):
         if other:
             open(flag, 'w').close()
         return begin(self)
+    def ending(end):
+        def ended(self):
+            if caller(sys._getframe(1))[1] and self is coverage.Coverage.current() and os.getpid() == here:
+                stops.append(self)
+                if worker and starts:
+                    open(flag, 'w').close()
+            return end(self)
+        return ended
     coverage.Coverage.start = start
-    return starts
+    coverage.Coverage.stop, coverage.Coverage.erase = ending(coverage.Coverage.stop), ending(coverage.Coverage.erase)
+    return starts, stops
 """
 # Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
 # their dependencies) are imported, so no project file can stand in for them; then the import roots go first.
 # `pytest` does what `coverage run -m pytest` does; anything else is a command of coverage.py.
 # A project can measure coverage itself (pytest-cov, or a coverage.Coverage in a conftest.py). coverage.py measures
 # only for the instance started last, so the gate's own data then lacks the tests. Rcov therefore notes which instance
-# measures when the collection starts and in each test, COV_WATCH which others started, and RC_GATE_COVERAGE/measured.json says whose data has every
-# test: "gate", "project" (with its data files), or null with the reason, and the settings file it used, for the report.
+# measures when the collection starts and in each test, COV_WATCH which others started and what was stopped, and
+# RC_GATE_COVERAGE/measured.json says whose data has every test: "gate", "project" (with its data files), or null with the
+# reason, and the settings file it used, for the report.
 # The two never share a data file: COVERAGE_FILE names the gate's until its measurement has started, then the project's.
 # Only while a multiprocessing child starts under the gate's measurement does it name the gate's again (the child reads
 # it when it starts to measure).
@@ -254,13 +267,17 @@ from multiprocessing.process import BaseProcess
 D = os.environ.pop('RC_GATE_COVERAGE')
 FLAG = os.path.join(D, 'another-measurement')
 class Rcov:
-    controller, ours, tests = None, None, []
+    controller, ours, tests, stopped = None, None, [], []
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection(self, session):
         found = getattr(session.config.pluginmanager.getplugin('_cov'), 'cov_controller', None)
         if getattr(found, 'cov', None) is not None:  # pytest-cov, which also gathers what pytest-xdist's workers measured
             self.controller = found
         self.ours = found.cov if self.controller else coverage.Coverage.current()
+    @pytest.hookimpl(hookwrapper=True, trylast=True)
+    def pytest_runtestloop(self):  # innermost: the project may stop its own measurement as soon as the last test has ended
+        yield
+        self.stopped = list(stops)
     def note(self, item):
         if not (self.controller and (item.get_closest_marker('no_cover') or 'no_cover' in getattr(item, 'fixturenames', ()))):
             self.tests.append(coverage.Coverage.current())
@@ -299,7 +316,7 @@ def measured(probe, gate, starts, began):
     since = starts[starts.index(ours):] if ours in starts else []
     # pytest-cov itself stops and starts its measurement for a test marked no_cover
     if (not since or any(c is not ours for c in [*probe.tests, *since]) or os.path.exists(FLAG)
-            or len(since) > 1 and not probe.controller):
+            or len(since) > 1 and not probe.controller or any(c is ours for c in probe.stopped)):
         return {'by': None, 'why': 'a second coverage measurement ran, or the first one was stopped, for a part of the tests, '
                                    'so none measured all of them; start only one, before the collection (pytest-cov does)'}
     if ours is gate:
@@ -324,7 +341,7 @@ sys.argv[:] = [os.path.join(os.path.dirname(pytest.__file__), '__main__.py')] + 
 __file__ = sys.argv[0]
 os.environ['COVERAGE_RUN'] = 'true'
 exec(WATCH)
-starts = watch(FLAG, False)
+starts, stops = watch(FLAG, False)
 probe, gate, began = Rcov(), coverage.Coverage(), int(time.time())
 gate.start()
 os.environ['COVERAGE_FILE'] = os.path.join(D, 'project', '.coverage')
@@ -1919,7 +1936,7 @@ class Gate:
                             project=True)
             if crc != 0 or "Couldn't" in cout:  # coverage.py leaves out a file it cannot read, with only a warning
                 res["coverage_unknown"] = True
-                res["coverage_detail"] = f"coverage not measured: the data of the test processes could not be combined: {one_line(cout.strip()[-200:])}"
+                res["coverage_detail"] = f"coverage not measured: the data of the test processes could not be combined (run it again; end a multiprocessing pool with close() and join()): {one_line(cout.strip()[-200:])}"
                 return
         elif found:
             try:
