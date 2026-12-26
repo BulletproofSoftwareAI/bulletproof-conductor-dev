@@ -30,6 +30,7 @@ import ast
 import base64
 import hashlib
 import http.server
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -836,6 +837,9 @@ def main() -> int:
                 ("innerown", {"app.py": OWN_APP, "conftest.py": OWN_COV, "tests/test_inner.py": INNER_COV}, "for a part of the tests"),
                 ("fixture", {"conftest.py": FIXTURE_COV}, "for a part of the tests"),
                 ("fixtureplugin", {"conftest.py": PAUSED_COV + FIXTURE_COV}, "for a part of the tests"),
+                ("sessionfixture", {"conftest.py": "import coverage\nimport pytest\n\nown = coverage.Coverage(source=['app'])\nown.start()\n\n\n"
+                                    "@pytest.fixture(scope='session', autouse=True)\ndef ending():\n    yield\n    own.stop()\n    own.save()\n"},
+                 "stop it in pytest_sessionfinish"),
                 ("forkedchild", {"app.py": OWN_APP, "tests/test_child.py": FORKED_COV}, "for a part of the tests"),
                 ("restarted", {"tests/test_restart.py": "import coverage\n\n\ndef test_restart():\n    c = coverage.Coverage.current()\n"
                                "    c.stop()\n    c.start()\n"}, "for a part of the tests"),
@@ -868,6 +872,11 @@ def main() -> int:
                                   ("one during the tests", "engine.start(a); engine.start(b); c.start()", True),
                                   ("a test that stops it", "engine.start(a); engine.start(b); b.stop()", True),
                                   ("a test that erases it", "engine.start(a); engine.start(b); b.erase()", True),
+                                  ("a test that erases its data", "engine.start(a); engine.start(b); b.get_data().erase()", True),
+                                  ("a test that loads other data", "engine.start(a); engine.start(b); b.load()", True),
+                                  ("a test that erases other data", "engine.start(a); engine.start(b); c.get_data().erase()", False),
+                                  ("data erased after pytest-cov ended", "engine.start(a); engine.start(b); engine.stop(b); engine.stop(a); "
+                                   "c.get_data().erase()", False),
                                   ("a test that starts and stops nothing that runs", "engine.start(a); engine.start(b); c.stop()", False),
                                   ("a second pytest-cov during the tests", "engine.start(a); engine.start(b); engine.start(c)", True)):
             flag.unlink(missing_ok=True)
@@ -879,6 +888,9 @@ def main() -> int:
         for needs, cases in (("pytest_cov", (
                     ("realcov", "--cov=app", {}, 66.67),
                     ("realcovstop", "--cov=app", {"tests/test_stop.py": STOP_COV}, None),
+                    *((f"realcov{what}", "--cov=app", {"tests/test_stop.py": STOP_COV.replace(".stop()", call)}, None)
+                      for what, call in (("load", ".load()"), ("dataerase", ".get_data().erase()"))),
+                    ("realcovappend", "--cov=app --cov-append", {}, 66.67),
                     ("realcovrestart", "--cov=app", {"tests/test_stop.py": RESTART_COV}, None),
                     ("realcovpaused", "--cov=app --cov-context=test", {"tests/test_no_cover.py":
                      "import app\n\n\ndef test_no_cover(no_cover):\n    app.unused()\n"}, 66.67),
@@ -893,6 +905,11 @@ def main() -> int:
                 print(f"SKIP: coverage with the real {needs} (not installed)", flush=True)
                 continue
             for name, args, extra, percent in cases:
+                version = importlib.metadata.version("coverage")
+                if name == "realcovload" and sys.version_info[:2] == (3, 14) and version == "7.14.0":
+                    print(f"SKIP: coverage of {name} (Python 3.14 with coverage {version}: `coverage run -m pytest --cov` "
+                          "crashes in this case without the gate, too: 'tool 1 is already in use')", flush=True)
+                    continue
                 rc, res = gate(env, make_project(env, "cov" + name, extra={
                     "app.py": OWN_APP, "pytest.ini": f"[pytest]\naddopts = {args}\n", **extra}))
                 suite = (res.get("checks", {}).get("tests") or [{}])[0]

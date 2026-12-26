@@ -210,9 +210,10 @@ def live(p):
     return r == L or r.startswith(L + os.sep)
 """
 # Notes every start of a coverage.Coverage: while a second one runs, the first misses what the tests run. Notes, too, when
-# anything but pytest-cov or coverage.py stops or erases the one that runs. In the gate's own test process both are listed for
-# measured(). In a pytest-xdist worker once pytest-cov measures there, either leaves the file `flag`; so does a start of any
-# other in a process that this one forked (a child may stop its measurement to save it before it ends).
+# anything but pytest-cov or coverage.py stops or erases the one that runs, or loads other data into it. In the gate's own
+# test process both are listed for measured(). In a pytest-xdist worker once pytest-cov measures there, either leaves the
+# file `flag`; so does a start of any other in a process that this one forked (a child may stop its measurement to save it
+# before it ends).
 COV_WATCH = """\
 import coverage, os, sys
 def watch(flag, worker):
@@ -233,15 +234,18 @@ def watch(flag, worker):
             open(flag, 'w').close()
         return begin(self)
     def ending(end):
-        def ended(self):
-            if caller(sys._getframe(1))[1] and self is coverage.Coverage.current() and os.getpid() == here:
-                stops.append(self)
+        def ended(self, *args, **kwargs):
+            runs = coverage.Coverage.current()
+            if caller(sys._getframe(1))[1] and (self is runs or self is getattr(runs, '_data', None)) and os.getpid() == here:
+                stops.append(runs)
                 if worker and starts:
                     open(flag, 'w').close()
-            return end(self)
+            return end(self, *args, **kwargs)
         return ended
     coverage.Coverage.start = start
-    coverage.Coverage.stop, coverage.Coverage.erase = ending(coverage.Coverage.stop), ending(coverage.Coverage.erase)
+    for owner, name in ((coverage.Coverage, 'stop'), (coverage.Coverage, 'erase'), (coverage.Coverage, 'load'),
+                        (coverage.CoverageData, 'erase')):
+        setattr(owner, name, ending(getattr(owner, name)))
     return starts, stops
 """
 # Runs coverage.py with the project directory and the import roots off sys.path until coverage and pytest (and
@@ -318,7 +322,8 @@ def measured(probe, gate, starts, began):
     if (not since or any(c is not ours for c in [*probe.tests, *since]) or os.path.exists(FLAG)
             or len(since) > 1 and not probe.controller or any(c is ours for c in probe.stopped)):
         return {'by': None, 'why': 'a second coverage measurement ran, or the first one was stopped, for a part of the tests, '
-                                   'so none measured all of them; start only one, before the collection (pytest-cov does)'}
+                                   'so none measured all of them; start only one, before the collection, and stop it in '
+                                   'pytest_sessionfinish (pytest-cov does both)'}
     if ours is gate:
         return {'by': 'gate', 'settings': settings(gate)}
     theirs = probe.controller.cov if probe.controller else ours  # pytest-cov has put the data of all processes into one file
