@@ -474,6 +474,7 @@ work() {  # what a fix agent does to <file>; prints the line for the list
         *) echo fix >> "$C/$1"; echo "fixed $C/$1" ;;
     esac
 }
+WORK="$(declare -f work)"
 checkpoint() {  # checkpoint <interactive|workflow> <work>...: the agents work, then the command of the loop runs as written
     kind="$1"; shift; for f in "$@"; do work "$f"; done > "$TMP/list"
     if [ "$kind" = interactive ]; then
@@ -493,6 +494,14 @@ said() {  # said <what> <rc> <commits> <jq test of the printed object> [jq optio
     [ "$RC" = "$2" ] && [ "$COMMITS" = "$3" ] && printf '%s' "$SAID" | jq -e "${@:5}" "$4" >/dev/null 2>&1 \
         && ok "checkpoint ($kind): $1" || bad "checkpoint ($kind): $1: rc $RC, $COMMITS commits, in it: $IN, staged: $STAGED, said: $SAID $(head -c 300 "$TMP/cp.err")"
 }
+# `propose` writes .conductor/rc-gate.json after --before: the line that step 6 gives for it goes on the list.
+fresh; mkdir -p "$C/.conductor"; printf '{}\n' > "$C/.conductor/rc-gate.json"
+OWN="$(grep -o 'fixed HOST_PATH/\.conductor/rc-gate\.json' "$ROOT/commands/conduct.md" | head -1)"
+work() { echo fix >> "$C/$1"; echo "fixed $C/$1"; [ -z "$OWN" ] || echo "${OWN//HOST_PATH/$C}"; }
+checkpoint interactive a.py
+said "proposals written after --before are committed with the fixes" 0 2 '.status == "committed" and .failed == []'
+[ "$IN" = ".conductor/rc-gate.json a.py " ] && ok "checkpoint: the proposals are in the commit" || bad "checkpoint: the proposals: $IN"
+eval "$WORK"
 for kind in interactive workflow; do
     fresh; checkpoint "$kind" '[ab].py' "it's \"q\".py" '' ignored.txt '[xy].py' igdir/f.py ignored.tracked same.py new.py gone.py
     said "the fixed files are committed; ignored ones are named and stop nothing" 0 2 '.status == "committed" and .files == 9 and .failed == [] and (.ignored | map(split("/")[-1]) | sort) == ["[xy].py", "f.py", "ignored.txt"]'
