@@ -44,6 +44,7 @@ import tempfile
 import threading
 import time
 import types
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -621,6 +622,8 @@ def excepted(env: Env, p: Path, more: dict = NO_SCAN) -> dict[str, str]:
 class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
     scanners: list[dict] = []
     level: str | None = "good"
+    score: int | None = 940
+    counts: dict[str, int] | None = None   # findingsCount; None: what the findings add up to
     status = "completed"
     commit: str | None = None
     findings: list[dict] = [{"id": "f1", "severity": "low", "title": "demo", "scanner": "opengrep"}]
@@ -634,8 +637,8 @@ class FakeCodeHardener(http.server.BaseHTTPRequestHandler):
         if self.path in ("/health",):
             body = {"status": "healthy"}
         elif self.path == "/api/v1/scans/scan-42":
-            body = {"data": {"id": "scan-42", "status": self.status, "score": 940, "qualityLevel": self.level, "commit": self.commit,
-                             "findingsCount": {"critical": 0, "high": 0, "medium": 1, "low": 0, "info": 0},
+            body = {"data": {"id": "scan-42", "status": self.status, "score": self.score, "qualityLevel": self.level, "commit": self.commit,
+                             "findingsCount": self.counts or {"low": 0, **Counter(str(f.get("severity")) for f in self.findings)},
                              "scannerResults": self.scanners}}
         elif self.path.startswith("/api/v1/projects"):
             body = {"data": [], "meta": {"total": 0}}
@@ -1198,6 +1201,30 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     judged(env, p, result="no_result")
     expect_refused(env, "a scan whose scanners all failed", p, "hardening_findings", "none of its scanners succeeded", ch_env)
     FakeCodeHardener.scanners = scanners
+
+    # A scan that does not show what it assessed does not count, even when local scanners cover everything: the recorded verdict decides.
+    done, medium = FakeCodeHardener.scanners, {"id": "u1", "severity": "medium", "title": "x", "scanner": "opengrep", "ruleId": "r", "filePath": "app.py"}
+    usable = {"level": "good", "scanners": done, "score": 940, "counts": None, "findings": []}
+    for name, change, needle in (("level", {"level": "unknown"}, "no known quality level"), ("nolevel", {"level": None}, "no known quality level"),
+                                 ("nameless", {"scanners": [*done, {"status": "success"}]}, "without a name"), ("noresults", {"scanners": []}, "no scanner results"),
+                                 ("nullresults", {"scanners": None}, "no scanner results"), ("noscore", {"score": None}, "no valid score"),
+                                 ("highscore", {"score": 1001}, "no valid score"), ("counts", {"counts": {"high": 2, "low": 0}}, "states 2 findings")):
+        for key, value in {**usable, **change}.items():
+            setattr(FakeCodeHardener, key, value)
+        for result in ("no_result", "failed"):
+            p = judged(env, ch_project(f"hmuse{name}{result}"), result=result)
+            expect_refused(env, f"a scan that does not count ({name}) with a recorded verdict of {result}", p, "hardening_findings", needle, ch_env)
+        rc, res = gate(env, ch_project(f"hmuse{name}pass"), ch_env)
+        rec(f"a scan that does not count ({name}) with a recorded pass and all local scanners: tagged", rc == 0
+            and res["checks"]["scans"]["codehardener"]["used"] is False, f"rc={rc} {res.get('missing')}")
+        if name == "counts":
+            continue
+        for what, row, item, text in (("medium", medium, "hardening_findings", "1 open MEDIUM finding(s): codehardener-group:opengrep:r:medium"), ("secret", {**medium, "scanner": "gitleaks"}, "secret_findings", "codehardener:u1"),
+                                      ("group", licence[0], "hardening_findings", "License")):
+            FakeCodeHardener.findings = [row]
+            expect_refused(env, f"a {what} finding of a scan that does not count ({name})", ch_project(f"hmuse{name}{what}"), item, text, ch_env)
+    for key, value in usable.items():
+        setattr(FakeCodeHardener, key, value)
 
 
 def no_scan_cases(env: Env) -> None:

@@ -594,7 +594,6 @@ CH_NOT_APPLICABLE = {
     "no_python_project", "no_java_project", "no_c_project", "no_rust_project", "no_matching_files", "no_web_endpoints", "no_git_repo",
     "no_llm_integration", "no_property_tests", "no_mock_files", "no_pact_contracts", "no_postman_collection", "no_policy_dir",
     "no_k8s_manifests", "no_ci_config", "no_config_files", "no_package_manifest", "no_test_config", "no_verifiable_findings"}
-CH_QUALITY_LEVELS = ("excellent", "good", "moderate", "poor", "critical")
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
 # Code Hardener scanner names (its scan's scannerResults[].scanner) by category: which of them prove that a category was scanned.
 # Which findings are secrets is another question, and hardening-verdict.py's is_secret answers it, for more scanners than these.
@@ -2480,6 +2479,7 @@ class Gate:
         self.byproducts.append(find_file)
         if hardening_rule().nothing_ran(scan):
             return {"used": False, "scan_id": scan_id, "reason": f"none of its scanners succeeded in scan {scan_id}"}
+        files = [rel(self.root, scan_file), rel(self.root, find_file)]
         results = scan.get("scannerResults") or []
         results = [s if isinstance(s, dict) else {} for s in (results if isinstance(results, list) else [None])]
         ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
@@ -2489,18 +2489,19 @@ class Gate:
         not_run = sorted(n for n, reason in why if reason == "not_in_profile")
         unproven = {n: reason for n, reason in sorted(why) if reason != "not_in_profile" and reason not in CH_NOT_APPLICABLE}
         nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
-        known = scan.get("qualityLevel") in CH_QUALITY_LEVELS
-        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven) and known and not nameless)
+        problem = (hardening_rule().score_problem(scan) or ("it lists a scanner without a name" if nameless else None if results else "it has no scanner results")
+                   or hardening_rule().count_problem(scan, findings))
+        if problem:  # it proves nothing, so hardening.verdict decides; `files`: what it did find still refuses
+            return {"used": False, "scan_id": scan_id, "reason": problem, "files": files}
+        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven))
         if scan_commit != self.commit and cats:
             self.notes.append(f"Code Hardener's scan is of commit {scan_commit[:12]}; it counts because since then only {CONFIG_FILE} "
                               f"changed{', and gitleaks read every version of that file' if changed else ' or nothing did'}")
         return {"used": True, "scan_id": scan_id, "commit": scan_commit, **since, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
-                "reason": ("it gives the scan no known quality level" if not known
-                           else "it lists a scanner without a name" if nameless
-                           else f"scanners that did not finish: {shown([f'{n} ({reason})' for n, reason in unproven.items()])}" if unproven
+                "reason": (f"scanners that did not finish: {shown([f'{n} ({reason})' for n, reason in unproven.items()])}" if unproven
                            else None if cats else "its scan ran no SAST, secrets or dependency scanner successfully"),
-                "files": [rel(self.root, scan_file), rel(self.root, find_file)]}
+                "files": files}
 
     def _codehardener_findings(self, helper: Path, scan_id: str) -> tuple[list[Any] | None, str | None]:
         """Every finding of a Code Hardener scan, whatever its status, page by page (limit/page; meta.total on
@@ -2740,7 +2741,7 @@ class Gate:
                     secrets += hits
                 found += hits
         ch = scans.get("codehardener") or {}
-        if ch.get("used"):
+        if ch.get("files"):
             data = read_json(self.root / ch["files"][1])
             hits = with_hardening_rule(codehardener_findings(data if isinstance(data, list) else []), data, str(self.root))
             found += hits
@@ -2987,19 +2988,20 @@ class Gate:
 
     def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
         """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
-        reason that no person confirmed. Without a scan that counts, go by the verdict that the loop recorded."""
-        said = []
-        if ch.get("used"):
+        reason that no person confirmed. Without a scan that counts, go by the verdict that the loop recorded, too."""
+        said, titles = [], {}
+        if ch.get("files"):
             others = [f for f in left if not any(f is r for r in refused)]
             titles = {f["group"]: f["what"] for f in left}
             if others:
                 said.append(f"{len(others)} open MEDIUM finding(s): " + shown([f"{k} ({titles[k]})" for k in sorted({f['group'] for f in others})]))
-        else:
+        if not ch.get("used"):
             confirmed = {e["finding"] for e in self.config.get("exceptions") or []}
-            titles = {k: v for k, v in self.recorded_groups().items() if k not in confirmed}
-            if titles:
-                said.append(f"{len(titles)} group(s) of findings that the hardening loop left to the release: "
-                            + shown([f"{printable(k)} ({printable(v)})" for k, v in sorted(titles.items())]))
+            recorded = {k: v for k, v in self.recorded_groups().items() if k not in confirmed and k not in titles}
+            titles |= recorded
+            if recorded:
+                said.append(f"{len(recorded)} group(s) of findings that the hardening loop left to the release: "
+                            + shown([f"{printable(k)} ({printable(v)})" for k, v in sorted(recorded.items())]))
             if not self.recorded_verdict()[0]:
                 said += [why] if (why := self.no_scan()) else []
             elif why := self.verdict_problem():

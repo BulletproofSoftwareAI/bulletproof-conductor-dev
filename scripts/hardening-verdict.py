@@ -227,6 +227,25 @@ def nothing_ran(scan):
     return isinstance(results, list) and results != [] and not any(isinstance(r, dict) and r.get("status") == "success" for r in results)
 
 
+def score_problem(scan):
+    """Why the scan's score or quality level does not show that it assessed the code, or None."""
+    if not count(scan.get("score")) or scan["score"] > 1000:
+        return "the scan has no valid score"
+    if scan.get("qualityLevel") not in QUALITY_LEVELS:
+        return "the scan has no known quality level, so nothing shows that it assessed the code"
+    return None
+
+
+def count_problem(scan, rows):
+    """Why the scan's own count by severity does not fit the findings in its list, or None."""
+    by_severity = scan.get("findingsCount")
+    if isinstance(by_severity, dict) and by_severity and all(count(v) for v in by_severity.values()):
+        still_open = sum(str(r.get("status") or "open") == "open" for r in rows)
+        if sum(by_severity.values()) not in (len(rows), still_open):
+            return f"the scan states {sum(by_severity.values())} findings, but its list holds {len(rows)}"
+    return None
+
+
 def read_scan(scan_id):
     """(scan, every finding of it). NoResult when it is not complete."""
     scan = get(f"/api/v1/scans/{scan_id}").get("data")
@@ -234,10 +253,8 @@ def read_scan(scan_id):
         raise NoResult("the scan could not be read")
     if scan.get("status") != "completed":
         raise NoResult(f"scan status: {text(scan.get('status'), 40) or 'unknown'}")
-    if not count(scan.get("score")) or scan["score"] > 1000:
-        raise NoResult("the scan has no valid score")
-    if scan.get("qualityLevel") not in QUALITY_LEVELS:
-        raise NoResult("the scan has no known quality level, so nothing shows that it assessed the code")
+    if why := score_problem(scan):
+        raise NoResult(why)
     if nothing_ran(scan):
         raise NoResult("none of the scan's scanners succeeded, so it found nothing because it looked at nothing")
     rows, total, page = [], None, 1
@@ -258,11 +275,8 @@ def read_scan(scan_id):
         raise NoResult("a finding has no id")
     if len(rows) != total or len({str(i) for i in ids}) != total:
         raise NoResult(f"the pages hold {len({str(i) for i in ids})} different findings, not the stated total {total}")
-    by_severity = scan.get("findingsCount")
-    if isinstance(by_severity, dict) and by_severity and all(count(v) for v in by_severity.values()):
-        still_open = sum(str(r.get("status") or "open") == "open" for r in rows)
-        if sum(by_severity.values()) not in (total, still_open):
-            raise NoResult(f"the scan states {sum(by_severity.values())} findings, but its list holds {total}")
+    if why := count_problem(scan, rows):
+        raise NoResult(why)
     return scan, rows
 
 
