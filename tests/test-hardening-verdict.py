@@ -444,6 +444,13 @@ def main():
             check(rc == 3 and key != "none", f"secret, {name}: no group exception waives it", (key, v))
             config({"exceptions": [person("codehardener:id-1")]})
             check(run("check", "--scan", "scan-3")[0] == 0, f"secret, {name}: a person's exception for the one finding does")
+        for severity in ("low", "info"):
+            scan([finding(1, severity, "gitleaks"), finding(2, severity, "bandit")])
+            config({})
+            rc, v = run("check", "--scan", "scan-3")
+            check(rc == 3 and v.get("counts", {}).get("fix") == 1, f"secret of {severity} severity from a secrets scanner: open, like at the release gate", (rc, v))
+            config({"exceptions": [person("codehardener:id-1")]})
+            check(run("check", "--scan", "scan-3")[0] == 0, f"secret of {severity} severity: a person's exception closes it")
         rule = load_rule()
         for title, more in (("t", {"cwe": "CWE-798: Use of Hard-coded Credentials"}), ("t", {"cwe": ["CWE-20", "CWE-0321: Use of Hard-coded Key"]}), ("t", {"cwe": 798}),
                             ("AWS Access Key ID Value detected", {}), ("JWT token detected", {}), ("GitHub Personal Access Token", {}), ("Asymmetric Private Key", {}),

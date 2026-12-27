@@ -8,6 +8,7 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 - **Hooks and scripts no longer load Python modules from the project.** A Python call inside a shell script looked for modules in the working folder first, so a file such as `json.py` or `jsonschema.py` in the root of the project was imported and run. These calls now start with `-I` or take the working folder out of the module path; the schema check still finds a `jsonschema` installed with `pip install --user`. `tests/test-python-isolation.py` checks every such call, also in the commands and agent instructions.
 - **A Code Hardener scan that shows no result no longer replaces the recorded hardening verdict.** A scan with an unknown quality level, without a valid score, without scanner results, with a scanner that has no name, or whose own count does not fit its list of findings is no usable result for `scripts/rc-gate.py` now, as it already was for `scripts/hardening-verdict.py`. The recorded verdict and the local scanners decide then, and the findings that were read still refuse the release.
+- **A secret of low or info severity stays open in the hardening verdict.** `scripts/hardening-verdict.py` dropped it by its severity, although the release gate refuses every finding of a secrets scanner until a person excepts it.
 
 ## 1.11.0 — 2026-12-26
 

@@ -136,9 +136,9 @@ def groups(rows):
 
 
 def kind_of(row, root, scanner_root):
-    """fix, unplaced, needsReason or repository; None for a finding of low or info severity."""
+    """fix, unplaced, needsReason or repository; None for a finding of low or info severity that is no secret."""
     severity, scanner = severity_of(row), str(row.get("scanner") or "").lower()
-    if severity in KNOWN_SEVERITIES and severity not in BLOCKING:
+    if severity in KNOWN_SEVERITIES and severity not in BLOCKING and not is_secret(row):
         return None
     if scanner in NOISY_SCANNERS:
         return "needsReason"
