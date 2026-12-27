@@ -413,6 +413,7 @@ curl -X GET "http://localhost:5051/allure-docker-service/clean-results?project_i
 # 3. Send results to Allure Docker Service API
 # NOTE: curl with bash arrays doesn't work reliably - use Python instead
 python3 << 'PYEOF'
+import os, sys; sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.getcwd()]
 import requests
 import os
 import glob

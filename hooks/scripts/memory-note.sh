@@ -133,7 +133,7 @@ _rebuild_file() {
     # Python3 does the reliable file reconstruction.
     # new_body is passed as argv[4] to avoid stdin/heredoc conflicts.
     local new_content
-    new_content=$(python3 -c "
+    new_content=$(python3 -I -c "
 import sys, os
 
 cap_header  = sys.argv[1]
@@ -256,7 +256,7 @@ _action_replace() {
 
     # Split on §-separator, replace first matching entry, rejoin
     local new_body
-    new_body=$(python3 -c "
+    new_body=$(python3 -I -c "
 import sys
 
 substr   = sys.argv[1]
@@ -305,7 +305,7 @@ _action_remove() {
 
     # Split on §-separator, remove first matching entry, rejoin
     local new_body
-    new_body=$(python3 -c "
+    new_body=$(python3 -I -c "
 import sys
 
 substr = sys.argv[1]

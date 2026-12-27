@@ -266,7 +266,7 @@ Every review loop and every external validation is bounded by conductor-kernel's
 Shell variables do not survive from one Bash tool call to the next, so the first command below finds the script and prints its path, and you put that path into the others (run the first one again when you no longer know it). It looks at `CONDUCTOR_KERNEL_ROOT` when set, else a local kernel install, else the highest cached kernel version (a numeric version sort: 0.10.0 is newer than 0.9.0). Copy each command whole otherwise. At session start, check the effective caps:
 
 ```bash
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="$(python3 -I -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
 if [ -f "$RB" ]; then echo "$RB"; python3 "$RB" config; else echo "REVIEW-BUDGET-UNAVAILABLE: conductor-kernel scripts/review-budget.py not found"; fi
 ```
 

@@ -33,7 +33,7 @@ if ! command -v python3 &>/dev/null; then
     exit 1
 fi
 
-if ! python3 -c "import yaml" 2>/dev/null; then
+if ! python3 -c "import os, sys; sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.getcwd()]; import yaml" 2>/dev/null; then
     echo "ERROR: PyYAML is required. Install with: pip3 install pyyaml"
     exit 1
 fi
@@ -54,6 +54,7 @@ for DOMAIN_FILE in "$DOMAINS_DIR"/*.yaml; do
 
     # Values go in through argv to a quoted heredoc, never into the source.
     python3 - "$DOMAIN" "$DRY_RUN" "$DOMAIN_FILE" 2>"$DOMAINS_DIR/../.ingest-stderr.tmp" <<'PY'
+import os, sys; sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.getcwd()]
 import yaml
 import json
 import sys
