@@ -474,7 +474,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: BulletproofSoftwareAI/bulletproof-compliance
-          ref: e400f9019592de32b4b42bf680eb10419d819fd6 # v0.4.0
+          ref: 2c275150644d1932fcac4142cbd5f6fd53276ddf # v0.4.1
           path: .bpc-pinned
           persist-credentials: false
       - name: Install bpc and pytest
