@@ -253,13 +253,15 @@ class Run:
     def find_release(self) -> dict[str, Any]:
         """The release gate's result, or {}. Without a tag for it, a gap: then nothing is bound to a release."""
         # The state file says only where to look; the tag decides.
-        self.state_file = next((n for n in STATE_FILES if self.names_run(n)), STATE_FILES[0])
+        named = next((n for n in STATE_FILES if self.names_run(n)), None)
+        self.state_file = named or STATE_FILES[0]
         try:
             rc = as_dict(parsed(read(self.root / self.state_file, self.root)).get("release_candidate"))
         except Unreadable as exc:
-            rc = {} if os.path.lexists(self.root / self.state_file) else self.last_tagged()
+            rc = {} if named else self.last_tagged()
             if not rc:
                 raise Stop(f"{self.state_file} {exc}: this is not a Conductor project, or its run left no state") from None
+        rc = rc or ({} if named else self.last_tagged())  # a state file can be there without a run, with a scan's verdict
         where, gate = str(rc.get("evidence_dir")), {}
         if EVIDENCE_DIR.fullmatch(where):
             try:
@@ -290,11 +292,12 @@ class Run:
         """Whether that state file names a run, as rc-gate.py's names_run says: another tool's file of that name does not. A broken
         conductor-state.json is not passed over."""
         try:
-            state = parsed(read(self.root / name, self.root))
+            raw = read(self.root / name, self.root)
+            state = parsed(raw)
+            broken = not state and b"".join(raw.split()) != b"{}"
         except Unreadable:
-            state = {}
-        broken = not state and name == STATE_FILES[0] and os.path.lexists(self.root / name)
-        return broken or any(state.get(k) not in (None, "") for k in RUN_KEYS)
+            state, broken = {}, os.path.lexists(self.root / name)
+        return (broken and name == STATE_FILES[0]) or any(state.get(k) not in (None, "") for k in RUN_KEYS)
 
     def last_tagged(self) -> dict[str, Any]:
         """Where the newest tagged release is, for a project without a state file; {} when there is none."""
