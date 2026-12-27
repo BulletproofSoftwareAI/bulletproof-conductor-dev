@@ -209,6 +209,9 @@ def kernel_version() -> str:
     return f"conductor-kernel {str(parsed(manifest).get('version') or 'of an unknown version')[:20]}"
 
 
+STATE_FILES = ("conductor-state.json", "workflow-state.json")  # in the order the release gate reads them
+
+
 class Run:
     def __init__(self, root: Path, work: Path):
         self.root, self.work = root, work
@@ -218,6 +221,7 @@ class Run:
         self.commit = self.name = ""
         self.release: Path | None = None  # the release gate's evidence folder
         self.bound = False  # a tag binds the evidence; without one it serves only the list for a refused release
+        self.state_file, self.no_run = STATE_FILES[0], False  # no_run: a person released without the record of the run
         self.listed: dict[str, str] = {}  # the files the tagged manifest lists, with their hashes
         self.fingerprint: str | None = None
         self.workflows: list[str] = []
@@ -247,10 +251,14 @@ class Run:
 
     def find_release(self) -> dict[str, Any]:
         """The release gate's result, or {}. Without a tag for it, a gap: then nothing is bound to a release."""
-        try:  # says only where to look; the tag decides
-            rc = as_dict(parsed(read(self.root / "conductor-state.json", self.root)).get("release_candidate"))
+        # The state file says only where to look; the tag decides.
+        self.state_file = next((n for n in STATE_FILES if os.path.lexists(self.root / n)), STATE_FILES[0])
+        try:
+            rc = as_dict(parsed(read(self.root / self.state_file, self.root)).get("release_candidate"))
         except Unreadable as exc:
-            raise Stop(f"conductor-state.json {exc}: this is not a Conductor project, or its run left no state") from None
+            rc = {} if os.path.lexists(self.root / self.state_file) else self.last_tagged()
+            if not rc:
+                raise Stop(f"{self.state_file} {exc}: this is not a Conductor project, or its run left no state") from None
         where, gate = str(rc.get("evidence_dir")), {}
         if EVIDENCE_DIR.fullmatch(where):
             try:
@@ -262,7 +270,7 @@ class Run:
             self.release, self.name = self.root / where, Path(where).name
             if gate.get("status") == "tagged":
                 if rc.get("commit") != self.commit:
-                    raise Stop(f"conductor-state.json's release candidate is of another commit than {where}/gate-result.json")
+                    raise Stop(f"{self.state_file}'s release candidate is of another commit than {where}/gate-result.json")
                 self.check_manifest(f"refs/tags/{gate.get('tag')}")
                 return gate
         else:
@@ -276,6 +284,18 @@ class Run:
         else:
             self.gap("release", what + ". Only a tag binds evidence to a release, so there is no dossier", "/conduct rc")
         return gate
+
+    def last_tagged(self) -> dict[str, Any]:
+        """Where the newest tagged release is, for a project without a state file; {} when there is none."""
+        found = []
+        for path in self.root.glob(".conductor/rc/*/gate-result.json"):
+            try:
+                gate = parsed(read(path, self.root))
+            except Unreadable:
+                continue
+            if gate.get("status") == "tagged":
+                found.append((str(gate.get("finished_at")), path.parent.relative_to(self.root).as_posix(), gate.get("commit")))
+        return dict(zip(("evidence_dir", "commit"), max(found)[1:])) if found else {}
 
     def check_manifest(self, ref: str) -> None:
         if not self.commit_of(ref):
@@ -296,6 +316,7 @@ class Run:
             self.gap("scan", str(manifest["code_hardener"]))
         if manifest.get("run_record"):  # who released without the record of the run, and why
             self.gap("run_record", str(manifest["run_record"]))
+            self.no_run = f"{self.release.relative_to(self.root).as_posix()}/{STATE_FILES[0]}" not in self.listed
         self.bound = True
         self.add("--attach", "rc-manifest.json", raw)
 
@@ -341,7 +362,7 @@ class Run:
                 self.proof = True
 
     def collect_scans(self, gate: dict[str, Any]) -> None:
-        scans = as_dict(as_dict(gate.get("checks")).get("scans"))
+        scans, counted = as_dict(as_dict(gate.get("checks")).get("scans")), set()
         for kind in ("sast", "secrets", "dependencies"):
             tool = str(as_dict(scans.get("covered")).get(kind))
             if tool.startswith("codehardener"):  # `codehardener scan <id>`
@@ -350,11 +371,15 @@ class Run:
             elif tool != SCANNERS[kind]:
                 self.gap("scan", f"{kind}: no scan of the release was recorded", "/conduct rc")
             else:
+                counted.add(tool)
                 try:
                     raw = self.evidence(self.release / "scans" / f"{tool}.sarif")
                     self.add("--scan", f"{tool}.sarif", without_text(raw))
                 except Unreadable as exc:
                     self.gap("scan", f"{kind}: {tool}'s report {exc}", "/conduct rc")
+        for tool in sorted(set(SCANNERS.values()) - counted):  # the tag binds the manifest, but not gate-result.json
+            if self.release and (self.release / "scans" / f"{tool}.sarif").relative_to(self.root).as_posix() in self.listed:
+                self.gap("scan", f"scans/{tool}.sarif is in the tagged release's manifest, but gate-result.json does not count it; left out")
 
     # ---------- recorded runs ----------
 
@@ -621,7 +646,7 @@ class Run:
             raise Stop(f"the BRD-tracker.json of {where} cannot be read as a list of requirements", "correct it, commit it, "
                        "then /conduct rc") from None
         try:
-            state = self.evidence((self.release if self.bound else self.root) / "conductor-state.json")
+            state = b"{}" if self.no_run else self.evidence(self.release / STATE_FILES[0] if self.bound else self.root / self.state_file)
         except Unreadable as exc:
             raise Stop(f"the release gate's copy of conductor-state.json {exc}", RESTORE + "; a release gate that keeps no "
                        "copy is too old for a dossier") from None

@@ -10,6 +10,8 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 - **A Code Hardener scan that shows no result no longer replaces the recorded hardening verdict.** A scan with an unknown quality level, without a valid score, without scanner results, with a scanner that has no name, or whose own count does not fit its list of findings is no usable result for `scripts/rc-gate.py` now, as it already was for `scripts/hardening-verdict.py`. The recorded verdict and the local scanners decide then, and the findings that were read still refuse the release.
 - **A secret of low or info severity stays open in the hardening verdict.** `scripts/hardening-verdict.py` dropped it by its severity, although the release gate refuses every finding of a secrets scanner until a person excepts it.
 - **Exceptions proposed during the hardening loop no longer stop it.** They are written after the checkpoint's first look, so the checkpoint reported `.conductor/rc-gate.json` as an unexpected change. Step 6 of the loop now puts that file on the list, and it is committed with the fixes.
+- **The proof dossier names every scan report it leaves out.** Which scans count is read from `gate-result.json`, which no tag binds. A report of `semgrep`, `gitleaks` or `trivy` that the tagged manifest lists and that file does not count is now a gap.
+- **A dossier can be made for a run with `workflow-state.json`, and for a release without a run's record.** `scripts/build-dossier.py` stopped without `conductor-state.json`. It now reads the state file the release gate would read. Without one it takes the newest tagged release, and it does without the gate's copy of the state only when the tagged manifest says that a person released without it.
 
 ## 1.11.0 — 2026-12-26
 
