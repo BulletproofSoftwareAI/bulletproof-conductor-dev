@@ -210,6 +210,7 @@ def kernel_version() -> str:
 
 
 STATE_FILES = ("conductor-state.json", "workflow-state.json")  # in the order the release gate reads them
+RUN_KEYS = ("workflow_id", "initiated_at", "session_started_at", "current_phase", "tier", "review_budget")  # rc-gate.py: these name a run
 
 
 class Run:
@@ -252,7 +253,7 @@ class Run:
     def find_release(self) -> dict[str, Any]:
         """The release gate's result, or {}. Without a tag for it, a gap: then nothing is bound to a release."""
         # The state file says only where to look; the tag decides.
-        self.state_file = next((n for n in STATE_FILES if os.path.lexists(self.root / n)), STATE_FILES[0])
+        self.state_file = next((n for n in STATE_FILES if self.names_run(n)), STATE_FILES[0])
         try:
             rc = as_dict(parsed(read(self.root / self.state_file, self.root)).get("release_candidate"))
         except Unreadable as exc:
@@ -284,6 +285,16 @@ class Run:
         else:
             self.gap("release", what + ". Only a tag binds evidence to a release, so there is no dossier", "/conduct rc")
         return gate
+
+    def names_run(self, name: str) -> bool:
+        """Whether that state file names a run, as rc-gate.py's names_run says: another tool's file of that name does not. A broken
+        conductor-state.json is not passed over."""
+        try:
+            state = parsed(read(self.root / name, self.root))
+        except Unreadable:
+            state = {}
+        broken = not state and name == STATE_FILES[0] and os.path.lexists(self.root / name)
+        return broken or any(state.get(k) not in (None, "") for k in RUN_KEYS)
 
     def last_tagged(self) -> dict[str, Any]:
         """Where the newest tagged release is, for a project without a state file; {} when there is none."""
