@@ -291,6 +291,7 @@ jobs:
         run: |
           bash tests/test-hook-injection.sh
           python3 tests/test-script-injection.py
+          python3 tests/test-python-isolation.py
       - name: A failed audit send is re-sent on the next write
         run: python3 tests/test-audit-emitter-retry.py
       - name: The ratchet ignores exactly the audit outbox files, and emitter alerts reach the operator

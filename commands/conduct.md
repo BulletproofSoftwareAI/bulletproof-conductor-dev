@@ -956,7 +956,7 @@ trap 'rm -f -- "$TMPFILE"' EXIT
   printf '%s\n' "$DIFF_PAYLOAD"
   printf '%s\n' "UNTRUSTED-$NONCE>>>"
 } > "$TMPFILE"
-RB="$(python3 -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
+RB="$(python3 -I -c 'import glob,os,re;r=os.environ.get("CONDUCTOR_KERNEL_ROOT");b=os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude");v=lambda p:[int(n) for n in re.match(r"[0-9.]*",p.split("/conductor-kernel/")[-1]).group().split(".") if n];c=glob.glob(b+"/plugins/local/conductor-kernel/scripts/review-budget.py")+sorted(glob.glob(b+"/plugins/cache/*/conductor-kernel/*/scripts/review-budget.py"),key=v,reverse=True);print(os.path.join(r,"scripts","review-budget.py") if r else (c+[""])[0])')"
 if [ -f "$RB" ] && [ -f conductor-state.json ]; then
   python3 "$RB" run --state conductor-state.json --phase "<current_phase.number>" --gate adversarial_review \
     --label gemini-review -- bash "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.sh" "$TMPFILE"

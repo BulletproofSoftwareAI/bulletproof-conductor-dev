@@ -183,6 +183,7 @@ esac
 # python3 on stdin; the agents dir and the switch arrive as argv.
 
 PY_CHECK="$(cat <<'PYEOF'
+import os, sys; sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.getcwd()]
 import os
 import re
 import sys

@@ -41,7 +41,7 @@ hook_session=""
 if command -v jq >/dev/null 2>&1; then
     hook_session="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || hook_session=""
 else
-    hook_session="$(printf '%s' "$payload" | python3 -c 'import json,sys
+    hook_session="$(printf '%s' "$payload" | python3 -I -c 'import json,sys
 try:
     v = json.load(sys.stdin).get("session_id")
     print(v if isinstance(v, str) else "")
