@@ -1208,7 +1208,11 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     for name, change, needle in (("level", {"level": "unknown"}, "no known quality level"), ("nolevel", {"level": None}, "no known quality level"),
                                  ("nameless", {"scanners": [*done, {"status": "success"}]}, "without a name"), ("noresults", {"scanners": []}, "no scanner results"),
                                  ("nullresults", {"scanners": None}, "no scanner results"), ("noscore", {"score": None}, "no valid score"),
-                                 ("highscore", {"score": 1001}, "no valid score"), ("counts", {"counts": {"high": 2, "low": 0}}, "states 2 findings")):
+                                 ("highscore", {"score": 1001}, "no valid score"), ("doneanderror", {"scanners": [{"scanner": "trivy", "status": "success", "error": "x"}]}, "trivy (success, but with an error)"),
+                                 ("doneandskip", {"scanners": [{"scanner": "trivy", "status": "success", "skipReason": "not_in_profile"}]}, "trivy (success, but with a skipReason)"),
+                                 ("twice", {"scanners": [{"scanner": "trivy", "status": s} for s in ("success", "error")]}, "trivy (error)"),
+                                 ("othertwice", {"scanners": [{"scanner": "nuclei", "status": "success"}] * 2}, "nuclei (listed 2 times: success, success)"),
+                                 ("counts", {"counts": {"high": 2, "low": 0}}, "states 2 findings")):
         for key, value in {**usable, **change}.items():
             setattr(FakeCodeHardener, key, value)
         for result in ("no_result", "failed"):
