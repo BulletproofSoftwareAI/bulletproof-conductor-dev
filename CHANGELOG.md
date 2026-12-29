@@ -14,6 +14,12 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 - **The performance phase fits the need.** `scripts/performance-size.py` looks for a performance target in the PRD and the requirements. With one, at tier MAJOR, or in doubt, the full phase runs as before. Otherwise `conductor-performance` does one concurrency check of the main write path. The step is not left out.
 
+### Fixed
+
+- **A state file reached through a link is judged by the record of the real file.** With `conductor-state.json` in one folder linked to the one in another, the phase hook kept a second phase record beside the link, and looked for a second run and for uncommitted changes only there. It now keeps one record, beside the real file, and checks both folders. A phase record beside such a link is no longer read, so the next write through it may be judged from the first phase again.
+- **The compliance documents name a skipped Code Hardener scan's reason only when there is one.** An empty version, reason or name was printed as if a person had given it. `templates/conductor-prefill.py` now says that no person's reason is recorded.
+- **Very many audit alerts at once are shown.** The hook then said that the text of the alert could not be read. It shows the first three.
+
 ## 1.12.0 — 2026-12-29
 
 ### Changed
