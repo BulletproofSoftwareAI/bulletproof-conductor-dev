@@ -78,7 +78,7 @@ They stand right after the path of `--prd`, or right after `new` when a design c
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
    If it has `approved_sources`, the files must still be the approved versions. The hook has compared them (`APPROVED-SOURCE` lines in your context). Without those lines run `python3 "<plugin root>/scripts/prd-intake.py" sources --project-root .` yourself. On any exit code but 0 show its lines, say that nothing was resumed, and **STOP**.
 3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
-4. Display current position (phase, step, assigned agent) and the run mode
+4. Display current position (phase, step, assigned agent) and the run mode. If the state has `token_budget.by_phase`, run the estimate for its tier again, ask nothing, and write the new `PHASE-BUDGETS` object: the cap can have changed
 5. Verify no steps were skipped
 6. When the hardening loop is the current step, or it stopped the run (`hardening.status` is `"failed"`, or `hardening.verdict.result` is not `"pass"`), and `hardening.lastScanId` is set, run this first, before any agent and any scan, with the target repository's `hostPath` and `projectPath`:
    ```bash

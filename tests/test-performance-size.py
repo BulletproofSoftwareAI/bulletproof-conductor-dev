@@ -55,7 +55,8 @@ check(got["size"] == "short", "no target: the short check; start, health check, 
 for line in ("Search answers within 200 ms.", "p95 of the list is 300 ms.", "It takes 50 requests per second.", "100 concurrent users can work.", "20 users write at the same time.",
              "A file of 10,000 lines is done\nwithin 30 seconds.", "Latency matters.", "## 4. Performance", "The service has an SLA of 99.9%.",
              "It is ready within 30 seconds. A search returns in under 1 second.", "Search must return results in 200 ms or less.",
-             "The JavaScript bundle must stay under 200 KB.", "It handles 50 login attempts per second."):
+             "The JavaScript bundle must stay under 200 KB.", "It handles 50 login attempts per second.",
+             "The service must reject 500 login attempts per second."):
     got = size("--tier", "STANDARD", file("T.md", PLAIN + line + "\n"))
     check(got["size"] == "full" and "states" in got["reason"], f"full: {line!r}", got)
 check(size("--tier", "MAJOR", prd)["size"] == "full", "MAJOR is full in any case")
@@ -66,7 +67,7 @@ for category, want in (("functional", "short"), ("performance", "full")):
     tracker = file("t.json", {"requirements": [{"id": "REQ-1", "category": category}]})
     check(size("--tier", "MINOR", "--tracker", tracker, prd)["size"] == want, f"a requirement of the category {category}: {want}")
 for text, want in (("Search answers within 200 ms.", "full"), ("Search finds a word in the title.", "short")):
-    for key, value in (("description", text), ("acceptance_criteria", [{"id": "AC-1", "text": text}])):
+    for key, value in (("description", text), ("source_line", text), ("acceptance_criteria", [{"id": "AC-1", "text": text}])):
         got = size("--tier", "STANDARD", "--tracker", file("t.json", {"requirements": [{"id": "REQ-1", "category": "Search", key: value}]}), prd)
         check(got["size"] == want, f"a requirement whose {key} says {text!r}: {want}", got)
 check(size("--tier", "MINOR", "--tracker", file("bad.json", "{"), prd)["size"] == "full", "in doubt full: a tracker that cannot be read")

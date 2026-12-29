@@ -25,7 +25,7 @@ TIERS = ("TRIVIAL", "MINOR", "STANDARD", "MAJOR", "CRITICAL")
 NUMBER = r"\d[\d,._ ]*"
 STARTING = re.compile(r"start(?:s|ed|ing)?[ -]?up|\bstarts?\b|\bready\b|health[ -]?(?:check|z)|/health|\breadiness\b|\bliveness\b", re.I)
 COUNTING = re.compile(r"\b(?:failed|wrong|invalid|unsuccessful)\s+(?:\w+\s+)?(?:log-?ins?|sign-?ins?|attempts?|tries|passwords?|codes?)\b|\battempts?\b|\bexpir", re.I)
-LOCKING = re.compile(r"\b(?:un)?lock|\bblock|\brefus|\breject|\bban(?:s|ned)?\b|\bcaptcha\b", re.I)
+AFTER = re.compile(r"\bafter\s+" + NUMBER, re.I)
 TIME = NUMBER + r"\s*(?:ms|milliseconds?|s|secs?|seconds?|minutes?|mins?)\b"
 LIMIT = re.compile(r"(?:within|under|below|less than|at most|no more than|not more than|no longer than|maximum(?: of)?|max\.?|faster than|up to|<=?|≤)\s*"
                    + TIME + r"|" + TIME + r"\s*(?:or (?:less|faster|better|under|below|quicker)|at (?:the )?most|max(?:imum)?\b)", re.I)
@@ -48,7 +48,7 @@ def target(line):
     for clause in re.split(r"(?<=[.;])\s+", line):
         if LIMIT.search(clause) and not STARTING.search(clause) and not COUNTING.search(clause):
             return "a time limit"
-        if RATE.search(clause) and not (COUNTING.search(clause) and LOCKING.search(clause)):
+        if RATE.search(clause) and not (COUNTING.search(clause) and AFTER.search(clause)):
             return "a rate"
     return None
 
@@ -86,8 +86,7 @@ def decide(tier, files, tracker=None):
             with open(tracker, encoding="utf-8") as fh:
                 requirements = json.load(fh)["requirements"]
             found = [r.get("id", "?") for r in requirements if str(r.get("category")).lower() == "performance"]
-            stated = [(r.get("id", "?"), kind, text) for r in requirements for key in ("title", "name", "description", "acceptance_criteria")
-                      for text in texts(r.get(key)) for kind in [target(text)] if kind]
+            stated = [(r.get("id", "?"), kind, text) for r in requirements for text in texts(r) for kind in [target(text)] if kind]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             return "full", f"{tracker} cannot be read ({type(exc).__name__})"
         if found:
