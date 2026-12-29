@@ -575,8 +575,8 @@ def attestations(repo: Path) -> list[str]:
 
 
 def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, extra: dict[str, str] | None = None,
-                   also: tuple[str, ...] = ()) -> None:
-    """Refused naming exactly `item` (and the `also` items after it), with `needle` in item's detail."""
+                   also: tuple[str, ...] = ()) -> dict:
+    """Refused naming exactly `item` (and the `also` items after it), with `needle` in item's detail. Returns the result."""
     rc, res = gate(env, repo, extra)
     items = [m.get("item") for m in res.get("missing", [])]
     detail = " ".join(m.get("detail", "") for m in res.get("missing", []) if m.get("item") == item)
@@ -586,6 +586,7 @@ def expect_refused(env: Env, label: str, repo: Path, item: str, needle: str, ext
     rec(f"{label}: the refusal says why ({needle!r})", needle in detail, f"detail={detail!r}")
     rec(f"{label}: no tag and no provenance left behind", tags(env, repo) == [] and attestations(repo) == [],
         f"tags={tags(env, repo)} att={attestations(repo)}")
+    return res
 
 
 HISTORY_PROBE = """import importlib.util, json, sys
@@ -1226,7 +1227,9 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
         for what, row, item, text in (("medium", medium, "hardening_findings", "1 open MEDIUM finding(s): codehardener-group:opengrep:r:medium"), ("secret", {**medium, "scanner": "gitleaks"}, "secret_findings", "codehardener:u1"),
                                       ("group", licence[0], "hardening_findings", "License")):
             FakeCodeHardener.findings = [row]
-            expect_refused(env, f"a {what} finding of a scan that does not count ({name})", ch_project(f"hmuse{name}{what}"), item, text, ch_env)
+            res = expect_refused(env, f"a {what} finding of a scan that does not count ({name})", ch_project(f"hmuse{name}{what}"), item, text, ch_env)
+            rec(f"a {what} finding of a scan that does not count ({name}): the scan is not used",
+                res.get("checks", {}).get("scans", {}).get("codehardener", {}).get("used") is False, f"checks={res.get('checks')}")
     for key, value in usable.items():
         setattr(FakeCodeHardener, key, value)
 
