@@ -204,6 +204,21 @@ else:
         r = run(backlog_cmd)
         check(r.returncode == 10 and r.stdout.startswith("REVIEW-BACKLOG: OPEN"),
               "commands: backlog check as written is OPEN while BL-1 is open", r.stdout + r.stderr)
+        # `backlog close` as the text gives it, on a copy of the state: the check is CLEAR after it, not before.
+        with open(state) as f:
+            open_state = f.read()
+        close_text = next(iter(re.findall(r"`(backlog close --state conductor-state\.json --id BL-n [^`]*)`", raw)), "")
+        close_block = backlog_cmd.replace("backlog check --state conductor-state.json", close_text.replace("BL-n", "BL-1"))
+        with open(os.path.join(cache, "backlog-evidence.txt"), "w") as f:
+            f.write("0123abc: the page was read again")
+        r = run(close_block)
+        closed = run(backlog_cmd)
+        check(close_text and close_block != backlog_cmd and r.returncode == 0 and closed.returncode == 0
+              and closed.stdout.startswith("REVIEW-BACKLOG: CLEAR"),
+              "commands: backlog close as written closes BL-1, and the check is CLEAR after it",
+              close_text + r.stdout + r.stderr + closed.stdout + closed.stderr)
+        with open(state, "w") as f:
+            f.write(open_state)
         hostile = "Yes, one more round. It's fine'; touch PWNED-1; ' $(touch PWNED-2) `touch PWNED-3`"
         with open(os.path.join(cache, "escalation-words.txt"), "w") as f:
             f.write(hostile)
