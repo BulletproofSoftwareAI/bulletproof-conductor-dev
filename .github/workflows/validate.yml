@@ -298,6 +298,8 @@ jobs:
         run: python3 tests/test-audit-outbox-hook.py
       - name: Two state files that both name a run are refused by the phase hook, as by the release gate
         run: python3 tests/test-one-run-hook.py
+      - name: A state file reached through a link
+        run: python3 tests/test-linked-state.py
       - name: A hook whose script is gone blocks nothing and says what was not checked
         run: python3 tests/test-hooks-missing-scripts.py
       - name: The change log gets a valid entry when the hook inherits POSIX mode, errexit, nounset or pipefail
