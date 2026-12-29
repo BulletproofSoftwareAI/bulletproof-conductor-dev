@@ -319,6 +319,11 @@
           "status"
         ],
         "properties": {
+          "area": {"type": "string", "description": "Part of the product in the user's words"},
+          "estimate_hours": {"type": "number", "minimum": 0, "maximum": 10000, "description": "Guess of the hours a person would need"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "waiting_for": {"type": "string", "description": "Id of an open decision, a name, or owner"},
+          "completed_at": {"type": "string", "format": "date-time"},
           "step": {
             "type": "integer",
             "minimum": 0
@@ -361,6 +366,10 @@
           "outcome"
         ],
         "properties": {
+          "area": {"type": "string", "description": "Part of the product in the user's words"},
+          "estimate_hours": {"type": "number", "minimum": 0, "maximum": 10000, "description": "Guess of the hours a person would need"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "waiting_for": {"type": "string", "description": "Id of an open decision, a name, or owner"},
           "step": {
             "type": "integer"
           },
@@ -406,6 +415,10 @@
           "blocked_reason"
         ],
         "properties": {
+          "area": {"type": "string", "description": "Part of the product in the user's words"},
+          "estimate_hours": {"type": "number", "minimum": 0, "maximum": 10000, "description": "Guess of the hours a person would need"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "waiting_for": {"type": "string", "description": "Id of an open decision, a name, or owner"},
           "step": {
             "type": "integer"
           },
@@ -439,6 +452,10 @@
           "retry_count"
         ],
         "properties": {
+          "area": {"type": "string", "description": "Part of the product in the user's words"},
+          "estimate_hours": {"type": "number", "minimum": 0, "maximum": 10000, "description": "Guess of the hours a person would need"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "waiting_for": {"type": "string", "description": "Id of an open decision, a name, or owner"},
           "step": {
             "type": "integer"
           },
@@ -487,6 +504,13 @@
         }
       }
     },
+    "phases_planned": {"type": "object", "description": "The milestones: phase number to its name, only the phases this tier runs. current_phase says which one is running.", "additionalProperties": {"type": "string"}},
+    "open_decisions": {"type": "array", "description": "Questions that wait for an answer. An answered one moves to decisions under the same id.", "items": {"type": ["string", "object"], "required": ["id", "question"], "properties": {"id": {"type": "string", "minLength": 1}, "question": {"type": "string", "minLength": 1}}}},
+    "decisions": {"type": ["object", "array"], "description": "Answered questions: id to record, or a list of records. A plain text is the older form.", "items": {"type": ["object", "string"], "properties": {"question": {"type": "string"}, "date": {"type": "string"}, "choice": {"type": "string"}, "decided_by": {"type": "string"}}}, "additionalProperties": {"type": ["object", "string"], "properties": {"question": {"type": "string"}, "date": {"type": "string"}, "choice": {"type": "string"}, "decided_by": {"type": "string"}}}},
+    "releases": {"type": "array", "description": "Released versions, and planned ones (without released_at).", "items": {"type": "object", "required": ["version"], "properties": {"version": {"type": "string"}, "released_at": {"type": "string", "format": "date-time"}, "summary": {"type": "string"}}}},
+    "skipped_gates": {"type": "array", "description": "Gates that did not run, with the reason, for the final report. A record only: it satisfies no gate.", "items": {"type": "object", "required": ["gate", "reason"], "properties": {"gate": {"type": "string", "minLength": 1}, "status": {"type": "string"}, "reason": {"type": "string", "minLength": 1}, "phase": {"type": ["integer", "string"]}, "at": {"type": "string", "format": "date-time"}}}},
+    "performance_plan": {"type": "object", "description": "What scripts/performance-size.py printed: full, or the short concurrency check, and why.", "required": ["size", "reason"], "properties": {"size": {"enum": ["full", "short"]}, "reason": {"type": "string"}}},
+    "token_budget": {"type": "object", "description": "Written once from the PHASE-BUDGETS line of conductor-kernel's token-budget.py, for readers. The hook works the budgets out itself.", "properties": {"by_phase": {"type": "object", "additionalProperties": {"type": "object", "properties": {"budget_tokens": {"type": "integer", "minimum": 0}}}}}},
     "checkpoints": {
       "type": "array",
       "description": "History of checkpoints created during orchestration",

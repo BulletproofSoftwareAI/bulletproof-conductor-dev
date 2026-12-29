@@ -68,9 +68,9 @@ They stand right after the path of `--prd`, or right after `new` when a design c
 2. If no description provided after "new", ask for one
 3. Initialize a new workflow:
    a. Run tier classification using the 5-signal weighted matrix (canonical block §1), then apply the dev-domain **Adoption Default** (`agents/conductor.md`): if the request adopts or updates existing software instead of building it, the tier is MINOR unless the operator raises it
-   b. Create `conductor-state.json` with initial state (see canonical block §4), with its own `initiated_at` (the hook tells runs apart by it), in phase 1 at every tier (with no phase on record, the hook asks a write in a later phase for the gates of STANDARD), including `run_mode` from the run-mode step
+   b. Create `conductor-state.json` with initial state (see canonical block §4), with its own `initiated_at` (the hook tells runs apart by it), in phase 1 at every tier (with no phase on record, the hook asks a write in a later phase for the gates of STANDARD), including `run_mode` from the run-mode step and `phases_planned` (the number and name of each phase this tier runs)
    c. Record the workflow initiator (NC-13): set `verification_status.workflow_initiator` to the plain string `conductor-dev:conduct`. This is written **only here, at init** — it is the provenance the kernel's `post-state-write.sh` cross-checks against `domain`. A state that declares a known non-dev domain (which sheds the dev-domain gates) while a dev initiator authored it is audited as `domain_initiator_mismatch`. Self-declared applicability with no cross-check is an honour system, not an access-control decision. Absence is **not** an error and is never reported — no state file written before this existed carries the field, and retrofitting is out of scope.
-   d. Display tier classification results, then the token estimate for this tier and, when it says so, the one question about the cap (canonical block §2.1)
+   d. Display tier classification results, then the token estimate for this tier and, when it says so, the one question about the cap (canonical block §2.1). When the estimate prints a `PHASE-BUDGETS` line, write its object to `token_budget.by_phase`. If the answer changes the cap or the tier, run the estimate again, ask nothing more, and write the new object
    e. Begin the tier-appropriate workflow (canonical block §7)
 
 ### If `$ARGUMENTS` is "resume":
@@ -78,7 +78,7 @@ They stand right after the path of `--prd`, or right after `new` when a design c
 2. If not found, error: "No active workflow. Use `/conduct new <description>` to start one."
    If it has `approved_sources`, the files must still be the approved versions. The hook has compared them (`APPROVED-SOURCE` lines in your context). Without those lines run `python3 "<plugin root>/scripts/prd-intake.py" sources --project-root .` yourself. On any exit code but 0 show its lines, say that nothing was resumed, and **STOP**.
 3. Decide the run mode again (a run started interactively can be resumed headless) and update `run_mode.mode`, `run_mode.source`, `run_mode.session_id` and `detected_at`, keeping `run_mode.decisions`
-4. Display current position (phase, step, assigned agent) and the run mode
+4. Display current position (phase, step, assigned agent) and the run mode. If the state has `token_budget.by_phase`, run the estimate for its tier again, ask nothing, and write the new `PHASE-BUDGETS` object: the cap can have changed
 5. Verify no steps were skipped
 6. When the hardening loop is the current step, or it stopped the run (`hardening.status` is `"failed"`, or `hardening.verdict.result` is not `"pass"`), and `hardening.lastScanId` is set, run this first, before any agent and any scan, with the target repository's `hostPath` and `projectPath`:
    ```bash
@@ -769,7 +769,9 @@ skipped, and the outcome is always recorded in `conductor-state.json`:
 | **MINOR** | **DEGRADE.** Record `hardening.status = "skipped_unavailable"` with the resolved URL and a timestamp, warn plainly, and continue. |
 | **TRIVIAL** | Gate does not run. |
 
-Add these fields to `conductor-state.json.hardening`, and never overwrite or remove `lastScanId`, `scanHistory` or `verdict` of an earlier scan: what it found stays open, and the release gate refuses until a new scan passes:
+At every tier where the gate runs, also when it blocks, add these fields to `conductor-state.json.hardening`, so that the final report says
+`gate skipped: hardening: skipped_unavailable: codehardener_unreachable` and a stopped run names its cause. The record does not
+satisfy the gate: MAJOR and STANDARD still stop. A skip must never overwrite or remove `lastScanId`, `scanHistory` or `verdict` of an earlier scan: what it found stays open, and the release gate refuses until a new scan passes:
 
 ```json
 {

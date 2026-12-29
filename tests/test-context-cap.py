@@ -34,7 +34,7 @@ check(agents and not missing, "every agent sets autoCompactWindow: 150000", miss
 
 has("agents/conductor.md", "with a FRESH context (150k-token window)", "Every agent, you included, stays under about 150,000 tokens, and nobody polls",
     "one dispatch per TODO spec.", "a handoff file (`docs/handoffs/<spec>.md`) that the builder writes and the next builder reads",
-    "Maximum 50% of context window (~75K tokens)", "no level stops the run", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`")
+    "Maximum 50% of context window (~75K tokens)", "no level stops the run", "save first, then carry on", "This holds in both run modes.", "a gate that is open before the compaction is open after it, and still has to pass", "go on through the compaction", "13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`. Size the performance work first:", "The agent runs in both cases.")
 # The builder does not read conductor.md, so its rule names the statuses. The rule is read from the text and applied.
 rule = re.search(r'- BRD-tracker shows requirement as "(\w+)"\. To continue work that a handoff file \(.*?\) or review findings describe, also ((?:"\w+"(?:, | or )?)+)\. Never ("\w+") or ("\w+")',
                  read("agents/conductor-builder.md"))

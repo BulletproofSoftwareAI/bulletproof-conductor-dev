@@ -72,6 +72,86 @@ for one, other in (FILES, FILES[::-1]):
         ok, said = write(d, one, run(3))
         check(f"{one}: a deleted record skips no gate", not ok and "spec_alignment" in said and "from phase 1 on" in said, said)
 
+PASSED = {k: v for k, v in json.loads((ROOT / "tests/fixtures/gates/phase2-gates-pass.json").read_text()).items()
+          if k in ("verification_status", "spec_alignment", "builder_readback")}
+print("\nA write through a link that has a state file's name")
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp).resolve()
+    sub = d / "sub"
+    sub.mkdir()
+    (sub / A).symlink_to("../" + A)
+    record, beside = d / ".conductor-cache/conductor_run_phase", sub / ".conductor-cache"
+    write(d, A, run(1))
+    ok, said = write(sub, A, run(2))
+    check("the phase is on record beside the real file", ok and record.read_text().split()[0] == "2" and not beside.exists(),
+          (said, record.read_text(), beside.exists()))
+    ok, said = write(sub, A, run(3))
+    check("a phase without its gate is refused", not ok and "spec_alignment" in said, said)
+    (d / B).write_text(json.dumps(run(1)))
+    ok, said = write(sub, A, run(2))
+    check("a second run beside the real file is refused", not ok and "Move the state file" in said, said)
+    (d / B).unlink()
+    (sub / B).write_text(json.dumps(run(1)))
+    ok, said = write(sub, A, run(2))
+    check("and so is one beside the link", not ok and "Move the state file" in said, said)
+    (sub / B).unlink()
+    check("with both gone it passes", write(sub, A, run(2))[0])
+    (d / "to-the-link").symlink_to("sub/" + A)
+    ok, said = write(d, "to-the-link", run(3))
+    check("a link of another name that leads to the link is judged, too", not ok and "spec_alignment" in said, said)
+
+for dirty in ("beside the real file", "beside the link", ""):
+    with tempfile.TemporaryDirectory() as tmp:
+        project, store = Path(tmp).resolve() / "project", Path(tmp).resolve() / "store"
+        for folder in (project, store):
+            folder.mkdir()
+            subprocess.run(["git", "init", "-q", str(folder)], check=True)
+        (store / A).write_text("{}")
+        (project / A).symlink_to(store / A)
+        write(project, A, run(1))
+        write(project, A, run(2))
+        if dirty:
+            ((store if "real" in dirty else project) / "work.txt").write_text("x")
+        ok, said = write(project, A, run(3, **PASSED))
+        check(f"an uncommitted file {dirty} blocks the phase" if dirty else "without one the phase passes",
+              ok != bool(dirty) and ("uncommitted" in said) == bool(dirty), said)
+
+for link, real in ((".", "store"), ("sub", "."), ("sub", "store")):
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp).resolve()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        for folder in (link, real):
+            (repo / folder).mkdir(exist_ok=True)
+        (repo / ".gitignore").write_text("conductor-state.json\n")
+        (repo / real / A).write_text("{}")
+        (repo / link / A).symlink_to(repo / real / A)
+        subprocess.run([*git, "add", ".gitignore"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "start"], check=True)
+        # What an older version, or the audit emitter, has left beside the link.
+        (repo / link / ".conductor-cache").mkdir()
+        (repo / link / ".conductor-cache/audit-outbox.json").write_text("{}")
+        write(repo / link, A, run(1))
+        write(repo / link, A, run(2))
+        where = f"one repository, link in {link}, file in {real}"
+        (repo / link / "work.txt").write_text("x")
+        ok, said = write(repo / link, A, run(3, **PASSED))
+        check(f"{where}: an uncommitted file blocks the phase", not ok and "uncommitted" in said, said)
+        (repo / link / "work.txt").unlink()
+        ok, said = write(repo / link, A, run(3, **PASSED))
+        check(f"{where}: the hook's own files do not", ok, said)
+
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp).resolve()
+    (d / "store").mkdir()
+    (d / "store/run.json").write_text("{}")
+    (d / A).symlink_to("store/run.json")
+    write(d, A, run(1))
+    write(d, A, run(2))
+    ok, said = write(d, A, run(3))
+    check("a link to a file of another name is judged in its own folder",
+          not ok and "spec_alignment" in said and (d / ".conductor-cache").is_dir() and not (d / "store/.conductor-cache").exists(), said)
+
 rule, gate = load("state_runs", ROOT / "hooks/scripts/lib/state_runs.py"), load("rc_gate", ROOT / "scripts/rc-gate.py")
 check("the release gate and the hook look at the same files and keys",
       (tuple(rule.STATE_FILES), tuple(rule.RUN_KEYS)) == (tuple(gate.STATE_FILES), tuple(gate.RUN_KEYS)))

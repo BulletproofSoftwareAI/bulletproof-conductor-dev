@@ -291,6 +291,14 @@ def hook_filter_case(workroot):
     runs = [len(m) for m in re.findall(r"L+", alert)]
     rec("alert: each ALERT line is cut to 300 characters in the systemMessage",
         bool(runs) and max(runs) == 300, f"runs={runs}")
+    # So many that the pipe between two of the filter's programs is full.
+    stub.write_text("import sys\nfor i in range(4000):\n    sys.stderr.write(f'audit_emitter: ALERT: lost event {i} {\"x\" * 60}\\n')\n")
+    proc = subprocess.run(["bash", str(lib.parent / HOOK.name)],
+                          input=json.dumps({"tool_input": {"file_path": str(sp)}}),
+                          capture_output=True, text=True, env=env, cwd=str(sp.parent), check=False)
+    rec("alert: of very many ALERT lines the first three are shown",
+        all(f"lost event {i} " in proc.stdout for i in range(3)) and "lost event 3 " not in proc.stdout
+        and "could not be read" not in proc.stdout, f"rc={proc.returncode} out={proc.stdout[-300:]!r}")
 
 
 def adhoc_alert_cases(workroot):

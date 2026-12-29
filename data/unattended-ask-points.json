@@ -138,6 +138,14 @@
       "behaviour": "Kill the agent, log the event, halt the workflow and stop."
     },
     {
+      "id": "phase-budget-exceeded",
+      "file": "agents/conductor.md",
+      "anchor": "with the header \"Phase budget\"",
+      "asks": "Whether to go on after a phase used more than its part of the token cap.",
+      "unattended": "default",
+      "behaviour": "Go on. The hook refuses nothing, the cap of the run still holds, and the final report names the phase."
+    },
+    {
       "id": "budget-exceeded",
       "file": "agents/conductor.md",
       "anchor": "Ask the user for a higher cap",
