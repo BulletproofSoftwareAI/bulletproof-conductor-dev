@@ -2,6 +2,18 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.13.0 — 2026-12-29
+
+### Added
+
+- **The conductor writes milestones and areas into its state file.** `phases_planned` holds the phases of the run; each task gets an `area`, an `estimate_hours`, `started_at`, `completed_at` and, when it is blocked, `waiting_for`; answered questions move from `open_decisions` to `decisions`; `releases` lists the versions. A status page can then show progress. The schema knows these fields; until now it refused some of them.
+- **The final report says what the run did.** With a conductor-kernel that has `scripts/run-report.py`, it holds the gates that did not run with their reasons, the models, the largest contexts and the documents that no agent read. A gate that was not reachable is recorded with its reason at every tier; STANDARD and MAJOR still stop there.
+- **A phase over its token budget is escalated**, with a conductor-kernel that has phase budgets. Unattended, the run goes on and the final report names the phase.
+
+### Changed
+
+- **The performance phase fits the need.** `scripts/performance-size.py` looks for a performance target in the PRD and the requirements. With one, at tier MAJOR, or in doubt, the full phase runs as before. Otherwise `conductor-performance` does one concurrency check of the main write path. The step is not left out.
+
 ## 1.12.0 — 2026-12-29
 
 ### Changed

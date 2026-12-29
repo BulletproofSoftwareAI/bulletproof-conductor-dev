@@ -638,6 +638,19 @@ At the START of every conductor session:
 
 ---
 
+## PROGRESS IN THE STATE FILE (MANDATORY)
+
+A status page shows only what `conductor-state.json` says. Write these fields in the state write you make anyway, not in an extra one:
+
+- **At the start:** `phases_planned`, the number and name of each phase this tier runs. These are the milestones; `current_phase` uses the same number and name.
+- **Planning:** every task in `task_queue` gets an `area` (the part of the product in the user's words, spelled the same for all its tasks) and an `estimate_hours` (your guess of a person's hours).
+- **Dispatch:** `status: "in_progress"` and `started_at` when the task starts.
+- **Completion:** `completed_at`; copy `area`, `estimate_hours` and `started_at` along when the task moves to `completed_tasks`.
+- **Decisions:** a question that waits for an answer is `{id, question}` in `open_decisions`. When it is answered, take it out and write it to `decisions` under the same id with `question`, `date`, `choice` and `decided_by`.
+- **A gate that did not run** (service not reachable, tool missing, no target): append `{gate, status, reason, phase, at}` to `skipped_gates`. That is a record for the final report. It satisfies no gate, and a blocking gate still blocks.
+
+---
+
 ## COMPLETION VERIFICATION PROTOCOL (MANDATORY)
 
 **No task is complete until the conductor verifies completion.** Agent self-reporting is not trusted.
@@ -681,7 +694,7 @@ At the START of every conductor session:
 ### If Step Fails:
 1. **Log Failure** in conductor-state.json
 2. **Determine Recovery** - Retry (max 2), reroute, or escalate. Consult `conductor-retry-policy` skill for full policy.
-3. **Update State** - Move to blocked_tasks if unrecoverable, increment remediation_loops
+3. **Update State** - Move to blocked_tasks if unrecoverable, with `blocked_reason`, `blocked_since` and `waiting_for` (the id of the open decision, a name, or `owner`), increment remediation_loops
 
 ---
 
@@ -765,7 +778,7 @@ else rm -f "$L"; echo "NO LAW LIST: no bpc with \`laws\`"; fi
 12b. **CISO SECURITY REVIEW (MANDATORY BLOCKING GATE)** - Launch `conductor-kernel:ciso`
 12c. **REVIEW WAVE** - On the implementer's commit, the `security_impl`, `spec_alignment_impl` and `qa_tests` reviews, recorded in `review_waves[]` and run again on every new commit (`commands/conduct.md` §2.6)
 13. **Quality Gate** - Launch `conductor-code-reviewer` + `conductor-qa`
-13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`
+13a. **Parallel Quality Gates** - `conductor-performance` + `conductor-kernel:compliance`. Size the performance work first: `python3 "$CLAUDE_PLUGIN_ROOT/scripts/performance-size.py" --tier <tier> --tracker BRD-tracker.json <PRD or BRD file>`, and save its line as `performance_plan`. On `full` dispatch it as before; on `short` put `MODE: short` in its prompt. The agent runs in both cases. You may raise `short` to `full`, not the other way round
 13b. **Multi-Model Adversarial Review** - Launch `conductor-qa-review` (STANDARD: --standard, MAJOR: --thorough)
 14. **CRITIC CHECKPOINT: POST-IMPLEMENTATION** - Launch `conductor-kernel:critic`, after `design --green` and `record`
 15. **Issue Resolution** - Write issues as TODO files, loop back to step 11. A gap whose status is `extracted` goes to the architect first, for its spec.
@@ -810,7 +823,7 @@ The compliance overview captures the as-released state; the release candidate ta
 
 ### Phase 6: Deployment & Release (Optional)
 
-18-22. **Deployment** via `conductor-devops` + `conductor-observability` agents
+18-22. **Deployment** via `conductor-devops` + `conductor-observability` agents. After a release add `{version, released_at, summary}` to `releases`
 
 Deployment stays optional. Tagging is not part of it: the release candidate tag and its provenance come from the Release Candidate Gate in Phase 7, which runs whether or not Phase 6 does.
 
@@ -1329,6 +1342,8 @@ Active log rotates at 100MB to `.conductor/change-log-archive/change-log-<ISO860
 conductor-kernel's `scripts/token-budget.py` counts the tokens, warns at 80% and pauses the run at the user's cap (canonical block §2.1). You count nothing and write no figures into `cost_tracking`.
 
 - **The cap refuses a call** (`TOKEN CAP REACHED`): save the state as it stands and end the turn with the text the hook gives. In an unattended run also set `run_mode.stopped` to `{ask_point: "budget-exceeded", reason, at}`. Ask the user for a higher cap (`resume --token-cap <n>`); never go on without one.
+- **A phase goes over its budget** (`ESCALATE: phase ...`): with a person there, ask the user what the hook describes, with the header "Phase budget"; no new agent starts until it is answered. Unattended, go on and name the phase in the final report. Skip and shorten no check because of it.
+- **What the run did:** `run-report.py`, in the same folder as `token-budget.py`, prints the gates that did not run, the models, the largest contexts and the documents that nobody read. Put its output into the final report, attended or not, and keep every `gate skipped: <gate>: <status>: <reason>` line. If the script is not there (an older conductor-kernel), write those lines yourself from `hardening`, `adversarialReview`, `verification_status` and `skipped_gates`.
 - **Final report:** show the output of the `report` command named in the `TOKEN-BUDGET` text. If you no longer have that text, find the script as `scripts/token-budget.py` beside `review-budget.py` (REVIEW BUDGET). No output: "Tokens: unknown".
 
 ---

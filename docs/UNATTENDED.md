@@ -79,7 +79,7 @@ Each place in the prompts where the conductor or an agent would ask, confirm wit
 
 If the conductor meets an ask point the table does not list, it takes the most conservative option that stays inside the PRD's scope and hard limits, records it as `unclassified`, and continues.
 
-Failure is never turned into success. A step that runs out of remediation attempts, a validation error and a scan that could not run all leave their gate unsatisfied, and the final report names them.
+Failure is never turned into success. A step that runs out of remediation attempts, a validation error and a scan that could not run all leave their gate unsatisfied, and the final report names them, each as `gate skipped: <gate>: <status>: <reason>`.
 
 Two mechanisms enforce this:
 
@@ -115,6 +115,7 @@ This sign-off happens after the work. It is the only human step an unattended ru
 | `prohibited-behaviour-violation` | `agents/conductor.md` | A person after the critic finds a prohibited behaviour. | hard_stop (security) | Revert the changes, halt the workflow with the evidence, and stop. Reason: `UNATTENDED-PROHIBITED-BEHAVIOUR`. |
 | `suspended-agent` | `agents/conductor.md` | Whether to reassign or unsuspend an agent the operator suspended. | default | Never unsuspend. Route the task to another agent the capability matrix lists for it; if none, mark the task blocked, continue independent work, and report it. |
 | `prohibited-behaviour-kill` | `agents/conductor.md` | A person after an agent is killed for a prohibited behaviour. | hard_stop (security) | Kill the agent, log the event, halt the workflow and stop. Reason: `UNATTENDED-PROHIBITED-BEHAVIOUR`. |
+| `phase-budget-exceeded` | `agents/conductor.md` | Whether to go on after a phase used more than its part of the token cap. | default | Go on. The hook refuses nothing, the cap of the run still holds, and the final report names the phase. |
 | `budget-exceeded` | `agents/conductor.md` | A higher token cap after the run reached its cap. | hard_stop (spend) | Never raise the cap. Save the state, say that the run is paused and how to resume it, and stop. Reason: `UNATTENDED-BUDGET`. |
 | `brd-or-description` | `agents/conductor.md` | The BRD path or a project description at the start of an orchestration. | default | Take the PRD path or the description from $ARGUMENTS. With neither, the empty-arguments hard stop (conduct-no-input) applies. |
 | `conduct-tool-grant` | `commands/conduct.md` | Pre-approves the AskUserQuestion tool for /conduct. | not_an_ask | A tool grant. Each use is governed by the other entries; hooks/scripts/ask-guard.sh refuses the tool in unattended mode. |

@@ -329,6 +329,10 @@ jobs:
         run: python3 tests/test-tests-as-plan-prompts.py
       - name: The context cap, handoff and no-polling rules are in place (MC-1, MC-2)
         run: python3 tests/test-context-cap.py
+      - name: Performance work by need, milestones and areas in the state, skipped gates named (MC-6, MC-9)
+        run: |
+          pip install --quiet jsonschema==4.23.0
+          python3 tests/test-performance-size.py
 
   rc-gate:
     name: Release-candidate gate (tags only a complete build, names every missing item)
