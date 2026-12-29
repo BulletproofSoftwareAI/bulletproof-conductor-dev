@@ -17,7 +17,7 @@
         "source": "github",
         "repo": "BulletproofSoftwareAI/bulletproof-conductor-kernel",
         "ref": "conductor-kernel--v0.7.0",
-        "sha": "OPEN-commit-of-conductor-kernel--v0.7.0"
+        "sha": "02a64a1f9bfbfd0abc9b2bb36a922c993a12b10a"
       },
       "author": { "name": "bulletproofsoftware-ai" }
     }

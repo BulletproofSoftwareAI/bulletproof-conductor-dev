@@ -771,7 +771,7 @@ skipped, and the outcome is always recorded in `conductor-state.json`:
 
 At every tier where the gate runs, also when it blocks, add these fields to `conductor-state.json.hardening`, so that the final report says
 `gate skipped: hardening: skipped_unavailable: codehardener_unreachable` and a stopped run names its cause. The record does not
-satisfy the gate: MAJOR and STANDARD still stop. Never overwrite or remove `lastScanId`, `scanHistory` or `verdict` of an earlier scan: what it found stays open, and the release gate refuses until a new scan passes:
+satisfy the gate: MAJOR and STANDARD still stop. A skip must never overwrite or remove `lastScanId`, `scanHistory` or `verdict` of an earlier scan: what it found stays open, and the release gate refuses until a new scan passes:
 
 ```json
 {
