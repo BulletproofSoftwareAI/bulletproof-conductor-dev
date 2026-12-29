@@ -32,6 +32,8 @@ People write notes and share them with a team.
 - After 5 failed logins within 15 minutes the next one is refused.
 - The container starts and is ready within 30 seconds; `/healthz` answers within 2 seconds.
 - A reset link expires after at most 60 minutes.
+- Lock the account after 5 attempts per minute.
+- An upload may have up to 10 MB.
 """
 
 
@@ -52,7 +54,8 @@ got = size("--tier", "STANDARD", prd)
 check(got["size"] == "short", "no target: the short check; start, health check, failed logins and an expiry are none", got)
 for line in ("Search answers within 200 ms.", "p95 of the list is 300 ms.", "It takes 50 requests per second.", "100 concurrent users can work.", "20 users write at the same time.",
              "A file of 10,000 lines is done\nwithin 30 seconds.", "Latency matters.", "## 4. Performance", "The service has an SLA of 99.9%.",
-             "It is ready within 30 seconds. A search returns in under 1 second."):
+             "It is ready within 30 seconds. A search returns in under 1 second.", "Search must return results in 200 ms or less.",
+             "The JavaScript bundle must stay under 200 KB.", "It handles 50 login attempts per second."):
     got = size("--tier", "STANDARD", file("T.md", PLAIN + line + "\n"))
     check(got["size"] == "full" and "states" in got["reason"], f"full: {line!r}", got)
 check(size("--tier", "MAJOR", prd)["size"] == "full", "MAJOR is full in any case")
@@ -62,6 +65,10 @@ check(size("--tier", "HUGE", prd)["size"] == "full", "in doubt full: an unknown 
 for category, want in (("functional", "short"), ("performance", "full")):
     tracker = file("t.json", {"requirements": [{"id": "REQ-1", "category": category}]})
     check(size("--tier", "MINOR", "--tracker", tracker, prd)["size"] == want, f"a requirement of the category {category}: {want}")
+for text, want in (("Search answers within 200 ms.", "full"), ("Search finds a word in the title.", "short")):
+    for key, value in (("description", text), ("acceptance_criteria", [{"id": "AC-1", "text": text}])):
+        got = size("--tier", "STANDARD", "--tracker", file("t.json", {"requirements": [{"id": "REQ-1", "category": "Search", key: value}]}), prd)
+        check(got["size"] == want, f"a requirement whose {key} says {text!r}: {want}", got)
 check(size("--tier", "MINOR", "--tracker", file("bad.json", "{"), prd)["size"] == "full", "in doubt full: a tracker that cannot be read")
 
 with open(os.path.join(ROOT, "schemas", "conductor-state.schema.json"), encoding="utf-8") as fh:
@@ -83,8 +90,10 @@ STATE = {
     "verification_status": {},
 }
 errors = [f"{list(e.path)}: {e.message}" for e in schema.iter_errors(STATE)]
+check(not list(schema.iter_errors({**STATE, "decisions": {"D-1": "old text form"}})), "a decision in the older text form is valid")
 check(not errors, "a state with milestones, areas, decisions, releases, skipped gates and budgets is valid", errors)
 for key, value in (("performance_plan", {"size": "none", "reason": "x"}), ("skipped_gates", [{"gate": "dast"}]), ("releases", [{"summary": "x"}]), ("phases_planned", {"1": 1}),
+                   ("decisions", {"D-5": False}), ("decisions", [7]),
                    ("task_queue", [{**STATE["task_queue"][0], "estimate_hours": "6h"}])):
     check(any(True for _ in schema.iter_errors({**STATE, key: value})), f"refused: {key} = {json.dumps(value)[:70]}")
 

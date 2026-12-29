@@ -168,7 +168,7 @@ def main():
         scan_row = f"scan {hardening['lastScanId']}, {status or 'status not recorded'}"
     elif status not in (None, "skipped_unavailable", "skipped_operator_override"):
         scan_row = f"no scan that counts, {status}"
-    elif isinstance(skip, dict) and all(isinstance(skip.get(k), str) and skip[k].strip() for k in ("version", "reason", "confirmed_by")):
+    elif isinstance(skip, dict) and all(isinstance(skip.get(k), str) and any(c.isalnum() for c in skip[k]) for k in ("version", "reason", "confirmed_by")):
         scan_row = f"No Code Hardener scan took place. For version {skip['version']} skipped by {skip['confirmed_by']}: {skip['reason']}"
     else:
         scan_row = "No Code Hardener scan took place. No person's reason is recorded"

@@ -647,7 +647,7 @@ A status page shows only what `conductor-state.json` says. Write these fields in
 - **Dispatch:** `status: "in_progress"` and `started_at` when the task starts.
 - **Completion:** `completed_at`; copy `area`, `estimate_hours` and `started_at` along when the task moves to `completed_tasks`.
 - **Decisions:** a question that waits for an answer is `{id, question}` in `open_decisions`. When it is answered, take it out and write it to `decisions` under the same id with `question`, `date`, `choice` and `decided_by`.
-- **A gate that did not run** (service not reachable, tool missing, no target): append `{gate, status, reason, phase, at}` to `skipped_gates`. That is a record for the final report. It satisfies no gate, and a blocking gate still blocks.
+- **A gate that did not run** (service not reachable, tool missing, no target) **or that still fails after its last retry** (status `failed`): append `{gate, status, reason, phase, at}` to `skipped_gates`. That is a record for the final report. It satisfies no gate, and a blocking gate still blocks.
 
 ---
 

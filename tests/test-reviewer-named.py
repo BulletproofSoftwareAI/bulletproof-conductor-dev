@@ -123,7 +123,7 @@ class Named(unittest.TestCase):
         said = {"version": "1.2.3", "reason": "a|b\nc\u202e", "confirmed_by": "B. Person"}
         self.assertEqual(self.scan_row(None, said), "| Code Hardener | No Code Hardener scan took place. For version 1.2.3 skipped by B. Person: a/b c |")
         for odd in (None, "broken", [], "x", {**said, "reason": 1}, {"version": "1.2.3"},
-                    {**said, "version": ""}, {**said, "reason": ""}, {**said, "confirmed_by": " \n"}):
+                    {**said, "version": ""}, {**said, "reason": ""}, {**said, "reason": "\u200b"}, {**said, "confirmed_by": " \n"}):
             with self.subTest(odd):
                 self.assertEqual(self.scan_row({"status": "skipped_operator_override"}, odd), "| Code Hardener | No Code Hardener scan took place. No person's reason is recorded |")
         self.assertEqual(self.scan_row({"status": "completed", "lastScanId": "s-1"}, said), "| Code Hardener | scan s-1, completed |")
