@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **A Code Hardener scan covers the dependencies when its `trivy` succeeded.** `scripts/rc-gate.py` also asked every other dependency scanner to finish. `grype` is only in Code Hardener's extended image, so with the standard image the category was never covered. Now `grype` or another dependency scanner that did not finish is named in a note and takes nothing away. A `trivy` that failed, was skipped or is missing still refuses, now also when another dependency scanner succeeded, and every finding of every scanner still counts. The rule for the SAST and secrets scanners is unchanged. The tag message and `gate-result.json` name the scanners that each category rests on.
+
 ## 1.11.1 — 2026-12-27
 
 ### Fixed

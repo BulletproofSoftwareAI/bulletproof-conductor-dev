@@ -1870,12 +1870,25 @@ def main() -> int:
                 return {"scanner": scanner, "status": "skipped", **({"skipReason": reason} if reason else {})}
 
             every = ("scan_dependencies", "scan_sast", "scan_secrets")
+            grype = {"scanner": "grype", "status": "success"}
             env.fakes("bpc")
             for label, name, scanners, level, items, needle in (
                     ("a second SAST scanner that failed", "cherror", [*full, {"scanner": "bandit", "status": "error"}], "good", every[1:2], "bandit (error)"),
                     ("a secrets scanner that scanned nothing", "chvacuous", [*full, skipped("trufflehog", "vacuous_success")], "good",
                      every[2:], "trufflehog (vacuous_success)"),
-                    ("a scanner that is not installed", "chnotool", [*full, skipped("grype", "tool_not_installed")], "good", every[:1], "grype (tool_not_installed)"),
+                    ("a SAST scanner that is not installed", "chnotool", [*full, skipped("gosec", "tool_not_installed")], "good", every[1:2], "gosec (tool_not_installed)"),
+                    # The dependencies rest on trivy: grype does not stand in for it.
+                    ("a trivy that failed (it timed out or had no database)", "chtrivyerr", [*full[:2], grype, {"scanner": "trivy", "status": "error"}], "good",
+                     every[:1], "trivy (error)"),
+                    ("a trivy that is listed as done and again as failed", "chtrivytwice", [*full, grype, {"scanner": "trivy", "status": "error"}], "good",
+                     every[:1], "trivy (error)"),
+                    ("a trivy that did not finish", "chtrivypart", [*full[:2], grype, skipped("trivy", "analysis_incomplete")], "good",
+                     every[:1], "trivy (analysis_incomplete)"),
+                    ("a trivy that is not installed", "chtrivytool", [*full[:2], grype, skipped("trivy", "tool_not_installed")], "good",
+                     every[:1], "trivy (tool_not_installed)"),
+                    ("a trivy that is missing", "chtrivygone", [*full[:2], grype], "good", every[:1], "trivy (not in its results)"),
+                    ("a trivy that the profile left out", "chtrivyout", [*full[:2], grype, skipped("trivy", "not_in_profile")], "good",
+                     every[:1], "trivy (not_in_profile)"),
                     ("a scanner that failed and is listed again as not needed", "chtwice",
                      [*full, {"scanner": "bandit", "status": "error"}, skipped("bandit", "no_python_project")], "good", every[1:2], "bandit (error)"),
                     ("a scanner that is listed as done and again as failed", "chagain", [*full, {"scanner": "gitleaks", "status": "error"}], "good",
@@ -1894,6 +1907,26 @@ def main() -> int:
                 missing = {m["item"]: m["detail"] for m in res.get("missing") or []}
                 rec(f"Code Hardener scan with {label}: refused for {', '.join(items)} only",
                     rc == 1 and sorted(k for k in missing if k.startswith("scan_")) == sorted(items) and needle in missing[items[0]], f"rc={rc} {missing}")
+            FakeCodeHardener.level = "good"
+            for name, extra, told in (("chtrivyalone", [], None), ("chgrypeabsent", [skipped("grype", "tool_not_installed")], "grype (tool_not_installed)"),
+                                      ("chgrypeerror", [{"scanner": "grype", "status": "error"}], "grype (error)"), ("chgrypetoo", [grype], None)):
+                FakeCodeHardener.scanners = [*full, *extra]
+                p = ch_project(name)
+                rc, res = gate(env, p, ch_env)
+                notes = [n for n in res.get("notes") or [] if "rests on trivy" in n]
+                said = git(env, p, "tag", "-l", "--format=%(contents)") if rc == 0 else ""
+                rests = res.get("checks", {}).get("scans", {}).get("codehardener", {}).get("rests_on")
+                rec(f"Code Hardener's trivy is enough for the dependencies ({told or ('grype succeeded too' if extra else 'no other scanner')}), and the output says so",
+                    rc == 0 and "scan (dependency): codehardener scan scan-42 (rests on trivy)" in said and "(rests on opengrep)" in said
+                    and rests == {"sast": ["opengrep"], "secrets": ["gitleaks"], "dependencies": ["trivy"]}
+                    and ([told in n for n in notes] == [True] if told else not notes), f"rc={rc} missing={res.get('missing')} notes={notes} {said}")
+            FakeCodeHardener.scanners = [*full, grype]
+            FakeCodeHardener.findings = [{"id": "g1", "severity": "high", "scanner": "grype"}]
+            rc, res = gate(env, ch_project("chgrypefound"), ch_env)
+            items = [m["item"] for m in res.get("missing") or []]
+            rec("a HIGH finding of grype still refuses the release when trivy found nothing",
+                rc == 1 and "critical_findings" in items and not [i for i in items if i.startswith("scan_")], f"rc={rc} {res.get('missing')}")
+            FakeCodeHardener.findings = []
             FakeCodeHardener.scanners, FakeCodeHardener.level = [*full, skipped("gosec", "no_matching_files"), skipped("bandit", "not_in_profile")], "poor"
             rc, res = gate(env, ch_project("chskipped"), ch_env)
             rec("a Code Hardener scanner that had nothing to scan, or that the profile left out, takes nothing away", rc == 0,

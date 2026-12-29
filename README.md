@@ -480,7 +480,9 @@ These scanners exit 0 after giving up on a file, so a local scan counts only whe
   `packages.config`, `Packages.props`, `Directory.Packages.props`, `*.deps.json`, `pubspec.lock`, `mix.lock`,
   `Podfile.lock`, `Package.resolved`, `conan.lock`, `Manifest.toml`.
 - Code Hardener covers a category only when its scan has a known quality level, one scanner of the category succeeded and
-  none gave up. One that had nothing to scan does not count against it; one that the profile left out is listed as "not run".
+  none gave up. For the dependencies its `trivy` must have succeeded, and that alone is enough: another dependency scanner
+  that did not finish (`grype` is not in Code Hardener's standard image) is named in a note and does not stand in for `trivy`,
+  and what it found still counts. The tag message names the scanners that each category rests on. One that had nothing to scan does not count against it; one that the profile left out is listed as "not run".
 
 Tested with `semgrep` 1.174.0, 1.187.0 and 1.189.0, `gitleaks` 8.18.4, 8.24.0 and 8.30.1, and `trivy` 0.69.1 and 0.77.0. `gitleaks`
 8.16.4 and 8.19.0 do not run with the gate's options.
