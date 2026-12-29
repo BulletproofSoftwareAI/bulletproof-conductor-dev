@@ -57,7 +57,8 @@ every commit since then changed nothing but .conductor/rc-gate.json (gitleaks th
 then, for each category that scan did not cover, the local scanner: semgrep
 (SAST), gitleaks (secrets), trivy (dependencies). Its scan covers dependencies
 when its trivy succeeded, and another category when one scanner of it
-succeeded and none gave up.
+succeeded and none gave up. A scanner whose entries contradict each other
+counts as one that gave up.
 
 Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
@@ -2488,9 +2489,17 @@ class Gate:
         ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
         why = {(str(s.get("scanner")), str(s.get("skipReason") or "skipped" if s.get("status") == "skipped" else s.get("status")))
                for s in results if s.get("status") != "success" and any(str(s.get("scanner")) in names for names in CH_CATEGORY.values())}
-        # Left out by the scan's profile: it did not give up. The category still needs a scanner that succeeded.
-        not_run = sorted(n for n, reason in why if reason == "not_in_profile")
         unproven = {n: reason for n, reason in sorted(why) if reason != "not_in_profile" and reason not in CH_NOT_APPLICABLE}
+        # Code Hardener lists a scanner once. One that is listed again, or as done with a reason for skipping it or an error, contradicts
+        # itself, so it proves nothing, whichever of its entries says success.
+        for n in sorted(set().union(*CH_CATEGORY.values()) - set(unproven)):
+            listed = [s for s in results if s.get("scanner") == n]
+            if len(listed) > 1:
+                unproven[n] = f"listed {len(listed)} times: " + ", ".join(sorted(str(s.get("skipReason") or s.get("status")) for s in listed))
+            elif listed and listed[0].get("status") == "success" and (listed[0].get("skipReason") or listed[0].get("error")):
+                unproven[n] = f"success, but with {'a skipReason' if listed[0].get('skipReason') else 'an error'}"
+        # Left out by the scan's profile: it did not give up. The category still needs a scanner that succeeded.
+        not_run = sorted(n for n, reason in why if reason == "not_in_profile" and n not in unproven)
         nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
         problem = (hardening_rule().score_problem(scan) or ("it lists a scanner without a name" if nameless else None if results else "it has no scanner results")
                    or hardening_rule().count_problem(scan, findings))

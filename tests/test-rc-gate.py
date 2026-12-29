@@ -1872,7 +1872,29 @@ def main() -> int:
             every = ("scan_dependencies", "scan_sast", "scan_secrets")
             grype = {"scanner": "grype", "status": "success"}
             env.fakes("bpc")
+            # Entries that contradict each other, or one that contradicts itself, prove nothing about the scanner that a category needs.
+            def done(scanner, **more):
+                return {"scanner": scanner, "status": "success", **more}
+
+            contradictions = [
+                (f"{tool} listed as {how}", f"chcon{tool}{i}", [*[f for f in full if f["scanner"] != tool], *(entries[::-1] if turned else entries)],
+                 "good", (item,), f"{tool} (")
+                for item, tool in zip(every, ("trivy", "opengrep", "gitleaks"))
+                for i, (how, entries, turned) in enumerate((
+                    ("done and as left out by the profile", [done(tool), skipped(tool, "not_in_profile")], False),
+                    ("left out by the profile and as done", [done(tool), skipped(tool, "not_in_profile")], True),
+                    ("done and as having nothing to scan", [done(tool), skipped(tool, "no_matching_files")], False),
+                    ("done and as not installed", [done(tool), skipped(tool, "tool_not_installed")], False),
+                    ("done and as skipped without a reason", [done(tool), skipped(tool, None)], False),
+                    ("done and as failed", [done(tool), {"scanner": tool, "status": "error"}], False),
+                    ("done and without a status", [done(tool), {"scanner": tool}], False),
+                    ("done twice", [done(tool), done(tool)], False),
+                    ("done with a reason for skipping it", [done(tool, skipReason="not_in_profile")], False),
+                    ("done with an error", [done(tool, error="it stopped early")], False)))]
             for label, name, scanners, level, items, needle in (
+                    *contradictions,
+                    ("a second SAST scanner listed as done and as left out by the profile", "chcontwo", [*full, done("bandit"), skipped("bandit", "not_in_profile")],
+                     "good", every[1:2], "bandit ("),
                     ("a second SAST scanner that failed", "cherror", [*full, {"scanner": "bandit", "status": "error"}], "good", every[1:2], "bandit (error)"),
                     ("a secrets scanner that scanned nothing", "chvacuous", [*full, skipped("trufflehog", "vacuous_success")], "good",
                      every[2:], "trufflehog (vacuous_success)"),
@@ -1908,7 +1930,22 @@ def main() -> int:
                 rec(f"Code Hardener scan with {label}: refused for {', '.join(items)} only",
                     rc == 1 and sorted(k for k in missing if k.startswith("scan_")) == sorted(items) and needle in missing[items[0]], f"rc={rc} {missing}")
             FakeCodeHardener.level = "good"
-            for name, extra, told in (("chtrivyalone", [], None), ("chgrypeabsent", [skipped("grype", "tool_not_installed")], "grype (tool_not_installed)"),
+            # The review's case, with a local trivy: that one runs, and the category rests on it.
+            env.fakes("trivy", "bpc")
+            FakeCodeHardener.scanners = [*full, skipped("trivy", "not_in_profile"), {"scanner": "grype", "status": "error"}]
+            p = ch_project("chconlocal")
+            rc, res = gate(env, p, ch_env)
+            said = git(env, p, "tag", "-l", "--format=%(contents)") if rc == 0 else ""
+            rec("a trivy listed as done and as left out by the profile: the local trivy runs, and the tag names that one",
+                rc == 0 and res["checks"]["scans"]["covered"].get("dependencies") == "trivy" and "scan (dependency): trivy" in said
+                and "rests on trivy" not in said and "not run: trivy" not in said, f"rc={rc} missing={res.get('missing')} {said}")
+            FakeCodeHardener.scanners = [*full[:2], {"scanner": "trivy", "status": "error"}]
+            rc, res = gate(env, ch_project("chfaillocal"), ch_env)
+            rec("a trivy that failed in Code Hardener: the local trivy covers the dependencies",
+                rc == 0 and res["checks"]["scans"]["covered"].get("dependencies") == "trivy", f"rc={rc} missing={res.get('missing')}")
+            env.fakes("bpc")
+            for name, extra, told in (("chgrypetwice", [grype, skipped("grype", "not_in_profile")], "grype (listed 2 times: not_in_profile, success)"),
+                                      ("chtrivyalone", [], None), ("chgrypeabsent", [skipped("grype", "tool_not_installed")], "grype (tool_not_installed)"),
                                       ("chgrypeerror", [{"scanner": "grype", "status": "error"}], "grype (error)"), ("chgrypetoo", [grype], None)):
                 FakeCodeHardener.scanners = [*full, *extra]
                 p = ch_project(name)

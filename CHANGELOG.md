@@ -6,7 +6,9 @@ All notable changes to this plugin are documented here. Format follows [Keep a C
 
 ### Changed
 
-- **A Code Hardener scan covers the dependencies when its `trivy` succeeded.** `scripts/rc-gate.py` also asked every other dependency scanner to finish. `grype` is only in Code Hardener's extended image, so with the standard image the category was never covered. Now `grype` or another dependency scanner that did not finish is named in a note and takes nothing away. A `trivy` that failed, was skipped or is missing still refuses, now also when another dependency scanner succeeded, and every finding of every scanner still counts. The rule for the SAST and secrets scanners is unchanged. The tag message and `gate-result.json` name the scanners that each category rests on.
+- **A Code Hardener scan covers the dependencies when its `trivy` succeeded.** `scripts/rc-gate.py` also asked every other dependency scanner to finish. `grype` is only in Code Hardener's extended image, so with the standard image the category was never covered. Now `grype` or another dependency scanner that did not finish is named in a note and takes nothing away. When `trivy` failed, was skipped or is missing in Code Hardener's result, that result does not cover the dependencies, now also when another dependency scanner succeeded: the gate then runs the local `trivy`, and refuses the release if that does not succeed. Every finding of every scanner still counts. For the SAST and secrets scanners, one that gave up still takes its category away.
+- **A scanner that contradicts itself in a Code Hardener scan proves nothing.** One that the scan lists more than once (for example as done and as left out by the profile), or as done with an error or a reason for skipping it, counts as one that gave up, in every category. The local scanner then runs for that category.
+- **The tag message names the scanners.** The tag message and `gate-result.json` name the scanners that each category rests on.
 
 ## 1.11.1 — 2026-12-27
 
