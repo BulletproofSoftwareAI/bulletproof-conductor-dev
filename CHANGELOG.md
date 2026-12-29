@@ -2,13 +2,14 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.12.0 — 2026-12-29
 
 ### Changed
 
 - **`trivy` alone decides whether a Code Hardener scan covers the dependencies.** A `grype` that did not finish, as with Code Hardener's standard image, which does not contain it, no longer takes the category away. Without a successful `trivy` the scan does not cover the dependencies.
 - **A scanner that contradicts itself in a Code Hardener scan does not count as successful**: one listed more than once, or as done with an error or a reason for skipping it.
 - **The tag message and `gate-result.json` name the scanners** that each category rests on.
+- **The catalog of this repository installs conductor-kernel 0.6.2.**
 
 ## 1.11.1 — 2026-12-27
 
