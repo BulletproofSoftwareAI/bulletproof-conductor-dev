@@ -55,7 +55,10 @@ and conductor-state.json records the hardening loop's scan (hardening.lastScanId
 only when that scan is completed and records the commit being tagged, or an earlier one when
 every commit since then changed nothing but .conductor/rc-gate.json (gitleaks then reads that file);
 then, for each category that scan did not cover, the local scanner: semgrep
-(SAST), gitleaks (secrets), trivy (dependencies).
+(SAST), gitleaks (secrets), trivy (dependencies). Its scan covers dependencies
+when its trivy succeeded, and another category when one scanner of it
+succeeded and none gave up. A scanner whose entries contradict each other
+counts as one that gave up.
 
 Optional project settings, .conductor/rc-gate.json:
   {"test_command": ["argv", ...], "coverage_report": "relative/path",
@@ -596,6 +599,7 @@ CH_NOT_APPLICABLE = {
     "no_k8s_manifests", "no_ci_config", "no_config_files", "no_package_manifest", "no_test_config", "no_verifiable_findings"}
 LOCAL_SCANNER = {"sast": "semgrep", "secrets": "gitleaks", "dependencies": "trivy"}
 # Code Hardener scanner names (its scan's scannerResults[].scanner) by category: which of them prove that a category was scanned.
+# The dependencies category rests on trivy alone: see _codehardener.
 # Which findings are secrets is another question, and hardening-verdict.py's is_secret answers it, for more scanners than these.
 CH_CATEGORY = {
     "sast": {"opengrep", "semgrep", "bandit", "gosec", "eslint-security", "pmd", "codeql", "njsscan", "brakeman"},
@@ -2403,7 +2407,7 @@ class Gate:
             elif cat in ch.get("categories", []):
                 covered[cat] = f"codehardener scan {ch['scan_id']}"
             else:
-                why_not[cat].append(f"Code Hardener: {ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
+                why_not[cat].append(f"Code Hardener: {(ch.get('not_covered') or {}).get(cat) or ch.get('reason') or 'its scan ran no ' + CATEGORY_LABEL[cat] + ' scanner'}")
         local: dict[str, Any] = {"gitleaks": ch["exceptions_file"]} if ch.get("used") and ch.get("exceptions_file") else {}
         for cat, tool in LOCAL_SCANNER.items():
             if cat in covered:
@@ -2485,19 +2489,43 @@ class Gate:
         ran = {str(s["scanner"]) for s in results if s.get("scanner") and s.get("status") == "success"}
         why = {(str(s.get("scanner")), str(s.get("skipReason") or "skipped" if s.get("status") == "skipped" else s.get("status")))
                for s in results if s.get("status") != "success" and any(str(s.get("scanner")) in names for names in CH_CATEGORY.values())}
-        # Left out by the scan's profile: it did not give up. The category still needs a scanner that succeeded.
-        not_run = sorted(n for n, reason in why if reason == "not_in_profile")
         unproven = {n: reason for n, reason in sorted(why) if reason != "not_in_profile" and reason not in CH_NOT_APPLICABLE}
+        # Code Hardener lists a scanner once. One that is listed again, or as done with a reason for skipping it or an error, contradicts
+        # itself, so it proves nothing, whichever of its entries says success.
+        for n in sorted({str(s.get("scanner")) for s in results} - set(unproven)):
+            listed = [s for s in results if s.get("scanner") == n]
+            if len(listed) > 1:
+                unproven[n] = f"listed {len(listed)} times: " + ", ".join(sorted(str(s.get("skipReason") or s.get("status")) for s in listed))
+            elif listed and listed[0].get("status") == "success" and (listed[0].get("skipReason") or listed[0].get("error")):
+                unproven[n] = f"success, but with {'a skipReason' if listed[0].get('skipReason') else 'an error'}"
+        ran -= set(unproven)
+        # Left out by the scan's profile: it did not give up. The category still needs a scanner that succeeded.
+        not_run = sorted(n for n, reason in why if reason == "not_in_profile" and n not in unproven)
         nameless = any(not isinstance(s.get("scanner"), str) or not s["scanner"] for s in results)
         problem = (hardening_rule().score_problem(scan) or ("it lists a scanner without a name" if nameless else None if results else "it has no scanner results")
+                   or (None if ran else f"no scanner of scan {scan_id} succeeded without contradicting itself: {shown([f'{n} ({reason})' for n, reason in unproven.items()])}")
                    or hardening_rule().count_problem(scan, findings))
         if problem:  # it proves nothing, so hardening.verdict decides; `files`: what it did find still refuses
             return {"used": False, "scan_id": scan_id, "reason": problem, "files": files}
-        cats = sorted(c for c, names in CH_CATEGORY.items() if ran & names and not names & set(unproven))
+        # trivy alone is enough for the dependencies: another scanner of them, which Code Hardener's standard image may not even
+        # have, takes nothing away by not finishing, and does not stand in for trivy. What it did find still counts.
+        trivy = LOCAL_SCANNER["dependencies"]
+        rests_on = {c: sorted(ran & names) for c, names in CH_CATEGORY.items()
+                    if c != "dependencies" and ran & names and not names & set(unproven)}
+        not_covered = {}
+        if trivy in ran:
+            rests_on["dependencies"] = [trivy]
+            if others := [f"{n} ({reason})" for n, reason in unproven.items() if n in CH_CATEGORY["dependencies"]]:
+                self.notes.append(f"Code Hardener's dependency scan rests on {trivy}, which succeeded; not finished: {shown(others)}")
+        else:
+            state = unproven.get(trivy) or next((reason for n, reason in sorted(why) if n == trivy), "not in its results")
+            not_covered["dependencies"] = f"its dependency scan rests on {trivy}, which did not succeed: {trivy} ({state})"
+        cats = sorted(rests_on)
         if scan_commit != self.commit and cats:
             self.notes.append(f"Code Hardener's scan is of commit {scan_commit[:12]}; it counts because since then only {CONFIG_FILE} "
                               f"changed{', and gitleaks read every version of that file' if changed else ' or nothing did'}")
-        return {"used": True, "scan_id": scan_id, "commit": scan_commit, **since, "categories": cats, "scanners_succeeded": sorted(ran), "not_run": not_run,
+        return {"used": True, "scan_id": scan_id, "commit": scan_commit, **since, "categories": cats, "rests_on": rests_on, "not_covered": not_covered,
+                "scanners_succeeded": sorted(ran), "not_run": not_run,
                 "score": scan.get("score"), "findings_count": scan.get("findingsCount"),
                 "reason": (f"scanners that did not finish: {shown([f'{n} ({reason})' for n, reason in unproven.items()])}" if unproven
                            else None if cats else "its scan ran no SAST, secrets or dependency scanner successfully"),
@@ -4947,7 +4975,8 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     for cat, src in sorted((scans.get("covered") or {}).items()):
         f = (scans.get("local") or {}).get(src, {}).get("findings") if src in (scans.get("local") or {}) else None
         extra = f"; {f['total']} findings" if f else ""
-        lines.append(f"scan ({CATEGORY_LABEL[cat]}): {src}{extra}")
+        rests_on = [] if src in (scans.get("local") or {}) else ((scans.get("codehardener") or {}).get("rests_on") or {}).get(cat) or []
+        lines.append(f"scan ({CATEGORY_LABEL[cat]}): {src}{extra}" + (f" (rests on {', '.join(rests_on)})" if rests_on else ""))
         if src not in (scans.get("local") or {}):
             lines += [f"  not run: {n}, left out by the profile" for n in (scans.get("codehardener") or {}).get("not_run") or []
                       if n in CH_CATEGORY[cat]]
