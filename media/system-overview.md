@@ -25,7 +25,7 @@ sensitivity of its intent (0.20).
 |---|---|---|
 | TRIVIAL | 1.0-1.5 | analyze, build, verify |
 | MINOR | 1.6-2.3 | adds a plan that is checked first, and advisory reviews |
-| STANDARD | 2.4-3.2 | all phases, deployment optional; the critic blocks at its last two gates and advises at the others |
+| STANDARD | 2.4-3.2 | all phases, deployment optional; the critic blocks at its last two gates, and at any gate when a hard limit is broken; otherwise it advises |
 | MAJOR | 3.3-4.0 | the same phases; the critic blocks at every gate |
 
 ## The phases of a STANDARD or MAJOR run
