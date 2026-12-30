@@ -25,8 +25,8 @@ sensitivity of its intent (0.20).
 |---|---|---|
 | TRIVIAL | 1.0-1.5 | analyze, build, verify |
 | MINOR | 1.6-2.3 | adds a plan that is checked first, and advisory reviews |
-| STANDARD | 2.4-3.2 | all phases; the gates before the release block, the critic advises |
-| MAJOR | 3.3-4.0 | all phases; every critic gate blocks |
+| STANDARD | 2.4-3.2 | all phases, deployment optional; the critic blocks at its last two gates and advises at the others |
+| MAJOR | 3.3-4.0 | the same phases; the critic blocks at every gate |
 
 ## The phases of a STANDARD or MAJOR run
 
@@ -45,9 +45,10 @@ sensitivity of its intent (0.20).
 
 - **Gates that a hook checks.** At STANDARD and MAJOR the hook reports a block when a phase starts without the gates
   before it, and repeats that on every later write until they pass. The write itself has already landed.
-- **An independent validator.** After every agent the orchestrator has the result checked by Gemini through
-  `agy` or, where `agy` is not installed, by a separate Claude process, which is of the same model family as the
-  builder. The record names who validated. This is an instruction to the orchestrator, not a hook.
+- **An independent validator.** After every agent that produces files the orchestrator has the result checked by
+  Gemini through `agy` or, where `agy` is not installed, by a separate Claude process, which is of the same model family as the
+  builder. The record names who validated. Reviews are not checked again. This is an instruction to the orchestrator,
+  not a hook.
 - **An approved source.** `/conduct new --prd <path> --expect-sha256 <hash>` builds only from the version a
   person approved. A design can be tied in the same way. A changed file is refused at the start, on resume
   and at the release.
