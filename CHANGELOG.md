@@ -2,6 +2,12 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **New overview picture, technical briefing and slide deck.** They describe 1.13.0 (before: 1.2.10). The video is still the one for 1.2.10.
+
 ## 1.13.0 — 2026-12-29
 
 Now requires conductor-kernel 0.7.0 or a later 0.7.x (`^0.7.0`), which brings the budget per phase and the run report. Upgrade both plugins together.
