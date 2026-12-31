@@ -666,19 +666,20 @@ docs/                        Operator guides (install, use, administration, conf
 
 [bulletproofsoftware](https://github.com/BulletproofSoftwareAI/bulletproofsoftware) runs
 the Bulletproof tools as one Docker Compose stack.
-[Bulletproof suite v1.0.7](https://github.com/BulletproofSoftwareAI/bulletproofsoftware/releases/tag/v1.0.7)
+[Bulletproof suite v1.1.0](https://github.com/BulletproofSoftwareAI/bulletproofsoftware/releases/tag/v1.1.0)
 records:
 
-- **Pinned release.** `components.lock` pins this repo at tag `conductor-dev--v1.6.1`, commit
-  `6a4b92633253a0d9479ab0dfee56bc650cddf9cc`, for the `workspace` image.
+- **Pinned release.** `components.lock` pins this repo at tag `conductor-dev--v1.13.0`, commit
+  `45104c21fbb8c1606e24b6912c9b67a22cd676da`, for the `workspace` image.
 - **What goes into the image.** `build/components/conductor-dev.files` lists the paths copied in:
   the plugin as Claude Code loads it, with its README, `CLAUDE.md`, changelog, `SECURITY.md`,
   licence files and the documents in `docs/`. `tests/`, `media/`, `docs/media/` and
   `.github/` are left out.
 - **How it is installed there.** In the workspace container, `bp-claude-plugins` installs
   the seven suite plugins from the image's own `bulletproof` marketplace, with no network,
-  `conductor-kernel` first because conductor-dev depends on it. The managed settings
-  allow no other marketplace (`strictKnownMarketplaces`).
+  `conductor-kernel` first because conductor-dev depends on it. The managed settings allow only the
+  image's two local marketplaces (`strictKnownMarketplaces`): `bulletproof`, and
+  `bulletproof-policy`, which supplies the managed `recheck` plugin.
 
 The install steps above are for using conductor-dev on its own, outside the suite.
 
