@@ -287,10 +287,10 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
   then re-sync it here; kernel scripts/ci-dispatcher-diff.sh detects drift.
   Last sync:     2026-12-25T00:00:00Z
   Kernel version: 0.6.0
-  sync_hash:     1313d8606bf1106aad7f43a367dadcaa91835b69b6cbedfd48ec8c8915b606e3
+  sync_hash:     f9ed7082f3c0e9863c86dfcc93b02e1e047d63aa9f22dc3fa522cd0737ea6bdd
 -->
 
-<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="1313d8606bf1106aad7f43a367dadcaa91835b69b6cbedfd48ec8c8915b606e3" -->
+<!-- BEGIN_CANONICAL source="conductor-kernel/lib/dispatcher-core.md" sync_hash="f9ed7082f3c0e9863c86dfcc93b02e1e047d63aa9f22dc3fa522cd0737ea6bdd" -->
 
 # Dispatcher Core — Canonical Orchestration Prose
 
@@ -555,7 +555,7 @@ The QA review reads the test code and checks each negative test fails when its r
 
 A turn that only sleeps and looks re-sends the whole conversation and does no work. Never wait with `sleep`, and never read a running task's output file to see whether it is done.
 
-- **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which re-reads its whole old conversation in the background.
+- **Headless (`claude -p`):** every agent runs in the foreground (`run_in_background: false`; the kernel's hook sets it, except in auto permission mode, where you set it). Send independent agents as several calls in ONE message. They run at the same time, and the call returns when they finish. Give a later round to a fresh agent with the files (spec, findings, commit), not to the finished one through `SendMessage`, which the hook refuses.
 - **Interactive:** after dispatching a background agent, do independent work or end the turn. Its completion notification starts the next turn.
 - **Workers** run a long command in the foreground with a `timeout` (up to 600000 ms). An agent that ends its turn loses its background commands. Split a command that needs more than 10 minutes into parts. If that is impossible, start it in the background, stay until it has finished, and take the result from its exit code, never from its output.
 - Wait for a starting service in ONE command, with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60 --retry-delay 1 --retry-all-errors <url>` (it fails when the service never answers).
