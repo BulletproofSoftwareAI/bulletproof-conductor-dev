@@ -1114,6 +1114,10 @@
                 "type": "string",
                 "pattern": "^BL-[1-9][0-9]*$"
               },
+              "confirmed_round": {
+                "type": "integer",
+                "description": "spec_alignment only: the round in which the reviewer confirmed a MEDIUM fixed; without it ALIGNED is refused."
+              },
               "finding_id": {
                 "type": "string"
               },
@@ -1218,6 +1222,11 @@
           ]
         }
       }
+    },
+    "workflow_status": {
+      "type": "string",
+      "enum": ["in_progress", "completed", "blocked", "failed"],
+      "description": "completed once every phase of the tier is done (lib/dispatcher-core.md section 6); the kernel's run-end.py reads it."
     },
     "phase_history": {
       "type": "array",
