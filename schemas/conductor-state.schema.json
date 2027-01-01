@@ -2593,6 +2593,25 @@
             }
           }
         },
+        "abnormal_end": {
+          "type": "object",
+          "description": "Written by the kernel's scripts/run-end.py when a headless run ended unfinished with no stopped (docs/UNATTENDED.md).",
+          "properties": {
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
         "stopped": {
           "type": [
             "object",

@@ -9,6 +9,7 @@ Needs the conductor-kernel release after 0.7.1 (0.7.2 or a later 0.7.x). Upgrade
 ### Changed
 
 - **A spec-alignment review with only LOW or INFO findings is ALIGNED; one with a MEDIUM or higher is DRIFT.** The LOW and INFO findings wait in the review backlog until the Phase-4 exit. The gate takes ALIGNED only when the critic's last recorded review says it, so an AMBIGUOUS answer needs a second review. A run that is in Phase 2 during the upgrade may be asked for that review once; the message says how.
+- **The state file can say that an unattended run ended unfinished without a reason** (`run_mode.abnormal_end`, written by conductor-kernel).
 - **New overview picture, technical briefing and slide deck.** They describe 1.13.0 (before: 1.2.10). The video is still the one for 1.2.10.
 
 ## 1.13.0 — 2026-12-29
