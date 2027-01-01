@@ -2,7 +2,7 @@
 
 All notable changes to this plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.13.1 — 2027-01-01
 
 Now requires conductor-kernel 0.7.2 or a later 0.7.x (`^0.7.2`). Upgrade the kernel first. With an older kernel no STANDARD or MAJOR run gets past Phase 2; the start of a run and the refusal say so.
 
@@ -11,6 +11,7 @@ Now requires conductor-kernel 0.7.2 or a later 0.7.x (`^0.7.2`). Upgrade the ker
 - **A spec-alignment review with only LOW or INFO findings is ALIGNED; one with a MEDIUM or higher is DRIFT.** The LOW and INFO findings wait in the review backlog until the Phase-4 exit. The gate takes ALIGNED only when the critic's last recorded review says it, so an AMBIGUOUS answer needs a second review. A run that is in Phase 2 during the upgrade may be asked for that review once; the message says how. A MEDIUM is fixed in one batch and closed by the next review, not by another round.
 - **A run says at the start what it cannot verify.** From STANDARD on, `/conduct new` checks Code Hardener and the second-model reviewer once. With a person there it asks whether to go on; an unattended run goes on and records it. A reviewer that cannot run is not dispatched again until one repeat before the release gate. All gates block as before.
 - **The state file can say that an unattended run ended unfinished without a reason** (`run_mode.abnormal_end`, written by conductor-kernel). A finished run sets `workflow_status` to `completed`.
+- **The catalog of this repository installs conductor-kernel 0.7.2.**
 - **New overview picture, technical briefing and slide deck.** They describe 1.13.0 (before: 1.2.10). The video is still the one for 1.2.10.
 
 ## 1.13.0 — 2026-12-29
