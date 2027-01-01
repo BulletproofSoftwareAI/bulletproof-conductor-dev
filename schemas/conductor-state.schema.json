@@ -2525,6 +2525,17 @@
         }
       }
     },
+    "service_check": {
+      "type": "object",
+      "description": "Whether Code Hardener and the second-model reviewer could be used at the start, as scripts/service-check.py printed it. Replaced when a resumed run checks again. It satisfies no gate.",
+      "required": ["at", "codehardener", "second_reviewer"],
+      "additionalProperties": false,
+      "properties": {
+        "at": {"type": "string", "format": "date-time"},
+        "codehardener": {"type": "object", "required": ["status"], "additionalProperties": false, "properties": {"status": {"type": "string", "enum": ["ok", "unavailable", "unknown"]}, "reason": {"type": "string"}}},
+        "second_reviewer": {"type": "object", "required": ["status"], "additionalProperties": false, "properties": {"status": {"type": "string", "enum": ["ok", "unavailable", "unknown"]}, "reason": {"type": "string"}}}
+      }
+    },
     "run_mode": {
       "type": "object",
       "description": "Whether this session runs attended (interactive) or unattended, and what the conductor decided on its own because nobody could be asked (docs/UNATTENDED.md). Re-detected on every /conduct new and resume.",

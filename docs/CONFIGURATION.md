@@ -36,6 +36,14 @@ and how to create one are in the README, section "Code Hardener".
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | `commands/conduct.md` (hardening workflow args) | The host directory Code Hardener's Docker stack bind-mounts at `/host-code` (Code Hardener's own `LOCAL_CODE_DIR`). A repo at `$CODEHARDENER_CODE_DIR/org/repo` is scanned as `/host-code/org/repo`. |
 | `CONDUCTOR_SKIP_HARDENING` | unset | `hooks/scripts/session-start.sh` | Any non-empty value silences the session-start preflight (the operator has chosen to proceed without Code Hardener). The gate override itself is `/conduct workflow hardening --allow-unavailable`, which records `status: "skipped_operator_override"`; a skipped gate is never recorded as a pass, and a STANDARD or MAJOR release without a scan needs a person's name and reason ([README](../README.md#what-the-hardening-loop-lets-through)). |
 
+### The service check at the start of a run
+
+From STANDARD on, `/conduct new` runs `scripts/service-check.py` once. It asks Code Hardener for its health and the
+second-model reviewer one small question (at most 90 seconds, on your subscription), and the first status message names
+what this run cannot verify. With a person there, Conductor asks whether to go on; an unattended run goes on and records
+it. The result is in `conductor-state.json` under `service_check`. No gate opens because of it. A health answer does not
+show that Code Hardener accepts your key.
+
 ### What the session-start preflight does
 
 The preflight runs only when the active `conductor-state.json` has tier
