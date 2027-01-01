@@ -20,6 +20,26 @@
     "verdict": "ALIGNED",
     "checked_at": "2026-08-12T00:00:00Z"
   },
+  "review_budget": {
+    "gates": {
+      "2:spec_alignment": {
+        "phase": "2",
+        "gate": "spec_alignment",
+        "rounds_used": 1,
+        "status": "passed",
+        "history": [
+          {
+            "round": 1,
+            "at": "2026-08-12T00:00:00Z",
+            "reviewer": "conductor-kernel:critic",
+            "blocking": 0,
+            "ids": [],
+            "verdict": "ALIGNED"
+          }
+        ]
+      }
+    }
+  },
   "verification_status": {
     "post_extraction": "pass",
     "post_ciso": "pass",
