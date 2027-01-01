@@ -5,7 +5,7 @@ Usage:  service-check.py --project-root DIR --mode interactive|unattended [--val
 
 PATH is conductor-kernel's scripts/gemini-validate.sh, which sends the reviewer one small question
 (--check). Code Hardener gets the health request of scripts/codehardener-curl.sh, without a key: that it
-answers does not show that it accepts the key.
+answers does not show that it accepts the key. A kernel that cannot record a spec-alignment verdict is named, too.
 
 Output: a SERVICE-CHECK line for each service, a NOT-VERIFIED line for each one that cannot be used, then
 ASK-SERVICES: yes|no and SERVICE_CHECK=<object for conductor-state.json>. It writes no file and decides no gate.
@@ -62,6 +62,15 @@ def second_reviewer(validator, project):
     return {"status": "unavailable", "reason": reason(text, f"it ended with exit {code}")}
 
 
+def too_old(validator):
+    """A conductor-kernel whose review-budget.py has no --verdict: no STANDARD or MAJOR run gets past Phase 2 with it."""
+    try:
+        with open(os.path.join(os.path.dirname(validator), "review-budget.py"), encoding="utf-8") as fh:
+            return bool(validator) and "--verdict" not in fh.read()
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--project-root", required=True)
@@ -79,7 +88,11 @@ def main():
     missing = [name for name in MISSING if result[name]["status"] == "unavailable"]
     for name in missing:
         print(f"NOT-VERIFIED {MISSING[name]}")
-    print(f"ASK-SERVICES: {'yes' if missing and args.mode == 'interactive' else 'no'}")
+    old = too_old(args.validator)
+    if old:
+        print("NOT-VERIFIED spec alignment: conductor-kernel is older than 0.7.2 and cannot record the reviewer's verdict; "
+              "Phase 3 of a STANDARD or MAJOR run stays closed. Update conductor-kernel first")
+    print(f"ASK-SERVICES: {'yes' if (missing or old) and args.mode == 'interactive' else 'no'}")
     print("SERVICE_CHECK=" + json.dumps(result))
 
 

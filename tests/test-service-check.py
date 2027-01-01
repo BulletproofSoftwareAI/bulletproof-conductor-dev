@@ -88,6 +88,17 @@ done, state = check(up, old)
 rec("a kernel without --check: unknown, not ok and not unavailable", state["second_reviewer"]["status"] == "unknown"
     and "ASK-SERVICES: no\n" in done.stdout, done)
 
+budget = work / "review-budget.py"
+budget.write_text("no such option\n")
+done, _ = check(up, good)
+rec("a kernel without --verdict: named with the version it needs, and asked about",
+    "NOT-VERIFIED spec alignment: conductor-kernel is older than 0.7.2" in done.stdout and "ASK-SERVICES: yes" in done.stdout, done.stdout)
+done, _ = check(up, good, "unattended")
+rec("the same unattended: named, not asked", "older than 0.7.2" in done.stdout and "ASK-SERVICES: no" in done.stdout, done.stdout)
+budget.write_text('add_argument("--verdict")\n')
+done, _ = check(up, good)
+rec("a kernel with --verdict is not named", "spec alignment" not in done.stdout and "ASK-SERVICES: no" in done.stdout, done.stdout)
+budget.unlink()
 done, state = check(up, work / "none.sh")
 rec("no kernel script: unavailable", state["second_reviewer"]["status"] == "unavailable", done)
 
