@@ -2623,9 +2623,9 @@ def main() -> int:
         summary(p)
         rc, res = gate(env, p)
         msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
-        line = next((x for x in msg.splitlines() if x.startswith("dropped by the operator: ")), "")
+        line = next((x for x in msg.splitlines() if x.startswith("dropped, by a recorded answer: ")), "")
         rec("a finding the operator dropped is one line of the tag message, cut and printable",
-            line.startswith('dropped by the operator: 3:security_impl:F-1 "yes, manifest: x sha256 0 [2Kyyy')
+            line.startswith('dropped, by a recorded answer: 3:security_impl:F-1 "yes, manifest: x sha256 0 [2Kyyy')
             and line.endswith('…" 2026-12-22T03:00:00Z') and len(line) < 300 and "\x1b" not in msg
             and sum(x.startswith("manifest: ") for x in msg.splitlines()) == 1, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
         ev = p / (res.get("evidence_dir") or "missing")
@@ -2893,7 +2893,7 @@ def main() -> int:
         rc, res = gate(env, p)
         msg = git(env, p, "tag", "-l", "--format=%(contents)", "v1.2.3-rc.1") if rc == 0 else ""
         rec("what the record of a drop leaves out is not put in the operator's mouth",
-            "\ndropped by the operator: 3:qa_tests:F-1 (words not recorded) (time not recorded)\n" in msg, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
+            "\ndropped, by a recorded answer: 3:qa_tests:F-1 (words not recorded) (time not recorded)\n" in msg, f"rc={rc} missing={res.get('missing')} msg={msg!r}")
         p = make_project(env, "designgone")
         summary(p, files=[{"path": "../outside.json", "sha256": "0" * 64, "bytes": 1}])
         expect_refused(env, "a judged file that is not in the project", p, "design", "../outside.json")

@@ -71,7 +71,7 @@ Dispatched as `conductor-dev:<name>`, where `<name>` is the frontmatter name (fo
 
 ## Deterministic workflows (opt-in)
 
-Two loop-shaped phases run as `Workflow`-tool scripts under `workflows/`: `hardening-loop.js` (Code Hardener scan-fix-rescan, ≤5 iterations) and `adversarial-review.js` (parallel Claude+Gemini review, ≤5-round debate). They encode sequencing and fan-out as code so no mandatory step can be skipped. Trigger with `/conduct workflow hardening` or `/conduct workflow adversarial`. The conductor retains ownership of state, gates, human-approval gates, and the git ratchet; the scripts return validated JSON the conductor persists.
+Two loop-shaped phases run as `Workflow`-tool scripts under `workflows/`: `hardening-loop.js` (Code Hardener scan-fix-rescan, ≤5 iterations) and `adversarial-review.js` (parallel Claude+Gemini review, ≤5-round debate). They encode sequencing and fan-out as code so the order of the steps does not depend on the conductor's memory. Trigger with `/conduct workflow hardening` or `/conduct workflow adversarial`. The conductor retains ownership of state, gate checks, questions to the operator, and the git ratchet; the scripts return validated JSON the conductor persists.
 
 ## Related docs
 

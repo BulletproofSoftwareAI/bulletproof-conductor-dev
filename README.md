@@ -144,7 +144,7 @@ is missing report SKIP rather than failing.
 
 `/conduct new --prd <path> [description]` starts a workflow from a Markdown PRD inside the project. Before any tier, state or agent, `scripts/prd-intake.py` checks it against the 66 required sections of the BRD template built into `conductor-kernel:research` (`schemas/prd-v1.sections.json`). Each missing or empty section is named on its own `PRD-MISSING-SECTION` / `PRD-EMPTY-SECTION` line and nothing starts. The one exception is Section 3.6 (Intent Engineering): a missing or empty 3.6 part only warns (`PRD-INTENT-MISSING`), and the conductor derives it in an unattended run or asks the operator for it in an interactive one ([docs/UNATTENDED.md](docs/UNATTENDED.md)). Paths outside the project (including through symlinks), missing, empty, binary, PDF and Word files are refused. The same script runs headless with exit codes `0` pass, `1` sections missing or empty, `2` input refused, `3` internal error:
 
-To build only from the version a person approved, add its hash: `--expect-sha256 <hash>` for the PRD, `--design <path> --expect-design-sha256 <hash>` for a design with its images. A file with another hash is refused at the start, on resume and by the release candidate gate. What this does not prove is in [docs/APPROVED-SOURCES.md](docs/APPROVED-SOURCES.md).
+To build only from the version whose hash you give, add the hash: `--expect-sha256 <hash>` for the PRD, `--design <path> --expect-design-sha256 <hash>` for a design with its images. A file with another hash is refused at the start, on resume and by the release candidate gate. What this does not prove is in [docs/APPROVED-SOURCES.md](docs/APPROVED-SOURCES.md).
 
 ```bash
 python3 scripts/prd-intake.py check --prd PRD.md --json
@@ -231,8 +231,8 @@ Six enhancements (E1–E6), tracked as REQ-CDV-HERMES-001–015:
 
 **New `/conduct` subcommands**:
 
-- `/conduct promote-skill <slug>` (E1) — review and promote an agent-drafted skill from `~/.claude/skills/_proposed/`. Operator APPROVE/REJECT stdin gate; never auto-promotes. CISO-003 prompt-injection sanitization is fail-closed.
-- `/conduct promote-skill-patch <patch_path>` (E1) — apply a skill self-improvement patch from `~/.claude/skills/_patches/`. Same operator gate + writing-skills shape-check + sanitization.
+- `/conduct promote-skill <slug>` (E1) — review and promote an agent-drafted skill from `~/.claude/skills/_proposed/`. It asks for APPROVE or REJECT at a terminal; never auto-promotes. CISO-003 prompt-injection sanitization is fail-closed.
+- `/conduct promote-skill-patch <patch_path>` (E1) — apply a skill self-improvement patch from `~/.claude/skills/_patches/`. Same question at a terminal + writing-skills shape-check + sanitization.
 - `/conduct refresh-skill-index` (E2) — regenerate the skill index on demand.
 - `/conduct skill publish <slug>` (E5) — validate a skill against the agentskills.io open spec and bundle it into a portable archive at `~/.claude/skills/<slug>/.publish/`.
 
@@ -249,9 +249,9 @@ These four subcommands run conductor-kernel scripts from `$CONDUCTOR_KERNEL_ROOT
 Two self-contained, loop-shaped phases run as `Workflow`-tool scripts under `workflows/`:
 `hardening-loop.js` (Code Hardener scan-fix-rescan, ≤5 iterations) and `adversarial-review.js`
 (parallel Claude+Gemini review, ≤5-round debate). They encode sequencing and fan-out as code so
-no mandatory step can be skipped. Trigger with `/conduct workflow hardening` or
+the order of the steps does not depend on the conductor's memory. Trigger with `/conduct workflow hardening` or
 `/conduct workflow adversarial`. The conductor keeps ownership of `conductor-state.json`, gate
-enforcement, human-approval gates, and the git ratchet; the scripts return validated JSON the
+checks, questions to the operator, and the git ratchet; the scripts return validated JSON the
 conductor persists. Verified structurally and at the Code Hardener `/api/v1` contract level.
 See `workflows/README.md` for authoring rules.
 
@@ -280,7 +280,7 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   in the run's state file, a CRITICAL finding of any review round that no later round resolved included
   (an unresolved HIGH one of a review round is only noted, with its id), unless the
   committed `.conductor/rc-gate.json` lists an exception for that exact finding with a reason and `confirmed_by`, the
-  name of the person who decided it. An entry without the name waives nothing, also one from an earlier version;
+  name stated for the decision. An entry without the name waives nothing, also one from an earlier version;
   the refusal names it.
   A scan result's key ends with a hash of the flagged source lines, so an exception stops
   matching when different code is flagged at the same place. The hash covers only the flagged
@@ -290,9 +290,9 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   than one finding is refused; when none of them is a secret, list its key once for each (one CVE in two packages of a
   file; the key does not name the package, so look at such entries again when the packages change). A refusal for a HIGH or MEDIUM finding of a scan prints the entry to copy, with an empty reason and name to fill in: fixing it comes first. A scan result whose severity nothing states counts as CRITICAL;
 - no open MEDIUM finding of Code Hardener, and none about the whole repository, such as a missing licence. A
-  reason that an agent proposed for a false alarm is listed and refused until a person confirms it
+  reason that an agent proposed for a false alarm is listed and refused until an entry with a name and a reason is committed
   ([the hardening rule](#what-the-hardening-loop-lets-through));
-- a Code Hardener scan of a STANDARD or MAJOR run, or the name and reason of the person who releases exactly this version
+- a Code Hardener scan of a STANDARD or MAJOR run, or a stated name and reason for exactly this version
   without one (`no_scan`, same section). A run whose record is missing counts as one, because its tier is unknown;
 - a verdict for every validated step (STANDARD and MAJOR): a validation that ended with ERROR or ran out of time does not
   stop an unattended STANDARD build, but the release waits until a repeat of it succeeds. The run repeats it once before
@@ -308,7 +308,7 @@ A STANDARD or MAJOR build ends at a release candidate. In Phase 7 the conductor 
   Conductor run: any commit in its history that touches `conductor-state.json`, `.conductor/design.json`,
   the kernel's records or the review budget's `docs/OPEN-ITEMS.md`. Without it nobody knows which
   findings are open, so the gate says where to get it back. A run dropped on purpose needs the
-  exception that the refusal prints, with a reason and `confirmed_by`, the name of the person who decided it, and a
+  exception that the refusal prints, with a reason and `confirmed_by`, the name stated for the decision, and a
   scan that counts or `no_scan`. The tag message, `rc-manifest.json`, the notes and the proof dossier's list of gaps
   name that person. Another commit that touches the file ends the exception.
   Without a state file that names a run the gate also refuses when it cannot tell whether there was
@@ -754,9 +754,9 @@ shown but is no pass mark. The rule covers findings of critical, high, medium or
 
 | Finding | Build | Release |
 |---------|-------|---------|
-| In a file of the project | stops until fixed, or excepted by a person | the same |
-| From `deepeval`, `keploy`, `threatmodel`, `typos` or `selenium-gen`, which often raise false alarms | stops until fixed or a reason is written down; an agent may propose it | stops until a person confirms the reason |
-| About the whole repository, without a file | goes on | stops until fixed, or excepted by a person |
+| In a file of the project | stops until fixed, or excepted with a stated name and reason | the same |
+| From `deepeval`, `keploy`, `threatmodel`, `typos` or `selenium-gen`, which often raise false alarms | stops until fixed or a reason is written down; an agent may propose it | stops until the reason is committed with a stated name |
+| About the whole repository, without a file | goes on | stops until fixed, or excepted with a stated name and reason |
 
 A scan that failed, whose scanners all failed, that is of other code or whose findings do not add up to the stated
 total is never a pass, and it ends an older pass. The loop needs a git repository, because a scan is tied to a commit
@@ -771,7 +771,7 @@ that the project's `.gitignore` or only your own exclude file names, and those i
 gate copies the build's artifacts.
 
 The release is refused when a scan failed, had no result or left something open, whatever was overridden later. When none took place, because Code Hardener was not there or
-you overrode the gate, a STANDARD or MAJOR release is refused until a person takes that decision for exactly this version. Run this in a terminal, answer the two
+you overrode the gate, a STANDARD or MAJOR release is refused until that decision is recorded, with name and reason, for exactly this version. Run this in a terminal, answer the two
 questions (your name, and why no scan takes place) and commit `.conductor/rc-gate.json`:
 
 ```bash

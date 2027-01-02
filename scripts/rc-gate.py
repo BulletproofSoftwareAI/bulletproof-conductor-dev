@@ -5007,7 +5007,7 @@ def tag_message(gate: Gate, manifest: dict[str, Any]) -> str:
     lines += (gate.checks.get("design") or {}).get("to_review") or []
     for d in (gate.checks.get("design") or {}).get("dropped_by_operator") or []:
         words = "(words not recorded)" if d["words"] is None else f'"{d["words"]}"'
-        lines.append(f"dropped by the operator: {d['finding']} {words} {d['at'] or '(time not recorded)'}")
+        lines.append(f"dropped, by a recorded answer: {d['finding']} {words} {d['at'] or '(time not recorded)'}")
     lines.append(f"manifest: {manifest['path']} sha256 {manifest['sha256']}")
     return "\n".join(lines) + "\n"
 

@@ -105,5 +105,19 @@ command = read("commands/conduct.md")
 check("kill -0" not in command and "take the result from its exit code, never from its output" in command, "the result of a long command is its exit code")
 check("with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60" in command, "the documented wait for a service has a limit")
 
+# No text says that a person's approval is checked --------------------------------------------
+CLAIM = re.compile(r"person['\u2019]s\s+approval|human-approval\s+gates|person\s+(?:who\s+)?approve[ds]|excepted\s+by\s+a\s+person|"
+                   r"dropped\s+by\s+the\s+operator|Operator\s+APPROVED|no\s+mandatory\s+step\s+can\s+be\s+skipped")
+PLACES = ("README.md", "docs/OVERVIEW.md", "docs/HOW-TO-USE.md", "docs/BUILD-DOSSIER.md", "media/system-overview.md",
+          "scripts/rc-gate.py", "scripts/build-dossier.py")
+claims = {}
+for name in PLACES:
+    with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
+        claims[name] = CLAIM.findall(fh.read())
+check(not any(claims.values()), "no text claims an approval that nothing checks", str({k: v for k, v in claims.items() if v}))
+check(all(CLAIM.search(t) for t in ("the release gate with a person's approval", "gates, human-approval\ngates", "the version a person approved",
+                                    "the person who approves the release", "dropped by the operator: F-1")),
+      "control: the old wording is found")
+
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")
 sys.exit(0 if all(results) else 1)

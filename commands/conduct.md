@@ -240,7 +240,7 @@ Review and apply a skill self-improvement patch from `~/.claude/skills/_patches/
 **Exit codes**: 0 success/reject/cancel, 1 missing patch / argument error, 2 validator or sanitization failure, 4 filesystem error, 5 patch did not apply cleanly.
 
 **Hard limits**:
-- NEVER auto-applies — operator must type literal `APPROVE` on stdin.
+- NEVER auto-applies — operator must type literal `APPROVE` on stdin. A program can imitate a terminal, so this is not proof of who typed it.
 - NEVER deletes existing skills — patch is applied in place; the prior content is captured in the audit event's `before_sha256` if upstream change-log is active.
 - Sanitization is fail-closed — any post-patch text matching prompt-injection regex blocks application.
 
@@ -270,7 +270,7 @@ Review and promote an agent-drafted skill from `~/.claude/skills/_proposed/<slug
 **Exit codes**: 0 success/reject/cancel, 1 missing draft / argument error, 2 validator or sanitization failure, 3 reviewer blocking (reserved), 4 filesystem error.
 
 **Hard limits**:
-- NEVER auto-promotes — operator must type literal `APPROVE` at a terminal. Without a terminal on stdin the script exits 1 rather than deciding; the fixture-test variable `SKILL_PROMOTE_NONINTERACTIVE_DECISION` is honoured only as `CANCEL`, which promotes nothing. Do not try to answer the prompt on the operator's behalf — ask the operator to run the command.
+- NEVER auto-promotes — operator must type literal `APPROVE` at a terminal. A program can imitate a terminal, so this is not proof of who typed it. Without a terminal on stdin the script exits 1 rather than deciding; the fixture-test variable `SKILL_PROMOTE_NONINTERACTIVE_DECISION` is honoured only as `CANCEL`, which promotes nothing. Do not try to answer the prompt on the operator's behalf — ask the operator to run the command.
 - NEVER deletes existing skills — rejection archives to `_rejected/`; overwriting an existing skill at the target path first backs it up to `.backup-<slug>-<ts>/`.
 - Auto-promotion of trajectory → skill without ≥3 successful invocations of the same pattern is PROHIBITED (enforced upstream in `sm_check_promotion_threshold`).
 - Sanitization is fail-closed — any draft text matching prompt-injection regex blocks promotion.
@@ -810,7 +810,7 @@ Execute scan-fix-rescan cycles until `scripts/hardening-verdict.py` says `pass`,
 |---|---|---|
 | In a file of the project | stops until it is fixed; only a person can except it | the same |
 | Its file cannot be found, or a secret without a file | the same | the same |
-| From a scanner that often raises false alarms (`deepeval`, `keploy`, `threatmodel`, `typos`, `selenium-gen`) | stops until it is fixed or a reason is written down; an agent may propose one | stops until a person confirmed the reason |
+| From a scanner that often raises false alarms (`deepeval`, `keploy`, `threatmodel`, `typos`, `selenium-gen`) | stops until it is fixed or a reason is written down; an agent may propose one | stops until the reason is committed with a stated name |
 | About the whole repository, without a file (a missing licence, for example) | goes on and names it | stops until it is fixed or a person excepted it |
 
 A secret always needs a person's exception of its own, whichever scanner names it. For a scanner that does not only look for secrets, the script goes by the finding's CWE (259, 321, 798) and its words, so an unusual wording can be missed. A scan that failed, whose scanners all failed, that belongs to other code or whose findings do not add up is no result and never a pass, and it ends an older pass.
