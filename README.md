@@ -84,7 +84,7 @@ Verify both are enabled:
 | `git` | **Required** | Ratchet commits at phase boundaries. The release candidate gate needs 2.31 or later. |
 | `jq`, `python3` | Recommended | Used by hooks and the validation suite. |
 | `agy` (the CLI formerly published as `gemini`) | Optional | Independent Gemini validation (kernel `gemini-validator`) and, only when you set `CONDUCTOR_AGY_REVIEW=1`, the Gemini side of the adversarial review in `commands/conduct.md` (off by default; see [Optional integrations](#agy-gemini)). Without it, a separate Claude process does the validation and the record says so; the Gemini side of the adversarial review is recorded as `UNAVAILABLE`/`SKIPPED`, never as a pass, and the workflow continues. |
-| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded, and a release without a scan needs a person's name and reason. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
+| Code Hardener ([product page](https://bulletproofsoftware.ai/projects/codehardener.html), [repository](https://github.com/BulletproofSoftwareAI/bulletproof-codehardener)) | Optional service · gate evidence at STANDARD and MAJOR | Powers the hardening gate. At STANDARD and MAJOR the gate **blocks** when it is unreachable unless an operator override is recorded, and a release without a scan needs a committed entry with a name and a reason. At MINOR it degrades and records `hardening.status = "skipped_unavailable"`; at TRIVIAL it does not run. When `CODEHARDENER_URL` is not set and nothing answers at the default `http://localhost:4000`, the session-start preflight only **warns**. A production-mode Code Hardener (the stock install) needs an API key in `CODEHARDENER_API_KEY` ([Code Hardener](#code-hardener)). Tier rules in [`commands/conduct.md`](commands/conduct.md); configuration in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md). |
 | `shellcheck`, `gitleaks` | Optional | Needed for full coverage in `tests/validate-plugin.sh`. |
 
 `agy` and Code Hardener are not bundled. Code Hardener is an **optional service
@@ -100,7 +100,7 @@ To proceed deliberately without it, override the gate with
 `/conduct workflow hardening --allow-unavailable` (recorded as
 `status: "skipped_operator_override"` — a skipped gate is never recorded as a pass) and set
 `CONDUCTOR_SKIP_HARDENING` to silence the session-start preflight. The release then still needs a
-person's name and reason ([below](#what-the-hardening-loop-lets-through)). See
+committed entry with a name and a reason ([below](#what-the-hardening-loop-lets-through)). See
 [Optional integrations](#optional-integrations) for the full degradation matrix.
 
 ### Verify the install
@@ -786,7 +786,7 @@ needed; the notes and the tag message say that no scan took place.
 One reason covers all findings of one scanner, rule and severity, as they were in that scan. One more finding, or one in
 another file, on another line or with other code, needs a new reason. That can also happen when an edit above only moved
 the line: the gate then asks again instead of guessing. Reasons are in the project's `.conductor/rc-gate.json`: `proposed_exceptions` from an
-agent, `exceptions` from a person, with the name, and only once they are committed. To confirm the proposed ones, run this in a terminal and commit that file:
+agent, `exceptions` with a name and a reason, and only once they are committed. The gate checks the entry, not who wrote it. To confirm the proposed ones, run this in a terminal and commit that file:
 
 ```bash
 python3 <plugin>/scripts/hardening-verdict.py confirm <project>

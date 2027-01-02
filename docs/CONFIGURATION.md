@@ -34,7 +34,7 @@ and how to create one are in the README, section "Code Hardener".
 | `CODEHARDENER_API_KEY` | unset | `scripts/codehardener-curl.sh`, `hooks/scripts/session-start.sh` (set or not; the value is never read into a message) | Code Hardener API key, sent as `Authorization: ApiKey <key>` with no `X-User-Id`. Required for a production-mode Code Hardener. Passed to curl on stdin, never on its command line; redacted from any output; never written into `args`, state files or reports. |
 | `CODEHARDENER_USER` | `dev@codehardener.local` | `scripts/codehardener-curl.sh`, `workflows/hardening-loop.js` (as `args.codehardenerUser`) | Fallback when `CODEHARDENER_API_KEY` is unset: sent as the `X-User-Id` header, with a warning. Only a development-mode Code Hardener (`CODEHARDENER_DEV_HEADER_AUTH=1`, `NODE_ENV` not `production`) accepts it. |
 | `CODEHARDENER_CODE_DIR` | `$HOME/Code` | `commands/conduct.md` (hardening workflow args) | The host directory Code Hardener's Docker stack bind-mounts at `/host-code` (Code Hardener's own `LOCAL_CODE_DIR`). A repo at `$CODEHARDENER_CODE_DIR/org/repo` is scanned as `/host-code/org/repo`. |
-| `CONDUCTOR_SKIP_HARDENING` | unset | `hooks/scripts/session-start.sh` | Any non-empty value silences the session-start preflight (the operator has chosen to proceed without Code Hardener). The gate override itself is `/conduct workflow hardening --allow-unavailable`, which records `status: "skipped_operator_override"`; a skipped gate is never recorded as a pass, and a STANDARD or MAJOR release without a scan needs a person's name and reason ([README](../README.md#what-the-hardening-loop-lets-through)). |
+| `CONDUCTOR_SKIP_HARDENING` | unset | `hooks/scripts/session-start.sh` | Any non-empty value silences the session-start preflight (the operator has chosen to proceed without Code Hardener). The gate override itself is `/conduct workflow hardening --allow-unavailable`, which records `status: "skipped_operator_override"`; a skipped gate is never recorded as a pass, and a STANDARD or MAJOR release without a scan needs a committed entry with a name and a reason ([README](../README.md#what-the-hardening-loop-lets-through)). |
 
 ### The service check at the start of a run
 
@@ -62,7 +62,7 @@ a SessionStart hook never blocks a session.
 
 The gate itself (in `commands/conduct.md`) is unchanged: MAJOR and STANDARD
 block when Code Hardener is unreachable unless an override is recorded (the release
-then still needs a person's name and reason, `hardening-verdict.py confirm <project> --no-scan <X.Y.Z>`), MINOR
+then still needs a committed entry with a name and a reason, `hardening-verdict.py confirm <project> --no-scan <X.Y.Z>`), MINOR
 records `hardening.status = "skipped_unavailable"` and continues, TRIVIAL does
 not run it.
 

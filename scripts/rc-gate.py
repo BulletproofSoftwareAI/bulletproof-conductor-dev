@@ -2985,7 +2985,7 @@ class Gate:
 
     def no_scan(self) -> str | None:
         """Without a scan id: what to refuse. With no hardening block, or a documented skip in which nothing else shows a scan, no scan
-        took place: a STANDARD or MAJOR run needs a person's no_scan entry for this version, and the release says who skipped the scan."""
+        took place: a STANDARD or MAJOR run needs a no_scan entry with a name for this version, and the release shows that name."""
         hardening, verdict = self.recorded_hardening(), self.recorded_verdict()[1]
         status, block = hardening.get("status"), (self.state or self.state_other or {}).get("hardening")
         reason = printable(str(hardening.get("reason") or verdict.get("reason") or "no reason recorded")[:300])
@@ -3016,7 +3016,7 @@ class Gate:
 
     def check_hardening(self, left: list[dict[str, Any]], refused: list[dict[str, Any]], ch: dict[str, Any]) -> None:
         """Refuse what the hardening rule wants closed before a release and no other item refuses already, and every proposed
-        reason that no person confirmed. Without a scan that counts, go by the verdict that the loop recorded, too."""
+        reason that is not confirmed. Without a scan that counts, go by the verdict that the loop recorded, too."""
         said, titles = [], {}
         if ch.get("files"):
             others = [f for f in left if not any(f is r for r in refused)]
@@ -3039,7 +3039,7 @@ class Gate:
                             + "Otherwise scan this commit:" + self.scan_command())
         waiting = {e["finding"]: e["reason"] for e in self.config.get("proposed_exceptions") or [] if e["finding"] in titles}
         if waiting:
-            said.append(f"{len(waiting)} proposed reason(s) that no person has confirmed: "
+            said.append(f"{len(waiting)} proposed reason(s) without a recorded confirmation: "
                         + shown([f"{printable(k)}: {printable(r)}" for k, r in sorted(waiting.items())]))
         if self.config.get("no_scan") and (ch.get("used") or self.recorded_verdict()[0]):
             self.notes.append(f"no_scan in {CONFIG_FILE} is not used: a scan is recorded, and that decides")
@@ -3191,7 +3191,7 @@ class Gate:
         return state.get("tier") if state.get("tier") not in (None, False, "") else governance.get("conductor_tier")
 
     def needs_person(self) -> bool:
-        """Must this run have a verdict for each step, and a scan or a person's no_scan? Every run but a TRIVIAL or MINOR one, also one
+        """Must this run have a verdict for each step, and a scan or a no_scan entry? Every run but a TRIVIAL or MINOR one, also one
         whose tier is not known, whose tier stands only under governance, or whose record is missing."""
         a_run = self.dropped or names_run(self.state) or "gemini_validations" in (self.state or {}) or self.run_tier() not in (None, "")
         return bool(a_run) and self.run_tier() not in ("TRIVIAL", "MINOR")

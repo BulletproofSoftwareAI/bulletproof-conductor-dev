@@ -107,16 +107,23 @@ check("with a Bash `timeout` of 600000: `curl -sf --max-time 5 --retry 60" in co
 
 # No text says that a person's approval is checked --------------------------------------------
 CLAIM = re.compile(r"person['\u2019]s\s+approval|human-approval\s+gates|person\s+(?:who\s+)?approve[ds]|excepted\s+by\s+a\s+person|"
-                   r"dropped\s+by\s+the\s+operator|Operator\s+APPROVED|no\s+mandatory\s+step\s+can\s+be\s+skipped")
+                   r"dropped\s+by\s+the\s+operator|Operator\s+APPROVED|no\s+mandatory\s+step\s+can\s+be\s+skipped|"
+                   r"only\s+a\s+person\b|(?:until|unless|or)\s+a\s+person\s+(?:has\s+)?(?:confirm|except|list|give|sign)\w*|"
+                   r"no\s+person\s+(?:has\s+)?confirmed|person['\u2019]s\s+(?:exception|no_scan|name\s+and\s+reason)|"
+                   r"exceptions`?\s+from\s+a\s+person", re.I)
 PLACES = ("README.md", "docs/OVERVIEW.md", "docs/HOW-TO-USE.md", "docs/BUILD-DOSSIER.md", "media/system-overview.md",
-          "scripts/rc-gate.py", "scripts/build-dossier.py")
+          "scripts/rc-gate.py", "scripts/build-dossier.py", "scripts/hardening-verdict.py", "workflows/hardening-loop.js",
+          "docs/UNATTENDED.md", "docs/CONFIGURATION.md", "commands/conduct.md", "agents/conductor.md")
 claims = {}
 for name in PLACES:
     with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
         claims[name] = CLAIM.findall(fh.read())
 check(not any(claims.values()), "no text claims an approval that nothing checks", str({k: v for k, v in claims.items() if v}))
 check(all(CLAIM.search(t) for t in ("the release gate with a person's approval", "gates, human-approval\ngates", "the version a person approved",
-                                    "the person who approves the release", "dropped by the operator: F-1")),
+                                    "the person who approves the release", "dropped by the operator: F-1", "only a person can except it",
+                                    "fixed or a person excepted it", "until a person gives a name", "until they are fixed or a person confirmed the reasons",
+                                    "that no person has confirmed", "needs a person's exception", "`exceptions` from a person",
+                                    "still needs a person's name and reason")),
       "control: the old wording is found")
 
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")

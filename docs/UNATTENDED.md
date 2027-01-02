@@ -63,11 +63,11 @@ Attended runs do not change.
 
 ## A false alarm in the hardening loop
 
-A finding of critical, high or medium severity in the project's files has to be fixed; no reason of an agent replaces the fix. For a scanner that often raises false alarms, an agent may propose a written reason (`hardening-verdict.py propose`), and the run goes on. Findings about the whole repository, such as a missing licence, do not stop the run either. The release gate lists all of them and stays refused until they are fixed or a person confirmed the reasons (`hardening-verdict.py confirm <project>`, at a terminal). README, "What the hardening loop lets through", has the whole rule.
+A finding of critical, high or medium severity in the project's files has to be fixed; no reason of an agent replaces the fix. For a scanner that often raises false alarms, an agent may propose a written reason (`hardening-verdict.py propose`), and the run goes on. Findings about the whole repository, such as a missing licence, do not stop the run either. The release gate lists all of them and stays refused until they are fixed or the reasons are committed as exceptions with a name (`hardening-verdict.py confirm <project>` asks for it at a terminal). The gate checks the entry, not who wrote it. README, "What the hardening loop lets through", has the whole rule.
 
-A STANDARD or MAJOR release for which no Code Hardener scan took place is refused, too, until a person gives a name and a reason for exactly that version (`hardening-verdict.py confirm <project> --no-scan <X.Y.Z>`, at a terminal). An agent never writes that entry.
+A STANDARD or MAJOR release for which no Code Hardener scan took place is refused, too, until an entry with a name and a reason for exactly that version is committed (`hardening-verdict.py confirm <project> --no-scan <X.Y.Z>` asks for them at a terminal). Agents are told never to write that entry; the gate does not check who wrote it.
 
-Where Code Hardener did not cover a category, the release gate's own scanners (`semgrep`, `gitleaks`, `trivy`) decide by the same severities: an open critical, high or medium finding refuses the release until it is fixed or a person lists an exception with a reason and a name.
+Where Code Hardener did not cover a category, the release gate's own scanners (`semgrep`, `gitleaks`, `trivy`) decide by the same severities: an open critical, high or medium finding refuses the release until it is fixed or an exception with a reason and a name is committed.
 
 ## Ask points
 

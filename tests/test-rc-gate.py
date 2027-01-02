@@ -942,7 +942,7 @@ def hardening_cases(env: Env, ch_project, ch_env: dict[str, str]) -> None:
     p = ch_project("hmproposed")
     settings(p, proposed_exceptions=[{"finding": k, "reason": "a demo reason"} for k in (whole, noisy)])
     expect_refused(env, "reasons that an agent proposed and nobody confirmed", p, "hardening_findings",
-                   "2 proposed reason(s) that no person has confirmed", ch_env)
+                   "2 proposed reason(s) without a recorded confirmation", ch_env)
     settings(p, proposed_exceptions=[], exceptions=[{"finding": k, "reason": "a demo reason"} for k in (whole, noisy)])
     expect_refused(env, "exceptions for groups without the person's name", p, "config", "confirmed_by", ch_env, also=("hardening_findings",))
     settings(p, exceptions=[{"finding": k, "reason": "a demo reason", "confirmed_by": "A. Person"} for k in (whole, noisy)])
