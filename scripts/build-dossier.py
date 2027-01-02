@@ -570,7 +570,7 @@ class Run:
             said = {k: str(d[k]) if d.get(k) not in (None, "") else None for k in ("severity", "at", "words")}
             words = "words not recorded" if said["words"] is None else f'"{said["words"]}"' if len(said["words"]) <= 1000 else \
                 f'"{said["words"][:1000]}…" (cut, all of it is in design-summary.json)'
-            self.gap("design_rule", f"dropped by the operator: {str(d.get('finding'))[:80]} ({(said['severity'] or 'severity not recorded')[:30]}), "
+            self.gap("design_rule", f"dropped, by a recorded answer: {str(d.get('finding'))[:80]} ({(said['severity'] or 'severity not recorded')[:30]}), "
                                     f"{(said['at'] or 'time not recorded')[:30]}: {words}{'' if ours else ', in another workflow'}")
         if not ours:
             self.gap("design_rule", "design-summary.json is of another workflow; left out")

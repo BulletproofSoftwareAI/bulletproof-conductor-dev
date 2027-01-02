@@ -73,7 +73,7 @@ for one, other in (FILES, FILES[::-1]):
         check(f"{one}: a deleted record skips no gate", not ok and "spec_alignment" in said and "from phase 1 on" in said, said)
 
 PASSED = {k: v for k, v in json.loads((ROOT / "tests/fixtures/gates/phase2-gates-pass.json").read_text()).items()
-          if k in ("verification_status", "spec_alignment", "builder_readback")}
+          if k in ("verification_status", "spec_alignment", "review_budget", "builder_readback")}
 print("\nA write through a link that has a state file's name")
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp).resolve()
@@ -192,7 +192,7 @@ for order, hooks in (("this hook first", (HOOK, TWIN)), ("this hook second", (TW
         def on_record():
             return (cache / "conductor_run_phase").read_text().split()[:3]
 
-        gates = {key: value for key, value in FULL.items() if key in ("verification_status", "spec_alignment", "builder_readback")}
+        gates = {key: value for key, value in FULL.items() if key in ("verification_status", "spec_alignment", "review_budget", "builder_readback")}
         both("phase 1", True, 1)
         both("phase 2", True, 2)
         both("phase 3 without its gate", False, 3, "spec_alignment")

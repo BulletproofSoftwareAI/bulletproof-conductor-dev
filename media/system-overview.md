@@ -49,8 +49,8 @@ sensitivity of its intent (0.20).
   Gemini through `agy` or, where `agy` is not installed, by a separate Claude process, which is of the same model family as the
   builder. The record names who validated. Reviews are not checked again. This is an instruction to the orchestrator,
   not a hook.
-- **An approved source.** `/conduct new --prd <path> --expect-sha256 <hash>` builds only from the version a
-  person approved. A design can be tied in the same way. A changed file is refused at the start, on resume
+- **An approved source.** `/conduct new --prd <path> --expect-sha256 <hash>` builds only from the version
+  whose hash you give. A design can be tied in the same way. A changed file is refused at the start, on resume
   and at the release.
 - **One agent may start others.** Only the dispatcher holds the `Task` tool. The agent that reads untrusted
   diffs can only read.
@@ -68,8 +68,8 @@ is never pushed, only when all of this is there:
 
 - passing tests, with coverage recorded or a note why it could not be;
 - a code, a secrets and a dependency scan, from Code Hardener or from `semgrep`, `gitleaks` and `trivy`;
-- no open critical, high or medium finding and no secret, unless a named person decided on an exception with a reason;
-- a Code Hardener scan, or the name and reason of the person who releases without one;
+- no open critical, high or medium finding and no secret, unless an exception with a stated name and a reason is committed;
+- a Code Hardener scan, or a stated name and reason for releasing without one;
 - a verdict for every step that was validated;
 - a README, API documentation when the project is an API, and the compliance report from `bpc report`.
 

@@ -2,7 +2,7 @@
 
 ## What this is
 
-`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.7.0`, i.e. 0.7.0 or a later 0.7.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
+`bulletproof-conductor-dev` is the **dev-domain orchestrator** plugin for [Claude Code](https://claude.com/claude-code). It is one half of a two-plugin system: the domain-agnostic orchestration engine lives in the sibling plugin [`conductor-kernel`](https://github.com/BulletproofSoftwareAI/bulletproof-conductor-kernel) (required dependency, `^0.7.2`, i.e. 0.7.2 or a later 0.7.x), and this plugin binds that engine to software-development work by supplying the dev agents, the `/conduct` command surface, the dev BRD-tracker location, and enforcement hooks.
 
 The Conductor takes a request, classifies it into a **tier** (TRIVIAL → MAJOR), and drives the work through a **phase pipeline with verification gates that a hook checks**, not only instructions. Every requirement is tracked from extraction to completion, every agent dispatch is independently validated, and the whole run leaves an audit trail in `conductor-state.json`.
 
@@ -71,7 +71,7 @@ Dispatched as `conductor-dev:<name>`, where `<name>` is the frontmatter name (fo
 
 ## Deterministic workflows (opt-in)
 
-Two loop-shaped phases run as `Workflow`-tool scripts under `workflows/`: `hardening-loop.js` (Code Hardener scan-fix-rescan, ≤5 iterations) and `adversarial-review.js` (parallel Claude+Gemini review, ≤5-round debate). They encode sequencing and fan-out as code so no mandatory step can be skipped. Trigger with `/conduct workflow hardening` or `/conduct workflow adversarial`. The conductor retains ownership of state, gates, human-approval gates, and the git ratchet; the scripts return validated JSON the conductor persists.
+Two loop-shaped phases run as `Workflow`-tool scripts under `workflows/`: `hardening-loop.js` (Code Hardener scan-fix-rescan, ≤5 iterations) and `adversarial-review.js` (parallel Claude+Gemini review, ≤5-round debate). They encode sequencing and fan-out as code so the order of the steps does not depend on the conductor's memory. Trigger with `/conduct workflow hardening` or `/conduct workflow adversarial`. The conductor retains ownership of state, gate checks, questions to the operator, and the git ratchet; the scripts return validated JSON the conductor persists.
 
 ## Related docs
 

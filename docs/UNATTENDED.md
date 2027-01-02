@@ -63,11 +63,11 @@ Attended runs do not change.
 
 ## A false alarm in the hardening loop
 
-A finding of critical, high or medium severity in the project's files has to be fixed; no reason of an agent replaces the fix. For a scanner that often raises false alarms, an agent may propose a written reason (`hardening-verdict.py propose`), and the run goes on. Findings about the whole repository, such as a missing licence, do not stop the run either. The release gate lists all of them and stays refused until they are fixed or a person confirmed the reasons (`hardening-verdict.py confirm <project>`, at a terminal). README, "What the hardening loop lets through", has the whole rule.
+A finding of critical, high or medium severity in the project's files has to be fixed; no reason of an agent replaces the fix. For a scanner that often raises false alarms, an agent may propose a written reason (`hardening-verdict.py propose`), and the run goes on. Findings about the whole repository, such as a missing licence, do not stop the run either. The release gate lists all of them and stays refused until they are fixed or the reasons are committed as exceptions with a name (`hardening-verdict.py confirm <project>` asks for it at a terminal). The gate checks the entry, not who wrote it. README, "What the hardening loop lets through", has the whole rule.
 
-A STANDARD or MAJOR release for which no Code Hardener scan took place is refused, too, until a person gives a name and a reason for exactly that version (`hardening-verdict.py confirm <project> --no-scan <X.Y.Z>`, at a terminal). An agent never writes that entry.
+A STANDARD or MAJOR release for which no Code Hardener scan took place is refused, too, until an entry with a name and a reason for exactly that version is committed (`hardening-verdict.py confirm <project> --no-scan <X.Y.Z>` asks for them at a terminal). Agents are told never to write that entry; the gate does not check who wrote it.
 
-Where Code Hardener did not cover a category, the release gate's own scanners (`semgrep`, `gitleaks`, `trivy`) decide by the same severities: an open critical, high or medium finding refuses the release until it is fixed or a person lists an exception with a reason and a name.
+Where Code Hardener did not cover a category, the release gate's own scanners (`semgrep`, `gitleaks`, `trivy`) decide by the same severities: an open critical, high or medium finding refuses the release until it is fixed or an exception with a reason and a name is committed.
 
 ## Ask points
 
@@ -95,6 +95,8 @@ An unattended run always ends with a report that lists, for human sign-off:
 - `run_mode.stopped`, if the run stopped.
 
 This sign-off happens after the work. It is the only human step an unattended run expects.
+
+An unattended headless run that ends unfinished without `run_mode.stopped` is no success: the kernel's `Stop` hook asks the conductor once to go on or to say why not, and then records `run_mode.abnormal_end` (time, session, phase). If the run simply goes on, the dated record stays; the first stop after the run is finished or explained (`run_mode.stopped`) removes it. A finished run has `workflow_status` `completed`.
 
 ## The table
 
@@ -132,7 +134,8 @@ This sign-off happens after the work. It is the only human step an unattended ru
 | `promote-skill-never-auto` | `commands/conduct.md` | Same decision as promote-skill-approve. | hard_stop (operator_only_command) | Never promoted unattended; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
 | `promote-skill-background` | `commands/conduct.md` | The operator's approval of a skill promotion (background paragraph). | hard_stop (operator_only_command) | Never promoted unattended; stop with the reason. Reason: `UNATTENDED-OPERATOR-COMMAND`. |
 | `token-cap-question` | `commands/conduct.md` | Whether to go on with the default token cap, a lower cap or a smaller tier. | default | Ask nobody (the script prints ASK-TOKEN-CAP: no): the default cap holds, and the run's first output says so. |
-| `spec-alignment-ambiguous` | `commands/conduct.md` | Answers to the spec-alignment reviewer's AMBIGUOUS items (canonical kernel block). | default | Re-dispatch the architect once with the ambiguous items and the instruction to resolve each from the BRD, or else take the most conservative reading inside the PRD's scope; record the resolutions in spec_alignment.issues and run_mode.decisions. |
+| `service-check-question` | `commands/conduct.md` | Whether to go on when Code Hardener or the second-model reviewer cannot be used in this run. | default | Ask nobody (the script prints ASK-SERVICES: no): go on, record it in run_mode.decisions, and name what will be not verified in the first output and the final report. Every gate still blocks. |
+| `spec-alignment-ambiguous` | `commands/conduct.md` | Answers to the spec-alignment reviewer's AMBIGUOUS items (canonical kernel block). | default | Re-dispatch the architect once with the ambiguous items and the instruction to resolve each from the BRD, or else take the most conservative reading inside the PRD's scope; record the resolutions in spec_alignment.issues and run_mode.decisions. Then the reviewer reviews again: only its recorded ALIGNED opens Phase 3. |
 | `readback-questions` | `commands/conduct.md` | Answers to the implementer's readback questions (canonical kernel block). | default | Answer each question from the BRD, architecture and specs; where they are silent, give the most conservative answer inside the PRD's scope and record it in builder_readback and run_mode.decisions. |
 | `gemini-verdict-escalate` | `commands/conduct.md` | A decision after a second Gemini FAIL (canonical kernel block). | default | Mark the step failed with all findings, continue independent work and report it. The failed validation keeps the gate unsatisfied; it is never recorded as a pass. |
 | `gemini-error-pause` | `commands/conduct.md` | A decision when Gemini validation errors (STANDARD pauses, MAJOR/CRITICAL blocks). | default | Do not pause. Record the verdict as ERROR (never a pass). STANDARD continues with the error listed in the final report, and the release waits: before the release gate the run repeats each such validation once, and the gate refuses (`second_review`) while one has no verdict; at MAJOR/CRITICAL the step stays blocked and is reported like a failed gate. |

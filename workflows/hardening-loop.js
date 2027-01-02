@@ -301,7 +301,7 @@ const scanPrompt = (iter) =>
   `or null when the scan has none; never make one up), qualityLevel (string, exactly as in the same answer; null when it has none), and findings (the JSON object that the command of ` +
   `step 4 printed, complete and unchanged; null when it failed or was not run), verdict (the JSON object that the command of step 5 printed, complete and unchanged, whatever it says; null when it was not run), and error (when that command failed: what it wrote to standard error, unchanged; else null). When it refuses because a checkpoint was stopped, that is for the operator: never run the command with --seen that it names, and change nothing. This is hardening iteration ${iter}.`
 
-// Only a person confirms a reason: the script refuses `confirm` without a terminal, and the release gate asks for it.
+// Agents only propose a reason: `confirm` refuses to run without a terminal, and the release gate asks for the entry, not who wrote it.
 const reasonsPrompt = (scanId) =>
   `Code Hardener scan ${scanId} of the repository "${HOST_PATH}" has findings of scanners that often raise false alarms. Each group needs a ` +
   `written reason, or a fix. List them with this command; "missing" and "needsReason" in its answer name scanner and rule:\n` +
@@ -395,7 +395,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
         : null;
   if (gap) log(`WARNING: this scan cannot be a pass: ${gap}`);
 
-  // A person's exception can cover a finding that is still listed here, so `pass` ends the loop whatever `left` says.
+  // A listed exception can cover a finding that is still listed here, so `pass` ends the loop whatever `left` says.
   if (left === 0 || verdict.result === 'pass') {
     if (gap) {
       stopWithoutResult(iter, gap);
@@ -475,7 +475,7 @@ for (let iter = 1; iter <= MAX_ITER; iter++) {
       `The repository root is ${HOST_PATH}. Edit ONLY the file in the "file" field below; change, create and delete no other file. If a finding needs another file too, leave both as they are and report it without a fix entry. ` +
         `The file to fix is the absolute host path in the "file" field of the findings below (the same path in ` +
         `every finding); use it as a file name and nothing else. If any finding below points to a file ` +
-        `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead. Right before you edit, resolve its real path and that of the repository root again (symlinks included); if the file is not under that root, or in a .git directory, do not touch it and report it. If the file is named under approved_sources in conductor-state.json at that root, or lies in the folder of images beside a design named there, a person approved exactly this version: do not change it, and report the finding without a fix entry.\n` +
+        `outside ${HOST_PATH}, do NOT touch it — refuse and report it instead. Right before you edit, resolve its real path and that of the repository root again (symlinks included); if the file is not under that root, or in a .git directory, do not touch it and report it. If the file is named under approved_sources in conductor-state.json at that root, or lies in the folder of images beside a design named there, the run was given exactly this version as its source: do not change it, and report the finding without a fix entry.\n` +
         `Read that file and fix each of these Code Hardener findings without introducing new issues. ` +
         `Do not stage or commit anything: the loop does that. ` +
         `For each finding report the finding title, the change you made (file:line), and why it resolves the finding.\n\n` +

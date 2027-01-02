@@ -16,11 +16,11 @@ it, and scripts/rc-gate.py imports its functions, so no agent and no second rule
       writes that as no_scan. The release gate then says so in the release. It waives no finding.
 
 The rule, for findings of critical, high, medium or unknown severity, whatever status Code Hardener gives them:
-  fix          in a file of the repository: the build does not pass until it is fixed, or a person listed an exception
+  fix          in a file of the repository: the build does not pass until it is fixed, or an exception is listed
   unplaced     its file cannot be found in the repository, or a secrets scanner names no file: the same
   needsReason  from a scanner in NOISY_SCANNERS: does not pass without a written reason, proposed or confirmed
-  repository   about the whole repository (no file): passes, but the release gate refuses it until it is fixed or a
-               person listed an exception
+  repository   about the whole repository (no file): passes, but the release gate refuses it until it is fixed or an
+               exception is listed
 The score is shown and decides nothing. A reason holds for the findings its writer saw: their files, titles, lines and
 code. When a line only moves, the reason is asked for again; that is on purpose, because nothing shows that it is the same
 finding. A secret is excepted one by one. Every exception names the person who confirmed it (confirmed_by). Exceptions are
@@ -98,7 +98,7 @@ def group_id(row):
 
 
 def is_secret(row):
-    """Whether a finding is a secret, which only a person excepts, and one by one: every finding of SECRETS_SCANNERS, and one
+    """Whether a finding is a secret, which needs an exception of its own: every finding of SECRETS_SCANNERS, and one
     of another scanner that stops the build and says so. The release gate asks here, too."""
     scanner = str(row.get("scanner") or "").strip().lower()
     if scanner in SECRETS_SCANNERS:
@@ -447,7 +447,7 @@ def check(a):
     judged = judge(rows, a.repository, a.scanner_path, config)
     verdict = {"result": "pass" if judged["pass"] else "open", "scanId": scan_id, "commit": commit, "score": scan["score"],
                "total": len(rows), "missing": missing_of(judged),
-               "beforeRelease": [f"fix, or have a person confirm an exception for, {sentence(e)}" for e in judged["repository"] + judged["proposed"]],
+               "beforeRelease": [f"fix, or list an exception with a name and a reason for, {sentence(e)}" for e in judged["repository"] + judged["proposed"]],
                "exceptions": used_exceptions(config, judged["used"]), **{k: judged[k] for k in ("repository", "proposed", "excepted")}}
     if not judged["pass"] and local.get("exceptions") != committed.get("exceptions"):
         verdict["missing"].append(f"commit {CONFIG_FILE}: only the exceptions of the commit count, and this file has others")
@@ -476,7 +476,7 @@ def propose(a):
     refused = [e for kind in ("fix", "unplaced") for e in judged[kind] if mine(e)]
     if refused:
         sys.exit(f"hardening-verdict.py: nothing is proposed: {sentence(refused[0])}. A finding in a file of the project has to be fixed. "
-                 f"When it is a false alarm, only a person can say so, with {refused[0]['key']}, a reason and confirmed_by (the person's name) "
+                 f"When it is a false alarm, leave it to a person to list {refused[0]['key']}, a reason and confirmed_by (their name) "
                  f"under exceptions in {CONFIG_FILE}; a secret is excepted one by one, as codehardener:<its id>")
     chosen = [e for kind in ("needsReason", "repository") for e in judged[kind] if mine(e)]
     if not chosen:

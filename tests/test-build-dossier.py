@@ -781,7 +781,7 @@ put(path, {**SUMMARY, "code": {"fingerprint": "sha256:" + "0" * 64}, "files": [*
                                     "at": "2026-12-22T03:00:00Z"}]})
 seal(p)
 rc, doc = build(p, env=SIGN)
-check(gap(doc, "design_rule", "dropped by the operator", "F-1", "HIGH") and gap(doc, "design_rule", "not judged on the released code")
+check(gap(doc, "design_rule", "dropped, by a recorded answer", "F-1", "HIGH") and gap(doc, "design_rule", "not judged on the released code")
       and gap(doc, "design_rule", "design-green.json is not") and gap(doc, "design_rule", "BRD-tracker.json is not"),
       "a dropped finding, other code and other files are named", doc)
 check(gap(doc, "design_rule", ".conductor/design.json is not bound"), "a design file the commit does not hold is named", doc)
@@ -803,7 +803,7 @@ rc, doc = build(p, env=SIGN)
 top = (p / doc["dossier"] / "dossier.md").read_text().split("## The matrix")[0] if doc.get("dossier") else ""
 check(all(w in top for w in ("Findings the operator dropped: 1", "3:security_impl:F-1", "HIGH", "Drop F-1?", "yes, drop it", "2026-12-22T03:00:00Z")),
       "dossier.md shows a dropped finding above the matrix", (doc, top))
-check(gap(doc, "design_rule", "dropped by the operator", "F-1", "yes, drop it", "2026-12-22T03:00:00Z"), "the printed list gives the words too", doc)
+check(gap(doc, "design_rule", "dropped, by a recorded answer", "F-1", "yes, drop it", "2026-12-22T03:00:00Z"), "the printed list gives the words too", doc)
 put(p / ".conductor/runs" / "design-summary.json", {**own, "dropped_by_operator": []})
 seal(p)
 rc, doc = build(p, env=SIGN)

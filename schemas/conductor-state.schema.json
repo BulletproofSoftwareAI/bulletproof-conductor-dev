@@ -685,6 +685,7 @@
               },
               "history": {
                 "type": "array",
+                "description": "One entry per recorded round. At the gate spec_alignment it holds the reviewer's verdict (ALIGNED, DRIFT or AMBIGUOUS).",
                 "items": {
                   "type": "object"
                 }
@@ -1113,6 +1114,10 @@
                 "type": "string",
                 "pattern": "^BL-[1-9][0-9]*$"
               },
+              "confirmed_round": {
+                "type": "integer",
+                "description": "spec_alignment only: the round in which the reviewer confirmed a MEDIUM fixed; without it ALIGNED is refused."
+              },
               "finding_id": {
                 "type": "string"
               },
@@ -1217,6 +1222,11 @@
           ]
         }
       }
+    },
+    "workflow_status": {
+      "type": "string",
+      "enum": ["in_progress", "completed", "blocked", "failed"],
+      "description": "completed once every phase of the tier is done (lib/dispatcher-core.md section 6); the kernel's run-end.py reads it."
     },
     "phase_history": {
       "type": "array",
@@ -2524,6 +2534,17 @@
         }
       }
     },
+    "service_check": {
+      "type": "object",
+      "description": "Whether Code Hardener and the second-model reviewer could be used at the start, as scripts/service-check.py printed it. Replaced when a resumed run checks again. It satisfies no gate.",
+      "required": ["at", "codehardener", "second_reviewer"],
+      "additionalProperties": false,
+      "properties": {
+        "at": {"type": "string", "format": "date-time"},
+        "codehardener": {"type": "object", "required": ["status"], "additionalProperties": false, "properties": {"status": {"type": "string", "enum": ["ok", "unavailable", "unknown"]}, "reason": {"type": "string"}}},
+        "second_reviewer": {"type": "object", "required": ["status"], "additionalProperties": false, "properties": {"status": {"type": "string", "enum": ["ok", "unavailable", "unknown"]}, "reason": {"type": "string"}}}
+      }
+    },
     "run_mode": {
       "type": "object",
       "description": "Whether this session runs attended (interactive) or unattended, and what the conductor decided on its own because nobody could be asked (docs/UNATTENDED.md). Re-detected on every /conduct new and resume.",
@@ -2589,6 +2610,25 @@
                   "number"
                 ]
               }
+            }
+          }
+        },
+        "abnormal_end": {
+          "type": "object",
+          "description": "Written by the kernel's scripts/run-end.py when a headless run ended unfinished with no stopped (docs/UNATTENDED.md).",
+          "properties": {
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
             }
           }
         },
@@ -3459,7 +3499,7 @@
     },
     "spec_alignment": {
       "type": "object",
-      "description": "Spec alignment check result (conduct.md 2.2). Gates the exit of phase 2.",
+      "description": "Spec alignment check result (conduct.md 2.2). Gates the exit of phase 2: ALIGNED counts only when the critic's last recorded review (review_budget, gate spec_alignment) has that verdict.",
       "properties": {
         "verdict": {
           "enum": [

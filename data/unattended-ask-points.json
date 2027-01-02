@@ -298,12 +298,20 @@
       "behaviour": "Ask nobody (the script prints ASK-TOKEN-CAP: no): the default cap holds, and the run's first output says so."
     },
     {
+      "id": "service-check-question",
+      "file": "commands/conduct.md",
+      "anchor": "`ASK-SERVICES: yes`",
+      "asks": "Whether to go on when Code Hardener or the second-model reviewer cannot be used in this run.",
+      "unattended": "default",
+      "behaviour": "Ask nobody (the script prints ASK-SERVICES: no): go on, record it in run_mode.decisions, and name what will be not verified in the first output and the final report. Every gate still blocks."
+    },
+    {
       "id": "spec-alignment-ambiguous",
       "file": "commands/conduct.md",
       "anchor": "AMBIGUOUS",
       "asks": "Answers to the spec-alignment reviewer's AMBIGUOUS items (canonical kernel block).",
       "unattended": "default",
-      "behaviour": "Re-dispatch the architect once with the ambiguous items and the instruction to resolve each from the BRD, or else take the most conservative reading inside the PRD's scope; record the resolutions in spec_alignment.issues and run_mode.decisions."
+      "behaviour": "Re-dispatch the architect once with the ambiguous items and the instruction to resolve each from the BRD, or else take the most conservative reading inside the PRD's scope; record the resolutions in spec_alignment.issues and run_mode.decisions. Then the reviewer reviews again: only its recorded ALIGNED opens Phase 3."
     },
     {
       "id": "readback-questions",

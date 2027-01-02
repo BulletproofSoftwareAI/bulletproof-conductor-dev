@@ -518,6 +518,8 @@ jobs:
         run: python3 tests/test-hardening-verdict.py
       - name: Session-start preflight
         run: bash tests/test-session-start-preflight.sh
+      - name: The service check at the start names what a run cannot verify
+        run: python3 tests/test-service-check.py
       - name: Code Hardener requests send the API key (never X-User-Id with a key set, never the key in output)
         run: bash tests/test-codehardener-client.sh
 

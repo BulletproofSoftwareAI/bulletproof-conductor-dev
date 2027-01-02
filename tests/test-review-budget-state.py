@@ -106,7 +106,7 @@ def fixture_state(gate_value, budget):
     with open(FIXTURE) as f:
         s = json.load(f)
     s["verification_status"]["post_architect"] = gate_value
-    s["review_budget"] = budget
+    s["review_budget"] = {**budget, "gates": {**s["review_budget"]["gates"], **budget["gates"]}}
     return s
 
 
